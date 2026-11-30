@@ -133,7 +133,7 @@ Production disk (do not change without cause):
 
 ### Operator procedure (after app stack is healthy)
 
-1. `bash scripts/clob-capture-hdd-check.sh` — must print `capture hdd ok`.
+1. `bash scripts/clob-capture-hdd-check.sh` — must print `capture hdd ok` (or full `bash scripts/clob-capture-preflight.sh` before up).
 2. Create marker **once** on host if missing: `touch /mnt/pommarket-clob/market_capture/.pommarket_hdd_mounted`.
 3. Ensure capture dir owned/writable by uid **65534** (`nobody` in container).
 4. `bash scripts/clob-capture-up.sh` — starts only `clob-capture`.
@@ -155,6 +155,7 @@ Flow:
 3. `desired_tokens()` merges watchlist + copy strategies for WebSocket subscription.
 4. **Capture process must be running** for parquet segments on HDD.
 5. Purge/import/quality APIs read catalog + on-disk segments under guarded `CLOB_CAPTURE_DATA_DIR`.
+6. On the capture host, add overlay **`docker-compose.prod-clob-catalog.yml`** so API mounts HDD **read-only** with `CLOB_CAPTURE_CATALOG_READ_ONLY=1` (still fail-closed without mount/marker/UUID; no write probe).
 
 Catalog lives in **PostgreSQL** (survives container recreate). Removing a catalog row does **not** auto-delete parquet on HDD (purge is explicit with `confirm: DELETE`).
 

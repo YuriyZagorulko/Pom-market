@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::clob_capture::{desired_tokens, watchlist};
+use crate::clob_capture::{desired_tokens, outcomes_by_watchlist, watchlist};
 use crate::db::Tx;
 use crate::historical_backtest::Catalog;
 
@@ -14,7 +14,10 @@ pub struct UnifiedMarket {
     pub question: Option<String>,
     pub market_slug: Option<String>,
     pub event_slug: Option<String>,
+    pub gamma_event_id: Option<String>,
+    pub gamma_event_title: Option<String>,
     pub category: Option<String>,
+    pub icon_url: Option<String>,
     pub yes_token_id: String,
     pub no_token_id: Option<String>,
     pub end_ts_ms: Option<i64>,
@@ -22,6 +25,7 @@ pub struct UnifiedMarket {
     pub created_at: Option<DateTime<Utc>>,
     pub sources: BTreeSet<String>,
     pub strategy_ids: BTreeSet<String>,
+    pub outcomes: Vec<(String, String)>,
 }
 
 impl UnifiedMarket {
@@ -32,7 +36,10 @@ impl UnifiedMarket {
             question: None,
             market_slug: None,
             event_slug: None,
+            gamma_event_id: None,
+            gamma_event_title: None,
             category: None,
+            icon_url: None,
             yes_token_id: String::new(),
             no_token_id: None,
             end_ts_ms: None,
@@ -40,25 +47,33 @@ impl UnifiedMarket {
             created_at: None,
             sources: BTreeSet::new(),
             strategy_ids: BTreeSet::new(),
+            outcomes: Vec::new(),
         }
     }
 }
 
 pub async fn unified_markets(tx: &mut Tx<'_>, catalog: &Catalog) -> Result<BTreeMap<String, UnifiedMarket>, String> {
     let mut map: BTreeMap<String, UnifiedMarket> = BTreeMap::new();
+    let watch_outcomes = outcomes_by_watchlist(tx).await.unwrap_or_default();
     for row in watchlist(tx).await? {
         let entry = map.entry(row.condition_id.clone()).or_insert_with(|| UnifiedMarket::new(row.condition_id.clone()));
         entry.watch_id = Some(row.id);
         entry.question = row.question.clone();
         entry.market_slug = row.market_slug.clone();
         entry.event_slug = row.event_slug.clone();
+        entry.gamma_event_id = row.gamma_event_id.clone();
+        entry.gamma_event_title = row.gamma_event_title.clone();
         entry.category = row.category.clone();
+        entry.icon_url = row.icon_url.clone();
         entry.yes_token_id = row.yes_token_id.clone();
         entry.no_token_id = row.no_token_id.clone();
         entry.end_ts_ms = row.end_ts_ms;
         entry.record_enabled = row.record_enabled;
         entry.created_at = Some(row.created_at);
         entry.sources.insert("watchlist".into());
+        if let Some(items) = watch_outcomes.get(&row.id) {
+            entry.outcomes = items.iter().map(|o| (o.name.clone(), o.token_id.clone())).collect();
+        }
     }
     let desired = desired_tokens(tx).await?;
     for token in &desired {

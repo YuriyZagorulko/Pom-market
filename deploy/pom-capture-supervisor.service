@@ -1,0 +1,15 @@
+[Unit]
+Description=POM Market CLOB Capture Supervisor
+After=docker.service network-online.target
+Wants=docker.service network-online.target
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=5
+EnvironmentFile=-/etc/pommarket/capture-supervisor.env
+ExecStart=/usr/local/bin/pom-capture-supervisor
+WorkingDirectory=/opt/pom-market
+
+[Install]
+WantedBy=multi-user.target

@@ -19,9 +19,14 @@ services:
       - cargo-target-api:/src/target-api
       - cargo-registry:/usr/local/cargo/registry
       - capture-data-dev:/var/lib/pommarket-capture
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       CARGO_TARGET_DIR: /src/target-api
       <<: *capture_dev_env
+      CAPTURE_SUPERVISOR_URL: ${CAPTURE_SUPERVISOR_URL:-http://host.docker.internal:9471}
+      CAPTURE_SUPERVISOR_TOKEN: ${CAPTURE_SUPERVISOR_TOKEN:-}
+      CAPTURE_SUPERVISOR_HTTP_TIMEOUT_SECS: ${CAPTURE_SUPERVISOR_HTTP_TIMEOUT_SECS:-600}
 
   worker:
     build:

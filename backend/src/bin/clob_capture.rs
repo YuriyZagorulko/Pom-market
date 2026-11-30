@@ -148,6 +148,15 @@ async fn main() -> anyhow::Result<()> {
                     let current = settings(&mut tx).await.map_err(anyhow::Error::msg)?;
                     let next = pommarket::clob_capture::market_data_store::capture_targets(&mut tx).await.map(|(tokens, _)| tokens).unwrap_or_default();
                     let _ = sync_subscriptions(&mut tx, &next).await;
+                    if let Ok(mut row) = health(&mut tx).await {
+                        row.subscribed_tokens = next.len() as i32;
+                        row.subscribed_markets = next
+                            .iter()
+                            .map(|t| t.condition_id.clone())
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .len() as i32;
+                        let _ = write_health(&mut tx, &row).await;
+                    }
                     tx.commit().await?;
                     if !current.enabled || next.is_empty() {
                         let _ = halt_tx.send(true);
@@ -392,6 +401,7 @@ fn apply_progress(row: &mut Health, progress: &Progress) {
     row.degraded = progress.gap_open_ms.is_some() || progress.parse_errors > 0;
     row.disk_warning = progress.phase == "insufficient_storage";
     row.detail = Some(serde_json::to_string(progress).unwrap_or_else(|_| "{}".into()));
+    row.last_heartbeat_at = Some(Utc::now());
     if progress.last_event_us.is_some() {
         row.last_event_at = Some(Utc::now());
     }

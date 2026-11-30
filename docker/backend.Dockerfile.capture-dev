@@ -1,0 +1,8 @@
+# Fast local rebuild for pom-clob-capture (dev only; not for production HDD compose).
+FROM rust:1-bookworm
+WORKDIR /src
+COPY backend/Cargo.toml backend/Cargo.lock ./
+COPY backend/src ./src
+COPY backend/migrations ./migrations
+RUN cargo build --release --bin pom-clob-capture
+CMD ["target/release/pom-clob-capture"]

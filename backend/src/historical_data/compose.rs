@@ -6,7 +6,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::clob_capture::{health, settings, watchlist, Health, Settings};
+use crate::capture_supervisor::{process_running, recording_phase, RecordingPhase};
+use crate::clob_capture::{desired_tokens, health, open_gap_count, settings, supervisor_state, watchlist, Health, Settings};
+use crate::historical_data::grouping::{group_market_items, group_matches_query, market_matches_query, paginate_catalog_rows};
 use crate::historical_data::sources::{sources_payload, unified_markets, UnifiedMarket};
 use crate::db::Tx;
 use crate::historical_backtest::{load_catalog, Catalog, MarketEntry};
@@ -48,13 +50,12 @@ pub fn recording_flags(
     prefs: &Settings,
     health: &Health,
     record_enabled: bool,
-    yes_subscribed: bool,
-    no_subscribed: bool,
+    tokens_subscribed: bool,
     capturing: bool,
     segment_bytes: i64,
 ) -> RecordingFlags {
     let global_enabled = prefs.enabled;
-    let token_subscribed = yes_subscribed && no_subscribed;
+    let token_subscribed = tokens_subscribed;
     let live = matches!(
         health.connection_status.as_str(),
         "live" | "resubscribed" | "reconnecting" | "awaiting_snapshot" | "connected"
@@ -75,25 +76,45 @@ pub fn recording_flags(
 
 pub async fn status_overview(tx: &mut Tx<'_>) -> Result<Value, String> {
     let prefs = settings(tx).await?;
+    let sup = supervisor_state(tx).await?;
     let live = health(tx).await?;
     let watches = watchlist(tx).await?;
+    let target_token_count = desired_tokens(tx).await?.len() as i64;
     let token_targets: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM clob_capture_subscriptions WHERE ended_at IS NULL",
     )
     .fetch_one(&mut **tx)
     .await
     .map_err(|err| err.to_string())?;
-    let stale = live
+    let running = process_running(&live);
+    let open_gaps = open_gap_count(tx).await?;
+    let heartbeat_fresh = live
         .last_heartbeat_at
-        .map(|at| Utc::now().signed_duration_since(at) > chrono::Duration::seconds(45))
-        .unwrap_or(true);
-    let service_warning = prefs.enabled
-        && !watches.is_empty()
-        && stale
-        && !matches!(live.connection_status.as_str(), "live" | "reconnecting" | "awaiting_snapshot" | "resubscribed");
+        .map(|at| Utc::now().signed_duration_since(at) <= chrono::Duration::seconds(45))
+        .unwrap_or(false);
+    let phase = recording_phase(&live, running, target_token_count, open_gaps);
+    let phase_str = recording_phase_label(&phase);
+    let service_warning = sup.supervisor_desired == "running"
+        && matches!(phase, RecordingPhase::Stopped | RecordingPhase::Error | RecordingPhase::Starting)
+        && prefs.enabled;
     Ok(json!({
         "capture_enabled": prefs.enabled,
+        "capture_permission_enabled": prefs.enabled,
+        "supervisor_desired": sup.supervisor_desired,
+        "supervisor_version": sup.supervisor_version,
+        "supervisor_operation": sup.supervisor_operation,
+        "supervisor_last_error": sup.supervisor_last_error,
+        "supervisor_last_error_stage": sup.supervisor_last_error_stage,
+        "supervisor_last_reconcile_at": sup.supervisor_last_reconcile_at,
+        "recording_phase": phase_str,
+        "target_token_count": target_token_count,
+        "capture_process_running": running,
+        "heartbeat_fresh": heartbeat_fresh,
+        "process_observed_via_heartbeat": running,
+        "capture_process_status": if running { "running" } else { "stopped" },
+        "database_desired_state": sup.supervisor_desired,
         "connection_status": live.connection_status,
+        "websocket_status": live.connection_status,
         "last_heartbeat_at": live.last_heartbeat_at,
         "last_event_at": live.last_event_at,
         "subscribed_tokens": live.subscribed_tokens,
@@ -101,18 +122,38 @@ pub async fn status_overview(tx: &mut Tx<'_>) -> Result<Value, String> {
         "events_today": live.events_today,
         "parquet_bytes": live.parquet_bytes,
         "gap_count": live.gap_count,
+        "open_gaps": open_gaps,
         "degraded": live.degraded,
         "disk_warning": live.disk_warning,
         "detail": live.detail,
         "catalog_markets": watches.len(),
         "active_subscriptions": token_targets,
+        "recording_configured": prefs.enabled && watches.iter().any(|w| w.record_enabled),
+        "recording_active": phase == RecordingPhase::RecordingActive,
         "capture_service_warning": service_warning,
         "capture_service_warning_note": if service_warning {
-            "Global capture is on and markets are configured, but the capture process does not look connected. Enable capture in the UI does not start the pom-clob-capture container."
+            "Recording was requested, but capture is not fully active yet. Check supervisor errors and HDD mount on the capture host."
         } else {
             ""
         },
+        "capture_workflow": [
+            "Import markets and enable per-market recording.",
+            "Use Start recording to set desired state and start pom-clob-capture via the capture supervisor on the host.",
+            "Confirm recording phase is active, subscribed tokens match targets, and parquet bytes increase.",
+            "Use Stop recording for graceful shutdown; supervisor resumes after reboot only if recording was started.",
+        ],
     }))
+}
+
+fn recording_phase_label(phase: &RecordingPhase) -> &'static str {
+    match phase {
+        RecordingPhase::Stopped => "stopped",
+        RecordingPhase::Starting => "starting",
+        RecordingPhase::Connecting => "connecting",
+        RecordingPhase::RecordingActive => "recording_active",
+        RecordingPhase::Degraded => "degraded",
+        RecordingPhase::Error => "error",
+    }
 }
 
 pub async fn list_markets(tx: &mut Tx<'_>, catalog: &Catalog, query: &MarketListQuery) -> Result<Value, String> {
@@ -128,9 +169,6 @@ pub async fn list_markets(tx: &mut Tx<'_>, catalog: &Catalog, query: &MarketList
     let needle = query.q.as_deref().unwrap_or("").trim().to_lowercase();
     let mut items: Vec<Value> = Vec::new();
     for row in unified.into_values() {
-        if !needle.is_empty() && !matches_query(&row, &needle) {
-            continue;
-        }
         let stat = stats.get(&row.condition_id).cloned().unwrap_or_else(|| ConditionStats {
             condition_id: row.condition_id.clone(),
             ..Default::default()
@@ -153,14 +191,37 @@ pub async fn list_markets(tx: &mut Tx<'_>, catalog: &Catalog, query: &MarketList
                 continue;
             }
         }
-        items.push(market_json(&row, &stat, catalog_entry, &flags, &recording, &quality, backtest));
+        let mut payload = market_json(&row, &stat, catalog_entry, &flags, &recording, &quality, backtest);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("kind".into(), json!("market"));
+        }
+        items.push(payload);
     }
     sort_items(&mut items, query.sort.as_deref());
-    let total = items.len();
+    let total_markets = items.len();
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0).max(0) as usize;
-    let page: Vec<Value> = items.into_iter().skip(offset).take(limit as usize).collect();
-    Ok(json!({ "total": total, "items": page, "catalog_indexed": catalog.indexed }))
+    let (groups, standalone) = group_market_items(items);
+    let mut catalog_rows: Vec<Value> = groups;
+    catalog_rows.extend(standalone);
+    if !needle.is_empty() {
+        catalog_rows.retain(|row| {
+            if row.get("kind").and_then(|v| v.as_str()) == Some("event_group") {
+                group_matches_query(row, &needle)
+            } else {
+                market_matches_query(row, &needle)
+            }
+        });
+    }
+    let total_rows = catalog_rows.len();
+    let page = paginate_catalog_rows(catalog_rows, offset, limit as usize);
+    Ok(json!({
+        "total": total_rows,
+        "total_markets": total_markets,
+        "items": page,
+        "catalog_indexed": catalog.indexed,
+        "view": "grouped",
+    }))
 }
 
 pub async fn market_detail(tx: &mut Tx<'_>, catalog: &Catalog, condition_id: &str) -> Result<Value, String> {
@@ -321,15 +382,34 @@ fn market_json(
         (Some(a), Some(b)) if b >= a => Some(b - a),
         _ => None,
     };
+    let outcomes: Vec<Value> = row
+        .outcomes
+        .iter()
+        .map(|(name, token)| json!({ "name": name, "token_id": token }))
+        .collect();
+    let flag_payload = json!({
+        "global_enabled": flags.global_enabled,
+        "record_requested": flags.record_requested,
+        "token_subscribed": flags.token_subscribed,
+        "websocket_connected": matches!(flags.websocket_phase.as_str(), "live" | "resubscribed" | "reconnecting" | "awaiting_snapshot" | "connected"),
+        "events_received": flags.events_received,
+        "parquet_persisted": flags.parquet_persisted,
+        "recording_active": flags.recording_active,
+    });
     json!({
         "id": row.watch_id,
         "condition_id": row.condition_id,
         "question": row.question,
         "market_slug": row.market_slug,
         "event_slug": row.event_slug,
+        "gamma_event_id": row.gamma_event_id,
+        "gamma_event_title": row.gamma_event_title,
         "category": row.category,
+        "icon_url": row.icon_url,
         "yes_token_id": row.yes_token_id,
         "no_token_id": row.no_token_id,
+        "outcomes": outcomes,
+        "outcome_count": row.outcomes.len(),
         "end_ts_ms": row.end_ts_ms,
         "end_ts_sec": row.end_ts_ms.map(|ms| ms / 1000),
         "record_enabled": row.record_enabled,
@@ -352,19 +432,33 @@ fn market_json(
         "backtest_ready": backtest.ready,
         "backtest_blockers": backtest.reasons,
         "data_quality": quality,
-        "flags": {
-            "global_enabled": flags.global_enabled,
-            "record_requested": flags.record_requested,
-            "token_subscribed": flags.token_subscribed,
-            "websocket_connected": matches!(flags.websocket_phase.as_str(), "live" | "resubscribed" | "reconnecting" | "awaiting_snapshot" | "connected"),
-            "events_received": flags.events_received,
-            "parquet_persisted": flags.parquet_persisted,
-            "recording_active": flags.recording_active,
-        },
+        "flags": flag_payload,
         "catalog_events": catalog_entry.map(|e| e.events).unwrap_or(0),
         "catalog_min_ms": catalog_entry.and_then(|e| e.min_ts_ms),
         "catalog_max_ms": catalog_entry.and_then(|e| e.max_ts_ms),
     })
+}
+
+/// Recording flags for a catalog row (same path as `list_markets`).
+pub async fn catalog_recording_flags(
+    tx: &mut Tx<'_>,
+    catalog: &Catalog,
+    condition_id: &str,
+) -> Result<RecordingFlags, String> {
+    let map = unified_markets(tx, catalog).await?;
+    let row = map
+        .get(condition_id)
+        .ok_or_else(|| format!("market {condition_id} not in catalog"))?;
+    let subs = subscribed_tokens(tx).await?;
+    let sub_conditions = subscribed_conditions(tx).await?;
+    let stats = stats_map(tx).await?;
+    let stat = stats.get(condition_id).cloned().unwrap_or_else(|| ConditionStats {
+        condition_id: condition_id.to_string(),
+        ..Default::default()
+    });
+    let prefs = settings(tx).await?;
+    let live = health(tx).await?;
+    Ok(build_flags(&prefs, &live, row, &subs, &sub_conditions, &stat))
 }
 
 fn build_flags(
@@ -375,16 +469,20 @@ fn build_flags(
     sub_conditions: &BTreeSet<String>,
     stat: &ConditionStats,
 ) -> RecordingFlags {
-    let no = row.no_token_id.as_deref().unwrap_or("");
-    let yes_sub = !row.yes_token_id.is_empty() && subs.contains(&row.yes_token_id);
-    let no_sub = !no.is_empty() && subs.contains(no);
     let condition_subscribed = sub_conditions.contains(&row.condition_id);
+    let tokens_subscribed = if row.outcomes.len() > 1 {
+        row.outcomes.iter().all(|(_, token)| subs.contains(token))
+    } else {
+        let no = row.no_token_id.as_deref().unwrap_or("");
+        let yes_sub = !row.yes_token_id.is_empty() && subs.contains(&row.yes_token_id);
+        let no_sub = no.is_empty() || subs.contains(no);
+        condition_subscribed || (yes_sub && no_sub)
+    };
     recording_flags(
         prefs,
         live,
         row.record_enabled && row.watch_id.is_some(),
-        condition_subscribed || yes_sub || no_sub,
-        no.is_empty() || no_sub || condition_subscribed,
+        tokens_subscribed,
         stat.capturing > 0,
         stat.bytes,
     )
@@ -470,13 +568,13 @@ fn sort_items(items: &mut [Value], sort: Option<&str>) {
 async fn stats_map(tx: &mut Tx<'_>) -> Result<BTreeMap<String, ConditionStats>, String> {
     let rows: Vec<ConditionStats> = sqlx::query_as(
         "SELECT condition_id,
-            COALESCE(SUM(row_count), 0) AS events,
-            COALESCE(SUM(byte_size), 0) AS bytes,
-            COALESCE(SUM(gap_count), 0) AS gaps,
-            COUNT(*) AS segments,
+            COALESCE(SUM(row_count)::bigint, 0) AS events,
+            COALESCE(SUM(byte_size)::bigint, 0) AS bytes,
+            COALESCE(SUM(gap_count)::bigint, 0) AS gaps,
+            COUNT(*)::bigint AS segments,
             MIN(data_start_ms) AS first_ms,
             MAX(data_end_ms) AS last_ms,
-            COALESCE(SUM(CASE WHEN status = 'capturing' THEN 1 ELSE 0 END), 0) AS capturing
+            COALESCE(SUM(CASE WHEN status = 'capturing' THEN 1 ELSE 0 END)::bigint, 0) AS capturing
          FROM clob_capture_segments
          GROUP BY condition_id",
     )
@@ -523,4 +621,62 @@ fn storage_mount_facts(capture_dir: &Path) -> Value {
 
 pub fn load_disk_catalog(capture_dir: &Path) -> Catalog {
     load_catalog(capture_dir)
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    use chrono::Utc;
+
+    #[test]
+    fn recording_not_active_when_process_stopped() {
+        let prefs = Settings {
+            enabled: true,
+            warn_bytes: 0,
+            limit_bytes: 0,
+            free_floor_bytes: 0,
+        };
+        let health = Health {
+            connection_status: "stopped".into(),
+            last_heartbeat_at: None,
+            last_event_at: None,
+            subscribed_markets: 0,
+            subscribed_tokens: 0,
+            events_today: 0,
+            parquet_bytes: 0,
+            gap_count: 0,
+            degraded: false,
+            disk_warning: false,
+            token_sync: serde_json::json!({}),
+            detail: None,
+        };
+        let flags = recording_flags(&prefs, &health, true, true, true, 10);
+        assert!(!flags.recording_active);
+        assert_eq!(recording_label(&flags), "waiting");
+    }
+
+    #[test]
+    fn permission_on_is_not_process_running() {
+        let stale = Utc::now() - chrono::Duration::seconds(120);
+        let health = Health {
+            connection_status: "stopped".into(),
+            last_heartbeat_at: Some(stale),
+            last_event_at: None,
+            subscribed_markets: 0,
+            subscribed_tokens: 0,
+            events_today: 0,
+            parquet_bytes: 0,
+            gap_count: 0,
+            degraded: false,
+            disk_warning: false,
+            token_sync: serde_json::json!({}),
+            detail: None,
+        };
+        let process_running = health
+            .last_heartbeat_at
+            .map(|at| Utc::now().signed_duration_since(at) <= chrono::Duration::seconds(45))
+            .unwrap_or(false)
+            && !matches!(health.connection_status.as_str(), "stopped" | "idle" | "offline");
+        assert!(!process_running);
+    }
 }

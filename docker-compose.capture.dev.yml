@@ -1,0 +1,43 @@
+# Local dev capture (no production HDD). Started only by pom-capture-supervisor with
+# CAPTURE_COMPOSE_FILE=docker-compose.capture.dev.yml and CAPTURE_DEV_MODE=1.
+# Data lives in the same Docker volume as api/worker dev stack (capture-data-dev).
+
+name: pom-market-capture
+
+services:
+  clob-capture:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile.capture-dev
+    image: pom-market-capture-dev:local
+    command: ["/src/target/release/pom-clob-capture"]
+    restart: "no"
+    stop_grace_period: 20s
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      POM_SKIP_STARTUP_MIGRATION: "true"
+      CLOB_CAPTURE_DATA_DIR: /var/lib/pommarket-capture
+      CLOB_CAPTURE_MOUNT_GUARD: "0"
+      CLOB_CAPTURE_DEBUG: "1"
+      CLOB_CAPTURE_SEGMENT_SECS: "15"
+      RUST_LOG: "info,pommarket::clob_capture=debug"
+      CONFIRM_LIVE_TRADING: "false"
+    volumes:
+      - capture-data-dev:/var/lib/pommarket-capture
+    networks:
+      - pommarket_dev
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+
+networks:
+  pommarket_dev:
+    external: true
+    name: pom-market_default
+
+volumes:
+  capture-data-dev:
+    external: true
+    name: pom-market_capture-data-dev

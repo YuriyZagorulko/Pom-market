@@ -1,5 +1,7 @@
 //! Capture manifests. Events stay in Parquet. These queries do not write live or paper rows.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -14,6 +16,17 @@ pub struct Settings {
     pub warn_bytes: i64,
     pub limit_bytes: i64,
     pub free_floor_bytes: i64,
+}
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct SupervisorState {
+    pub enabled: bool,
+    pub supervisor_desired: String,
+    pub supervisor_version: i64,
+    pub supervisor_operation: String,
+    pub supervisor_last_error: Option<String>,
+    pub supervisor_last_error_stage: Option<String>,
+    pub supervisor_last_reconcile_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
@@ -41,8 +54,11 @@ pub struct WatchRow {
     pub question: Option<String>,
     pub market_slug: Option<String>,
     pub event_slug: Option<String>,
+    pub gamma_event_id: Option<String>,
+    pub gamma_event_title: Option<String>,
     pub end_ts_ms: Option<i64>,
     pub category: Option<String>,
+    pub icon_url: Option<String>,
     pub record_enabled: bool,
     pub created_at: DateTime<Utc>,
 }
@@ -83,6 +99,150 @@ pub async fn settings(tx: &mut Tx<'_>) -> Result<Settings, String> {
         .fetch_one(&mut **tx)
         .await
         .map_err(|err| err.to_string())
+}
+
+pub async fn supervisor_state(tx: &mut Tx<'_>) -> Result<SupervisorState, String> {
+    sqlx::query_as(
+        "SELECT enabled, supervisor_desired, supervisor_version, supervisor_operation,
+                supervisor_last_error, supervisor_last_error_stage, supervisor_last_reconcile_at
+         FROM clob_capture_settings WHERE id = 1",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())
+}
+
+const SUPERVISOR_OP_STALE_SECS: i64 = 300;
+const SUPERVISOR_ADVISORY_LOCK: i64 = 894_221_001;
+
+async fn try_supervisor_op_lock(tx: &mut Tx<'_>) -> Result<(), String> {
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(SUPERVISOR_ADVISORY_LOCK)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !locked {
+        return Err("operation_in_progress".into());
+    }
+    Ok(())
+}
+
+async fn clear_stale_supervisor_operation(tx: &mut Tx<'_>) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE clob_capture_settings SET supervisor_operation = 'idle', updated_at = now()
+         WHERE id = 1 AND supervisor_operation <> 'idle'
+           AND (now() - updated_at) > make_interval(secs => $1)",
+    )
+    .bind(SUPERVISOR_OP_STALE_SECS)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+pub async fn request_recording_start(tx: &mut Tx<'_>) -> Result<(i64, Settings), String> {
+    try_supervisor_op_lock(tx).await?;
+    clear_stale_supervisor_operation(tx).await?;
+    let current = supervisor_state(tx).await?;
+    if current.supervisor_operation != "idle" {
+        return Err("operation_in_progress".into());
+    }
+    if current.supervisor_desired == "running" {
+        let prefs = settings(tx).await?;
+        return Ok((current.supervisor_version, prefs));
+    }
+    let row: (i64, i64, i64, i64, bool) = sqlx::query_as(
+        "UPDATE clob_capture_settings SET
+            supervisor_desired = 'running',
+            enabled = true,
+            supervisor_version = supervisor_version + 1,
+            supervisor_operation = 'starting',
+            supervisor_last_error = NULL,
+            supervisor_last_error_stage = NULL,
+            updated_at = now()
+         WHERE id = 1
+         RETURNING supervisor_version, warn_bytes, limit_bytes, free_floor_bytes, enabled",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    let prefs = Settings {
+        enabled: row.4,
+        warn_bytes: row.1,
+        limit_bytes: row.2,
+        free_floor_bytes: row.3,
+    };
+    Ok((row.0, prefs))
+}
+
+pub async fn request_recording_stop(tx: &mut Tx<'_>) -> Result<i64, String> {
+    try_supervisor_op_lock(tx).await?;
+    clear_stale_supervisor_operation(tx).await?;
+    let current = supervisor_state(tx).await?;
+    if current.supervisor_operation != "idle" {
+        return Err("operation_in_progress".into());
+    }
+    if current.supervisor_desired == "stopped" {
+        return Ok(current.supervisor_version);
+    }
+    let version: i64 = sqlx::query_scalar(
+        "UPDATE clob_capture_settings SET
+            supervisor_desired = 'stopped',
+            enabled = false,
+            supervisor_version = supervisor_version + 1,
+            supervisor_operation = 'stopping',
+            supervisor_last_error = NULL,
+            supervisor_last_error_stage = NULL,
+            updated_at = now()
+         WHERE id = 1
+         RETURNING supervisor_version",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(version)
+}
+
+pub async fn finish_supervisor_operation(tx: &mut Tx<'_>, error: Option<&str>, stage: Option<&str>) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE clob_capture_settings SET
+            supervisor_operation = 'idle',
+            supervisor_last_error = COALESCE($1, supervisor_last_error),
+            supervisor_last_error_stage = COALESCE($2, supervisor_last_error_stage),
+            updated_at = now()
+         WHERE id = 1",
+    )
+    .bind(error)
+    .bind(stage)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
+pub async fn record_supervisor_reconcile(
+    tx: &mut Tx<'_>,
+    error: Option<&str>,
+    stage: Option<&str>,
+) -> Result<SupervisorState, String> {
+    sqlx::query(
+        "UPDATE clob_capture_settings SET
+            supervisor_last_reconcile_at = now(),
+            supervisor_last_error = $1,
+            supervisor_last_error_stage = $2,
+            supervisor_operation = CASE
+                WHEN supervisor_operation IN ('starting', 'stopping') THEN supervisor_operation
+                ELSE 'idle'
+            END,
+            updated_at = now()
+         WHERE id = 1",
+    )
+    .bind(error)
+    .bind(stage)
+    .execute(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    supervisor_state(tx).await
 }
 
 pub async fn set_settings(tx: &mut Tx<'_>, enabled: bool, warn_bytes: i64, limit_bytes: i64, free_floor_bytes: i64) -> Result<(), String> {
@@ -130,6 +290,13 @@ pub async fn write_health(tx: &mut Tx<'_>, row: &Health) -> Result<(), String> {
     .map_err(|err| err.to_string())
 }
 
+#[derive(Clone, Debug)]
+pub struct WatchOutcome {
+    pub index: i32,
+    pub name: String,
+    pub token_id: String,
+}
+
 pub async fn add_watch(
     tx: &mut Tx<'_>,
     condition_id: &str,
@@ -169,6 +336,180 @@ pub async fn add_watch(
     .fetch_one(&mut **tx)
     .await
     .map_err(|err| err.to_string())
+}
+
+/// Insert or update watchlist metadata. Returns `(id, created)` where `created` is true for a new row.
+pub async fn upsert_watch(
+    tx: &mut Tx<'_>,
+    condition_id: &str,
+    yes_token_id: &str,
+    no_token_id: Option<&str>,
+    question: Option<&str>,
+    market_slug: Option<&str>,
+    event_slug: Option<&str>,
+    gamma_event_id: Option<&str>,
+    gamma_event_title: Option<&str>,
+    end_ts_ms: Option<i64>,
+    category: Option<&str>,
+    icon_url: Option<&str>,
+) -> Result<(Uuid, bool), String> {
+    if !condition_id.starts_with("0x") || yes_token_id.is_empty() {
+        return Err("condition and yes token are required".into());
+    }
+    let existing: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM clob_capture_watchlist WHERE condition_id = $1 AND removed_at IS NULL",
+    )
+    .bind(condition_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    if let Some(id) = existing {
+        sqlx::query(
+            "UPDATE clob_capture_watchlist SET
+                yes_token_id = $2,
+                no_token_id = $3,
+                question = COALESCE($4, question),
+                market_slug = COALESCE($5, market_slug),
+                event_slug = COALESCE($6, event_slug),
+                gamma_event_id = COALESCE($7, gamma_event_id),
+                gamma_event_title = COALESCE($8, gamma_event_title),
+                end_ts_ms = COALESCE($9, end_ts_ms),
+                category = COALESCE($10, category),
+                icon_url = COALESCE($11, icon_url)
+             WHERE id = $1 AND removed_at IS NULL",
+        )
+        .bind(id)
+        .bind(yes_token_id)
+        .bind(no_token_id)
+        .bind(question)
+        .bind(market_slug)
+        .bind(event_slug)
+        .bind(gamma_event_id)
+        .bind(gamma_event_title)
+        .bind(end_ts_ms)
+        .bind(category)
+        .bind(icon_url)
+        .execute(&mut **tx)
+        .await
+        .map_err(|err| err.to_string())?;
+        return Ok((id, false));
+    }
+    if let Some(id) = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM clob_capture_watchlist WHERE condition_id = $1 AND removed_at IS NOT NULL ORDER BY removed_at DESC LIMIT 1",
+    )
+    .bind(condition_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?
+    {
+        sqlx::query(
+            "UPDATE clob_capture_watchlist SET
+                removed_at = NULL,
+                yes_token_id = $2,
+                no_token_id = $3,
+                question = COALESCE($4, question),
+                market_slug = COALESCE($5, market_slug),
+                event_slug = COALESCE($6, event_slug),
+                gamma_event_id = COALESCE($7, gamma_event_id),
+                gamma_event_title = COALESCE($8, gamma_event_title),
+                end_ts_ms = COALESCE($9, end_ts_ms),
+                category = COALESCE($10, category),
+                icon_url = COALESCE($11, icon_url),
+                record_enabled = true
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(yes_token_id)
+        .bind(no_token_id)
+        .bind(question)
+        .bind(market_slug)
+        .bind(event_slug)
+        .bind(gamma_event_id)
+        .bind(gamma_event_title)
+        .bind(end_ts_ms)
+        .bind(category)
+        .bind(icon_url)
+        .execute(&mut **tx)
+        .await
+        .map_err(|err| err.to_string())?;
+        return Ok((id, true));
+    }
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO clob_capture_watchlist (condition_id, yes_token_id, no_token_id, question, market_slug, event_slug, gamma_event_id, gamma_event_title, end_ts_ms, category, icon_url, record_enabled)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, true) RETURNING id",
+    )
+    .bind(condition_id)
+    .bind(yes_token_id)
+    .bind(no_token_id)
+    .bind(question)
+    .bind(market_slug)
+    .bind(event_slug)
+    .bind(gamma_event_id)
+    .bind(gamma_event_title)
+    .bind(end_ts_ms)
+    .bind(category)
+    .bind(icon_url)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok((id, true))
+}
+
+pub async fn replace_watch_outcomes(
+    tx: &mut Tx<'_>,
+    watchlist_id: Uuid,
+    condition_id: &str,
+    outcomes: &[WatchOutcome],
+) -> Result<(), String> {
+    sqlx::query("DELETE FROM clob_capture_outcomes WHERE condition_id = $1")
+        .bind(condition_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|err| err.to_string())?;
+    for row in outcomes {
+        sqlx::query(
+            "INSERT INTO clob_capture_outcomes (watchlist_id, condition_id, outcome_index, outcome_name, token_id)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(watchlist_id)
+        .bind(condition_id)
+        .bind(row.index)
+        .bind(&row.name)
+        .bind(&row.token_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+pub async fn outcomes_by_watchlist(tx: &mut Tx<'_>) -> Result<BTreeMap<Uuid, Vec<WatchOutcome>>, String> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        watchlist_id: Uuid,
+        outcome_index: i32,
+        outcome_name: String,
+        token_id: String,
+    }
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT watchlist_id, outcome_index, outcome_name, token_id
+         FROM clob_capture_outcomes
+         ORDER BY watchlist_id, outcome_index",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    let mut map = BTreeMap::new();
+    for row in rows {
+        map.entry(row.watchlist_id)
+            .or_insert_with(Vec::new)
+            .push(WatchOutcome {
+                index: row.outcome_index,
+                name: row.outcome_name,
+                token_id: row.token_id,
+            });
+    }
+    Ok(map)
 }
 
 pub async fn update_watch(
@@ -217,7 +558,24 @@ pub async fn set_watch_recording(tx: &mut Tx<'_>, id: Uuid, record_enabled: bool
         .map_err(|err| err.to_string())
 }
 
+pub async fn set_gamma_event_recording(tx: &mut Tx<'_>, gamma_event_id: &str, record_enabled: bool) -> Result<u64, String> {
+    let result = sqlx::query(
+        "UPDATE clob_capture_watchlist SET record_enabled = $2 WHERE gamma_event_id = $1 AND removed_at IS NULL",
+    )
+    .bind(gamma_event_id)
+    .bind(record_enabled)
+    .execute(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(result.rows_affected())
+}
+
 pub async fn remove_watch(tx: &mut Tx<'_>, id: Uuid) -> Result<(), String> {
+    sqlx::query("DELETE FROM clob_capture_outcomes WHERE watchlist_id = $1")
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|err| err.to_string())?;
     sqlx::query("UPDATE clob_capture_watchlist SET removed_at = now() WHERE id = $1 AND removed_at IS NULL")
         .bind(id)
         .execute(&mut **tx)
@@ -228,7 +586,7 @@ pub async fn remove_watch(tx: &mut Tx<'_>, id: Uuid) -> Result<(), String> {
 
 pub async fn watchlist(tx: &mut Tx<'_>) -> Result<Vec<WatchRow>, String> {
     sqlx::query_as(
-        "SELECT id, condition_id, yes_token_id, no_token_id, question, market_slug, event_slug, end_ts_ms, category, record_enabled, created_at
+        "SELECT id, condition_id, yes_token_id, no_token_id, question, market_slug, event_slug, gamma_event_id, gamma_event_title, end_ts_ms, category, icon_url, record_enabled, created_at
          FROM clob_capture_watchlist WHERE removed_at IS NULL ORDER BY created_at",
     )
     .fetch_all(&mut **tx)
@@ -259,6 +617,13 @@ pub async fn close_open_gaps(tx: &mut Tx<'_>) -> Result<u64, String> {
         .execute(&mut **tx)
         .await
         .map(|result| result.rows_affected())
+        .map_err(|err| err.to_string())
+}
+
+pub async fn open_gap_count(tx: &mut Tx<'_>) -> Result<i64, String> {
+    sqlx::query_scalar("SELECT COUNT(*)::bigint FROM clob_capture_gaps WHERE ended_at IS NULL")
+        .fetch_one(&mut **tx)
+        .await
         .map_err(|err| err.to_string())
 }
 
@@ -413,17 +778,37 @@ pub async fn desired_tokens(tx: &mut Tx<'_>) -> Result<Vec<DesiredToken>, String
         parts.push(DesiredToken { condition_id: row.condition_id, token_id: row.token_id, outcome: row.outcome, consumers });
     }
     let watches = watchlist(tx).await?;
+    let outcome_map = outcomes_by_watchlist(tx).await.unwrap_or_default();
     for row in watches {
         if !row.record_enabled {
             continue;
         }
-        for (token, outcome) in [(row.yes_token_id, "yes"), (row.no_token_id.unwrap_or_default(), "no")] {
-            if token.is_empty() {
-                continue;
+        let mut consumers = std::collections::BTreeSet::new();
+        consumers.insert(format!("watch:{}", row.id));
+        if let Some(outcomes) = outcome_map.get(&row.id) {
+            for outcome in outcomes {
+                if outcome.token_id.is_empty() {
+                    continue;
+                }
+                parts.push(DesiredToken {
+                    condition_id: row.condition_id.clone(),
+                    token_id: outcome.token_id.clone(),
+                    outcome: outcome.name.clone(),
+                    consumers: consumers.clone(),
+                });
             }
-            let mut consumers = std::collections::BTreeSet::new();
-            consumers.insert(format!("watch:{}", row.id));
-            parts.push(DesiredToken { condition_id: row.condition_id.clone(), token_id: token, outcome: outcome.into(), consumers });
+        } else {
+            for (token, outcome) in [(row.yes_token_id.as_str(), "yes"), (row.no_token_id.as_deref().unwrap_or(""), "no")] {
+                if token.is_empty() {
+                    continue;
+                }
+                parts.push(DesiredToken {
+                    condition_id: row.condition_id.clone(),
+                    token_id: token.into(),
+                    outcome: outcome.into(),
+                    consumers: consumers.clone(),
+                });
+            }
         }
     }
     Ok(merge_targets(parts))

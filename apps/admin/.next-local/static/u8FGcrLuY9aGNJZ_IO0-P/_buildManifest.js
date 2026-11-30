@@ -1,0 +1,1 @@
+self.__BUILD_MANIFEST=function(e){return{__rewrites:{afterFiles:[{has:e,source:"/api/:path*",destination:e},{has:e,source:"/health",destination:e}],beforeFiles:[],fallback:[]},"/_error":["static/chunks/pages/_error-acf0e0fa6d625020.js"],sortedPages:["/_app","/_error"]}}(void 0),self.__BUILD_MANIFEST_CB&&self.__BUILD_MANIFEST_CB();

@@ -1,0 +1,240 @@
+.historical-data section > h1 {
+  margin-bottom: 16px;
+}
+
+.historical-data .panel + .panel,
+.historical-data .panel + .filter-toolbar,
+.historical-data .filter-toolbar + table {
+  margin-top: 16px;
+}
+
+.historical-data .hd-section-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-top: 12px;
+}
+
+.historical-data .hd-import-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: stretch;
+  margin-top: 12px;
+}
+
+.historical-data .hd-import-row input {
+  flex: 1 1 280px;
+  min-width: 0;
+  min-height: 40px;
+}
+
+.historical-data .hd-import-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.historical-data .hd-import-actions button {
+  min-height: 40px;
+  white-space: nowrap;
+}
+
+.historical-data .filter-toolbar {
+  display: grid;
+  grid-template-columns: minmax(200px, 2fr) minmax(140px, 1fr) auto auto;
+  gap: 12px 14px;
+  align-items: center;
+  margin: 16px 0;
+}
+
+.historical-data .filter-toolbar label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.historical-data .filter-toolbar input,
+.historical-data .filter-toolbar select {
+  width: 100%;
+  min-height: 40px;
+}
+
+.historical-data .hd-pager {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 16px;
+}
+
+.historical-data .hd-pager .filters {
+  margin: 0;
+  align-items: center;
+}
+
+.historical-data table.data-table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.historical-data table.data-table th,
+.historical-data table.data-table td {
+  vertical-align: top;
+}
+
+.historical-data table.data-table .col-market {
+  width: 22%;
+}
+
+.historical-data table.data-table .col-condition {
+  width: 11%;
+}
+
+.historical-data table.data-table .col-outcomes,
+.historical-data table.data-table .col-subscribed,
+.historical-data table.data-table .col-l2,
+.historical-data table.data-table .col-backtest {
+  width: 6%;
+}
+
+.historical-data table.data-table .col-sources {
+  width: 9%;
+}
+
+.historical-data table.data-table .col-recording {
+  width: 10%;
+}
+
+.historical-data table.data-table .col-span {
+  width: 12%;
+}
+
+.historical-data table.data-table .col-events,
+.historical-data table.data-table .col-segments,
+.historical-data table.data-table .col-gaps {
+  width: 6%;
+}
+
+.historical-data table.data-table .col-actions {
+  width: 11%;
+}
+
+.historical-data .hd-market-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.historical-data .hd-market-thumb {
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: #1f2b25;
+  border: 1px solid var(--line, #24312b);
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent, #8fd19e);
+  overflow: hidden;
+  text-transform: uppercase;
+}
+
+.historical-data .hd-market-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.historical-data .hd-market-title-wrap {
+  min-width: 0;
+  flex: 1;
+}
+
+.historical-data .hd-market-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.historical-data .hd-subtitle {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--muted, #93a79a);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.historical-data .hd-truncate {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.historical-data tr.group-row td {
+  background: #141c18;
+  border-top: 1px solid var(--line, #24312b);
+}
+
+.historical-data tr.nested td {
+  background: #121815;
+}
+
+.historical-data tr.nested td:first-child {
+  padding-left: 20px;
+}
+
+.historical-data .hd-cell-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+
+.historical-data .hd-cell-actions button {
+  width: 100%;
+  text-align: center;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+.historical-data .hd-group-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-weight: inherit;
+}
+
+.historical-data .warn {
+  color: var(--bad, #ffb4b4);
+}
+
+@media (max-width: 1100px) {
+  .historical-data .filter-toolbar {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .historical-data table.data-table {
+    display: block;
+    overflow-x: auto;
+  }
+}

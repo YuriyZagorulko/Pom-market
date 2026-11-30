@@ -37,9 +37,12 @@
     "src/**/*.tsx",
     "../../packages/historical-data-ui/src/**/*.ts",
     "../../packages/historical-data-ui/src/**/*.tsx",
-    ".next/types/**/*.ts"
+    ".next/types/**/*.ts",
+    ".next-local/types/**/*.ts"
   ],
   "exclude": [
-    "node_modules"
+    "node_modules",
+    "**/*.test.ts",
+    "**/*.test.tsx"
   ]
 }

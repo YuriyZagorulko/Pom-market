@@ -1,19 +1,22 @@
 use std::path::PathBuf;
 
 use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::clob_capture::{add_watch, remove_watch, set_settings, set_watch_recording, settings, update_watch};
+use crate::clob_capture::{
+    add_watch, remove_watch, set_gamma_event_recording, set_settings, set_watch_recording, settings, supervisor_state, update_watch,
+};
 use crate::db::begin_as;
 use crate::historical_backtest::{load_catalog, refresh_catalog};
 use crate::historical_data::{
-    audit_log, execute_archive_purge, insert_audit, list_markets, market_detail, plan_archive_purge, quality_overview, resolve_polymarket_ref,
-    status_overview, storage_overview, MarketListQuery,
+    apply_polymarket_import, audit_log, backfill_watchlist_icons, execute_archive_purge, insert_audit, list_markets, market_detail,
+    plan_archive_purge, preview_polymarket_import, quality_overview, recording, status_overview, storage_overview,
+    supervisor_client::CaptureSupervisorClient, MarketListQuery,
 };
 
 use super::{bad, internal, require_user, ApiError, AppState};
@@ -25,8 +28,12 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/historical-data/markets", get(markets).post(add_market))
         .route("/api/v1/historical-data/markets/{condition}", get(one).patch(edit_market).delete(remove_market))
         .route("/api/v1/historical-data/markets/{condition}/recording", post(recording))
+        .route("/api/v1/historical-data/events/{gamma_event_id}/recording", post(event_recording))
         .route("/api/v1/historical-data/capture", post(capture))
+        .route("/api/v1/historical-data/recording/start", post(recording_start))
+        .route("/api/v1/historical-data/recording/stop", post(recording_stop))
         .route("/api/v1/historical-data/import", post(import_market))
+        .route("/api/v1/historical-data/import/preview", post(import_preview))
         .route("/api/v1/historical-data/archive/purge", post(purge))
         .route("/api/v1/historical-data/audit", get(audit))
         .route("/api/v1/historical-data/quality", get(quality))
@@ -55,6 +62,7 @@ async fn markets(State(state): State<AppState>, headers: HeaderMap, Query(query)
         load_catalog(&dir)
     };
     let mut tx = begin_as(&state.pool, Some(user.id), user.role()).await.map_err(internal)?;
+    let _ = backfill_watchlist_icons(&state.polymarket, &mut tx, 3, 8).await;
     let list = list_markets(&mut tx, &catalog, &MarketListQuery {
         q: query.q,
         recording: query.recording,
@@ -94,6 +102,47 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
         });
     }
     tx.commit().await.map_err(internal)?;
+    if user.role() == "admin" {
+        if let Some(client) = CaptureSupervisorClient::from_env() {
+            match client.status().await {
+                Ok(remote) => {
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.insert("supervisor_configured".into(), json!(true));
+                        obj.insert("supervisor_reachable".into(), json!(true));
+                        obj.insert("supervisor_container".into(), json!(remote.container));
+                        obj.insert(
+                            "supervisor_hdd_ok".into(),
+                            remote.hdd.get("ok").cloned().unwrap_or(json!(null)),
+                        );
+                        obj.insert(
+                            "capture_container_reported".into(),
+                            json!(remote.container == "running"),
+                        );
+                        obj.insert(
+                            "supervisor_remote_desired".into(),
+                            remote.supervisor.desired.into(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    row.as_object_mut().map(|o| {
+                        o.insert("supervisor_configured".into(), json!(true));
+                        o.insert("supervisor_reachable".into(), json!(false));
+                        o.insert("supervisor_setup_hint".into(), json!(format!("supervisor status failed: {err}")));
+                    });
+                }
+            }
+        } else {
+            row.as_object_mut().map(|o| {
+                o.insert("supervisor_reachable".into(), json!(null));
+                o.insert("supervisor_configured".into(), json!(false));
+                o.insert(
+                    "supervisor_setup_hint".into(),
+                    json!("Set CAPTURE_SUPERVISOR_URL and CAPTURE_SUPERVISOR_TOKEN on the API, then run the capture supervisor on the host (see docs/CAPTURE_SUPERVISOR.md)."),
+                );
+            });
+        }
+    }
     Ok(Json(row))
 }
 
@@ -248,24 +297,74 @@ struct CaptureBody {
     enabled: bool,
 }
 
+async fn recording_start(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let admin = require_user(&state, &headers, Some("admin"))?;
+    let client = CaptureSupervisorClient::from_env().ok_or_else(|| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "capture supervisor is not configured (set CAPTURE_SUPERVISOR_URL and CAPTURE_SUPERVISOR_TOKEN)".into(),
+        )
+    })?;
+    recording::start_recording(&state.pool, admin.id, &client)
+        .await
+        .map(Json)
+        .map_err(recording_api_error)
+}
+
+async fn recording_stop(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let admin = require_user(&state, &headers, Some("admin"))?;
+    let client = CaptureSupervisorClient::from_env().ok_or_else(|| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "capture supervisor is not configured (set CAPTURE_SUPERVISOR_URL and CAPTURE_SUPERVISOR_TOKEN)".into(),
+        )
+    })?;
+    recording::stop_recording(&state.pool, admin.id, &client)
+        .await
+        .map(Json)
+        .map_err(recording_api_error)
+}
+
+fn recording_api_error(err: recording::RecordingError) -> ApiError {
+    ApiError(err.status, err.message)
+}
+
 async fn capture(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<CaptureBody>) -> Result<Json<Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
     let mut tx = begin_as(&state.pool, Some(admin.id), "admin").await.map_err(internal)?;
+    let sup = supervisor_state(&mut tx).await.map_err(bad)?;
+    if body.enabled {
+        tx.rollback().await.ok();
+        return Err(bad(
+            "global recording is started via POST /api/v1/historical-data/recording/start (Capture Supervisor)",
+        ));
+    }
+    if sup.supervisor_desired == "running" {
+        tx.rollback().await.ok();
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "recording is active; use POST /api/v1/historical-data/recording/stop".into(),
+        ));
+    }
     let current = settings(&mut tx).await.map_err(internal)?;
-    set_settings(&mut tx, body.enabled, current.warn_bytes, current.limit_bytes, current.free_floor_bytes)
+    if !current.enabled {
+        tx.rollback().await.ok();
+        return Ok(Json(json!({ "enabled": false, "note": "already disabled" })));
+    }
+    set_settings(&mut tx, false, current.warn_bytes, current.limit_bytes, current.free_floor_bytes)
         .await
         .map_err(bad)?;
     insert_audit(
         &mut tx,
         Some(admin.id),
-        if body.enabled { "capture_on" } else { "capture_off" },
+        "capture_off",
         None,
-        json!({}),
+        json!({ "legacy_endpoint": true }),
     )
     .await
     .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
-    Ok(Json(json!({ "enabled": body.enabled })))
+    Ok(Json(json!({ "enabled": false })))
 }
 
 #[derive(Deserialize)]
@@ -273,34 +372,79 @@ struct ImportBody {
     reference: String,
 }
 
+async fn import_preview(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ImportBody>) -> Result<Json<Value>, ApiError> {
+    let _admin = require_user(&state, &headers, Some("admin"))?;
+    let preview = preview_polymarket_import(&state.polymarket, &body.reference)
+        .await
+        .map_err(bad)?;
+    Ok(Json(serde_json::to_value(preview).unwrap_or(json!({}))))
+}
+
 async fn import_market(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ImportBody>) -> Result<Json<Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let resolved = resolve_polymarket_ref(&state.polymarket, &body.reference).await.map_err(bad)?;
+    let preview = preview_polymarket_import(&state.polymarket, &body.reference)
+        .await
+        .map_err(bad)?;
     let mut tx = begin_as(&state.pool, Some(admin.id), "admin").await.map_err(internal)?;
-    let id = add_watch(
-        &mut tx,
-        &resolved.condition_id,
-        &resolved.yes_token_id,
-        Some(&resolved.no_token_id),
-        resolved.question.as_deref(),
-        resolved.market_slug.as_deref(),
-        resolved.event_slug.as_deref(),
-        resolved.end_ts_ms,
-        resolved.category.as_deref(),
-    )
-    .await
-    .map_err(bad)?;
+    let applied = apply_polymarket_import(&mut tx, &preview).await.map_err(bad)?;
     insert_audit(
         &mut tx,
         Some(admin.id),
         "catalog_import",
-        Some(&resolved.condition_id),
-        json!({ "id": id, "reference": body.reference }),
+        None,
+        json!({
+            "reference": body.reference,
+            "reference_type": preview.reference_type,
+            "market_count": preview.market_count,
+            "outcome_count": preview.outcome_count,
+            "created": applied.created,
+            "updated": applied.updated,
+            "market_ids": applied.market_ids,
+        }),
     )
     .await
     .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
-    Ok(Json(json!({ "id": id, "market": serde_json::to_value(&resolved).unwrap_or(json!({})) })))
+    Ok(Json(json!({
+        "preview": preview,
+        "imported": applied.market_count,
+        "created": applied.created,
+        "updated": applied.updated,
+        "outcomes": applied.outcome_count,
+        "market_ids": applied.market_ids,
+    })))
+}
+
+#[derive(Deserialize)]
+struct EventRecordingBody {
+    record_enabled: bool,
+}
+
+async fn event_recording(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(gamma_event_id): Path<String>,
+    Json(body): Json<EventRecordingBody>,
+) -> Result<Json<Value>, ApiError> {
+    let admin = require_user(&state, &headers, Some("admin"))?;
+    let mut tx = begin_as(&state.pool, Some(admin.id), "admin").await.map_err(internal)?;
+    let count = set_gamma_event_recording(&mut tx, &gamma_event_id, body.record_enabled)
+        .await
+        .map_err(bad)?;
+    if count == 0 {
+        return Err(bad("no markets found for this gamma event id"));
+    }
+    insert_audit(
+        &mut tx,
+        Some(admin.id),
+        if body.record_enabled { "event_recording_on" } else { "event_recording_off" },
+        None,
+        json!({ "gamma_event_id": gamma_event_id, "markets_updated": count }),
+    )
+    .await
+    .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    Ok(Json(json!({ "gamma_event_id": gamma_event_id, "record_enabled": body.record_enabled, "markets_updated": count })))
 }
 
 #[derive(Deserialize)]

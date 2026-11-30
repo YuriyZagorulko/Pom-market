@@ -1,7 +1,10 @@
 "use client";
 
 import Link from "next/link";
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+
+import "./historical-data.css";
+import { MarketThumb } from "./market-thumb";
 
 export type HistoricalClient = {
   request<T>(path: string, init?: { method?: string; body?: string }): Promise<T>;
@@ -16,12 +19,17 @@ type AuditRow = {
 };
 
 type Market = {
+  kind?: string;
   id?: string | null;
   condition_id: string;
   question?: string | null;
   market_slug?: string | null;
+  gamma_event_id?: string | null;
+  gamma_event_title?: string | null;
   yes_token_id: string;
   no_token_id?: string | null;
+  outcome_count?: number;
+  outcomes?: { name: string; token_id: string }[];
   recording_status: string;
   connection_status: string;
   first_ms?: number | null;
@@ -41,15 +49,62 @@ type Market = {
   subscription_active?: boolean;
   historical_recording_requested?: boolean;
   flags?: Record<string, boolean>;
+  icon_url?: string | null;
 };
+
+type EventGroup = {
+  kind: "event_group";
+  gamma_event_id: string;
+  gamma_event_title?: string | null;
+  event_slug?: string | null;
+  market_count: number;
+  outcome_count?: number;
+  recording_markets?: number;
+  actively_recording_markets?: number;
+  subscribed_markets?: number;
+  events: number;
+  segments: number;
+  gaps: number;
+  icon_url?: string | null;
+  markets: Market[];
+};
+
+type CatalogItem = Market | EventGroup;
 
 type Status = {
   capture_enabled: boolean;
+  capture_permission_enabled?: boolean;
+  supervisor_desired?: string;
+  supervisor_operation?: string;
+  supervisor_last_error?: string | null;
+  supervisor_last_error_stage?: string | null;
+  supervisor_last_reconcile_at?: string | null;
+  recording_phase?: string;
+  recording_active?: boolean;
+  target_token_count?: number;
+  capture_process_running?: boolean;
+  capture_process_status?: string;
   connection_status: string;
+  websocket_status?: string;
+  last_heartbeat_at?: string | null;
+  last_event_at?: string | null;
   capture_service_warning?: boolean;
   capture_service_warning_note?: string;
   subscribed_tokens?: number;
+  subscribed_markets?: number;
+  active_subscriptions?: number;
   parquet_bytes?: number;
+  gap_count?: number;
+  open_gaps?: number;
+  degraded?: boolean;
+  heartbeat_fresh?: boolean;
+  catalog_markets?: number;
+  recording_configured?: boolean;
+  capture_workflow?: string[];
+  supervisor_reachable?: boolean | null;
+  supervisor_configured?: boolean;
+  supervisor_setup_hint?: string;
+  supervisor_hdd_ok?: boolean | null;
 };
 
 type Storage = {
@@ -61,21 +116,53 @@ type Storage = {
   limit_bytes?: number;
 };
 
+function isGroup(item: CatalogItem): item is EventGroup {
+  return item.kind === "event_group";
+}
+
+function marketTitle(row: Market) {
+  return row.question || row.market_slug || row.condition_id || "Untitled";
+}
+
+function groupTitle(group: EventGroup) {
+  return group.gamma_event_title || group.gamma_event_id;
+}
+
+function fmtTime(iso?: string | null) {
+  if (!iso) return "—";
+  try {
+    return new Date(iso).toLocaleString();
+  } catch {
+    return iso;
+  }
+}
+
 export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; client: HistoricalClient }) {
   const isAdmin = mode === "admin";
   const [tab, setTab] = useState<"markets" | "storage" | "quality" | "audit">("markets");
   const [audit, setAudit] = useState<AuditRow[]>([]);
   const [status, setStatus] = useState<Status | null>(null);
   const [storage, setStorage] = useState<Storage | null>(null);
-  const [markets, setMarkets] = useState<Market[]>([]);
-  const [total, setTotal] = useState(0);
+  const [catalog, setCatalog] = useState<CatalogItem[]>([]);
+  const [totalRows, setTotalRows] = useState(0);
+  const [totalMarkets, setTotalMarkets] = useState(0);
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [q, setQ] = useState("");
   const [recordingFilter, setRecordingFilter] = useState("");
   const [backtestReady, setBacktestReady] = useState(false);
   const [offset, setOffset] = useState(0);
   const [message, setMessage] = useState("");
-  const [importRef, setImportRef] = useState("");
-  const [form, setForm] = useState({ condition_id: "", yes_token_id: "", no_token_id: "", question: "" });
+  const [importUrl, setImportUrl] = useState("");
+  const [importPreview, setImportPreview] = useState<{
+    reference_type: string;
+    market_count: number;
+    outcome_count: number;
+    event_title?: string | null;
+    markets: { question?: string | null; condition_id: string; outcomes: { name: string; token_id: string }[] }[];
+  } | null>(null);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importResult, setImportResult] = useState<string | null>(null);
+  const [recordingBusy, setRecordingBusy] = useState<"start" | "stop" | null>(null);
 
   const load = useCallback(async () => {
     setMessage("");
@@ -88,11 +175,12 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
       params.set("offset", String(offset));
       const [st, list] = await Promise.all([
         client.request<Status>("/api/v1/historical-data/status"),
-        client.request<{ items: Market[]; total: number }>(`/api/v1/historical-data/markets?${params}`),
+        client.request<{ items: CatalogItem[]; total: number; total_markets?: number }>(`/api/v1/historical-data/markets?${params}`),
       ]);
       setStatus(st);
-      setMarkets(list.items || []);
-      setTotal(list.total || 0);
+      setCatalog(list.items || []);
+      setTotalRows(list.total || 0);
+      setTotalMarkets(list.total_markets ?? list.total ?? 0);
       if (isAdmin && tab === "storage") {
         setStorage(await client.request<Storage>("/api/v1/historical-data/storage"));
       }
@@ -112,38 +200,90 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
     void load();
   }, [load]);
 
-  async function toggleCapture() {
-    if (!status) return;
-    await client.request("/api/v1/historical-data/capture", {
-      method: "POST",
-      body: JSON.stringify({ enabled: !status.capture_enabled }),
-    });
-    await load();
+  async function startRecording() {
+    setRecordingBusy("start");
+    setMessage("");
+    try {
+      await client.request("/api/v1/historical-data/recording/start", { method: "POST", body: "{}" });
+      await load();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRecordingBusy(null);
+    }
   }
 
-  async function addMarket(event: FormEvent) {
-    event.preventDefault();
-    await client.request("/api/v1/historical-data/markets", {
-      method: "POST",
-      body: JSON.stringify({ ...form, no_token_id: form.no_token_id || null }),
-    });
-    setForm({ condition_id: "", yes_token_id: "", no_token_id: "", question: "" });
-    await load();
+  async function stopRecording() {
+    setRecordingBusy("stop");
+    setMessage("");
+    try {
+      await client.request("/api/v1/historical-data/recording/stop", { method: "POST", body: "{}" });
+      await load();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRecordingBusy(null);
+    }
   }
 
-  async function importMarket() {
-    await client.request("/api/v1/historical-data/import", {
-      method: "POST",
-      body: JSON.stringify({ reference: importRef }),
-    });
-    setImportRef("");
-    await load();
+  async function previewImport() {
+    setImportBusy(true);
+    setImportResult(null);
+    setMessage("");
+    try {
+      const preview = await client.request<typeof importPreview>("/api/v1/historical-data/import/preview", {
+        method: "POST",
+        body: JSON.stringify({ reference: importUrl.trim() }),
+      });
+      setImportPreview(preview);
+    } catch (err) {
+      setImportPreview(null);
+      setMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportBusy(false);
+    }
+  }
+
+  async function confirmImport() {
+    if (!importUrl.trim()) return;
+    setImportBusy(true);
+    setImportResult(null);
+    setMessage("");
+    try {
+      const result = await client.request<{
+        imported: number;
+        created: number;
+        updated: number;
+        outcomes: number;
+      }>("/api/v1/historical-data/import", {
+        method: "POST",
+        body: JSON.stringify({ reference: importUrl.trim() }),
+      });
+      setImportUrl("");
+      setImportPreview(null);
+      setImportResult(
+        `Imported: ${result.imported} markets. Created: ${result.created}. Updated: ${result.updated}. Outcomes: ${result.outcomes}.`,
+      );
+      await load();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportBusy(false);
+    }
   }
 
   async function setMarketRecording(row: Market, enabled: boolean) {
     await client.request(`/api/v1/historical-data/markets/${encodeURIComponent(row.condition_id)}/recording`, {
       method: "POST",
       body: JSON.stringify({ id: row.id, record_enabled: enabled }),
+    });
+    await load();
+  }
+
+  async function setGroupRecording(group: EventGroup, enabled: boolean) {
+    await client.request(`/api/v1/historical-data/events/${encodeURIComponent(group.gamma_event_id)}/recording`, {
+      method: "POST",
+      body: JSON.stringify({ record_enabled: enabled }),
     });
     await load();
   }
@@ -161,12 +301,132 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
   }
 
   const pageLabel = useMemo(() => {
-    const end = Math.min(offset + 50, total);
-    return `${offset + 1}–${end} of ${total}`;
-  }, [offset, total]);
+    const end = Math.min(offset + 50, totalRows);
+    return `${offset + 1}–${end} of ${totalRows} (${totalMarkets} markets)`;
+  }, [offset, totalMarkets, totalRows]);
+
+  function toggleGroup(id: string) {
+    setExpanded((prev) => ({ ...prev, [id]: !prev[id] }));
+  }
+
+  function renderMarketRow(row: Market, nested?: boolean) {
+    const title = marketTitle(row);
+    return (
+      <tr key={row.condition_id} className={nested ? "nested" : undefined}>
+        <td className="col-market">
+          <div className="hd-market-label">
+            <MarketThumb label={title} imageUrl={row.icon_url} />
+            <div className="hd-market-title-wrap">
+              <Link
+                className="hd-market-title"
+                title={title}
+                href={`/historical-data/market?condition=${encodeURIComponent(row.condition_id)}`}
+              >
+                {title}
+              </Link>
+              {row.market_slug ? (
+                <span className="hd-subtitle" title={row.market_slug}>
+                  {row.market_slug}
+                </span>
+              ) : null}
+            </div>
+          </div>
+        </td>
+        <td className="col-condition">
+          <span className="hd-truncate" title={row.condition_id}>
+            {row.condition_id.slice(0, 10)}…
+          </span>
+        </td>
+        <td className="col-outcomes">{row.outcome_count ?? row.outcomes?.length ?? 2}</td>
+        <td className="col-sources">
+          <span className="hd-truncate" title={(row.sources || []).join(", ")}>
+            {(row.sources || []).join(", ") || "—"}
+          </span>
+        </td>
+        <td className="col-recording">{row.recording_status}</td>
+        <td className="col-subscribed">{row.subscription_active ? "yes" : "no"}</td>
+        <td className="col-span">
+          {row.first_ms ? new Date(row.first_ms).toISOString().slice(0, 10) : "—"} –{" "}
+          {row.last_ms ? new Date(row.last_ms).toISOString().slice(0, 10) : "—"}
+        </td>
+        <td className="col-events">{row.events}</td>
+        <td className="col-segments">{row.segments}</td>
+        <td className="col-gaps">{row.gaps}</td>
+        <td className="col-l2">{row.l2_ready ? "ready" : "no"}</td>
+        <td className="col-backtest" title={(row.backtest_blockers || []).join("; ")}>
+          {row.backtest_ready ? "yes" : "no"}
+        </td>
+        {isAdmin ? (
+          <td className="col-actions">
+            <div className="hd-cell-actions">
+              <button type="button" className="ghost" disabled={!row.id} onClick={() => void setMarketRecording(row, !row.record_enabled)}>
+                {row.record_enabled ? "Pause" : "Enable"}
+              </button>
+              <button type="button" className="ghost" onClick={() => void removeMarket(row)}>
+                Remove
+              </button>
+            </div>
+          </td>
+        ) : null}
+      </tr>
+    );
+  }
+
+  function renderGroupRow(group: EventGroup) {
+    const open = expanded[group.gamma_event_id] ?? false;
+    const title = groupTitle(group);
+    const recordingOn = group.recording_markets ?? 0;
+    return (
+      <Fragment key={`group-${group.gamma_event_id}`}>
+        <tr className="group-row">
+          <td className="col-market">
+            <button type="button" className="hd-group-toggle" onClick={() => toggleGroup(group.gamma_event_id)} aria-expanded={open}>
+              <MarketThumb label={title} imageUrl={group.icon_url} />
+              <span className="hd-market-title-wrap">
+                <span className="hd-market-title" title={title}>
+                  {open ? "▾" : "▸"} {title}
+                </span>
+                <span className="hd-subtitle">{group.market_count} markets in event</span>
+              </span>
+            </button>
+          </td>
+          <td className="col-condition">
+            <span className="hd-truncate" title={group.gamma_event_id}>
+              {group.gamma_event_id.slice(0, 10)}…
+            </span>
+          </td>
+          <td className="col-outcomes">{group.outcome_count ?? "—"}</td>
+          <td className="col-sources">—</td>
+          <td className="col-recording">
+            {recordingOn}/{group.market_count} on
+          </td>
+          <td className="col-subscribed">{group.subscribed_markets ?? 0}</td>
+          <td className="col-span">—</td>
+          <td className="col-events">{group.events}</td>
+          <td className="col-segments">{group.segments}</td>
+          <td className="col-gaps">{group.gaps}</td>
+          <td className="col-l2">—</td>
+          <td className="col-backtest">—</td>
+          {isAdmin ? (
+            <td className="col-actions">
+              <div className="hd-cell-actions">
+                <button type="button" className="ghost" onClick={() => void setGroupRecording(group, true)}>
+                  Enable event
+                </button>
+                <button type="button" className="ghost" onClick={() => void setGroupRecording(group, false)}>
+                  Pause event
+                </button>
+              </div>
+            </td>
+          ) : null}
+        </tr>
+        {open ? group.markets.map((row) => renderMarketRow(row, true)) : null}
+      </Fragment>
+    );
+  }
 
   return (
-    <section>
+    <section className="historical-data">
       <h1>Historical Market Data</h1>
       <nav className="filters" aria-label="Historical data sections">
         <button type="button" className={tab === "markets" ? "active" : "ghost"} onClick={() => setTab("markets")}>
@@ -186,18 +446,120 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
       </nav>
       {status ? (
         <article className="panel">
-          <p>
-            Global capture {status.capture_enabled ? "on" : "off"}. Connection {status.connection_status}. Active tokens{" "}
-            {status.subscribed_tokens ?? 0}. Parquet {status.parquet_bytes ?? 0} bytes.
-          </p>
-          {status.capture_service_warning ? <p className="warn">{status.capture_service_warning_note}</p> : null}
+          <h2>Recording status</h2>
+          <ol>
+            <li>
+              <strong>Desired (supervisor):</strong> {status.supervisor_desired ?? "unknown"}
+              {status.supervisor_operation && status.supervisor_operation !== "idle"
+                ? ` (${status.supervisor_operation})`
+                : ""}
+            </li>
+            <li>
+              <strong>Phase:</strong> {status.recording_phase ?? (status.recording_active ? "recording_active" : "stopped")}
+            </li>
+            <li>
+              <strong>Global permission:</strong> {status.capture_permission_enabled ?? status.capture_enabled ? "allowed" : "off"}
+            </li>
+            <li>
+              <strong>Capture process:</strong> {status.capture_process_running ? "running" : "stopped"}
+              {status.capture_process_status ? ` (${status.capture_process_status})` : ""}
+            </li>
+            <li>
+              <strong>WebSocket:</strong> {status.websocket_status ?? status.connection_status}
+            </li>
+            <li>
+              <strong>Target tokens:</strong> {status.target_token_count ?? 0}
+            </li>
+            <li>
+              <strong>Subscribed tokens:</strong>{" "}
+              {Math.max(status.active_subscriptions ?? 0, status.subscribed_tokens ?? 0)}
+              {status.active_subscriptions != null &&
+              status.subscribed_tokens != null &&
+              status.active_subscriptions !== status.subscribed_tokens
+                ? ` (capture health row: ${status.subscribed_tokens})`
+                : null}
+            </li>
+            <li>
+              <strong>Parquet bytes:</strong> {status.parquet_bytes ?? 0}
+            </li>
+            <li>
+              <strong>Last reconcile:</strong> {fmtTime(status.supervisor_last_reconcile_at)}
+            </li>
+            <li>
+              <strong>Last event:</strong> {fmtTime(status.last_event_at)}
+            </li>
+            <li>
+              <strong>Last heartbeat:</strong> {fmtTime(status.last_heartbeat_at)}
+              {status.heartbeat_fresh === false ? " (stale)" : ""}
+            </li>
+            <li>
+              <strong>Gap history (lifetime):</strong> {status.gap_count ?? 0}
+              {typeof status.open_gaps === "number" ? ` · open gaps: ${status.open_gaps}` : null}
+              {status.degraded ? " · degraded" : ""}
+            </li>
+          </ol>
+          {status.degraded ? (
+            <p className="warn">
+              Capture reports degraded (open WebSocket gap or parse errors). Lifetime gap count does not by itself block recording_active.
+            </p>
+          ) : null}
+          {status.supervisor_configured === false ? (
+            <p className="warn">
+              Capture supervisor is not configured for this API ({status.supervisor_setup_hint ??
+                "set CAPTURE_SUPERVISOR_URL and CAPTURE_SUPERVISOR_TOKEN, run ./scripts/run-capture-supervisor-dev.sh on the host, then recreate the api container."})
+            </p>
+          ) : null}
+          {status.supervisor_reachable === false ? (
+            <p className="warn">
+              Capture supervisor is configured but not reachable from the API.
+              {status.supervisor_setup_hint ? ` ${status.supervisor_setup_hint}` : " Start it with ./scripts/run-capture-supervisor-dev.sh."}
+            </p>
+          ) : null}
+          {status.supervisor_last_error ? (
+            <p className="warn">
+              Supervisor error ({status.supervisor_last_error_stage ?? "unknown"}): {status.supervisor_last_error}
+            </p>
+          ) : null}
+          {status.capture_service_warning_note ? <p className="warn">{status.capture_service_warning_note}</p> : null}
           {isAdmin ? (
-            <button type="button" onClick={() => void toggleCapture()}>
-              {status.capture_enabled ? "Disable capture" : "Enable capture"}
-            </button>
+            <div className="hd-section-actions">
+              <button
+                type="button"
+                disabled={
+                  recordingBusy !== null ||
+                  status.supervisor_desired === "running" ||
+                  status.supervisor_operation === "starting"
+                }
+                onClick={() => void startRecording()}
+              >
+                {recordingBusy === "start" ? "Starting…" : "Start recording"}
+              </button>
+              <button
+                type="button"
+                className="ghost"
+                disabled={
+                  recordingBusy !== null ||
+                  status.supervisor_desired === "stopped" ||
+                  status.supervisor_operation === "stopping"
+                }
+                onClick={() => void stopRecording()}
+              >
+                {recordingBusy === "stop" ? "Stopping…" : "Stop recording"}
+              </button>
+            </div>
           ) : (
-            <p className="muted">Recording is managed by administrators.</p>
+            <p className="muted">Start/stop recording is managed by administrators.</p>
           )}
+          {status.capture_workflow ? (
+            <details>
+              <summary>Recording workflow</summary>
+              <ol>
+                {status.capture_workflow.map((step) => (
+                  <li key={step}>{step}</li>
+                ))}
+              </ol>
+            </details>
+          ) : null}
         </article>
       ) : null}
       {tab === "quality" ? (
@@ -217,25 +579,51 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
       {tab === "markets" ? (
         <>
           {isAdmin ? (
-            <article className="panel form-grid">
-              <h2>Add market</h2>
-              <form onSubmit={addMarket} className="form-grid">
-                <input placeholder="Condition ID" value={form.condition_id} onChange={(e) => setForm({ ...form, condition_id: e.target.value })} required />
-                <input placeholder="YES token" value={form.yes_token_id} onChange={(e) => setForm({ ...form, yes_token_id: e.target.value })} required />
-                <input placeholder="NO token" value={form.no_token_id} onChange={(e) => setForm({ ...form, no_token_id: e.target.value })} />
-                <input placeholder="Name" value={form.question} onChange={(e) => setForm({ ...form, question: e.target.value })} />
-                <button type="submit">Add market</button>
-              </form>
-              <div className="form-grid">
-                <input placeholder="Polymarket URL or slug" value={importRef} onChange={(e) => setImportRef(e.target.value)} />
-                <button type="button" onClick={() => void importMarket()}>
-                  Import
-                </button>
+            <article className="panel">
+              <h2>Import from Polymarket</h2>
+              <p className="muted">Preview first. Nothing is written until you confirm Import.</p>
+              <div className="hd-import-row">
+                <input
+                  placeholder="Polymarket URL"
+                  value={importUrl}
+                  onChange={(e) => {
+                    setImportUrl(e.target.value);
+                    setImportPreview(null);
+                    setImportResult(null);
+                  }}
+                />
+                <div className="hd-import-actions">
+                  <button type="button" disabled={importBusy || !importUrl.trim()} onClick={() => void previewImport()}>
+                    Preview import
+                  </button>
+                  <button type="button" disabled={importBusy || !importPreview} onClick={() => void confirmImport()}>
+                    Import market{importPreview && importPreview.market_count > 1 ? "s" : ""}
+                  </button>
+                </div>
               </div>
+              {importPreview ? (
+                <div className="panel">
+                  <p>
+                    <strong>{importPreview.event_title || "Import preview"}</strong>
+                  </p>
+                  <p>
+                    Type <strong>{importPreview.reference_type}</strong>. Markets <strong>{importPreview.market_count}</strong>, total outcomes{" "}
+                    <strong>{importPreview.outcome_count}</strong>.
+                  </p>
+                  <ul>
+                    {importPreview.markets.map((m) => (
+                      <li key={m.condition_id}>
+                        {m.question || m.condition_id.slice(0, 12)} — {m.outcomes.length} outcomes ({m.outcomes.map((o) => o.name).join(", ")})
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+              {importResult ? <p className="panel">{importResult}</p> : null}
             </article>
           ) : null}
           <div className="filter-toolbar">
-            <input placeholder="Search name, slug, condition" value={q} onChange={(e) => { setQ(e.target.value); setOffset(0); }} />
+            <input placeholder="Search name, slug, condition, event" value={q} onChange={(e) => { setQ(e.target.value); setOffset(0); }} />
             <select value={recordingFilter} onChange={(e) => { setRecordingFilter(e.target.value); setOffset(0); }}>
               <option value="">Any recording</option>
               <option value="recording">Recording</option>
@@ -250,66 +638,38 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
             </button>
           </div>
           {message ? <p className="warn">{message}</p> : null}
-          <table>
+          <table className="data-table">
             <thead>
               <tr>
-                <th>Market</th>
-                <th>Condition</th>
-                <th>Sources</th>
-                <th>Recording</th>
-                <th>Subscribed</th>
-                <th>Span</th>
-                <th>Events</th>
-                <th>Segments</th>
-                <th>Gaps</th>
-                <th>L2</th>
-                <th>Backtest</th>
-                {isAdmin ? <th /> : null}
+                <th className="col-market">Market / Event</th>
+                <th className="col-condition">Condition</th>
+                <th className="col-outcomes">Outcomes</th>
+                <th className="col-sources">Sources</th>
+                <th className="col-recording">Recording</th>
+                <th className="col-subscribed">Subscribed</th>
+                <th className="col-span">Span</th>
+                <th className="col-events">Events</th>
+                <th className="col-segments">Segments</th>
+                <th className="col-gaps">Gaps</th>
+                <th className="col-l2">L2</th>
+                <th className="col-backtest">Backtest</th>
+                {isAdmin ? <th className="col-actions">Actions</th> : null}
               </tr>
             </thead>
             <tbody>
-              {markets.map((row) => (
-                <tr key={row.id}>
-                  <td>
-                    <Link href={`/historical-data/market?condition=${encodeURIComponent(row.condition_id)}`}>
-                      {row.question || row.market_slug || "Untitled"}
-                    </Link>
-                  </td>
-                  <td title={row.condition_id}>{row.condition_id.slice(0, 10)}…</td>
-                  <td>{(row.sources || []).join(", ") || "—"}</td>
-                  <td>{row.recording_status}</td>
-                  <td>{row.subscription_active ? "yes" : "no"}</td>
-                  <td>
-                    {row.first_ms ? new Date(row.first_ms).toISOString().slice(0, 10) : "—"} –{" "}
-                    {row.last_ms ? new Date(row.last_ms).toISOString().slice(0, 10) : "—"}
-                  </td>
-                  <td>{row.events}</td>
-                  <td>{row.segments}</td>
-                  <td>{row.gaps}</td>
-                  <td>{row.l2_ready ? "ready" : "no"}</td>
-                  <td title={(row.backtest_blockers || []).join("; ")}>{row.backtest_ready ? "yes" : "no"}</td>
-                  {isAdmin ? (
-                    <td className="filters">
-                      <button type="button" className="ghost" disabled={!row.id} onClick={() => void setMarketRecording(row, !row.record_enabled)}>
-                        {row.record_enabled ? "Pause" : "Enable"}
-                      </button>
-                      <button type="button" className="ghost" onClick={() => void removeMarket(row)}>
-                        Remove
-                      </button>
-                    </td>
-                  ) : null}
-                </tr>
-              ))}
+              {catalog.map((item) => (isGroup(item) ? renderGroupRow(item) : renderMarketRow(item)))}
             </tbody>
           </table>
-          <div className="filters">
-            <button type="button" className="ghost" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 50))}>
-              Previous
-            </button>
-            <span>{pageLabel}</span>
-            <button type="button" className="ghost" disabled={offset + 50 >= total} onClick={() => setOffset(offset + 50)}>
-              Next
-            </button>
+          <div className="hd-pager">
+            <div className="filters">
+              <button type="button" className="ghost" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 50))}>
+                Previous
+              </button>
+              <button type="button" className="ghost" disabled={offset + 50 >= totalRows} onClick={() => setOffset(offset + 50)}>
+                Next
+              </button>
+            </div>
+            <span className="muted">{pageLabel}</span>
           </div>
         </>
       ) : null}

@@ -1,0 +1,44 @@
+//! Supervisor database access (worker connection, no RLS session user).
+
+use serde_json::Value;
+use sqlx::PgPool;
+
+use crate::clob_capture::{record_supervisor_reconcile, supervisor_state, SupervisorState};
+
+pub async fn load_state(pool: &PgPool) -> Result<SupervisorState, String> {
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    sqlx::query("SELECT set_config('app.role', 'worker', true)")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    let state = supervisor_state(&mut tx).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(state)
+}
+
+pub async fn note_reconcile(pool: &PgPool, error: Option<&str>, stage: Option<&str>) -> Result<SupervisorState, String> {
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    sqlx::query("SELECT set_config('app.role', 'worker', true)")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    let state = record_supervisor_reconcile(&mut tx, error, stage).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(state)
+}
+
+pub async fn insert_recovery_audit(pool: &PgPool, action: &str, detail: Value) -> Result<(), String> {
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    sqlx::query("SELECT set_config('app.role', 'worker', true)")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query("INSERT INTO historical_data_audit (actor_id, action, detail) VALUES (NULL, $1, $2)")
+        .bind(action)
+        .bind(detail)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
+}

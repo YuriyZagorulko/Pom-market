@@ -56,11 +56,25 @@ pub fn parse_frame(text: &str) -> Result<Frame, String> {
     Ok(Frame::Events(rows))
 }
 
+fn infer_event_kind(value: &Value) -> String {
+    if value
+        .get("price_changes")
+        .and_then(|v| v.as_array())
+        .is_some_and(|items| !items.is_empty())
+    {
+        return "price_change".into();
+    }
+    if value.get("bids").is_some() || value.get("asks").is_some() {
+        return "book".into();
+    }
+    "unknown".into()
+}
+
 fn rows_of(value: &Value, raw: &str) -> Result<Vec<CapturedRow>, String> {
     if !value.is_object() {
         return Err("invalid payload: event is not an object".into());
     }
-    let kind = text(value, &["event_type", "type"]).unwrap_or_else(|| "unknown".into());
+    let kind = text(value, &["event_type", "type"]).unwrap_or_else(|| infer_event_kind(value));
     let exchange_ts_ms = exchange_millis(value.get("timestamp"));
     let condition_id = text(value, &["market", "condition_id"]);
     let base = |token: Option<String>| CapturedRow {
@@ -213,6 +227,9 @@ pub fn apply_row(sync: &mut TokenSync, row: &CapturedRow) -> Apply {
             None => Apply::Ignored,
         },
         "price_change" => {
+            if sync.state == SyncState::AwaitingSnapshot {
+                sync.state = SyncState::Synced;
+            }
             if sync.state != SyncState::Synced {
                 return Apply::Ignored;
             }
@@ -500,6 +517,18 @@ mod tests {
         assert_eq!(rows[1].token_id.as_deref(), Some("no-token"));
         assert_eq!(rows[0].raw_payload, changes);
         assert_eq!(rows[0].exchange_ts_ms, rows[1].exchange_ts_ms);
+
+        let legacy = json!({
+            "market": "0xabc",
+            "timestamp": "1780697558000",
+            "price_changes": [
+                {"asset_id": "yes-token", "price": "0.42", "size": "1", "side": "BUY"}
+            ]
+        })
+        .to_string();
+        let Frame::Events(rows) = parse_frame(&legacy).unwrap() else { panic!("events") };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event_kind, "price_change");
 
         for (kind, body) in [
             ("last_trade_price", json!({"event_type":"last_trade_price","asset_id":"yes-token","price":"0.42","size":"2","side":"BUY","timestamp":"1780697558001","hash":"t"})),

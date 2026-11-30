@@ -2,11 +2,11 @@
 
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { useState } from "react";
+import { Suspense, useState } from "react";
 import { Desk, useResource } from "@/components/desk";
 import { useSession } from "@/lib/session";
 
-export default function Page() {
+function MarketDetailInner() {
   const params = useSearchParams();
   const condition = params.get("condition") || "";
   const { user, client } = useSession();
@@ -17,18 +17,32 @@ export default function Page() {
   );
   const market = detail.data?.market;
   return (
-    <Desk>
+    <>
       <h1>{String(market?.question || "Market")}</h1>
       <p>
         <Link href="/historical-data">← Historical Market Data</Link>
       </p>
-      {detail.error ? <p>{detail.error}</p> : null}
+      {detail.error ? <p className="warn">{detail.error}</p> : null}
+      {market?.gamma_event_id ? (
+        <p>
+          Parent event: <strong>{String(market.gamma_event_title || market.gamma_event_id)}</strong>
+        </p>
+      ) : null}
       {market ? (
         <>
           <p>
-            Condition {String(market.condition_id)}. Recording {String(market.recording_status)}. Quality {String(market.data_quality)}.
+            Condition {String(market.condition_id)}. Recording {String(market.recording_status)}. Connection{" "}
+            {String(market.connection_status)}. Quality {String(market.data_quality)}.
             Events {String(market.events)}. Segments {String(market.segments)}. Gaps {String(market.gaps)}.
           </p>
+          <h2>Outcomes</h2>
+          <ul>
+            {((market.outcomes as { name: string; token_id: string }[] | undefined) || []).map((o) => (
+              <li key={o.token_id}>
+                {o.name}: <code>{o.token_id}</code>
+              </li>
+            ))}
+          </ul>
           <p>
             YES {String(market.yes_token_id)}. NO {String(market.no_token_id || "—")}. Expiration {String(market.end_ts_sec || "—")}.
           </p>
@@ -105,6 +119,16 @@ export default function Page() {
           </ul>
         </>
       ) : null}
+    </>
+  );
+}
+
+export default function Page() {
+  return (
+    <Desk>
+      <Suspense fallback={<p>Loading…</p>}>
+        <MarketDetailInner />
+      </Suspense>
     </Desk>
   );
 }

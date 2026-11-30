@@ -1,12 +1,22 @@
 //! Composed views for the shared historical market catalog (watchlist + archive + capture health).
 
 mod compose;
+mod grouping;
 mod import;
 mod purge;
+pub mod recording;
 mod sources;
+pub mod supervisor_client;
 
-pub use compose::{list_markets, market_detail, quality_overview, storage_overview, status_overview, MarketListQuery};
-pub use import::{resolve_polymarket_ref, ResolvedMarket};
+pub use compose::{
+    catalog_recording_flags, list_markets, market_detail, quality_overview, recording_flags, storage_overview, status_overview,
+    MarketListQuery, RecordingFlags,
+};
+pub use sources::{unified_markets, UnifiedMarket};
+pub use import::{
+    apply_polymarket_import, backfill_watchlist_icons, preview_polymarket_import, resolve_polymarket_ref, ImportApplyResult,
+    ImportPreview, OutcomeToken, ResolvedMarket,
+};
 pub use purge::{execute_archive_purge, plan_archive_purge};
 
 use serde_json::{json, Value};

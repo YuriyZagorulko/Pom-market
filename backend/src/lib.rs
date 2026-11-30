@@ -3,6 +3,7 @@ pub mod backtest;
 pub mod api;
 pub mod auth;
 pub mod client_ip;
+pub mod capture_supervisor;
 pub mod clob_capture;
 pub mod config;
 pub mod copy_preview;

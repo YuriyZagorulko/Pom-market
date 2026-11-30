@@ -98,10 +98,29 @@ pub fn require_data_dir_from(dir: Option<&str>, guard_enabled: bool, mountinfo: 
     Ok(data_dir)
 }
 
+pub fn catalog_read_only() -> bool {
+    std::env::var("CLOB_CAPTURE_CATALOG_READ_ONLY")
+        .ok()
+        .as_deref()
+        == Some("1")
+}
+
+fn reject_backtest_collision(data_dir: &Path) -> Result<(), String> {
+    let Ok(backtest) = std::env::var("BACKTEST_CACHE_DIR") else {
+        return Ok(());
+    };
+    let backtest = PathBuf::from(backtest.trim());
+    if normalize(data_dir) == normalize(&backtest) {
+        return Err("CLOB_CAPTURE_DATA_DIR must not equal BACKTEST_CACHE_DIR".into());
+    }
+    Ok(())
+}
+
 pub fn resolve_capture_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
     let guard_enabled = std::env::var("CLOB_CAPTURE_MOUNT_GUARD").ok().as_deref() == Some("1");
     if !guard_enabled {
         if let Some(path) = explicit {
+            reject_backtest_collision(path)?;
             return Ok(path.to_path_buf());
         }
         let raw = std::env::var("CLOB_CAPTURE_DATA_DIR").map_err(|_| "CLOB_CAPTURE_DATA_DIR is required".to_string())?;
@@ -109,6 +128,7 @@ pub fn resolve_capture_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
         if !data_dir.is_dir() {
             return Err("capture data directory is unavailable".into());
         }
+        reject_backtest_collision(&data_dir)?;
         return Ok(data_dir);
     }
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|err| err.to_string())?;
@@ -117,8 +137,11 @@ pub fn resolve_capture_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
         None => std::env::var("CLOB_CAPTURE_DATA_DIR").ok(),
     };
     let data_dir = require_data_dir_from(configured.as_deref(), true, &mountinfo)?;
+    reject_backtest_collision(&data_dir)?;
     confirm_visible_uuid(&data_dir, &mountinfo)?;
-    probe_writable(&data_dir)?;
+    if !catalog_read_only() {
+        probe_writable(&data_dir)?;
+    }
     Ok(data_dir)
 }
 
@@ -346,6 +369,36 @@ mod tests {
         assert!(!compose.contains("BACKTEST_CACHE_DIR"));
         assert!(!compose.contains("/data/clob-capture"));
         assert!(!compose.contains("5320da06-3690-40f7-9731-205db7e129d1"));
+    }
+
+    #[test]
+    fn catalog_read_only_env_toggle() {
+        std::env::remove_var("CLOB_CAPTURE_CATALOG_READ_ONLY");
+        assert!(!catalog_read_only());
+        std::env::set_var("CLOB_CAPTURE_CATALOG_READ_ONLY", "1");
+        assert!(catalog_read_only());
+        std::env::remove_var("CLOB_CAPTURE_CATALOG_READ_ONLY");
+    }
+
+    #[test]
+    fn rejects_backtest_dir_collision() {
+        let dir = std::env::temp_dir().join(format!("clob-bt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("BACKTEST_CACHE_DIR", dir.to_string_lossy().to_string());
+        let err = reject_backtest_collision(&dir).unwrap_err();
+        assert!(err.contains("BACKTEST_CACHE_DIR"));
+        std::env::remove_var("BACKTEST_CACHE_DIR");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn api_catalog_overlay_is_read_only() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+        let overlay = std::fs::read_to_string(format!("{root}/docker-compose.prod-clob-catalog.yml")).unwrap();
+        assert!(overlay.contains("CLOB_CAPTURE_CATALOG_READ_ONLY: \"1\""));
+        assert!(overlay.contains("read_only: true"));
+        assert!(overlay.contains("create_host_path: false"));
+        assert!(!overlay.contains("  clob-capture:"));
     }
 
     #[test]

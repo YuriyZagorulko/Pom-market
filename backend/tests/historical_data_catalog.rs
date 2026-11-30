@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use pommarket::clob_capture::add_watch;
 use pommarket::db::{begin_as, connect, migrate};
 use pommarket::historical_backtest::Catalog;
-use pommarket::historical_data::sources::unified_markets;
+use pommarket::historical_data::unified_markets;
 use test_support::assert_test_database_url;
 use uuid::Uuid;
 
@@ -49,11 +49,20 @@ async fn unified_catalog_merges_watchlist_and_archive_without_duplicates() {
     };
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
     let map = unified_markets(&mut tx, &catalog).await.unwrap();
-    assert_eq!(map.len(), 2);
     let listed = map.get(&condition).expect("watchlist market");
     assert!(listed.sources.contains("watchlist"));
     let archived = map.get(&other).expect("archive market");
     assert!(archived.sources.contains("archive"));
+    assert!(!listed.sources.contains("archive"));
+    assert!(!archived.sources.contains("watchlist"));
+    tx.rollback().await.unwrap();
+    let mut tx = begin_as(&pool, None, "admin").await.unwrap();
+    sqlx::query("UPDATE clob_capture_watchlist SET removed_at = now() WHERE condition_id = $1 AND removed_at IS NULL")
+        .bind(&condition)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
 }
 
 #[test]

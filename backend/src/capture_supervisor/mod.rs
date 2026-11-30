@@ -1,0 +1,15 @@
+//! Host-side orchestration for `pom-clob-capture` (Docker only; no trading).
+
+mod config;
+mod db;
+mod docker;
+mod gate;
+pub mod hdd;
+pub mod reconcile;
+mod server;
+
+pub use config::SupervisorConfig;
+pub use crate::clob_capture::SupervisorState;
+pub use gate::{process_running, recording_phase, RecordingPhase};
+pub use reconcile::reconcile_once;
+pub use server::run_server;

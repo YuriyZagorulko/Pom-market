@@ -30,6 +30,10 @@ path = "src/bin/marketlens_l2_check.rs"
 name = "pom-clob-capture"
 path = "src/bin/clob_capture.rs"
 
+[[bin]]
+name = "pom-capture-supervisor"
+path = "src/bin/capture_supervisor.rs"
+
 [dependencies]
 aes-gcm = "0.10"
 anyhow = "1"

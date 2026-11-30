@@ -1,0 +1,26 @@
+# Optional overlay: mount capture HDD read-only into API for Historical Data catalog APIs.
+# Use on the host where /mnt/pommarket-clob is already mounted (same paths as capture compose).
+#
+#   docker compose -f docker-compose.prod.yml -f docker-compose.prod-clob-catalog.yml up -d
+#
+# Capture process still starts only via scripts/clob-capture-up.sh (separate compose file).
+# Without this overlay, /api/v1/historical-data/* that read parquet fail closed when HDD is absent.
+
+services:
+  api:
+    environment:
+      CLOB_CAPTURE_DATA_DIR: /data/market_capture
+      CLOB_CAPTURE_MOUNT_GUARD: "1"
+      CLOB_CAPTURE_CATALOG_READ_ONLY: "1"
+      CLOB_CAPTURE_DISK_UUID: ${CLOB_CAPTURE_DISK_UUID:-2074496e-f50e-431a-a74d-1abe609ee656}
+    volumes:
+      - type: bind
+        source: ${CLOB_CAPTURE_HOST_DATA:-/mnt/pommarket-clob/market_capture}
+        target: /data/market_capture
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /dev/disk/by-uuid
+        target: /dev/disk/by-uuid
+        read_only: true
