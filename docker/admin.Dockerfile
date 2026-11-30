@@ -11,6 +11,8 @@ RUN pnpm install --frozen-lockfile --filter @pom/admin...
 ARG API_INTERNAL_URL=http://api:4321
 ENV API_INTERNAL_URL=$API_INTERNAL_URL
 RUN pnpm --filter @pom/admin build
+RUN chown -R node:node /app
 WORKDIR /app/apps/admin
+USER node
 EXPOSE 4322
 CMD ["pnpm", "start"]

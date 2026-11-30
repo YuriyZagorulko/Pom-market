@@ -18,6 +18,18 @@ path = "src/bin/worker.rs"
 name = "paper-settle-once"
 path = "src/bin/paper_settle_once.rs"
 
+[[bin]]
+name = "leader-archive-check"
+path = "src/bin/leader_archive_check.rs"
+
+[[bin]]
+name = "marketlens-l2-check"
+path = "src/bin/marketlens_l2_check.rs"
+
+[[bin]]
+name = "pom-clob-capture"
+path = "src/bin/clob_capture.rs"
+
 [dependencies]
 aes-gcm = "0.10"
 anyhow = "1"
@@ -27,8 +39,10 @@ axum = { version = "0.8", features = ["ws", "macros"] }
 axum-extra = { version = "0.10", features = ["cookie"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+cookie = "0.18"
 futures-util = "0.3"
 hex = "0.4"
+libc = "0.2"
 ipnet = "2"
 hkdf = "0.12"
 http = "1"
@@ -39,13 +53,17 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rust_decimal = { version = "1", features = ["serde-with-str", "maths"] }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = "0.10"
+parquet = { version = "53", default-features = false, features = ["arrow", "snap"] }
+arrow-array = "53"
+arrow-schema = "53"
 sha3 = "0.10"
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "rust_decimal", "json", "migrate"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+webpki-roots = "0.26.11"
 tower-http = { version = "0.6", features = ["cors", "trace", "timeout", "request-id", "util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

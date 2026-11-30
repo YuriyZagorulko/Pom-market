@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { buildProxyResponseHeaders } from "@/lib/proxy-upstream";
 
 const API = process.env.API_INTERNAL_URL || "http://127.0.0.1:4321";
 /** Default upstream cap (calculate uses a dedicated route with a longer limit). */
@@ -32,9 +33,7 @@ async function proxy(request: NextRequest, pathSegments: string[]): Promise<Next
     const body = await upstream.arrayBuffer();
     return new NextResponse(body, {
       status: upstream.status,
-      headers: {
-        "content-type": upstream.headers.get("content-type") || "application/json",
-      },
+      headers: buildProxyResponseHeaders(upstream),
     });
   } catch (err) {
     if (controller.signal.aborted) {

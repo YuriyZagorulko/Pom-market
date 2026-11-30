@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Timelike, Utc};
 use serde_json::json;
@@ -114,6 +114,34 @@ async fn main() -> anyhow::Result<()> {
     let mut polygon_cursor = latest_block(&client, cfg.polygon_rpc_url.as_deref())
         .await
         .unwrap_or(0);
+    // Paper GDSM ticks on their own clock. Copy-wallet ingest and the RTDS
+    // capital-identity errors stay on the main loop and the RTDS task.
+    let gdsm_pool = pool.clone();
+    let gdsm_client = client.clone();
+    let gdsm_data_api = cfg.data_api_host.clone();
+    let gdsm_every = Duration::from_secs(cfg.worker_poll_seconds.max(1));
+    tokio::spawn(async move {
+        let mut last_log = Instant::now() - Duration::from_secs(60);
+        loop {
+            let started = Instant::now();
+            let result = pommarket::gdsm::tick_running(&gdsm_pool, &gdsm_client, &gdsm_data_api).await;
+            let elapsed = started.elapsed();
+            if let Err(err) = &result {
+                tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "gdsm paper tick failed");
+            }
+            // Once a minute, and on any slow pass, so a stalled copy ingest is visible
+            // without a log line on every idle poll.
+            if elapsed >= Duration::from_secs(5) || last_log.elapsed() >= Duration::from_secs(60) {
+                tracing::info!(
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    ok = result.is_ok(),
+                    "gdsm paper loop"
+                );
+                last_log = Instant::now();
+            }
+            sleep(gdsm_every).await;
+        }
+    });
     loop {
         heartbeat(&pool).await;
         if let Err(err) = pommarket::source_trader_analytics::run_pending_syncs(&pool, &client).await {
@@ -185,6 +213,15 @@ async fn main() -> anyhow::Result<()> {
         .await
         {
             tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "reconciliation failed");
+        }
+        if let Err(err) = pommarket::pipeline::refresh_confirmed_marks(&pool, &books).await {
+            tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "live mark refresh failed");
+        }
+        if let Err(err) = pommarket::backtest::process_backtests(&pool).await {
+            tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "backtest tick failed");
+        }
+        if let Err(err) = pommarket::pipeline::reconcile_wallet_positions(&pool, &client).await {
+            tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "wallet position reconcile failed");
         }
         if let Err(err) =
             pommarket::strategy_analytics::record_snapshots_for_enabled_strategies(&pool, &cfg)

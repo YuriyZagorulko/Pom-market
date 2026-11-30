@@ -29,6 +29,7 @@ export type ActivityFillLeg = {
   shares: string;
   notional_usd: string;
   fee_usd?: string | null;
+  fee_status?: string | null;
 };
 
 export type CopyDecisionActivityRow = {

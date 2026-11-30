@@ -72,13 +72,14 @@ export function StrategyActivityPanel({ strategyId }: { strategyId: string }) {
           Full copy pipeline and PAPER settlement history for this strategy.
         </p>
       </div>
-      <StrategyActivityDatePresets
-        from={list.read("from")}
-        to={list.read("to")}
-        onChange={(patch) => list.setParams(patch, true)}
-      />
-      <div className="filters list-filters">
-        <div className="form-field" style={{ flex: "1 1 200px" }}>
+      <div className="filter-toolbar">
+        <StrategyActivityDatePresets
+          from={list.read("from")}
+          to={list.read("to")}
+          onChange={(patch) => list.setParams(patch, true)}
+        />
+        <div className="list-filters">
+        <div className="form-field">
           <SimpleFieldLabel htmlFor="act-search">Search</SimpleFieldLabel>
           <input
             id="act-search"
@@ -133,6 +134,7 @@ export function StrategyActivityPanel({ strategyId }: { strategyId: string }) {
             value={list.read("to").slice(0, 10)}
             onChange={(e) => list.setParams({ to: e.target.value || null }, true)}
           />
+        </div>
         </div>
       </div>
       <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>

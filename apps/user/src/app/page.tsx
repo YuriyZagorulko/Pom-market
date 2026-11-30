@@ -44,7 +44,7 @@ function Dashboard() {
   ];
   return (
     <section>
-      <h1>Dashboard</h1>
+      <h1>Overview</h1>
       <p className="muted">Worker heartbeat: {data.worker?.at || "not reported"} · Collector: {JSON.stringify(data.collector)}</p>
       <div className="grid">
         {cards.map(([label, value]) => <article className="card" key={String(label)}><span className="muted">{label}</span><b>{String(value)}</b></article>)}

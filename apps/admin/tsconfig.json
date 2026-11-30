@@ -25,6 +25,9 @@
     "paths": {
       "@/*": [
         "./src/*"
+      ],
+      "@pom/historical-data-ui/*": [
+        "../../packages/historical-data-ui/src/*"
       ]
     }
   },
@@ -32,6 +35,8 @@
     "next-env.d.ts",
     "src/**/*.ts",
     "src/**/*.tsx",
+    "../../packages/historical-data-ui/src/**/*.ts",
+    "../../packages/historical-data-ui/src/**/*.tsx",
     ".next/types/**/*.ts"
   ],
   "exclude": [

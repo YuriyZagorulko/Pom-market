@@ -4,7 +4,7 @@ export function StrategiesListHeader() {
   return (
     <div className="row" style={{ alignItems: "flex-start", marginBottom: 12 }}>
       <div>
-        <h1 style={{ marginBottom: 6 }}>Copy strategies</h1>
+        <h1 style={{ marginBottom: 6 }}>Copy Strategies</h1>
         <p className="muted" style={{ margin: 0 }}>
           Each account and source wallet pair has its own budget. A new strategy starts disabled — enable it
           after reviewing settings to begin copying new trades.

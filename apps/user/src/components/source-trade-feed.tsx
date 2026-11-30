@@ -50,9 +50,9 @@ export function WalletActivityFeed() {
     <section className="wallet-activity">
       <div className="row">
         <div>
-          <h1>Wallet activity</h1>
+          <h1>Leader Trades</h1>
           <p className="muted" style={{ margin: 0 }}>
-            Trades from monitored Polymarket wallets
+            Trades from monitored Polymarket leader wallets (not your account fills)
           </p>
         </div>
         <button
@@ -67,22 +67,26 @@ export function WalletActivityFeed() {
         </button>
       </div>
 
-      <DateRangePresets
-        from={list.read("from")}
-        to={list.read("to")}
-        onChange={(patch) => list.setParams(patch, true)}
-      />
-      <div className="filters list-filters">
-        <WalletMultiselect
-          traders={traders.items}
-          selected={selectedWallets}
-          onChange={(ids) =>
-            list.setParams(
-              { wallets: ids.length === traders.items.length || ids.length === 0 ? null : ids.join(",") },
-              true,
-            )
-          }
+      <div className="filter-toolbar">
+        <DateRangePresets
+          from={list.read("from")}
+          to={list.read("to")}
+          onChange={(patch) => list.setParams(patch, true)}
         />
+        <div className="list-filters">
+        <div className="form-field wallet-multiselect-field">
+          <SimpleFieldLabel htmlFor="wa-wallets">Wallets</SimpleFieldLabel>
+          <WalletMultiselect
+            traders={traders.items}
+            selected={selectedWallets}
+            onChange={(ids) =>
+              list.setParams(
+                { wallets: ids.length === traders.items.length || ids.length === 0 ? null : ids.join(",") },
+                true,
+              )
+            }
+          />
+        </div>
         <div className="form-field">
           <SimpleFieldLabel htmlFor="wa-q">Search</SimpleFieldLabel>
           <input
@@ -173,6 +177,7 @@ export function WalletActivityFeed() {
             onBlur={(e) => list.setParams({ max_price: e.target.value.trim() || null }, true)}
           />
         </div>
+        </div>
       </div>
 
       <FilterChips
@@ -187,7 +192,7 @@ export function WalletActivityFeed() {
         <div className="activity-empty panel">
           <p style={{ margin: 0 }}>No wallet trades yet.</p>
           <p className="muted" style={{ margin: "8px 0 0" }}>
-            Add a source wallet under Source traders and enable monitoring.
+            Add a leader wallet under Leaders and enable monitoring.
           </p>
         </div>
       )}

@@ -1,0 +1,475 @@
+//! Capture manifests. Events stay in Parquet. These queries do not write live or paper rows.
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::{json, Value};
+use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+use super::logic::{merge_targets, DesiredToken};
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct Settings {
+    pub enabled: bool,
+    pub warn_bytes: i64,
+    pub limit_bytes: i64,
+    pub free_floor_bytes: i64,
+}
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct Health {
+    pub connection_status: String,
+    pub last_heartbeat_at: Option<DateTime<Utc>>,
+    pub last_event_at: Option<DateTime<Utc>>,
+    pub subscribed_markets: i32,
+    pub subscribed_tokens: i32,
+    pub events_today: i64,
+    pub parquet_bytes: i64,
+    pub gap_count: i64,
+    pub degraded: bool,
+    pub disk_warning: bool,
+    pub token_sync: Value,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct WatchRow {
+    pub id: Uuid,
+    pub condition_id: String,
+    pub yes_token_id: String,
+    pub no_token_id: Option<String>,
+    pub question: Option<String>,
+    pub market_slug: Option<String>,
+    pub event_slug: Option<String>,
+    pub end_ts_ms: Option<i64>,
+    pub category: Option<String>,
+    pub record_enabled: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct SegmentRow {
+    pub id: Uuid,
+    pub condition_id: String,
+    pub token_id: String,
+    pub status: String,
+    pub row_count: i64,
+    pub snapshot_count: i64,
+    pub delta_count: i64,
+    pub trade_count: i64,
+    pub gap_count: i64,
+    pub byte_size: i64,
+    pub checksum: Option<String>,
+    pub schema_version: String,
+    pub data_start_ms: Option<i64>,
+    pub data_end_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct GapRow {
+    pub id: Uuid,
+    pub condition_id: Option<String>,
+    pub token_id: Option<String>,
+    pub reason: String,
+    pub detail: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+type Tx<'a> = Transaction<'a, Postgres>;
+
+pub async fn settings(tx: &mut Tx<'_>) -> Result<Settings, String> {
+    sqlx::query_as("SELECT enabled, warn_bytes, limit_bytes, free_floor_bytes FROM clob_capture_settings WHERE id = 1")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+pub async fn set_settings(tx: &mut Tx<'_>, enabled: bool, warn_bytes: i64, limit_bytes: i64, free_floor_bytes: i64) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE clob_capture_settings SET enabled = $1, warn_bytes = $2, limit_bytes = $3, free_floor_bytes = $4, updated_at = now() WHERE id = 1",
+    )
+    .bind(enabled)
+    .bind(warn_bytes)
+    .bind(limit_bytes)
+    .bind(free_floor_bytes)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
+pub async fn health(tx: &mut Tx<'_>) -> Result<Health, String> {
+    sqlx::query_as(
+        "SELECT connection_status, last_heartbeat_at, last_event_at, subscribed_markets, subscribed_tokens, events_today, parquet_bytes, gap_count, degraded, disk_warning, token_sync, detail FROM clob_capture_health WHERE id = 1",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())
+}
+
+pub async fn write_health(tx: &mut Tx<'_>, row: &Health) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE clob_capture_health SET connection_status = $1, last_heartbeat_at = $2, last_event_at = $3, subscribed_markets = $4, subscribed_tokens = $5, events_today = $6, parquet_bytes = $7, gap_count = $8, degraded = $9, disk_warning = $10, token_sync = $11, detail = $12, updated_at = now() WHERE id = 1",
+    )
+    .bind(&row.connection_status)
+    .bind(row.last_heartbeat_at)
+    .bind(row.last_event_at)
+    .bind(row.subscribed_markets)
+    .bind(row.subscribed_tokens)
+    .bind(row.events_today)
+    .bind(row.parquet_bytes)
+    .bind(row.gap_count)
+    .bind(row.degraded)
+    .bind(row.disk_warning)
+    .bind(&row.token_sync)
+    .bind(&row.detail)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
+pub async fn add_watch(
+    tx: &mut Tx<'_>,
+    condition_id: &str,
+    yes_token_id: &str,
+    no_token_id: Option<&str>,
+    question: Option<&str>,
+    market_slug: Option<&str>,
+    event_slug: Option<&str>,
+    end_ts_ms: Option<i64>,
+    category: Option<&str>,
+) -> Result<Uuid, String> {
+    if !condition_id.starts_with("0x") || yes_token_id.is_empty() {
+        return Err("condition and yes token are required".into());
+    }
+    let existing: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM clob_capture_watchlist WHERE condition_id = $1 AND removed_at IS NULL",
+    )
+    .bind(condition_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    if existing.is_some() {
+        return Err("market is already in the catalog".into());
+    }
+    sqlx::query_scalar(
+        "INSERT INTO clob_capture_watchlist (condition_id, yes_token_id, no_token_id, question, market_slug, event_slug, end_ts_ms, category, record_enabled)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true) RETURNING id",
+    )
+    .bind(condition_id)
+    .bind(yes_token_id)
+    .bind(no_token_id)
+    .bind(question)
+    .bind(market_slug)
+    .bind(event_slug)
+    .bind(end_ts_ms)
+    .bind(category)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())
+}
+
+pub async fn update_watch(
+    tx: &mut Tx<'_>,
+    id: Uuid,
+    question: Option<&str>,
+    market_slug: Option<&str>,
+    event_slug: Option<&str>,
+    end_ts_ms: Option<i64>,
+    category: Option<&str>,
+    yes_token_id: Option<&str>,
+    no_token_id: Option<&str>,
+) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE clob_capture_watchlist SET
+            question = COALESCE($2, question),
+            market_slug = COALESCE($3, market_slug),
+            event_slug = COALESCE($4, event_slug),
+            end_ts_ms = COALESCE($5, end_ts_ms),
+            category = COALESCE($6, category),
+            yes_token_id = COALESCE($7, yes_token_id),
+            no_token_id = COALESCE($8, no_token_id)
+         WHERE id = $1 AND removed_at IS NULL",
+    )
+    .bind(id)
+    .bind(question)
+    .bind(market_slug)
+    .bind(event_slug)
+    .bind(end_ts_ms)
+    .bind(category)
+    .bind(yes_token_id)
+    .bind(no_token_id)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
+pub async fn set_watch_recording(tx: &mut Tx<'_>, id: Uuid, record_enabled: bool) -> Result<(), String> {
+    sqlx::query("UPDATE clob_capture_watchlist SET record_enabled = $2 WHERE id = $1 AND removed_at IS NULL")
+        .bind(id)
+        .bind(record_enabled)
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+}
+
+pub async fn remove_watch(tx: &mut Tx<'_>, id: Uuid) -> Result<(), String> {
+    sqlx::query("UPDATE clob_capture_watchlist SET removed_at = now() WHERE id = $1 AND removed_at IS NULL")
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+}
+
+pub async fn watchlist(tx: &mut Tx<'_>) -> Result<Vec<WatchRow>, String> {
+    sqlx::query_as(
+        "SELECT id, condition_id, yes_token_id, no_token_id, question, market_slug, event_slug, end_ts_ms, category, record_enabled, created_at
+         FROM clob_capture_watchlist WHERE removed_at IS NULL ORDER BY created_at",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())
+}
+
+pub async fn segments(tx: &mut Tx<'_>) -> Result<Vec<SegmentRow>, String> {
+    sqlx::query_as(
+        "SELECT id, condition_id, token_id, status, row_count, snapshot_count, delta_count, trade_count, gap_count, byte_size, checksum, schema_version, data_start_ms, data_end_ms FROM clob_capture_segments ORDER BY loaded_at DESC LIMIT 100",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())
+}
+
+pub async fn gaps(tx: &mut Tx<'_>) -> Result<Vec<GapRow>, String> {
+    sqlx::query_as(
+        "SELECT id, condition_id, token_id, reason, detail, started_at, ended_at FROM clob_capture_gaps ORDER BY started_at DESC LIMIT 100",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())
+}
+
+pub async fn close_open_gaps(tx: &mut Tx<'_>) -> Result<u64, String> {
+    sqlx::query("UPDATE clob_capture_gaps SET ended_at = now() WHERE ended_at IS NULL")
+        .execute(&mut **tx)
+        .await
+        .map(|result| result.rows_affected())
+        .map_err(|err| err.to_string())
+}
+
+pub async fn insert_gap(tx: &mut Tx<'_>, session_id: Option<Uuid>, condition_id: Option<&str>, token_id: Option<&str>, reason: &str, detail: Option<&str>) -> Result<(), String> {
+    sqlx::query(
+        "INSERT INTO clob_capture_gaps (session_id, condition_id, token_id, reason, detail) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(session_id)
+    .bind(condition_id)
+    .bind(token_id)
+    .bind(reason)
+    .bind(detail)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
+pub async fn open_session(tx: &mut Tx<'_>, id: Uuid) -> Result<(), String> {
+    sqlx::query("INSERT INTO clob_capture_sessions (id, status) VALUES ($1, 'open')")
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+}
+
+pub async fn close_session(tx: &mut Tx<'_>, id: Uuid, reason: &str) -> Result<(), String> {
+    sqlx::query("UPDATE clob_capture_sessions SET status = 'closed', ended_at = now(), close_reason = $2 WHERE id = $1")
+        .bind(id)
+        .bind(reason)
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+}
+
+#[derive(Clone, Debug)]
+pub struct SegmentWrite {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub condition_id: String,
+    pub token_id: String,
+    pub capture_date: chrono::NaiveDate,
+    pub status: String,
+    pub data_start_ms: Option<i64>,
+    pub data_end_ms: Option<i64>,
+    pub row_count: i64,
+    pub snapshot_count: i64,
+    pub delta_count: i64,
+    pub trade_count: i64,
+    pub gap_count: i64,
+    pub byte_size: i64,
+    pub checksum: Option<String>,
+    pub schema_version: String,
+    pub path: String,
+    pub detail: Option<String>,
+}
+
+pub async fn insert_segment(tx: &mut Tx<'_>, row: &SegmentWrite) -> Result<(), String> {
+    if row.status == "complete" && row.gap_count > 0 {
+        return Err("a gapped segment cannot be complete".into());
+    }
+    sqlx::query(
+        "INSERT INTO clob_capture_segments (id, session_id, condition_id, token_id, capture_date, status, data_start_ms, data_end_ms, row_count, snapshot_count, delta_count, trade_count, gap_count, byte_size, checksum, schema_version, path, detail) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
+    )
+    .bind(row.id)
+    .bind(row.session_id)
+    .bind(&row.condition_id)
+    .bind(&row.token_id)
+    .bind(row.capture_date)
+    .bind(&row.status)
+    .bind(row.data_start_ms)
+    .bind(row.data_end_ms)
+    .bind(row.row_count)
+    .bind(row.snapshot_count)
+    .bind(row.delta_count)
+    .bind(row.trade_count)
+    .bind(row.gap_count)
+    .bind(row.byte_size)
+    .bind(&row.checksum)
+    .bind(&row.schema_version)
+    .bind(&row.path)
+    .bind(&row.detail)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
+pub async fn update_segment(tx: &mut Tx<'_>, row: &SegmentWrite) -> Result<u64, String> {
+    if row.status == "complete" && row.gap_count > 0 {
+        return Err("a gapped segment cannot be complete".into());
+    }
+    sqlx::query(
+        "UPDATE clob_capture_segments SET status = $2, data_start_ms = $3, data_end_ms = $4, row_count = $5, snapshot_count = $6, delta_count = $7, trade_count = $8, gap_count = $9, byte_size = $10, checksum = $11, path = $12, detail = $13, updated_at = now() WHERE id = $1",
+    )
+    .bind(row.id)
+    .bind(&row.status)
+    .bind(row.data_start_ms)
+    .bind(row.data_end_ms)
+    .bind(row.row_count)
+    .bind(row.snapshot_count)
+    .bind(row.delta_count)
+    .bind(row.trade_count)
+    .bind(row.gap_count)
+    .bind(row.byte_size)
+    .bind(&row.checksum)
+    .bind(&row.path)
+    .bind(&row.detail)
+    .execute(&mut **tx)
+    .await
+    .map(|result| result.rows_affected())
+    .map_err(|err| err.to_string())
+}
+
+pub async fn interrupt_capturing(tx: &mut Tx<'_>) -> Result<u64, String> {
+    let result = sqlx::query("UPDATE clob_capture_segments SET status = 'interrupted', detail = 'process restarted before flush', updated_at = now() WHERE status = 'capturing'")
+        .execute(&mut **tx)
+        .await
+        .map_err(|err| err.to_string())?;
+    sqlx::query("UPDATE clob_capture_sessions SET status = 'closed', ended_at = now(), close_reason = 'interrupted' WHERE status = 'open'")
+        .execute(&mut **tx)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(result.rows_affected())
+}
+
+pub async fn desired_tokens(tx: &mut Tx<'_>) -> Result<Vec<DesiredToken>, String> {
+    let mut parts = Vec::new();
+    let strategies = sqlx::query_as::<_, StrategyToken>(
+        "SELECT s.id::text AS consumer, s.allowed_markets, e.condition_id, e.token_id, COALESCE(e.outcome, '') AS outcome
+         FROM copy_strategies s
+         JOIN source_traders t ON t.id = s.source_trader_id
+         JOIN source_events e ON lower(e.source_wallet) = lower(t.wallet_address)
+         WHERE s.enabled AND e.condition_id IS NOT NULL AND e.event_ts > now() - interval '7 days'
+         UNION
+         SELECT s.id::text, s.allowed_markets, p.condition_id, p.token_id, COALESCE(p.outcome, '')
+         FROM copy_strategies s
+         JOIN positions p ON p.strategy_id = s.id
+         WHERE s.enabled AND p.condition_id IS NOT NULL AND p.open_shares > 0",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    for row in strategies {
+        if !market_allowed(&row.allowed_markets, &row.condition_id, &row.token_id) {
+            continue;
+        }
+        let mut consumers = std::collections::BTreeSet::new();
+        consumers.insert(format!("strategy:{}", row.consumer));
+        parts.push(DesiredToken { condition_id: row.condition_id, token_id: row.token_id, outcome: row.outcome, consumers });
+    }
+    let watches = watchlist(tx).await?;
+    for row in watches {
+        if !row.record_enabled {
+            continue;
+        }
+        for (token, outcome) in [(row.yes_token_id, "yes"), (row.no_token_id.unwrap_or_default(), "no")] {
+            if token.is_empty() {
+                continue;
+            }
+            let mut consumers = std::collections::BTreeSet::new();
+            consumers.insert(format!("watch:{}", row.id));
+            parts.push(DesiredToken { condition_id: row.condition_id.clone(), token_id: token, outcome: outcome.into(), consumers });
+        }
+    }
+    Ok(merge_targets(parts))
+}
+
+#[derive(sqlx::FromRow)]
+struct StrategyToken {
+    consumer: String,
+    allowed_markets: Value,
+    condition_id: String,
+    token_id: String,
+    outcome: String,
+}
+
+fn market_allowed(allowed: &Value, condition_id: &str, token_id: &str) -> bool {
+    let Some(items) = allowed.as_array() else { return true };
+    if items.is_empty() {
+        return true;
+    }
+    items.iter().any(|item| item.as_str() == Some(condition_id) || item.as_str() == Some(token_id))
+}
+
+pub async fn sync_subscriptions(tx: &mut Tx<'_>, desired: &[DesiredToken]) -> Result<(), String> {
+    let wanted: Vec<String> = desired.iter().map(|row| row.token_id.clone()).collect();
+    sqlx::query("UPDATE clob_capture_subscriptions SET ended_at = now() WHERE ended_at IS NULL AND NOT (token_id = ANY($1))")
+        .bind(&wanted)
+        .execute(&mut **tx)
+        .await
+        .map_err(|err| err.to_string())?;
+    for row in desired {
+        let consumers = json!(row.consumers.iter().collect::<Vec<_>>());
+        sqlx::query(
+            "INSERT INTO clob_capture_subscriptions (condition_id, token_id, outcome, consumers) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (token_id) WHERE ended_at IS NULL DO UPDATE SET consumers = EXCLUDED.consumers, outcome = EXCLUDED.outcome",
+        )
+        .bind(&row.condition_id)
+        .bind(&row.token_id)
+        .bind(&row.outcome)
+        .bind(consumers)
+        .execute(&mut **tx)
+        .await
+        .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+pub async fn pool_tx(pool: &PgPool) -> Result<Tx<'_>, String> {
+    pool.begin().await.map_err(|err| err.to_string())
+}

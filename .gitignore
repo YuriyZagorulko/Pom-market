@@ -5,11 +5,13 @@ backups/
 *.dump
 backups/*.sql
 target/
+.gdsm-soak/
 node_modules/
 .next/
 dist/
 .pnpm-store/
 *.log
+var/backtest-cache/
 e2e/.env.local
 e2e/.env.user.local
 test-results/

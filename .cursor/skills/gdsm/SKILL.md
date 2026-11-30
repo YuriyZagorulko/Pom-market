@@ -1,0 +1,291 @@
+---
+name: gdsm
+description: >-
+  Technical specification for GDSM (Geopolitical Dual-Sided + Merge) in POM Market.
+  Use before changing backend/gdsm, GDSM API routes, worker paper loop, GDSM UI,
+  historical GDSM backtests, or GDSM tests.
+---
+
+# GDSM — Geopolitical Dual-Sided + Merge
+
+**Status:** Paper execution only. No live CLOB orders are placed from `backend/src/gdsm/`.
+
+**Code map**
+
+| Area | Path |
+|------|------|
+| Engine (pure logic) | `backend/src/gdsm/engine.rs` |
+| Paper runtime | `backend/src/gdsm/runtime.rs` |
+| Persistence | `backend/src/gdsm/store.rs` |
+| HTTP | `backend/src/api/gdsm_http.rs` |
+| Worker loop | `backend/src/bin/worker.rs` (calls `gdsm::tick_running`) |
+| Historical replay | `backend/src/historical_backtest/execute.rs` (`run_gdsm` → `gdsm::step`) |
+| User UI | `apps/user/src/app/gdsm/`, `apps/user/src/app/gdsm/[id]/page.tsx` |
+| Admin list | `apps/admin/src/app/gdsm/page.tsx` |
+| Soak helper | `backend/examples/gdsm_soak.rs` |
+
+---
+
+## 1. Purpose and trading model
+
+GDSM implements a **dual-sided accumulation** strategy on **binary Polymarket markets** (YES and NO outcome tokens):
+
+1. Post **resting buy bids** on YES and/or NO (paper simulated).
+2. Accumulate inventory on both legs when public **prints** cross resting bids (fill model).
+3. **Pair size** per market is `min(YES shares, NO shares)`.
+4. When average pair cost passes economics checks, **merge** paired shares into collateral (simulated `$1` per merged share minus fees), realizing PnL and freeing capital.
+5. **Unpaired** inventory (one leg only) is tracked with limits and regimes to reduce risk.
+
+**Polymarket usage**
+
+- Each market in the strategy **universe** stores `condition_id`, `yes_token`, `no_token`, metadata (`ListedMarket` in `store.rs`).
+- Worker loads **public order books** (CLOB) and **trade tape** (Data API `/v2/trades`) per tick — no order submission.
+
+**Separation from copy trading**
+
+- `gdsm_strategies` holds virtual cash and engine JSON; migration `0048_gdsm.sql` states copy-trading capital tables are unchanged.
+- Creation requires a **`paper`** `trading_account_id` only (`store::create_strategy`).
+
+---
+
+## 2. Lifecycle (implementation path)
+
+| Step | What happens | Code / API / DB |
+|------|----------------|-----------------|
+| 1. Create | Draft strategy, default config (`paper_10k()` unless overridden), empty universe | `POST /api/v1/gdsm` → `store::create_strategy` → `gdsm_strategies` |
+| 2. Configure | Name, `quote_mode`, `sim_mode`, `GdsmConfig` JSON | `PATCH /api/v1/gdsm/{id}` → `patch_strategy` |
+| 3. Add markets | User or scan picks markets; metadata screened | `POST /api/v1/gdsm/{id}/markets` → `add_market` + `screen_meta`; stored in `engine_state.universe` |
+| 4. Start | Status `running` | `POST /api/v1/gdsm/{id}/start` → `set_status(true)` |
+| 5. Worker tick | For each running id | `tick_running` → `collect_snaps` → `store::apply_snaps` |
+| 6. Regime | Quiet / Trending / Event / ReduceOnly / Halted | `detect_regime` in `engine.rs` |
+| 7. Screen | Per-snapshot liquidity, spread, depth, staleness | `screen_market` |
+| 8. Quote | Place resting orders per `QuoteMode` | `quote` → `place_leg` |
+| 9. Fills | Match prints to resting orders | `apply_trades` (conservative/optimistic) |
+| 10. Merge | Auto on each step after fills | `merge_ready` → `merge_market` |
+| 11. Persist | Project capital columns + full `engine_state` | `save_locked`; journal rows for fills/merges/steps |
+| 12. Stop | Cancel resting orders | `POST .../stop` → `release_orders` |
+| 13. UI | Poll detail | `GET /api/v1/gdsm/{id}` includes `strategy` + `journal` (last 200) |
+
+**Partial fills:** `OrderStatus::Partial` / `Filled`; inventory updated only on accepted fills.
+
+**Errors / retries:** A failed tick for one strategy logs and continues (`tick_running` loop). Book fetch failures skip that market for the tick (`SnapMiss`), no synthetic fills.
+
+**DB status values:** `draft`, `running`, `stopped`, `halted` (CHECK in `0048_gdsm.sql`). **Note:** `halted` is in schema; current Rust paths primarily set `draft` / `running` / `stopped` — **no automatic write of `halted` found in `backend/src/gdsm/*`.**
+
+---
+
+## 3. Parameters and settings
+
+Defaults are from `gdsm::paper_10k()` in `engine.rs` unless the user passes custom `config` at create time. If bankroll ≠ 10_000 and config is default-only, `store::config_for` rescales `max_deployed_usd` as `bankroll * reserve_ratio` … actually: `max_deployed_usd = bankroll - reserve` where reserve = `bankroll * reserve_ratio`.
+
+### Strategy row (API / DB)
+
+| UI / concept | API / DB field | Type | Default | Notes |
+|--------------|----------------|------|---------|-------|
+| Name | `name` | string | (required) | |
+| Trading account | `trading_account_id` | uuid | — | Must be `paper` |
+| Quote mode | `quote_mode` | enum | `hybrid` on create (`CreateGdsm`) | DB default in migration was `simultaneous`; create path uses `default_mode()` → **hybrid** |
+| Sim mode | `sim_mode` | enum | `conservative` | Fill strictness |
+| Bankroll | `bankroll_usd` | decimal | user input (UI default `"10000"`) | |
+| Profile | `profile` | string | `geopolitical-gdsm-paper-10k` | Fixed on insert |
+| Status | `status` | string | `draft` | |
+
+### `GdsmConfig` (JSON column `config`)
+
+| Field | Type / units | `paper_10k` default | Enforced where |
+|-------|----------------|---------------------|----------------|
+| `reserve_ratio` | ratio 0–1 | `0.30` | Capital projection (not re-validated on patch beyond serde) |
+| `max_deployed_usd` | USD | `7000` (or derived from bankroll) | `place_leg` |
+| `min_clip_usd` / `max_clip_usd` | USD | `15` / `40` | `place_leg` |
+| `max_pair_cost` | USD (all-in pair) | `0.98` | `pair_ok`, merge |
+| `min_net_edge` | USD | `0.01` | `pair_ok` |
+| `fee_bps` | bps | `0` | Fees on fills |
+| `capital_cost_bps` | bps | `0` | Friction in `pair_ok` |
+| `merge_fee_per_share` | USD | `0` | Merge collateral |
+| `max_unpaired_per_market_usd` | USD | `2000` | `place_leg`, skew |
+| `max_unpaired_total_usd` | USD | `3000` | `place_leg`, `detect_regime` → ReduceOnly |
+| `max_event_group_unpaired_usd` | USD | `3000` | `place_leg` |
+| `horizon_min_days` / `horizon_max_days` | days | `7` / `90` | `screen_meta` (end_ts) |
+| `min_liquidity_usd` | USD | `500` | `screen_market` |
+| `min_depth_usd` | USD | `50` | `screen_market` (book depth) |
+| `max_spread` | price | `0.06` | `screen_market` |
+| `max_volatility` | price | `0.08` | `screen_market`, regime |
+| `include_elections` | bool | `false` | `screen_meta` tag filter |
+| `allowlist` / `blocklist` | condition ids | `[]` | `screen_meta` |
+| `second_leg_timeout_secs` | seconds | `172800` (48h) | `detect_regime` → ReduceOnly |
+| `book_stale_secs` | seconds | `15` | `screen_market` |
+| `cancel_delay_secs` | seconds | `2` | `cancel_all` / `apply_cancels` |
+| `event_jump` | price | `0.08` | `detect_regime` Event |
+| `trend_volatility` | price | `0.04` | Trending regime |
+| `categories` | tag strings | geopolitics-related list | `screen_meta` unless `all_binary` |
+| `all_binary` | bool | `false` | Scanner / meta screen skips category requirement |
+| `max_open_orders` | count; `0` = no cap | `40` | `place_leg` |
+| `max_concurrent_markets` | count; `0` = no cap | `20` | `place_leg` |
+| `max_daily_loss_usd` | USD; `0` = off | `500` | `daily_loss_hit` cancels quoting |
+
+**Quote modes** (`QuoteMode`): `simultaneous`, `asymmetric`, `sequential`, `hybrid` (migration `0049` added `sequential`). Asymmetric and sequential share one-leg-then-other logic; hybrid quotes both legs only when simultaneous pair is economic.
+
+**Sim modes** (`SimMode`): `conservative` (ignores ambiguous/limit prints unless rules allow), `optimistic` (queue estimate at limit).
+
+UI editable limits: see form in `apps/user/src/app/gdsm/[id]/page.tsx` (subset of fields). **Known discrepancy:** the Limits form calls shared `act()` with **HTTP POST**, while API registers **`PATCH`** on `/api/v1/gdsm/{id}`. Save limits may fail until method is PATCH (other pages use `method: "PATCH"` correctly).
+
+---
+
+## 4. Business rules and invariants
+
+| Rule | Code evidence | Gap / risk |
+|------|---------------|------------|
+| Paired size = `min(YES, NO)` | `Inventory::paired()` | — |
+| Merge at most current paired shares | `merge_market` uses `inv.paired()` | — |
+| Merge idempotency | Key `merge:{condition}:{next_merged}` in `merge_keys`; test `merge_is_idempotent` | Re-processing same engine state without keys could duplicate (persistence relies on serialized `merge_keys`) |
+| No merge if pair economics fail | `pair_ok(cfg, yes_avg, no_avg)` | Uses **average** costs, not marginal |
+| Limits before each new order | `place_leg` checks unpaired, group, deploy, cash | — |
+| Partial fills update orders + capital | `apply_trades` | — |
+| Fill idempotency (per tick) | `fill_keys` + per-print `seen` set `{print.id}:{order.id}` | Journal uses `ON CONFLICT DO NOTHING` on `idempotency_key` |
+| Paper: no exchange orders | `mod.rs` crate docs; runtime only reads books/tape | **Guaranteed** for current code path |
+| Capital identity | `debug_assert!(state.capital.identity_ok())` after `step` | Debug builds only |
+| One strategy tick failure isolated | `tick_running` per-id try | — |
+| Stop/remove cancels **all** resting GDSM orders for that strategy | `release_orders` on stop / remove market | Does not affect other strategies |
+| Neg-risk / non-binary excluded | `screen_meta` | — |
+
+**Regime `Halted`:** Detected in engine; cancels orders. **DB status `halted`** is not wired from engine regime in current store layer.
+
+**Settle:** `engine::settle` exists for resolution payout simulation; not part of routine worker tick (backtest/historical paths may use related flows — verify call sites before changing).
+
+---
+
+## 5. Data architecture
+
+### Tables (GDSM live paper)
+
+- **`gdsm_strategies`** — one row per strategy; `config` + `engine_state` (JSON `Persisted`: `{ engine: EngineState, universe: ListedMarket[] }`); denormalized USD columns from `engine.capital`.
+- **`gdsm_journal`** — append-only audit: `kind` (`fill`, `merge`, `step`), unique `idempotency_key`, `payload` jsonb.
+
+### Related (not GDSM ledger)
+
+- **`users`**, **`trading_accounts`** — ownership and paper account gate.
+- **`historical_backtest_runs`** (`0050_historical_backtest.sql`) — archive backtests calling `run_gdsm`; independent of `gdsm_strategies`.
+
+### Engine state (inside `engine_state`)
+
+- `markets: BTreeMap<condition_id, Inventory>` — yes/no shares, costs, `merged_shares`, `unpaired_since`.
+- `orders`, `fills`, `merges`, `capital`, `regime`, `stats`, dedup sets `fill_keys`, `merge_keys`, `settle_keys`.
+
+```mermaid
+erDiagram
+    users ||--o{ gdsm_strategies : owns
+    trading_accounts ||--o{ gdsm_strategies : paper_account
+    gdsm_strategies ||--o{ gdsm_journal : audit
+    gdsm_strategies {
+        uuid id
+        jsonb config
+        jsonb engine_state
+        text status
+        numeric bankroll_usd
+    }
+    gdsm_journal {
+        uuid id
+        text kind
+        text idempotency_key
+        jsonb payload
+    }
+```
+
+---
+
+## 6. HTTP API (verified routes)
+
+Registered in `gdsm_http::routes()`:
+
+| Method | Path | Role |
+|--------|------|------|
+| GET | `/api/v1/admin/gdsm` | admin — all strategies |
+| GET/POST | `/api/v1/gdsm` | user list / create |
+| GET | `/api/v1/gdsm/profile` | default `paper_10k()` config |
+| POST | `/api/v1/gdsm/scan` | Gamma metadata scan (`scan_gamma`) |
+| POST | `/api/v1/gdsm/compare` | Replay mode comparison (`compare_modes`) |
+| GET/PATCH | `/api/v1/gdsm/{id}` | detail (`get_strategy` + journal) / patch |
+| POST | `/api/v1/gdsm/{id}/start` | run paper |
+| POST | `/api/v1/gdsm/{id}/stop` | stop + release orders |
+| POST | `/api/v1/gdsm/{id}/markets` | add market |
+| DELETE | `/api/v1/gdsm/{id}/markets/{condition}` | remove market |
+
+Create/stop/start responses include `"execution": "paper"`.
+
+Historical GDSM backtest API lives under `historical_backtest_http.rs` (separate from live `gdsm_strategies` rows). UI: `GdsmHistoricalBacktestPanel` on `/backtesting`, `/backtests/historical`, historical-data market page.
+
+---
+
+## 7. User interface
+
+| Route | File | Behavior |
+|-------|------|----------|
+| `/gdsm` | `apps/user/src/app/gdsm/page.tsx` | List; create with paper account |
+| `/gdsm/[id]` | `apps/user/src/app/gdsm/[id]/page.tsx` | Detail, start/stop, inventory (paired/unpaired), orders, fills, merges, scanner, limits, compare |
+| Nav | `apps/user/src/components/desk.tsx` | Link “GDSM” |
+| Admin | `apps/admin/src/app/gdsm/page.tsx` | Read-only list via admin API |
+
+**Paired display (UI):** `paired = min(yes, no)` — mirrors backend `Inventory::paired()`.
+
+**Refresh:** Detail polls every 8s (`refreshMs: 8000`).
+
+---
+
+## 8. Evolving GDSM (agent rules)
+
+1. Read this skill **completely** before changing GDSM behavior.
+2. State explicitly **which rule or behavior** changes.
+3. Trace impact: **UI → API → store → engine → worker → DB → journal → tests/backtest**.
+4. Do not change one layer without checking callers/consumers.
+5. Update **this file** when business logic, parameters, or invariants change.
+6. New parameters: document name, units, default, bounds, enforcement site.
+7. Changed invariants: update **tests** (`engine.rs` `mod tests`, `historical_backtest::audit`).
+8. Remove obsolete rules from this doc — do not leave contradictions.
+
+---
+
+## 9. Verification after changes
+
+From repo root:
+
+```bash
+# GDSM engine unit tests (lib)
+cargo test --manifest-path backend/Cargo.toml --lib gdsm::
+
+# Historical GDSM audit tests (lib, backtest invariants)
+cargo test --manifest-path backend/Cargo.toml --lib historical_backtest::audit
+
+# Broader integration (does not include all GDSM unit tests — add gdsm above)
+bash scripts/test-integration.sh
+```
+
+**Manual / integration checks**
+
+- Create strategy only on **paper** account; live account → 400/error from store.
+- Start strategy → worker logs `gdsm paper tick` with fills/merges counts.
+- Confirm no CLOB **order placement** calls from `gdsm::runtime` (read-only client).
+- Merge: after both legs fill, `engine.merges` grows; paired shares decrease; `realized_pnl_usd` column updates.
+- Stop strategy → resting orders cancelled in `engine_state`.
+- Regression: run copy-trading integration tests in `test-integration.sh` when touching shared worker or DB roles.
+
+**Paper isolation:** GDSM paths must not set `CONFIRM_LIVE_TRADING` or invoke live execution modules used by copy trading.
+
+---
+
+## 10. Known limitations and doc vs code
+
+| Topic | Fact |
+|-------|------|
+| Live trading | **Not implemented** for GDSM |
+| `status = halted` | In DB CHECK; rarely/never set by current Rust |
+| Limits form HTTP method | UI POST vs API PATCH (likely broken save) |
+| Scanner | Metadata filter; books rechecked each tick |
+| Historical backtest | Separate table/runner; shares `gdsm::step` only |
+
+---
+
+## Change Log
+
+| Date | Change | Reason |
+|------|--------|--------|
+| 2025-11-30 | Initial skill from codebase survey (`0048`/`0049`, engine, store, runtime, worker, user/admin UI) | Establish agent source of truth for GDSM |

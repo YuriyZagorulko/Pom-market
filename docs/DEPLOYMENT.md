@@ -1,6 +1,8 @@
 # Deployment (clean server)
 
-For **Coolify production** (`pommarket.pomvix.com`, `pommarket-admin.pomvix.com`, `pommarket-api.pomvix.com`), use **`docker-compose.prod.yml`** and [COOLIFY_DEPLOYMENT.md](COOLIFY_DEPLOYMENT.md).
+For **first production deploy**, start with **[PRODUCTION_DEPLOYMENT.md](PRODUCTION_DEPLOYMENT.md)** and the checklist **[PRODUCTION_READINESS.md](PRODUCTION_READINESS.md)**.
+
+For **Coolify** (`market.pomvix.com` user, `pommarket-admin.pomvix.com`, `pommarket-api.pomvix.com` examples), use **`docker-compose.prod.yml`** and [deployment/COOLIFY.md](deployment/COOLIFY.md) or [COOLIFY_DEPLOYMENT.md](COOLIFY_DEPLOYMENT.md).
 
 For the older single-UI staging stack (`market.pomvix.com`), see `docker-compose.coolify.yml` and [deployment/coolify.md](deployment/coolify.md).
 

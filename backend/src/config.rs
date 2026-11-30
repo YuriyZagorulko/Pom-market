@@ -52,6 +52,9 @@ pub struct Config {
     pub source_equity_min_usd: rust_decimal::Decimal,
     /// When false (default), PAPER rejects when the CLOB cannot fill within the copy limit.
     pub paper_allow_synthetic_fills: bool,
+    /// Optional Marketlens key. Never logged and never sent to the browser.
+    pub marketlens_api_key: Option<secrecy::SecretString>,
+    pub backtest_cache_dir: String,
 }
 
 impl Config {
@@ -122,6 +125,9 @@ impl Config {
             source_equity_max_age_seconds: var("SOURCE_EQUITY_MAX_AGE_SECONDS", "120").parse()?,
             source_equity_min_usd: var("SOURCE_EQUITY_MIN_USD", "1").parse()?,
             paper_allow_synthetic_fills: var("PAPER_ALLOW_SYNTHETIC_FILLS", "false") == "true",
+            marketlens_api_key: empty_as_none("MARKETLENS_API_KEY")
+                .map(secrecy::SecretString::from),
+            backtest_cache_dir: var("BACKTEST_CACHE_DIR", "var/backtest-cache"),
         })
         .and_then(|cfg| cfg.validate().map(|()| cfg))
     }
@@ -223,6 +229,8 @@ mod origin_tests {
             source_equity_max_age_seconds: 3600,
             source_equity_min_usd: rust_decimal::Decimal::ZERO,
             paper_allow_synthetic_fills: false,
+            marketlens_api_key: None,
+            backtest_cache_dir: "var/backtest-cache".into(),
         }
     }
 

@@ -63,7 +63,7 @@ function Detail({ id }: { id: string }) {
   return (
     <section style={{ display: "grid", gap: 16, maxWidth: 1100 }}>
       <p style={{ margin: 0 }}>
-        <Link href="/traders">← Source traders</Link>
+        <Link href="/traders">← Leaders</Link>
       </p>
       <h1 style={{ margin: 0 }}>{alias}</h1>
 

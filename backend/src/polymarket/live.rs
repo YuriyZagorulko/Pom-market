@@ -2,8 +2,11 @@ use std::str::FromStr;
 
 use polymarket_client_sdk_v2::auth::state::Authenticated;
 use polymarket_client_sdk_v2::auth::{LocalSigner, Normal, Signer};
-use polymarket_client_sdk_v2::clob::types::request::BalanceAllowanceRequest;
+use polymarket_client_sdk_v2::clob::types::request::{BalanceAllowanceRequest, TradesRequest};
 use polymarket_client_sdk_v2::clob::types::{Amount, OrderType, Side, SignatureType};
+use polymarket_client_sdk_v2::types::B256;
+
+use crate::engine::{ExchangeMakerFill, ExchangeTrade};
 use polymarket_client_sdk_v2::clob::{Client, Config};
 use polymarket_client_sdk_v2::types::{Address, U256};
 use polymarket_client_sdk_v2::POLYGON;
@@ -235,6 +238,83 @@ pub async fn observe_remote_order(
         response.original_size,
         response.size_matched,
     ))
+}
+
+/// Authenticated read of the account's trades for one token. The caller keeps
+/// only rows whose taker or maker order id matches the local order.
+pub async fn trades_for_token(
+    clob_host: &str,
+    private_key: &str,
+    signature_type: &str,
+    funder: Option<&str>,
+    token_id: &str,
+) -> Result<Vec<ExchangeTrade>, String> {
+    let signer = signer_from_key(private_key)?;
+    let client = authenticated(clob_host, &signer, signature_type, funder).await?;
+    let asset_id = U256::from_str(token_id).map_err(|err| redact(&err.to_string()))?;
+    let request = TradesRequest::builder().asset_id(asset_id).build();
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for _ in 0..5 {
+        let page = client
+            .trades(&request, cursor.clone())
+            .await
+            .map_err(|err| redact(&err.to_string()))?;
+        for trade in page.data {
+            let Some(taker_buys) = side_is_buy(trade.side) else {
+                continue;
+            };
+            let hash = trade.transaction_hash;
+            out.push(ExchangeTrade {
+                trade_id: trade.id,
+                status: trade.status.to_string(),
+                taker_order_id: trade.taker_order_id,
+                asset_id: trade.asset_id.to_string(),
+                side_buy: taker_buys,
+                size: trade.size,
+                price: trade.price,
+                fee_rate_bps: trade.fee_rate_bps,
+                transaction_hash: nonzero_hash(hash),
+                maker_orders: trade
+                    .maker_orders
+                    .into_iter()
+                    .filter_map(|order| {
+                        let maker_buys = side_is_buy(order.side)?;
+                        Some(ExchangeMakerFill {
+                            order_id: order.order_id,
+                            asset_id: order.asset_id.to_string(),
+                            side_buy: maker_buys,
+                            matched_amount: order.matched_amount,
+                            price: order.price,
+                            fee_rate_bps: order.fee_rate_bps,
+                        })
+                    })
+                    .collect(),
+            });
+        }
+        if page.next_cursor.is_empty() || !seen_cursors.insert(page.next_cursor.clone()) {
+            break;
+        }
+        cursor = Some(page.next_cursor);
+    }
+    Ok(out)
+}
+
+fn side_is_buy(side: Side) -> Option<bool> {
+    match side {
+        Side::Buy => Some(true),
+        Side::Sell => Some(false),
+        _ => None,
+    }
+}
+
+fn nonzero_hash(hash: B256) -> Option<String> {
+    if hash == B256::ZERO {
+        None
+    } else {
+        Some(format!("{hash:#x}"))
+    }
 }
 
 pub async fn lookup_order(

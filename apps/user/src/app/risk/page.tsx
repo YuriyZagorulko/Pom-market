@@ -11,8 +11,10 @@ function Risk() {
   const { data } = useResource<Array<Record<string, string>>>("/api/v1/accounts");
   return (
     <section>
-      <h1>Risk management</h1>
-      <p className="muted">Limits are stored per account. Open an account to edit the emergency stop, order size, daily loss, exposure, and paper cash.</p>
+      <h1>Risk overview</h1>
+      <p className="muted">
+        Diagnostics only. Edit limits on each account (Account risk). Checks still apply in the copy pipeline when decisions are made.
+      </p>
       <table>
         <thead><tr><th>Account</th><th>Mode</th><th>Emergency stop</th><th></th></tr></thead>
         <tbody>

@@ -11,14 +11,15 @@ use crate::copy_sizing::{
 };
 use crate::db::begin_as;
 use crate::engine::{
-    available_after_reserve, conservative_fee_price, limit_price, order_reserves, paper_clob_diagnostic,
-    paper_shares_from_notional, plan_exit, reconcile_live_status,
-    reserves_after_execution,
-    simulate_copy_fill, slippage_bps,
-    trace_buy_size, truncate_lot, walk_book, FeeSchedule, OrderBook, RejectReason,
-    RemoteObservation, EXCHANGE_MIN_NOTIONAL,
+    accounting_state, available_after_reserve, bookable_from_trade, books_onto_position,
+    confirmed_token_matches, conservative_fee_price,
+    inventory_findings, limit_price, order_reserves, paper_clob_diagnostic,
+    paper_shares_from_notional, plan_exit, reconcile_live_status, reserves_after_execution,
+    simulate_copy_fill, slippage_bps, trace_buy_size, truncate_lot, walk_book, BookableFill,
+    FeeSchedule, OrderBook, RejectReason, RemoteObservation, TradeDisposition,
+    EXCHANGE_MIN_NOTIONAL,
 };
-use crate::polymarket::live::{place_fak, LiveOrderRequest};
+use crate::polymarket::live::{place_fak, trades_for_token, LiveOrderRequest};
 use crate::polymarket::RawTrade;
 use crate::security::{credential_aad, redact, Vault};
 use crate::strategy_budget::strategy_exposure_with_cap;
@@ -1226,8 +1227,8 @@ async fn settle_paper(
     let fill_id: Uuid = sqlx::query_scalar(
         "INSERT INTO fills (user_id, trading_account_id, order_id, price, shares, notional_usd, fee_usd, fee_status,
                 slippage_vs_source_bps, slippage_vs_limit_bps, paper_execution_mode, paper_execution_context,
-                contributes_to_paper_ledger)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id",
+                contributes_to_paper_ledger, ledger_basis)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id",
     )
     .bind(strategy.user_id)
     .bind(strategy.trading_account_id)
@@ -1242,6 +1243,10 @@ async fn settle_paper(
     .bind(sim.paper_execution_mode.as_str())
     .bind(fill_ctx)
     .bind(contributes)
+    .bind(match sim.paper_execution_mode {
+        crate::engine::PaperExecutionMode::SyntheticSourcePrice => "paper_synthetic",
+        crate::engine::PaperExecutionMode::Clob => "paper_simulation",
+    })
     .fetch_one(&mut *tx)
     .await?;
     if !contributes {
@@ -1252,7 +1257,8 @@ async fn settle_paper(
         )
         .await?;
         sqlx::query(
-            "UPDATE orders SET status = 'filled', submitted_at = now(), updated_at = now(),
+            "UPDATE orders SET status = 'filled', accounting_state = 'not_confirmed',
+                submitted_at = now(), updated_at = now(),
                 position_reserved_usd = 0, fee_reserved_usd = 0,
                 exchange_response = $2
              WHERE id = $1",
@@ -1331,11 +1337,17 @@ async fn settle_paper(
         .await?;
         crate::strategy_accounting::sync_invested_from_positions(&mut tx, strategy.id).await?;
     }
+    let order_shares: Decimal =
+        sqlx::query_scalar("SELECT size_shares FROM orders WHERE id = $1")
+            .bind(order_id)
+            .fetch_one(&mut *tx)
+            .await?;
     let status = if fill.complete {
         "filled"
     } else {
         "partially_filled"
     };
+    let books = accounting_state(order_shares, fill.shares, false, false, false);
     let (reserved_position, reserved_fee): (Decimal, Decimal) =
         sqlx::query_as("SELECT position_reserved_usd, fee_reserved_usd FROM orders WHERE id = $1")
             .bind(order_id)
@@ -1349,12 +1361,13 @@ async fn settle_paper(
         fill.fee_usd,
     );
     sqlx::query(
-        "UPDATE orders SET status = $2, submitted_at = now(), updated_at = now(), exchange_response = $3,
-            position_reserved_usd = $4, fee_reserved_usd = $5
+        "UPDATE orders SET status = $2, accounting_state = $3, submitted_at = now(), updated_at = now(),
+            exchange_response = $4, position_reserved_usd = $5, fee_reserved_usd = $6
          WHERE id = $1",
     )
-        .bind(order_id)
-        .bind(status)
+    .bind(order_id)
+    .bind(status)
+    .bind(books)
         .bind(json!({"mode": "paper", "vwap": fill.vwap, "shares": fill.shares, "fee_usd": fill.fee_usd, "fee_status": fee_status}))
         .bind(position_left)
         .bind(fee_left)
@@ -1487,88 +1500,71 @@ async fn submit_live(
         shares: fill.shares,
         notional_usd: fill.notional,
     };
+    let claimed = claim_live_post(pool, order_id).await?;
+    if !claimed {
+        return Ok(());
+    }
     let result = place_fak(&cfg.clob_host, request).await;
+    // Acceptance is not a fill. Shares move only after a confirmed trade record.
     let status = match result.outcome.as_str() {
-        "accepted" => match result.status.as_deref() {
-            Some("matched") | Some("filled") => "filled",
-            Some("partial") | Some("partially_filled") => "partially_filled",
-            _ => "submitted",
-        },
+        "accepted" => "submitted",
         "unknown" => "unknown",
         _ => "rejected",
     };
-    mark_order(
-        pool,
-        order_id,
-        status,
-        result.error.as_deref(),
-        Some(result.exchange_order_id.unwrap_or_default())
-            .filter(|s| !s.is_empty())
-            .as_deref(),
-    )
-    .await?;
-    let mut tx = begin_as(pool, None, "worker").await?;
-    sqlx::query("UPDATE orders SET exchange_response = $2, submitted_at = CASE WHEN $3 THEN now() ELSE submitted_at END, updated_at = now() WHERE id = $1")
-        .bind(order_id)
-        .bind(json!({"status": result.status, "error": result.error}))
-        .bind(status != "rejected")
-        .execute(&mut *tx)
-        .await?;
-    if status == "filled" || status == "partially_filled" {
-        let shares = fill.shares;
-        let notional = fill.notional;
-        let booked_fee = fill.fee_usd.unwrap_or(Decimal::ZERO);
-        apply_position(
-            &mut tx,
-            strategy,
-            event,
-            shares,
-            fill.vwap,
-            notional,
-            booked_fee,
-            side_buy,
-            leader_shares,
-            None,
-            Some(order_id),
-        )
-        .await?;
-        sqlx::query(
-            "INSERT INTO fills (user_id, trading_account_id, order_id, price, shares, notional_usd, fee_usd, fee_status, slippage_vs_source_bps, slippage_vs_limit_bps)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
-        )
-        .bind(strategy.user_id)
-        .bind(strategy.trading_account_id)
-        .bind(order_id)
-        .bind(fill.vwap)
-        .bind(shares)
-        .bind(notional)
-        .bind(fill.fee_usd)
-        .bind(fill.fee_status)
-        .bind(slippage_bps(event.price, fill.vwap))
-        .bind(slippage_bps(limit, fill.vwap))
-        .execute(&mut *tx)
-        .await?;
-        let (order_shares, reserved_position, reserved_fee): (Decimal, Decimal, Decimal) = sqlx::query_as(
-            "SELECT size_shares, position_reserved_usd, fee_reserved_usd FROM orders WHERE id = $1",
-        )
-        .bind(order_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        let (position_left, fee_left) = reserves_after_execution(
-            order_shares,
-            shares,
-            reserved_position,
-            reserved_fee,
-            fill.fee_usd,
-        );
-        sqlx::query("UPDATE orders SET position_reserved_usd = $2, fee_reserved_usd = $3, updated_at = now() WHERE id = $1")
-            .bind(order_id)
-            .bind(position_left)
-            .bind(fee_left)
-            .execute(&mut *tx)
-            .await?;
+    let books = match status {
+        "unknown" => "unknown",
+        "rejected" => "not_confirmed",
+        _ => "awaiting_confirmation",
+    };
+    let _ = (fill, side_buy, limit, leader_shares);
+    let exchange_id = result
+        .exchange_order_id
+        .clone()
+        .filter(|id| !id.is_empty());
+    let mut body = result.response.clone();
+    if let Some(id) = exchange_id.as_deref() {
+        body["order_id"] = json!(id);
     }
+    let mut tx = begin_as(pool, None, "worker").await?;
+    sqlx::query(
+        "UPDATE orders SET status = $2, error = $3, exchange_order_id = $4,
+            exchange_response = $5, raw_exchange_response = $5, accounting_state = $6,
+            post_resolution = $7,
+            submitted_at = CASE WHEN $8 THEN now() ELSE submitted_at END, updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(order_id)
+    .bind(status)
+    .bind(result.error.as_deref().map(redact))
+    .bind(exchange_id.as_deref())
+    .bind(&body)
+    .bind(books)
+    .bind(if status == "unknown" {
+        Some("needs_review")
+    } else {
+        None
+    })
+    .bind(status != "rejected")
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
+    if status != "rejected" && status != "unknown" {
+        if let Some(exchange_id) = result.exchange_order_id.as_deref().filter(|id| !id.is_empty()) {
+            let _ = sync_order_trades(
+                pool,
+                vault,
+                &cfg.clob_host,
+                strategy.trading_account_id,
+                strategy.user_id,
+                &strategy.signature_type,
+                &strategy.funder_address,
+                order_id,
+                exchange_id,
+                &event.token_id,
+            )
+            .await;
+        }
+    }
     Ok(())
 }
 
@@ -1831,8 +1827,8 @@ pub async fn paper_sell_position(
     let order_id: Uuid = sqlx::query_scalar(
         "INSERT INTO orders (
             user_id, trading_account_id, client_order_id, operating_mode, order_type, side,
-            token_id, limit_price, size_shares, status, origin, position_id, position_reserved_usd, fee_reserved_usd
-         ) VALUES ($1,$2,gen_random_uuid(),'paper_trading','FAK','sell',$3,$4,$5,'filled','hard_close',$6,0,0)
+            token_id, limit_price, size_shares, status, accounting_state, origin, position_id, position_reserved_usd, fee_reserved_usd
+         ) VALUES ($1,$2,gen_random_uuid(),'paper_trading','FAK','sell',$3,$4,$5,'filled','fully_confirmed','hard_close',$6,0,0)
          RETURNING id",
     )
     .bind(user_id)
@@ -1845,8 +1841,8 @@ pub async fn paper_sell_position(
     .await?;
     let fee_amount = fill.fee_usd.unwrap_or(Decimal::ZERO);
     let fill_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO fills (user_id, trading_account_id, order_id, price, shares, notional_usd, fee_usd, fee_status)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id",
+        "INSERT INTO fills (user_id, trading_account_id, order_id, price, shares, notional_usd, fee_usd, fee_status, ledger_basis)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'paper_simulation') RETURNING id",
     )
     .bind(user_id)
     .bind(account_id)
@@ -2015,8 +2011,9 @@ async fn apply_position(
         sqlx::query(
             "INSERT INTO positions (
                 user_id, trading_account_id, strategy_id, source_wallet, token_id, condition_id, outcome, market_title,
-                operating_mode, open_shares, avg_price, cost_basis_usd, source_observed_shares
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+                operating_mode, open_shares, avg_price, cost_basis_usd, source_observed_shares,
+                quantity_reliability
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
              ON CONFLICT (strategy_id, token_id, operating_mode) WHERE (strategy_id IS NOT NULL)
              DO UPDATE SET
                 close_cycle = CASE
@@ -2034,6 +2031,10 @@ async fn apply_position(
                 avg_price = CASE WHEN positions.open_shares + EXCLUDED.open_shares = 0 THEN 0
                     ELSE (positions.cost_basis_usd + EXCLUDED.cost_basis_usd) / (positions.open_shares + EXCLUDED.open_shares) END,
                 source_observed_shares = positions.source_observed_shares + EXCLUDED.source_observed_shares,
+                quantity_reliability = CASE
+                    WHEN positions.quantity_reliability = 'legacy_walk_book' THEN positions.quantity_reliability
+                    ELSE EXCLUDED.quantity_reliability
+                END,
                 market_title = COALESCE(EXCLUDED.market_title, positions.market_title),
                 updated_at = now()",
         )
@@ -2050,6 +2051,11 @@ async fn apply_position(
         .bind(price)
         .bind(notional + fee)
         .bind(source_size)
+        .bind(if strategy.operating_mode == "paper_trading" {
+            "paper"
+        } else {
+            "exchange_confirmed"
+        })
         .execute(&mut **tx)
         .await?;
     } else {
@@ -2136,6 +2142,789 @@ async fn apply_position(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn sync_order_trades(
+    pool: &PgPool,
+    vault: &Vault,
+    clob_host: &str,
+    account_id: Uuid,
+    user_id: Uuid,
+    signature_type: &str,
+    funder: &str,
+    order_id: Uuid,
+    exchange_order_id: &str,
+    token_id: &str,
+) -> anyhow::Result<()> {
+    let trades = match load_trades_for_order(
+        pool,
+        vault,
+        clob_host,
+        account_id,
+        user_id,
+        signature_type,
+        funder,
+        token_id,
+    )
+    .await
+    {
+        Ok(trades) => trades,
+        Err(err) => {
+            record_finding(
+                pool,
+                user_id,
+                account_id,
+                None,
+                Some(order_id),
+                Some(token_id),
+                "exchange_read_failed",
+                &format!("read:{order_id}"),
+                json!({ "error": redact(&err) }),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let mut tx = begin_as(pool, None, "worker").await?;
+    let row: Option<(
+        Uuid,
+        Uuid,
+        String,
+        String,
+        Option<String>,
+        Decimal,
+        Option<Uuid>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    )> = sqlx::query_as(
+        "SELECT o.user_id, o.trading_account_id, o.operating_mode, o.token_id, o.condition_id,
+                o.size_shares, d.strategy_id, e.outcome, e.market_title, t.wallet_address, o.status
+         FROM orders o
+         LEFT JOIN copy_decisions d ON d.id = o.decision_id
+         LEFT JOIN source_events e ON e.id = o.source_event_id
+         LEFT JOIN copy_strategies s ON s.id = d.strategy_id
+         LEFT JOIN source_traders t ON t.id = s.source_trader_id
+         WHERE o.id = $1
+         FOR UPDATE OF o",
+    )
+    .bind(order_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        tx.commit().await?;
+        return Ok(());
+    };
+    if row.2 != "live_trading" {
+        tx.commit().await?;
+        return Ok(());
+    }
+    let strategy_id = row.6;
+    let reliability: Option<String> = match strategy_id {
+        Some(strategy_id) => {
+            sqlx::query_scalar(
+                "SELECT quantity_reliability FROM positions
+                 WHERE strategy_id = $1 AND token_id = $2 AND operating_mode = 'live_trading'
+                 FOR UPDATE",
+            )
+            .bind(strategy_id)
+            .bind(&row.3)
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+        None => None,
+    };
+    let mut booked_shares = Decimal::ZERO;
+    let mut pending = Vec::new();
+    for trade in &trades {
+        match bookable_from_trade(exchange_order_id, trade) {
+            TradeDisposition::Unrelated => {}
+            TradeDisposition::Pending { trade_id, status } => pending.push((trade_id, status)),
+            TradeDisposition::Failed { trade_id } => {
+                record_finding_tx(
+                    &mut tx,
+                    row.0,
+                    row.1,
+                    strategy_id,
+                    Some(order_id),
+                    Some(&row.3),
+                    "trade_failed",
+                    &format!("failed:{trade_id}"),
+                    json!({ "trade_id": trade_id }),
+                )
+                .await?;
+            }
+            TradeDisposition::Book(fill) => {
+                if !confirmed_token_matches(&row.3, exchange_order_id, trade) {
+                    record_finding_tx(
+                        &mut tx,
+                        row.0,
+                        row.1,
+                        strategy_id,
+                        Some(order_id),
+                        Some(&row.3),
+                        "token_mismatch",
+                        &format!("token:{order_id}:{}", fill.trade_id),
+                        json!({
+                            "trade_id": fill.trade_id,
+                            "order_token": row.3,
+                            "trade_asset": trade.asset_id,
+                        }),
+                    )
+                    .await?;
+                    continue;
+                }
+                if !reliability.as_deref().is_none_or(books_onto_position) {
+                    record_finding_tx(
+                        &mut tx,
+                        row.0,
+                        row.1,
+                        strategy_id,
+                        Some(order_id),
+                        Some(&row.3),
+                        "legacy_walk_book",
+                        &format!("legacy:{order_id}:{}", fill.trade_id),
+                        json!({
+                            "trade_id": fill.trade_id,
+                            "shares": fill.shares,
+                            "price": fill.price,
+                        }),
+                    )
+                    .await?;
+                    continue;
+                }
+                if strategy_id.is_none() {
+                    record_finding_tx(
+                        &mut tx,
+                        row.0,
+                        row.1,
+                        None,
+                        Some(order_id),
+                        Some(&row.3),
+                        "missing_strategy",
+                        &format!("strategy:{}", fill.trade_id),
+                        json!({ "trade_id": fill.trade_id }),
+                    )
+                    .await?;
+                    continue;
+                }
+                if !fill.side_buy {
+                    let open_shares: Decimal = sqlx::query_scalar(
+                        "SELECT COALESCE(open_shares, 0) FROM positions
+                         WHERE strategy_id = $1 AND token_id = $2 AND operating_mode = 'live_trading'",
+                    )
+                    .bind(strategy_id)
+                    .bind(&row.3)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .unwrap_or(Decimal::ZERO);
+                    if fill.shares > open_shares + Decimal::new(1, 2) {
+                        record_finding_tx(
+                            &mut tx,
+                            row.0,
+                            row.1,
+                            strategy_id,
+                            Some(order_id),
+                            Some(&row.3),
+                            "quantity_mismatch",
+                            &format!("oversell:{}", fill.trade_id),
+                            json!({
+                                "open_shares": open_shares,
+                                "sell_shares": fill.shares,
+                                "trade_id": fill.trade_id,
+                            }),
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+                if insert_exchange_fill(&mut tx, &row, order_id, &fill).await? {
+                    apply_confirmed_lot(&mut tx, &row, &fill).await?;
+                    booked_shares += fill.shares;
+                }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        record_finding_tx(
+            &mut tx,
+            row.0,
+            row.1,
+            strategy_id,
+            Some(order_id),
+            Some(&row.3),
+            "awaiting_confirmation",
+            &format!("pending:{order_id}"),
+            json!({ "trades": pending }),
+        )
+        .await?;
+    }
+    let confirmed: Decimal = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(shares), 0) FROM fills
+         WHERE order_id = $1 AND ledger_basis = 'exchange_confirmed'",
+    )
+    .bind(order_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let books = accounting_state(row.5, confirmed, !pending.is_empty(), false, true);
+    sqlx::query(
+        "UPDATE orders SET accounting_state = $2, size_matched = $3, updated_at = now() WHERE id = $1",
+    )
+    .bind(order_id)
+    .bind(books)
+    .bind(confirmed)
+    .execute(&mut *tx)
+    .await?;
+    if confirmed <= Decimal::ZERO
+        && matches!(row.10.as_str(), "filled" | "partially_filled")
+    {
+        record_finding_tx(
+            &mut tx,
+            row.0,
+            row.1,
+            strategy_id,
+            Some(order_id),
+            Some(&row.3),
+            "exchange_filled_unconfirmed",
+            &format!("exchange-filled:{order_id}"),
+            json!({
+                "exchange_status": row.10,
+                "confirmed_shares": confirmed,
+                "pending": pending,
+            }),
+        )
+        .await?;
+    }
+    let _ = booked_shares;
+    tx.commit().await?;
+    Ok(())
+}
+
+type OrderBookRow = (
+    Uuid,
+    Uuid,
+    String,
+    String,
+    Option<String>,
+    Decimal,
+    Option<Uuid>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+);
+
+async fn insert_exchange_fill(
+    tx: &mut crate::db::Tx<'_>,
+    row: &OrderBookRow,
+    order_id: Uuid,
+    fill: &BookableFill,
+) -> anyhow::Result<bool> {
+    let inserted: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO fills (
+            user_id, trading_account_id, order_id, price, shares, notional_usd, fee_usd, fee_status,
+            tx_hash, ledger_basis, exchange_trade_id, confirmation_status, fee_rate_bps
+         ) VALUES (
+            $1,$2,$3,$4,$5,$6,$7,$8,$9,'exchange_confirmed',$10,'confirmed',$11
+         )
+         ON CONFLICT (exchange_trade_id) WHERE exchange_trade_id IS NOT NULL DO NOTHING
+         RETURNING id",
+    )
+    .bind(row.0)
+    .bind(row.1)
+    .bind(order_id)
+    .bind(fill.price)
+    .bind(fill.shares)
+    .bind(fill.notional)
+    .bind(fill.fee_usd)
+    .bind(fill.fee_status)
+    .bind(fill.transaction_hash.as_deref())
+    .bind(&fill.trade_id)
+    .bind(fill.fee_rate_bps)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(inserted.is_some())
+}
+
+async fn apply_confirmed_lot(
+    tx: &mut crate::db::Tx<'_>,
+    row: &OrderBookRow,
+    fill: &BookableFill,
+) -> anyhow::Result<()> {
+    let strategy_id = row.6.expect("strategy checked before apply");
+    let fee = fill.fee_usd.unwrap_or(Decimal::ZERO);
+    let source_wallet = row.9.clone().unwrap_or_default();
+    if fill.side_buy {
+        sqlx::query(
+            "INSERT INTO positions (
+                user_id, trading_account_id, strategy_id, source_wallet, token_id, condition_id,
+                outcome, market_title, operating_mode, open_shares, avg_price, cost_basis_usd,
+                source_observed_shares, quantity_reliability
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'live_trading',$9,$10,$11,$9,'exchange_confirmed')
+             ON CONFLICT (strategy_id, token_id, operating_mode) WHERE (strategy_id IS NOT NULL)
+             DO UPDATE SET
+                open_shares = CASE
+                    WHEN positions.quantity_reliability = 'legacy_walk_book' THEN positions.open_shares
+                    ELSE positions.open_shares + EXCLUDED.open_shares
+                END,
+                cost_basis_usd = CASE
+                    WHEN positions.quantity_reliability = 'legacy_walk_book' THEN positions.cost_basis_usd
+                    ELSE positions.cost_basis_usd + EXCLUDED.cost_basis_usd
+                END,
+                avg_price = CASE
+                    WHEN positions.quantity_reliability = 'legacy_walk_book' THEN positions.avg_price
+                    WHEN positions.open_shares + EXCLUDED.open_shares = 0 THEN 0
+                    ELSE (positions.cost_basis_usd + EXCLUDED.cost_basis_usd)
+                        / (positions.open_shares + EXCLUDED.open_shares)
+                END,
+                quantity_reliability = CASE
+                    WHEN positions.quantity_reliability = 'legacy_walk_book' THEN positions.quantity_reliability
+                    ELSE 'exchange_confirmed'
+                END,
+                market_title = COALESCE(EXCLUDED.market_title, positions.market_title),
+                updated_at = now()",
+        )
+        .bind(row.0)
+        .bind(row.1)
+        .bind(strategy_id)
+        .bind(&source_wallet)
+        .bind(&row.3)
+        .bind(&row.4)
+        .bind(&row.7)
+        .bind(&row.8)
+        .bind(fill.shares)
+        .bind(fill.price)
+        .bind(fill.notional + fee)
+        .execute(&mut **tx)
+        .await?;
+        return Ok(());
+    }
+    let pos = sqlx::query_as::<_, PositionRow>(
+        "SELECT id, open_shares, avg_price, cost_basis_usd, realized_pnl_usd, source_observed_shares,
+                pending_exit_shares, close_cycle, close_cycle_realized_baseline
+         FROM positions
+         WHERE strategy_id = $1 AND token_id = $2 AND operating_mode = 'live_trading'
+         FOR UPDATE",
+    )
+    .bind(strategy_id)
+    .bind(&row.3)
+    .fetch_one(&mut **tx)
+    .await?;
+    if fill.shares > pos.open_shares + Decimal::new(1, 2) {
+        record_finding_tx(
+            tx,
+            row.0,
+            row.1,
+            Some(strategy_id),
+            None,
+            Some(&row.3),
+            "quantity_mismatch",
+            &format!("oversell:{}", fill.trade_id),
+            json!({
+                "open_shares": pos.open_shares,
+                "sell_shares": fill.shares,
+                "trade_id": fill.trade_id,
+            }),
+        )
+        .await?;
+        return Ok(());
+    }
+    let sold = fill.shares.min(pos.open_shares);
+    let released = if pos.open_shares > Decimal::ZERO {
+        (pos.cost_basis_usd * sold / pos.open_shares).round_dp(8)
+    } else {
+        Decimal::ZERO
+    };
+    let pnl = fill.notional - released - fee;
+    let remaining = pos.open_shares - sold;
+    sqlx::query(
+        "UPDATE positions SET open_shares = $2, cost_basis_usd = $3,
+            realized_pnl_usd = realized_pnl_usd + $4, quantity_reliability = 'exchange_confirmed',
+            updated_at = now()
+         WHERE id = $1 AND quantity_reliability <> 'legacy_walk_book'",
+    )
+    .bind(pos.id)
+    .bind(remaining)
+    .bind((pos.cost_basis_usd - released).max(Decimal::ZERO))
+    .bind(pnl)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn load_trades_for_order(
+    pool: &PgPool,
+    vault: &Vault,
+    clob_host: &str,
+    account_id: Uuid,
+    user_id: Uuid,
+    signature_type: &str,
+    funder: &str,
+    token_id: &str,
+) -> Result<Vec<crate::engine::ExchangeTrade>, String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
+    let cred = sqlx::query_as::<_, CredRow>(
+        "SELECT ciphertext, nonce, key_id, aad FROM trading_credentials WHERE trading_account_id = $1 AND user_id = $2",
+    )
+    .bind(account_id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|err| err.to_string())?
+    .ok_or_else(|| "credentials missing".to_string())?;
+    drop(tx);
+    let blob = crate::security::SecretBlob {
+        ciphertext: cred.ciphertext,
+        nonce: cred.nonce,
+        key_id: cred.key_id,
+        aad: cred.aad,
+    };
+    let plain = vault.decrypt(&blob).map_err(|err| redact(&err.to_string()))?;
+    let secret: Value = serde_json::from_slice(&plain).map_err(|err| redact(&err.to_string()))?;
+    let private_key = secret
+        .get("private_key")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "credentials missing".to_string())?;
+    trades_for_token(
+        clob_host,
+        private_key,
+        signature_type,
+        Some(funder),
+        token_id,
+    )
+    .await
+}
+
+async fn record_finding(
+    pool: &PgPool,
+    user_id: Uuid,
+    account_id: Uuid,
+    strategy_id: Option<Uuid>,
+    order_id: Option<Uuid>,
+    token_id: Option<&str>,
+    kind: &str,
+    dedup_key: &str,
+    detail: Value,
+) -> anyhow::Result<()> {
+    let mut tx = begin_as(pool, None, "worker").await?;
+    record_finding_tx(
+        &mut tx,
+        user_id,
+        account_id,
+        strategy_id,
+        order_id,
+        token_id,
+        kind,
+        dedup_key,
+        detail,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn record_finding_tx(
+    tx: &mut crate::db::Tx<'_>,
+    user_id: Uuid,
+    account_id: Uuid,
+    strategy_id: Option<Uuid>,
+    order_id: Option<Uuid>,
+    token_id: Option<&str>,
+    kind: &str,
+    dedup_key: &str,
+    detail: Value,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO reconciliation_findings (
+            user_id, trading_account_id, strategy_id, order_id, token_id, kind, dedup_key, detail
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+         ON CONFLICT (dedup_key) DO UPDATE SET detail = EXCLUDED.detail",
+    )
+    .bind(user_id)
+    .bind(account_id)
+    .bind(strategy_id)
+    .bind(order_id)
+    .bind(token_id)
+    .bind(kind)
+    .bind(dedup_key)
+    .bind(detail)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub async fn reconcile_wallet_positions(
+    pool: &PgPool,
+    client: &crate::polymarket::http::PublicClient,
+) -> anyhow::Result<()> {
+    let mut tx = begin_as(pool, None, "worker").await?;
+    let accounts: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT DISTINCT a.id, a.user_id, a.funder_address
+         FROM trading_accounts a
+         JOIN positions p ON p.trading_account_id = a.id
+         WHERE p.operating_mode = 'live_trading' AND p.open_shares > 0",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    drop(tx);
+    for (account_id, user_id, funder) in accounts {
+        let remote = match client.positions_v2(&funder).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                record_finding(
+                    pool,
+                    user_id,
+                    account_id,
+                    None,
+                    None,
+                    None,
+                    "exchange_read_failed",
+                    &format!("positions:{account_id}"),
+                    json!({ "error": err }),
+                )
+                .await?;
+                continue;
+            }
+        };
+        let remote_sizes = remote_position_sizes(&remote);
+        let mut tx = begin_as(pool, None, "worker").await?;
+        let local: Vec<(String, Decimal)> = sqlx::query_as(
+            "SELECT token_id, COALESCE(SUM(open_shares), 0)
+             FROM positions
+             WHERE trading_account_id = $1 AND operating_mode = 'live_trading' AND open_shares > 0
+             GROUP BY token_id",
+        )
+        .bind(account_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for finding in inventory_findings(&local, &remote_sizes) {
+            record_finding_tx(
+                &mut tx,
+                user_id,
+                account_id,
+                None,
+                None,
+                Some(&finding.token_id),
+                finding.kind,
+                &format!("{account_id}:{}:{}", finding.kind, finding.token_id),
+                json!({
+                    "local_shares": finding.local_shares,
+                    "remote_shares": finding.remote_shares,
+                }),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+fn remote_position_sizes(rows: &[Value]) -> Vec<(String, Decimal)> {
+    rows.iter()
+        .filter_map(|row| {
+            let token = ["asset", "asset_id", "token_id", "tokenId"]
+                .iter()
+                .find_map(|key| row.get(*key).and_then(|value| value.as_str()))?;
+            let size = row.get("size").and_then(json_decimal)?;
+            Some((token.to_string(), size))
+        })
+        .collect()
+}
+
+fn json_decimal(value: &Value) -> Option<Decimal> {
+    match value {
+        Value::String(text) => text.parse().ok(),
+        Value::Number(number) => number.to_string().parse().ok(),
+        _ => None,
+    }
+}
+
+pub async fn refresh_confirmed_marks(pool: &PgPool, books: &impl Books) -> anyhow::Result<()> {
+    let mut tx = begin_as(pool, None, "worker").await?;
+    let tokens: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT token_id FROM positions
+         WHERE operating_mode = 'live_trading' AND quantity_reliability = 'exchange_confirmed'
+           AND open_shares > 0",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    drop(tx);
+    for token_id in tokens {
+        let Ok(book) = books.book(&token_id).await else {
+            continue;
+        };
+        let Some(price) = book
+            .bids
+            .first()
+            .map(|level| level.price)
+            .filter(|price| *price > Decimal::ZERO)
+        else {
+            continue;
+        };
+        let mut tx = begin_as(pool, None, "worker").await?;
+        sqlx::query(
+            "UPDATE positions SET mark_price_usd = $2, mark_observed_at = now(), updated_at = now()
+             WHERE token_id = $1 AND operating_mode = 'live_trading'
+               AND quantity_reliability = 'exchange_confirmed'",
+        )
+        .bind(&token_id)
+        .bind(price)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// Marks one live order as sent. A second call returns false and must not POST again.
+pub async fn claim_live_post(pool: &PgPool, order_id: Uuid) -> anyhow::Result<bool> {
+    let mut tx = begin_as(pool, None, "worker").await?;
+    let claimed: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE orders SET post_attempted_at = now(), accounting_state = 'unknown', updated_at = now()
+         WHERE id = $1 AND operating_mode = 'live_trading' AND post_attempted_at IS NULL
+         RETURNING id",
+    )
+    .bind(order_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(claimed.is_some())
+}
+
+/// Inserts one confirmed fill and its position change in a single transaction.
+/// A repeated trade id does not move the position. An error rolls both back.
+pub async fn book_confirmed_fill(
+    pool: &PgPool,
+    order_id: Uuid,
+    fill: &BookableFill,
+) -> anyhow::Result<bool> {
+    let mut tx = begin_as(pool, None, "worker").await?;
+    let row: Option<OrderBookRow> = sqlx::query_as(
+        "SELECT o.user_id, o.trading_account_id, o.operating_mode, o.token_id, o.condition_id,
+                o.size_shares, d.strategy_id, e.outcome, e.market_title, t.wallet_address, o.status
+         FROM orders o
+         LEFT JOIN copy_decisions d ON d.id = o.decision_id
+         LEFT JOIN source_events e ON e.id = o.source_event_id
+         LEFT JOIN copy_strategies s ON s.id = d.strategy_id
+         LEFT JOIN source_traders t ON t.id = s.source_trader_id
+         WHERE o.id = $1
+         FOR UPDATE OF o",
+    )
+    .bind(order_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        tx.rollback().await?;
+        anyhow::bail!("order not found");
+    };
+    if row.2 != "live_trading" {
+        tx.rollback().await?;
+        anyhow::bail!("not a live order");
+    }
+    let Some(strategy_id) = row.6 else {
+        tx.rollback().await?;
+        anyhow::bail!("missing strategy");
+    };
+    let reliability: Option<String> = sqlx::query_scalar(
+        "SELECT quantity_reliability FROM positions
+         WHERE strategy_id = $1 AND token_id = $2 AND operating_mode = 'live_trading'
+         FOR UPDATE",
+    )
+    .bind(strategy_id)
+    .bind(&row.3)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if !reliability.as_deref().is_none_or(books_onto_position) {
+        record_finding_tx(
+            &mut tx,
+            row.0,
+            row.1,
+            Some(strategy_id),
+            Some(order_id),
+            Some(&row.3),
+            "legacy_walk_book",
+            &format!("legacy:{order_id}:{}", fill.trade_id),
+            json!({"trade_id": fill.trade_id, "shares": fill.shares}),
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let inserted = insert_exchange_fill(&mut tx, &row, order_id, fill).await?;
+    if inserted {
+        apply_confirmed_lot(&mut tx, &row, fill).await?;
+    }
+    let confirmed: Decimal = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(shares), 0) FROM fills
+         WHERE order_id = $1 AND ledger_basis = 'exchange_confirmed'",
+    )
+    .bind(order_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let books = accounting_state(row.5, confirmed, false, false, true);
+    sqlx::query(
+        "UPDATE orders SET accounting_state = $2, size_matched = $3, updated_at = now() WHERE id = $1",
+    )
+    .bind(order_id)
+    .bind(books)
+    .bind(confirmed)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(inserted)
+}
+
+/// Records a human decision for a live POST whose exchange result was never saved.
+/// Does not send an order and does not invent a trade.
+pub async fn resolve_unknown_live_post(
+    pool: &PgPool,
+    user_id: Uuid,
+    order_id: Uuid,
+    action: &str,
+    exchange_order_id: Option<&str>,
+) -> anyhow::Result<String> {
+    let exchange_order_id = exchange_order_id.map(str::trim).filter(|id| !id.is_empty());
+    let allowed = matches!(
+        (action, exchange_order_id),
+        ("deemed_not_sent", None) | ("bind_exchange_order", Some(_))
+    );
+    if !allowed {
+        anyhow::bail!("unknown post resolution requires deemed_not_sent or an explicit exchange order id");
+    }
+    let mut tx = begin_as(pool, Some(user_id), "user").await?;
+    let state: Option<String> = sqlx::query_scalar(
+        "UPDATE orders SET
+            accounting_state = CASE
+                WHEN $3 = 'deemed_not_sent' THEN 'not_confirmed'
+                ELSE 'awaiting_confirmation'
+            END,
+            post_resolution = CASE
+                WHEN $3 = 'deemed_not_sent' THEN 'deemed_not_sent'
+                ELSE 'bound_to_exchange_order'
+            END,
+            exchange_order_id = CASE
+                WHEN $3 = 'bind_exchange_order' THEN $4
+                ELSE exchange_order_id
+            END,
+            updated_at = now()
+         WHERE id = $1 AND user_id = $2
+           AND operating_mode = 'live_trading'
+           AND accounting_state = 'unknown'
+           AND COALESCE(exchange_order_id, '') = ''
+         RETURNING accounting_state",
+    )
+    .bind(order_id)
+    .bind(user_id)
+    .bind(action)
+    .bind(exchange_order_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    state.ok_or_else(|| anyhow::anyhow!("unknown live post was not open for manual resolution"))
+}
+
 pub async fn reconcile_live_orders(
     pool: &PgPool,
     vault: &Vault,
@@ -2151,18 +2940,29 @@ pub async fn reconcile_live_orders(
         Uuid,
         String,
         String,
+        String,
     );
     let mut tx = begin_as(pool, None, "worker").await?;
     let rows: Vec<LiveReconcileRow> = sqlx::query_as(
-        "SELECT o.id, o.status, o.updated_at, o.exchange_order_id, o.trading_account_id, o.user_id, a.signature_type, a.funder_address
+        "SELECT o.id, o.status, o.updated_at, o.exchange_order_id, o.trading_account_id, o.user_id,
+                a.signature_type, a.funder_address, o.token_id
          FROM orders o
          JOIN trading_accounts a ON a.id = o.trading_account_id
-         WHERE o.operating_mode = 'live_trading' AND o.status IN ('submitting', 'unknown', 'submitted')",
+         WHERE o.operating_mode = 'live_trading'
+           AND (
+                o.accounting_state IN ('unknown', 'awaiting_confirmation', 'partially_confirmed')
+                OR (
+                    o.status IN ('submitting', 'unknown')
+                    AND COALESCE(o.exchange_order_id, '') = ''
+                )
+           )",
     )
     .fetch_all(&mut *tx)
     .await?;
     drop(tx);
-    for (id, status, updated, exchange_id, account_id, user_id, signature_type, funder) in rows {
+    for (id, status, updated, exchange_id, account_id, user_id, signature_type, funder, token_id) in
+        rows
+    {
         let aged = Utc::now() - updated > Duration::seconds(wait_seconds);
         let remote = match exchange_id.as_deref() {
             Some(exchange_id) => {
@@ -2190,6 +2990,45 @@ pub async fn reconcile_live_orders(
                 None,
             )
             .await?;
+        }
+        if exchange_id.as_deref().filter(|value| !value.is_empty()).is_none() {
+            record_finding(
+                pool,
+                user_id,
+                account_id,
+                None,
+                Some(id),
+                Some(&token_id),
+                "post_result_unknown",
+                &format!("post:{id}"),
+                json!({
+                    "order_status": next,
+                    "note": "no exchange order id; the POST was not resent",
+                }),
+            )
+            .await?;
+            continue;
+        }
+        if let Some(exchange_id) = exchange_id.as_deref().filter(|value| !value.is_empty()) {
+            if let Err(err) = sync_order_trades(
+                pool,
+                vault,
+                clob_host,
+                account_id,
+                user_id,
+                &signature_type,
+                &funder,
+                id,
+                exchange_id,
+                &token_id,
+            )
+            .await
+            {
+                tracing::warn!(
+                    error = %redact(&err.to_string()),
+                    "live fill sync failed"
+                );
+            }
         }
     }
     Ok(())

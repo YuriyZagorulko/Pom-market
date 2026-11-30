@@ -13,7 +13,7 @@ function List() {
   if (error) return <p className="error">{error}</p>;
   return (
     <section>
-      <div className="row"><h1>Source traders</h1><Link className="button" href="/traders/new">Add wallet</Link></div>
+      <div className="row"><h1>Leaders</h1><Link className="button" href="/traders/new">Add wallet</Link></div>
       <table>
         <thead><tr><th>Alias</th><th>Address</th><th>Monitoring</th><th>Detected</th><th>Copied</th><th>Rejected</th><th>Last trade</th></tr></thead>
         <tbody>

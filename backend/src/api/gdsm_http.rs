@@ -1,0 +1,157 @@
+use axum::extract::{Path, State};
+use axum::http::HeaderMap;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::gdsm::{
+    add_market, compare_modes, create_strategy, get_strategy, list_admin, list_strategies, paper_10k,
+    patch_strategy, remove_market, scan_gamma, set_status, CreateGdsm, GdsmConfig, ListedMarket,
+    MarketSnap, PatchGdsm,
+};
+
+use super::{bad, internal, require_user, AppState, ApiError};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/admin/gdsm", get(admin_list))
+        .route("/api/v1/gdsm", get(list).post(create))
+        .route("/api/v1/gdsm/profile", get(profile))
+        .route("/api/v1/gdsm/scan", post(scan))
+        .route("/api/v1/gdsm/compare", post(compare))
+        .route("/api/v1/gdsm/{id}", get(one).patch(patch))
+        .route("/api/v1/gdsm/{id}/start", post(start))
+        .route("/api/v1/gdsm/{id}/stop", post(stop))
+        .route("/api/v1/gdsm/{id}/markets", post(add))
+        .route("/api/v1/gdsm/{id}/markets/{condition}", axum::routing::delete(remove))
+}
+
+async fn profile() -> Json<GdsmConfig> {
+    Json(paper_10k())
+}
+
+async fn admin_list(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Vec<crate::gdsm::StrategyRow>>, ApiError> {
+    let _admin = require_user(&state, &headers, Some("admin"))?;
+    let rows = list_admin(&state.pool).await.map_err(internal)?;
+    Ok(Json(rows))
+}
+
+async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Vec<crate::gdsm::StrategyRow>>, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    let rows = list_strategies(&state.pool, user.id).await.map_err(bad)?;
+    Ok(Json(rows))
+}
+
+async fn create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateGdsm>,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    let id = create_strategy(&state.pool, user.id, body).await.map_err(bad)?;
+    Ok(Json(json!({ "id": id, "status": "draft", "execution": "paper" })))
+}
+
+async fn one(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    let row = get_strategy(&state.pool, user.id, id).await.map_err(bad)?;
+    Ok(Json(row))
+}
+
+async fn patch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<PatchGdsm>,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    patch_strategy(&state.pool, user.id, id, body).await.map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    let status = set_status(&state.pool, user.id, id, true).await.map_err(bad)?;
+    Ok(Json(json!({ "status": status, "execution": "paper" })))
+}
+
+async fn stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    let status = set_status(&state.pool, user.id, id, false).await.map_err(bad)?;
+    Ok(Json(json!({ "status": status })))
+}
+
+async fn add(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ListedMarket>,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    add_market(&state.pool, user.id, id, body).await.map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn remove(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, condition)): Path<(Uuid, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    remove_market(&state.pool, user.id, id, &condition).await.map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ScanBody {
+    config: Option<GdsmConfig>,
+}
+
+async fn scan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ScanBody>,
+) -> Result<Json<Value>, ApiError> {
+    let _user = require_user(&state, &headers, Some("user"))?;
+    let cfg = body.config.unwrap_or_else(paper_10k);
+    let markets = scan_gamma(&state.cfg.gamma_host, &cfg).await.map_err(internal)?;
+    Ok(Json(json!({
+        "markets": markets,
+        "note": "Metadata filter only. Spread, depth, and a usable book are checked again on each paper tick. Neg-risk markets are excluded. all_binary drops the category tag requirement."
+    })))
+}
+
+#[derive(Deserialize)]
+struct CompareBody {
+    bankroll_usd: Decimal,
+    config: Option<GdsmConfig>,
+    frames: Vec<Vec<MarketSnap>>,
+}
+
+async fn compare(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CompareBody>,
+) -> Result<Json<Value>, ApiError> {
+    let _user = require_user(&state, &headers, Some("user"))?;
+    if body.frames.is_empty() {
+        return Err(bad("frames are required; GDSM does not invent a historical tape"));
+    }
+    let cfg = body.config.unwrap_or_else(paper_10k);
+    Ok(Json(compare_modes(&cfg, body.bankroll_usd, &body.frames).await))
+}

@@ -408,8 +408,8 @@ pub async fn compute_execution_stats(
         fills_legacy,
     ): (i64, i64, Decimal, i64, i64, i64) = sqlx::query_as(
         "SELECT
-            COUNT(*) FILTER (WHERE o.status = 'filled')::bigint,
-            COUNT(*) FILTER (WHERE o.status = 'partially_filled')::bigint,
+            COUNT(*) FILTER (WHERE o.accounting_state = 'fully_confirmed')::bigint,
+            COUNT(*) FILTER (WHERE o.accounting_state = 'partially_confirmed')::bigint,
             COALESCE(SUM(f.notional_usd) FILTER (WHERE f.id IS NOT NULL), 0),
             COUNT(*) FILTER (WHERE f.paper_execution_mode = 'clob')::bigint,
             COUNT(*) FILTER (WHERE f.paper_execution_mode = 'synthetic_source_price')::bigint,

@@ -9,7 +9,8 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::db::begin_as;
 use crate::engine::{
-    paper_clob_diagnostic, simulate_copy_fill, slippage_bps, truncate_lot, RejectReason,
+    live_retry_blocked, paper_clob_diagnostic, simulate_copy_fill, slippage_bps, truncate_lot,
+    RejectReason,
 };
 use crate::pipeline::{fulfill_approved_decision, Books, PipelineConfig};
 use crate::polymarket::http::PublicClient;
@@ -285,9 +286,10 @@ async fn active_order_for_decision(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     decision_id: Uuid,
 ) -> anyhow::Result<OrderState> {
-    let row: Option<(Uuid, String, Decimal)> = sqlx::query_as(
+    let row: Option<(Uuid, String, Decimal, String, String, Option<String>)> = sqlx::query_as(
         "SELECT o.id, o.status,
-                COALESCE((SELECT SUM(f.shares) FROM fills f WHERE f.order_id = o.id), 0)
+                COALESCE((SELECT SUM(f.shares) FROM fills f WHERE f.order_id = o.id), 0),
+                o.operating_mode, o.accounting_state, o.post_resolution
          FROM orders o
          WHERE o.decision_id = $1
          ORDER BY o.created_at DESC
@@ -297,7 +299,7 @@ async fn active_order_for_decision(
     .fetch_optional(&mut **tx)
     .await?;
 
-    let Some((id, status, filled)) = row else {
+    let Some((id, status, filled, mode, accounting, resolution)) = row else {
         return Ok(OrderState {
             blocked: false,
             order_id: None,
@@ -305,10 +307,7 @@ async fn active_order_for_decision(
             filled_shares: Decimal::ZERO,
         });
     };
-    let active = matches!(
-        status.as_str(),
-        "pending" | "submitting" | "submitted" | "partially_filled" | "unknown"
-    );
+    let active = live_retry_blocked(&mode, &status, &accounting, resolution.as_deref());
     Ok(OrderState {
         blocked: active,
         order_id: Some(id),

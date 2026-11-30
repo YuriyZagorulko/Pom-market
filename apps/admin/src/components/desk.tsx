@@ -2,10 +2,10 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useSession } from "@/lib/session";
 
-const links = [["/", "Overview"], ["/users", "Users"], ["/health", "Health"], ["/events", "Events"], ["/settings", "Settings"]];
+const links = [["/", "Overview"], ["/users", "Users"], ["/gdsm", "GDSM"], ["/health", "Health"], ["/events", "Events"], ["/historical-data", "Historical Data"], ["/settings", "Settings"]];
 
 export function Desk({ children }: { children: React.ReactNode }) {
   const { user, ready, logout } = useSession();
@@ -23,4 +23,85 @@ export function Desk({ children }: { children: React.ReactNode }) {
       <main>{children}</main>
     </div>
   );
+}
+
+export function useResource<T>(
+  path: string,
+  options?: { refreshMs?: number; enabled?: boolean },
+) {
+  const { client, user } = useSession();
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [nonce, setNonce] = useState(0);
+  const [refreshMs] = useState(options?.refreshMs);
+  const enabled = options?.enabled !== false;
+
+  useEffect(() => {
+    if (!enabled || !path) {
+      setLoading(false);
+      return;
+    }
+    if (!user) {
+      setLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+
+    const fetchData = async (opts: { initial: boolean }) => {
+      try {
+        const d = await client.request<T>(path);
+        if (cancelled) return;
+        setData(d);
+        setError("");
+        if (opts.initial) setLoading(false);
+      } catch (err) {
+        if (cancelled) return;
+        if (opts.initial) {
+          setError(err instanceof Error ? err.message : String(err));
+          setLoading(false);
+        }
+      }
+    };
+
+    void fetchData({ initial: true });
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let handleVisibility = (() => {}) as () => void;
+    if (refreshMs) {
+      const schedule = () => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          void fetchData({ initial: false });
+          schedule();
+        }, refreshMs);
+      };
+      handleVisibility = () => {
+        if (document.visibilityState === "hidden") {
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+        } else {
+          schedule();
+        }
+      };
+      schedule();
+      document.addEventListener("visibilitychange", handleVisibility);
+    }
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [client, path, user, nonce, refreshMs, enabled]);
+
+  return {
+    data,
+    error,
+    loading,
+    reload: () => setNonce((n) => n + 1),
+  };
 }

@@ -19,7 +19,7 @@ export async function requestWithTimeout<T>(
     if (err instanceof DOMException && err.name === "AbortError") {
       throw new Error(
         timeoutHint ??
-          `Request timed out after ${Math.round(timeoutMs / 1000)}s. The wallet may still have been added — check Source traders before retrying.`,
+          `Request timed out after ${Math.round(timeoutMs / 1000)}s. The wallet may still have been added — check Leaders before retrying.`,
       );
     }
     throw err;

@@ -26,7 +26,7 @@ export function StrategyActivityDatePresets({
   const active = detectActivityPreset(from, to);
 
   return (
-    <div className="date-presets row" role="group" aria-label="Date presets">
+    <div className="date-presets" role="group" aria-label="Date presets">
       {PRESETS.map((p) => (
         <button
           key={p.id}

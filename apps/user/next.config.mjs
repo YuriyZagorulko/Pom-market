@@ -10,6 +10,7 @@ const nextConfig = {
   eslint: { ignoreDuringBuilds: true },
   webpack: (config) => {
     config.resolve.alias["@pom/format"] = path.join(root, "../../packages/format/src/numeric-input.ts");
+    config.resolve.alias["@pom/historical-data-ui"] = path.join(root, "../../packages/historical-data-ui/src");
     return config;
   },
 };

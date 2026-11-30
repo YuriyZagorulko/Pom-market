@@ -1,0 +1,20 @@
+[Unit]
+Description=POM Market CLOB capture (starts only after the capture HDD is mounted)
+RequiresMountsFor=/mnt/pommarket-clob
+ConditionPathIsMountPoint=/mnt/pommarket-clob
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/pommarket/app
+Environment=POM_ROOT=/opt/pommarket/app
+ExecStartPre=/opt/pommarket/app/scripts/clob-capture-hdd-check.sh
+ExecStart=/usr/bin/docker compose -f /opt/pommarket/app/docker-compose.capture.yml up --no-deps --abort-on-container-exit clob-capture
+ExecStop=/usr/bin/docker compose -f /opt/pommarket/app/docker-compose.capture.yml stop clob-capture
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

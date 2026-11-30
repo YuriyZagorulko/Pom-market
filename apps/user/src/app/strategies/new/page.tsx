@@ -6,7 +6,7 @@ import { CopyStrategyCreateWizard } from "@/components/copy-strategy-create-wiza
 export default function NewCopyStrategyPage() {
   return (
     <Desk>
-      <CopyStrategyCreateWizard backHref="/strategies" backLabel="Strategies" />
+      <CopyStrategyCreateWizard backHref="/strategies" backLabel="Copy Strategies" />
     </Desk>
   );
 }

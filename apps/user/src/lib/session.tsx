@@ -15,6 +15,30 @@ const Ctx = createContext<Session | null>(null);
 
 /** Refresh before default 15m access JWT expires (ACCESS_TTL_SECONDS=900). */
 const SESSION_REFRESH_MS = 12 * 60 * 1000;
+const REFRESH_BOOT_RETRIES = 2;
+
+function isAuthFailure(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 401;
+}
+
+async function refreshWithRetry(
+  client: ApiClient,
+  attempts = REFRESH_BOOT_RETRIES + 1,
+): Promise<{ access_token: string; user: ApiUser }> {
+  let last: unknown;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await client.refresh();
+    } catch (err) {
+      last = err;
+      if (isAuthFailure(err)) throw err;
+      if (i < attempts - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 400 * (i + 1)));
+      }
+    }
+  }
+  throw last;
+}
 
 function applySession(
   client: ApiClient,
@@ -41,20 +65,41 @@ export function SessionProvider({ children, role }: { children: React.ReactNode;
   }, [client, role]);
 
   useEffect(() => {
-    client.refresh().then((result) => {
-      applySession(client, role, result, setUser);
-    }).catch(() => undefined).finally(() => setReady(true));
+    let cancelled = false;
+    void refreshWithRetry(client)
+      .then((result) => {
+        if (cancelled) return;
+        applySession(client, role, result, setUser);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (isAuthFailure(err)) {
+          client.setToken(null);
+          setUser(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setReady(true);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [client, role]);
 
   useEffect(() => {
     if (!user) return;
     const timer = setInterval(() => {
-      client.refresh().then((result) => {
-        applySession(client, role, result, setUser);
-      }).catch(() => {
-        client.setToken(null);
-        setUser(null);
-      });
+      client
+        .refresh()
+        .then((result) => {
+          applySession(client, role, result, setUser);
+        })
+        .catch((err) => {
+          if (isAuthFailure(err)) {
+            client.setToken(null);
+            setUser(null);
+          }
+        });
     }, SESSION_REFRESH_MS);
     return () => clearInterval(timer);
   }, [client, role, user]);

@@ -13,6 +13,9 @@ importers:
       '@pom/api-client':
         specifier: workspace:*
         version: link:../../packages/api-client
+      '@pom/historical-data-ui':
+        specifier: workspace:*
+        version: link:../../packages/historical-data-ui
       next:
         specifier: 14.2.15
         version: 14.2.15(@babel/core@7.29.13)(@playwright/test@1.65.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
@@ -44,6 +47,9 @@ importers:
       '@pom/format':
         specifier: workspace:*
         version: link:../../packages/format
+      '@pom/historical-data-ui':
+        specifier: workspace:*
+        version: link:../../packages/historical-data-ui
       next:
         specifier: 14.2.15
         version: 14.2.15(@babel/core@7.29.13)(@playwright/test@1.65.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
@@ -98,6 +104,28 @@ importers:
       vitest:
         specifier: 2.1.8
         version: 2.1.8(@types/node@20.16.10)(jsdom@25.0.1)
+
+  packages/historical-data-ui:
+    dependencies:
+      next:
+        specifier: 14.2.15
+        version: 14.2.15(@babel/core@7.29.13)(@playwright/test@1.65.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
+      react:
+        specifier: 18.3.1
+        version: 18.3.1
+      react-dom:
+        specifier: 18.3.1
+        version: 18.3.1(react@18.3.1)
+    devDependencies:
+      '@types/react':
+        specifier: 18.3.11
+        version: 18.3.11
+      '@types/react-dom':
+        specifier: 18.3.0
+        version: 18.3.0
+      typescript:
+        specifier: 5.6.2
+        version: 5.6.2
 
 packages:
 

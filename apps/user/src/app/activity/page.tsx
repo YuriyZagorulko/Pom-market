@@ -6,7 +6,7 @@ export default function Page() {
   return (
     <PagedListPage
       title="Activity"
-      subtitle="Account-level timeline (copy pipeline events)"
+      subtitle="Diagnostics: account-level copy pipeline log (timeline_events). Prefer Strategy → Activity for day-to-day use."
       apiPath="/api/v1/activity"
       fields={[
         { type: "text", name: "q", placeholder: "Search message" },

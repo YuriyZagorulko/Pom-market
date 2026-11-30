@@ -23,18 +23,20 @@ function hasDateFields(fields: FilterField[]): boolean {
   return fields.some((f) => f.type === "date" && (f.name === "from" || f.name === "to"));
 }
 
-function PagedListBody({
+export function PagedListBody({
   title,
   subtitle,
   apiPath,
   fields,
   render,
+  titleAs = "h1",
 }: {
   title: string;
   subtitle?: string;
   apiPath: string;
   fields: FilterField[];
   render: (ctx: { items: Record<string, unknown>[]; loading: boolean; error: string }) => ReactNode;
+  titleAs?: "h1" | "h2" | false;
 }) {
   const toast = useToast();
   const list = useListQuery();
@@ -45,7 +47,7 @@ function PagedListBody({
     <section className="paged-list">
       <div className="row">
         <div>
-          <h1>{title}</h1>
+          {titleAs === "h1" ? <h1>{title}</h1> : titleAs === "h2" ? <h2 style={{ margin: "0 0 4px" }}>{title}</h2> : null}
           {subtitle && (
             <p className="muted" style={{ margin: 0 }}>
               {subtitle}
@@ -63,16 +65,20 @@ function PagedListBody({
           Refresh
         </button>
       </div>
-      {hasDateFields(fields) && (
-        <DateRangePresets
-          from={list.read("from")}
-          to={list.read("to")}
-          onChange={(patch) => list.setParams(patch, true)}
-        />
-      )}
-      <div className="filters list-filters">
+      <div className="filter-toolbar">
+        {hasDateFields(fields) && (
+          <DateRangePresets
+            from={list.read("from")}
+            to={list.read("to")}
+            onChange={(patch) => list.setParams(patch, true)}
+          />
+        )}
+        <div className="list-filters">
         {fields.map((field) => {
-          const title = field.label ?? field.placeholder ?? field.name;
+          const title =
+            field.label ??
+            field.placeholder ??
+            (field.type === "account" ? "Account" : field.name.replace(/_/g, " "));
           const id = `filter-${field.name}`;
           return (
             <div key={field.name} className="form-field">
@@ -81,6 +87,7 @@ function PagedListBody({
                 <AccountSelect
                   value={list.read(field.name)}
                   onChange={(accountId) => list.setParams({ account_id: accountId }, true)}
+                  showLabel={false}
                 />
               ) : field.type === "select" ? (
                 <select
@@ -110,6 +117,7 @@ function PagedListBody({
             </div>
           );
         })}
+        </div>
       </div>
       <FilterChips
         chips={list.chips}

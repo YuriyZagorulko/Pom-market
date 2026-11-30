@@ -1,0 +1,526 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::clob_capture::{health, settings, watchlist, Health, Settings};
+use crate::historical_data::sources::{sources_payload, unified_markets, UnifiedMarket};
+use crate::db::Tx;
+use crate::historical_backtest::{load_catalog, Catalog, MarketEntry};
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct MarketListQuery {
+    pub q: Option<String>,
+    pub recording: Option<String>,
+    pub quality: Option<String>,
+    pub backtest_ready: Option<bool>,
+    pub sort: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Clone, sqlx::FromRow, Default)]
+struct ConditionStats {
+    condition_id: String,
+    events: i64,
+    bytes: i64,
+    gaps: i64,
+    segments: i64,
+    first_ms: Option<i64>,
+    last_ms: Option<i64>,
+    capturing: i64,
+}
+
+pub struct RecordingFlags {
+    pub global_enabled: bool,
+    pub record_requested: bool,
+    pub token_subscribed: bool,
+    pub websocket_phase: String,
+    pub events_received: bool,
+    pub parquet_persisted: bool,
+    pub recording_active: bool,
+}
+
+pub fn recording_flags(
+    prefs: &Settings,
+    health: &Health,
+    record_enabled: bool,
+    yes_subscribed: bool,
+    no_subscribed: bool,
+    capturing: bool,
+    segment_bytes: i64,
+) -> RecordingFlags {
+    let global_enabled = prefs.enabled;
+    let token_subscribed = yes_subscribed && no_subscribed;
+    let live = matches!(
+        health.connection_status.as_str(),
+        "live" | "resubscribed" | "reconnecting" | "awaiting_snapshot" | "connected"
+    );
+    let events_received = health.last_event_at.is_some();
+    let parquet_persisted = segment_bytes > 0 || health.parquet_bytes > 0;
+    let recording_active = global_enabled && record_enabled && token_subscribed && live && capturing;
+    RecordingFlags {
+        global_enabled,
+        record_requested: record_enabled,
+        token_subscribed,
+        websocket_phase: health.connection_status.clone(),
+        events_received,
+        parquet_persisted,
+        recording_active,
+    }
+}
+
+pub async fn status_overview(tx: &mut Tx<'_>) -> Result<Value, String> {
+    let prefs = settings(tx).await?;
+    let live = health(tx).await?;
+    let watches = watchlist(tx).await?;
+    let token_targets: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM clob_capture_subscriptions WHERE ended_at IS NULL",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    let stale = live
+        .last_heartbeat_at
+        .map(|at| Utc::now().signed_duration_since(at) > chrono::Duration::seconds(45))
+        .unwrap_or(true);
+    let service_warning = prefs.enabled
+        && !watches.is_empty()
+        && stale
+        && !matches!(live.connection_status.as_str(), "live" | "reconnecting" | "awaiting_snapshot" | "resubscribed");
+    Ok(json!({
+        "capture_enabled": prefs.enabled,
+        "connection_status": live.connection_status,
+        "last_heartbeat_at": live.last_heartbeat_at,
+        "last_event_at": live.last_event_at,
+        "subscribed_tokens": live.subscribed_tokens,
+        "subscribed_markets": live.subscribed_markets,
+        "events_today": live.events_today,
+        "parquet_bytes": live.parquet_bytes,
+        "gap_count": live.gap_count,
+        "degraded": live.degraded,
+        "disk_warning": live.disk_warning,
+        "detail": live.detail,
+        "catalog_markets": watches.len(),
+        "active_subscriptions": token_targets,
+        "capture_service_warning": service_warning,
+        "capture_service_warning_note": if service_warning {
+            "Global capture is on and markets are configured, but the capture process does not look connected. Enable capture in the UI does not start the pom-clob-capture container."
+        } else {
+            ""
+        },
+    }))
+}
+
+pub async fn list_markets(tx: &mut Tx<'_>, catalog: &Catalog, query: &MarketListQuery) -> Result<Value, String> {
+    let mut unified = unified_markets(tx, catalog).await?;
+    let stats = stats_map(tx).await?;
+    for (condition_id, _) in &stats {
+        unified.entry(condition_id.clone()).or_insert_with(|| UnifiedMarket::new(condition_id.clone()));
+    }
+    let subs = subscribed_tokens(tx).await?;
+    let sub_conditions = subscribed_conditions(tx).await?;
+    let prefs = settings(tx).await?;
+    let live = health(tx).await?;
+    let needle = query.q.as_deref().unwrap_or("").trim().to_lowercase();
+    let mut items: Vec<Value> = Vec::new();
+    for row in unified.into_values() {
+        if !needle.is_empty() && !matches_query(&row, &needle) {
+            continue;
+        }
+        let stat = stats.get(&row.condition_id).cloned().unwrap_or_else(|| ConditionStats {
+            condition_id: row.condition_id.clone(),
+            ..Default::default()
+        });
+        let catalog_entry = catalog.markets.get(&row.condition_id);
+        let flags = build_flags(&prefs, &live, &row, &subs, &sub_conditions, &stat);
+        let backtest = backtest_ready(catalog_entry, &row);
+        if query.backtest_ready == Some(true) && !backtest.ready {
+            continue;
+        }
+        let recording = recording_label(&flags);
+        if let Some(filter) = query.recording.as_deref() {
+            if !recording_filter_matches(filter, &flags, &recording) {
+                continue;
+            }
+        }
+        let quality = quality_label(catalog_entry, &stat, backtest.ready);
+        if let Some(filter) = query.quality.as_deref() {
+            if !quality.starts_with(filter) && filter != quality {
+                continue;
+            }
+        }
+        items.push(market_json(&row, &stat, catalog_entry, &flags, &recording, &quality, backtest));
+    }
+    sort_items(&mut items, query.sort.as_deref());
+    let total = items.len();
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let offset = query.offset.unwrap_or(0).max(0) as usize;
+    let page: Vec<Value> = items.into_iter().skip(offset).take(limit as usize).collect();
+    Ok(json!({ "total": total, "items": page, "catalog_indexed": catalog.indexed }))
+}
+
+pub async fn market_detail(tx: &mut Tx<'_>, catalog: &Catalog, condition_id: &str) -> Result<Value, String> {
+    let map = unified_markets(tx, catalog).await?;
+    let Some(row) = map.get(condition_id).cloned() else {
+        return Err("market not found in unified catalog".into());
+    };
+    let stat = stats_map(tx)
+        .await?
+        .get(condition_id)
+        .cloned()
+        .unwrap_or_else(|| ConditionStats {
+            condition_id: condition_id.into(),
+            ..Default::default()
+        });
+    let subs = subscribed_tokens(tx).await?;
+    let sub_conditions = subscribed_conditions(tx).await?;
+    let prefs = settings(tx).await?;
+    let live = health(tx).await?;
+    let catalog_entry = catalog.markets.get(condition_id);
+    let flags = build_flags(&prefs, &live, &row, &subs, &sub_conditions, &stat);
+    let backtest = backtest_ready(catalog_entry, &row);
+    let segments: Vec<Value> = sqlx::query_as::<_, (Uuid, Option<i64>, Option<i64>, i64, i64, String, i64)>(
+        "SELECT id, data_start_ms, data_end_ms, row_count, byte_size, status, gap_count
+         FROM clob_capture_segments WHERE condition_id = $1 ORDER BY loaded_at DESC LIMIT 200",
+    )
+    .bind(condition_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?
+    .into_iter()
+    .map(|(id, start, end, events, bytes, status, gaps)| {
+        json!({
+            "id": id, "start_ms": start, "end_ms": end, "events": events, "bytes": bytes, "status": status, "gaps": gaps,
+        })
+    })
+    .collect();
+    let gaps: Vec<Value> = sqlx::query_as::<_, (Uuid, String, Option<String>, DateTime<Utc>, Option<DateTime<Utc>>)>(
+        "SELECT id, reason, detail, started_at, ended_at FROM clob_capture_gaps WHERE condition_id = $1 ORDER BY started_at DESC LIMIT 50",
+    )
+    .bind(condition_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?
+    .into_iter()
+    .map(|(id, reason, detail, started, ended)| json!({
+        "id": id, "reason": reason, "detail": detail, "started_at": started, "ended_at": ended,
+    }))
+    .collect();
+    let recording = recording_label(&flags);
+    let quality = quality_label(catalog_entry, &stat, backtest.ready);
+    Ok(json!({
+        "market": market_json(&row, &stat, catalog_entry, &flags, &recording, &quality, backtest),
+        "segments": segments,
+        "gaps": gaps,
+        "timeline_note": "Segment rows are the accumulation timeline. Wall-clock gap intervals are listed separately.",
+    }))
+}
+
+pub async fn quality_overview(tx: &mut Tx<'_>, catalog: &Catalog) -> Result<Value, String> {
+    let unified = unified_markets(tx, catalog).await?;
+    let stats = stats_map(tx).await?;
+    let live = health(tx).await?;
+    let items: Vec<Value> = unified
+        .values()
+        .map(|row| {
+            let stat = stats.get(&row.condition_id);
+            let entry = catalog.markets.get(&row.condition_id);
+            json!({
+                "condition_id": row.condition_id,
+                "question": row.question,
+                "sources": sources_payload(row),
+                "gaps": stat.map(|s| s.gaps).unwrap_or(0),
+                "segments": stat.map(|s| s.segments).unwrap_or(0),
+                "capturing": stat.map(|s| s.capturing).unwrap_or(0),
+                "l2_ready": entry.map(|e| e.l2_ready).unwrap_or(false),
+                "backtest_ready": entry.map(|e| e.l2_ready && e.gaps == 0).unwrap_or(false),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "items": items,
+        "reconnects": format!("Connection status: {}", live.connection_status),
+    }))
+}
+
+pub fn storage_overview(catalog: &Catalog, capture_dir: &Path) -> Result<Value, String> {
+    let mount = storage_mount_facts(capture_dir);
+    let segment_count = catalog.segments.len();
+    let archive_bytes: u64 = catalog.segments.values().map(|s| s.bytes).sum();
+    Ok(json!({
+        "capture_dir": capture_dir.to_string_lossy(),
+        "catalog_indexed": catalog.indexed,
+        "archive_bytes": archive_bytes,
+        "segment_count": segment_count,
+        "market_count": catalog.markets.len(),
+        "mount": mount,
+    }))
+}
+
+struct BacktestReadyView {
+    ready: bool,
+    reasons: Vec<String>,
+    l2_yes: bool,
+    l2_no: bool,
+}
+
+fn backtest_ready(entry: Option<&MarketEntry>, row: &UnifiedMarket) -> BacktestReadyView {
+    let mut reasons = Vec::new();
+    let no = row.no_token_id.as_deref().unwrap_or("");
+    if row.yes_token_id.is_empty() || no.is_empty() {
+        reasons.push("Missing YES or NO token metadata".into());
+    }
+    if row.end_ts_ms.unwrap_or(0) <= 0 {
+        reasons.push("Missing expiration metadata".into());
+    }
+    let Some(entry) = entry else {
+        reasons.push("No archive segments indexed for this market".into());
+        return BacktestReadyView {
+            ready: false,
+            reasons,
+            l2_yes: false,
+            l2_no: false,
+        };
+    };
+    let l2_yes = entry.tokens.get(&row.yes_token_id).map(|t| t.books > 0).unwrap_or(false);
+    let l2_no = entry.tokens.get(no).map(|t| t.books > 0).unwrap_or(false);
+    if !l2_yes {
+        reasons.push("Missing YES L2".into());
+    }
+    if !l2_no {
+        reasons.push("Missing NO L2".into());
+    }
+    if entry.gaps > 0 {
+        reasons.push(format!("Data gaps ({})", entry.gaps));
+    }
+    if !entry.manifest_ok {
+        reasons.push("Manifest or checksum problem".into());
+    }
+    BacktestReadyView {
+        ready: reasons.is_empty() && entry.l2_ready,
+        reasons,
+        l2_yes,
+        l2_no,
+    }
+}
+
+fn market_json(
+    row: &UnifiedMarket,
+    stat: &ConditionStats,
+    catalog_entry: Option<&MarketEntry>,
+    flags: &RecordingFlags,
+    recording: &str,
+    quality: &str,
+    backtest: BacktestReadyView,
+) -> Value {
+    let duration_ms = match (stat.first_ms, stat.last_ms) {
+        (Some(a), Some(b)) if b >= a => Some(b - a),
+        _ => None,
+    };
+    json!({
+        "id": row.watch_id,
+        "condition_id": row.condition_id,
+        "question": row.question,
+        "market_slug": row.market_slug,
+        "event_slug": row.event_slug,
+        "category": row.category,
+        "yes_token_id": row.yes_token_id,
+        "no_token_id": row.no_token_id,
+        "end_ts_ms": row.end_ts_ms,
+        "end_ts_sec": row.end_ts_ms.map(|ms| ms / 1000),
+        "record_enabled": row.record_enabled,
+        "sources": sources_payload(row),
+        "strategy_ids": row.strategy_ids.iter().cloned().collect::<Vec<_>>(),
+        "subscription_active": flags.token_subscribed,
+        "historical_recording_requested": row.record_enabled && row.watch_id.is_some(),
+        "recording_status": recording,
+        "connection_status": flags.websocket_phase,
+        "first_ms": stat.first_ms,
+        "last_ms": stat.last_ms,
+        "duration_ms": duration_ms,
+        "events": stat.events,
+        "bytes": stat.bytes,
+        "segments": stat.segments,
+        "gaps": stat.gaps.max(catalog_entry.map(|e| e.gaps as i64).unwrap_or(0)),
+        "l2_ready": catalog_entry.map(|e| e.l2_ready).unwrap_or(false),
+        "l2_yes": backtest.l2_yes,
+        "l2_no": backtest.l2_no,
+        "backtest_ready": backtest.ready,
+        "backtest_blockers": backtest.reasons,
+        "data_quality": quality,
+        "flags": {
+            "global_enabled": flags.global_enabled,
+            "record_requested": flags.record_requested,
+            "token_subscribed": flags.token_subscribed,
+            "websocket_connected": matches!(flags.websocket_phase.as_str(), "live" | "resubscribed" | "reconnecting" | "awaiting_snapshot" | "connected"),
+            "events_received": flags.events_received,
+            "parquet_persisted": flags.parquet_persisted,
+            "recording_active": flags.recording_active,
+        },
+        "catalog_events": catalog_entry.map(|e| e.events).unwrap_or(0),
+        "catalog_min_ms": catalog_entry.and_then(|e| e.min_ts_ms),
+        "catalog_max_ms": catalog_entry.and_then(|e| e.max_ts_ms),
+    })
+}
+
+fn build_flags(
+    prefs: &Settings,
+    live: &Health,
+    row: &UnifiedMarket,
+    subs: &BTreeSet<String>,
+    sub_conditions: &BTreeSet<String>,
+    stat: &ConditionStats,
+) -> RecordingFlags {
+    let no = row.no_token_id.as_deref().unwrap_or("");
+    let yes_sub = !row.yes_token_id.is_empty() && subs.contains(&row.yes_token_id);
+    let no_sub = !no.is_empty() && subs.contains(no);
+    let condition_subscribed = sub_conditions.contains(&row.condition_id);
+    recording_flags(
+        prefs,
+        live,
+        row.record_enabled && row.watch_id.is_some(),
+        condition_subscribed || yes_sub || no_sub,
+        no.is_empty() || no_sub || condition_subscribed,
+        stat.capturing > 0,
+        stat.bytes,
+    )
+}
+
+fn recording_label(flags: &RecordingFlags) -> String {
+    if !flags.global_enabled {
+        return "capture_off".into();
+    }
+    if !flags.record_requested {
+        if flags.token_subscribed {
+            return "subscribed_not_recording".into();
+        }
+        return "recording_disabled".into();
+    }
+    if !flags.token_subscribed {
+        return "not_subscribed".into();
+    }
+    if flags.recording_active {
+        return "recording".into();
+    }
+    if flags.parquet_persisted && flags.events_received {
+        return "idle_with_data".into();
+    }
+    if matches!(
+        flags.websocket_phase.as_str(),
+        "live" | "reconnecting" | "awaiting_snapshot" | "resubscribed"
+    ) {
+        return "connected_no_segments".into();
+    }
+    "waiting".into()
+}
+
+fn quality_label(entry: Option<&MarketEntry>, stat: &ConditionStats, backtest_ready: bool) -> String {
+    if backtest_ready {
+        "ready_for_backtest".into()
+    } else if stat.segments == 0 {
+        "no_data".into()
+    } else if stat.gaps > 0 || entry.is_some_and(|e| e.gaps > 0) {
+        "gaps".into()
+    } else if entry.is_some_and(|e| !e.l2_ready) {
+        "incomplete_l2".into()
+    } else {
+        "accumulating".into()
+    }
+}
+
+fn recording_filter_matches(filter: &str, flags: &RecordingFlags, label: &str) -> bool {
+    match filter {
+        "recording" => flags.recording_active,
+        "enabled" => flags.record_requested && flags.global_enabled,
+        "disabled" => !flags.record_requested || !flags.global_enabled,
+        "ready" => label == "idle_with_data" || label == "recording",
+        other => label == other,
+    }
+}
+
+fn matches_query(row: &UnifiedMarket, needle: &str) -> bool {
+    row.condition_id.to_lowercase().contains(needle)
+        || row.question.as_deref().is_some_and(|q| q.to_lowercase().contains(needle))
+        || row.market_slug.as_deref().is_some_and(|s| s.to_lowercase().contains(needle))
+        || row.event_slug.as_deref().is_some_and(|s| s.to_lowercase().contains(needle))
+}
+
+fn sort_items(items: &mut [Value], sort: Option<&str>) {
+    let key = sort.unwrap_or("name");
+    items.sort_by(|a, b| {
+        let cmp = match key {
+            "events" => a["events"].as_i64().unwrap_or(0).cmp(&b["events"].as_i64().unwrap_or(0)),
+            "last" => a["last_ms"].as_i64().unwrap_or(0).cmp(&b["last_ms"].as_i64().unwrap_or(0)),
+            "gaps" => a["gaps"].as_i64().unwrap_or(0).cmp(&b["gaps"].as_i64().unwrap_or(0)),
+            "bytes" => a["bytes"].as_i64().unwrap_or(0).cmp(&b["bytes"].as_i64().unwrap_or(0)),
+            _ => a["question"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .cmp(&b["question"].as_str().unwrap_or("").to_lowercase()),
+        };
+        cmp.reverse()
+    });
+}
+
+async fn stats_map(tx: &mut Tx<'_>) -> Result<BTreeMap<String, ConditionStats>, String> {
+    let rows: Vec<ConditionStats> = sqlx::query_as(
+        "SELECT condition_id,
+            COALESCE(SUM(row_count), 0) AS events,
+            COALESCE(SUM(byte_size), 0) AS bytes,
+            COALESCE(SUM(gap_count), 0) AS gaps,
+            COUNT(*) AS segments,
+            MIN(data_start_ms) AS first_ms,
+            MAX(data_end_ms) AS last_ms,
+            COALESCE(SUM(CASE WHEN status = 'capturing' THEN 1 ELSE 0 END), 0) AS capturing
+         FROM clob_capture_segments
+         GROUP BY condition_id",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(rows.into_iter().map(|r| (r.condition_id.clone(), r)).collect())
+}
+
+async fn subscribed_conditions(tx: &mut Tx<'_>) -> Result<BTreeSet<String>, String> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT condition_id FROM clob_capture_subscriptions WHERE ended_at IS NULL AND condition_id IS NOT NULL",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(rows.into_iter().collect())
+}
+
+async fn subscribed_tokens(tx: &mut Tx<'_>) -> Result<BTreeSet<String>, String> {
+    let rows: Vec<String> = sqlx::query_scalar("SELECT token_id FROM clob_capture_subscriptions WHERE ended_at IS NULL")
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(rows.into_iter().collect())
+}
+
+fn storage_mount_facts(capture_dir: &Path) -> Value {
+    let guard = std::env::var("CLOB_CAPTURE_MOUNT_GUARD").ok().as_deref() == Some("1");
+    let marker = capture_dir.join(crate::clob_capture::MARKER_NAME);
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let mounted = if guard {
+        crate::clob_capture::is_mount_point(&mountinfo, capture_dir)
+    } else {
+        capture_dir.is_dir()
+    };
+    json!({
+        "mount_guard": guard,
+        "hdd_marker_present": marker.is_file(),
+        "mounted": mounted,
+        "available": capture_dir.is_dir(),
+    })
+}
+
+pub fn load_disk_catalog(capture_dir: &Path) -> Catalog {
+    load_catalog(capture_dir)
+}

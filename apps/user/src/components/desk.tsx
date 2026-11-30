@@ -5,37 +5,100 @@ import { usePathname, useRouter } from "next/navigation";
 import { FormEvent, useEffect, useState } from "react";
 import { useSession } from "@/lib/session";
 
-const links = [
-  ["/", "Dashboard"],
-  ["/accounts", "Accounts"],
-  ["/traders", "Source traders"],
-  ["/strategies", "Strategies"],
-  ["/activity", "Activity"],
-  ["/trades", "Wallet activity"],
-  ["/decisions", "Decisions"],
-  ["/orders", "Orders"],
-  ["/executions", "Executions"],
-  ["/positions", "Positions"],
-  ["/risk", "Risk"],
-  ["/settings", "Settings"],
+type NavItem = { href: string; label: string; icon: string };
+
+const mainLinks: NavItem[] = [
+  { href: "/", label: "Overview", icon: "◉" },
+  { href: "/accounts", label: "Accounts", icon: "◇" },
+  { href: "/traders", label: "Leaders", icon: "◎" },
+  { href: "/strategies", label: "Copy Strategies", icon: "⟡" },
+  { href: "/trades", label: "Leader Trades", icon: "↗" },
+  { href: "/trading", label: "Trading", icon: "⇄" },
+  { href: "/gdsm", label: "GDSM", icon: "⊞" },
+  { href: "/backtesting", label: "Backtesting", icon: "▤" },
+  { href: "/settings", label: "Settings", icon: "⚙" },
 ];
+
+const advancedLinks: NavItem[] = [
+  { href: "/activity", label: "Activity log", icon: "≡" },
+  { href: "/decisions", label: "Decisions", icon: "?" },
+  { href: "/historical-data", label: "Historical Data", icon: "◫" },
+  { href: "/risk", label: "Risk overview", icon: "!" },
+];
+
+function pathMatches(pathname: string, href: string): boolean {
+  if (href === "/") return pathname === "/";
+  if (href === "/trading") {
+    return (
+      pathname === "/trading" ||
+      pathname === "/orders" ||
+      pathname === "/executions" ||
+      pathname === "/positions"
+    );
+  }
+  if (href === "/backtesting") {
+    return pathname === "/backtesting" || pathname === "/backtests" || pathname.startsWith("/backtests/");
+  }
+  if (href === "/trades") return pathname === "/trades" || pathname.startsWith("/trades/");
+  if (href === "/traders") return pathname === "/traders" || pathname.startsWith("/traders/");
+  if (href === "/strategies") return pathname === "/strategies" || pathname.startsWith("/strategies/");
+  if (href === "/accounts") return pathname === "/accounts" || pathname.startsWith("/accounts/");
+  if (href === "/gdsm") return pathname === "/gdsm" || pathname.startsWith("/gdsm/");
+  if (href === "/historical-data") return pathname === "/historical-data" || pathname.startsWith("/historical-data/");
+  if (href === "/market-data") return pathname === "/market-data" || pathname.startsWith("/market-data/");
+  return pathname === href || pathname.startsWith(`${href}/`);
+}
+
+function isAdvancedActive(pathname: string): boolean {
+  return advancedLinks.some((link) => pathMatches(pathname, link.href));
+}
 
 export function Desk({ children }: { children: React.ReactNode }) {
   const { user, ready, logout } = useSession();
   const pathname = usePathname();
   const router = useRouter();
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
   useEffect(() => {
     if (ready && !user) router.replace("/login");
   }, [ready, user, router]);
+
+  useEffect(() => {
+    if (isAdvancedActive(pathname)) setAdvancedOpen(true);
+  }, [pathname]);
+
   if (!ready || !user) return <main>Loading session…</main>;
+
   return (
     <div className="shell">
-      <nav>
+      <nav aria-label="Main">
         <strong>Pom-Market</strong>
-        {links.map(([href, label]) => (
-          <Link key={href} href={href} className={pathname === href ? "active" : ""}>{label}</Link>
+        {mainLinks.map((link) => (
+          <Link key={link.href} href={link.href} className={pathMatches(pathname, link.href) ? "active" : ""}>
+            <span className="nav-icon" aria-hidden>
+              {link.icon}
+            </span>
+            {link.label}
+          </Link>
         ))}
-        <button className="ghost" onClick={() => logout().then(() => router.push("/login"))}>Log out</button>
+        <details className="nav-advanced" open={advancedOpen} onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}>
+          <summary>Advanced / Diagnostics</summary>
+          {advancedLinks.map((link) => (
+            <Link
+              key={link.href}
+              href={link.href}
+              className={pathMatches(pathname, link.href) ? "active" : "nav-advanced-link"}
+            >
+              <span className="nav-icon" aria-hidden>
+                {link.icon}
+              </span>
+              {link.label}
+            </Link>
+          ))}
+        </details>
+        <button className="ghost nav-logout" onClick={() => logout().then(() => router.push("/login"))}>
+          Log out
+        </button>
       </nav>
       <main>{children}</main>
     </div>
@@ -126,10 +189,18 @@ export function useResource<T>(
 }
 
 export function Field({ label, children }: { label: string; children: React.ReactNode }) {
-  return <label>{label}<div>{children}</div></label>;
+  return (
+    <label>
+      {label}
+      <div>{children}</div>
+    </label>
+  );
 }
 
-export async function submitJson(event: FormEvent<HTMLFormElement>, action: (body: Record<string, FormDataEntryValue>) => Promise<void>) {
+export async function submitJson(
+  event: FormEvent<HTMLFormElement>,
+  action: (body: Record<string, FormDataEntryValue>) => Promise<void>,
+) {
   event.preventDefault();
   const body = Object.fromEntries(new FormData(event.currentTarget).entries());
   await action(body);

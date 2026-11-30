@@ -12,6 +12,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/pom-api /usr/local/bin/pom-api
 COPY --from=build /src/target/release/pom-worker /usr/local/bin/pom-worker
+COPY --from=build /src/target/release/pom-clob-capture /usr/local/bin/pom-clob-capture
 USER nobody
 EXPOSE 4321
 CMD ["pom-api"]

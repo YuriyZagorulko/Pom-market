@@ -1,6 +1,10 @@
 # Local development overlay. Keeps postgres volume and ports from docker-compose.yml.
 # Usage: docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
 
+x-capture-dev-env: &capture_dev_env
+  CLOB_CAPTURE_DATA_DIR: /var/lib/pommarket-capture
+  CLOB_CAPTURE_MOUNT_GUARD: "0"
+
 services:
   api:
     build:
@@ -14,8 +18,10 @@ services:
       - ./backend:/src
       - cargo-target-api:/src/target-api
       - cargo-registry:/usr/local/cargo/registry
+      - capture-data-dev:/var/lib/pommarket-capture
     environment:
       CARGO_TARGET_DIR: /src/target-api
+      <<: *capture_dev_env
 
   worker:
     build:
@@ -29,8 +35,10 @@ services:
       - ./backend:/src
       - cargo-target-worker:/src/target-worker
       - cargo-registry:/usr/local/cargo/registry
+      - capture-data-dev:/var/lib/pommarket-capture
     environment:
       CARGO_TARGET_DIR: /src/target-worker
+      <<: *capture_dev_env
 
   admin:
     build:
@@ -82,3 +90,4 @@ volumes:
   cargo-target-api:
   cargo-target-worker:
   cargo-registry:
+  capture-data-dev:

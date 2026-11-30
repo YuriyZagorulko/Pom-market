@@ -7,7 +7,8 @@
 # Coolify: point the Compose resource at this file and attach public domains to
 # user (4323), admin (4322), and optionally api (4321). Postgres/worker stay internal.
 #
-# See docs/deployment/COOLIFY.md
+# See docs/PRODUCTION_DEPLOYMENT.md and docs/deployment/COOLIFY.md
+# CLOB capture: docker-compose.capture.yml + scripts/clob-capture-up.sh (not part of this file).
 
 name: pom-market
 

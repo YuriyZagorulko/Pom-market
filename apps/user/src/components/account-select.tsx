@@ -11,19 +11,23 @@ export function AccountSelect({
   value,
   onChange,
   placeholder = "All accounts",
+  showLabel = false,
 }: {
   value: string;
   onChange: (accountId: string | null) => void;
   placeholder?: string;
+  showLabel?: boolean;
 }) {
   const { data, loading, error } = useResource<TradingAccount[]>("/api/v1/accounts");
   const accounts = Array.isArray(data) ? data : [];
 
   return (
-    <label className="account-select">
-      <span className="muted" style={{ fontSize: "0.85rem" }}>
-        Account
-      </span>
+    <div className="account-select">
+      {showLabel ? (
+        <span className="simple-field-label" style={{ display: "block" }}>
+          Account
+        </span>
+      ) : null}
       <select
         value={value}
         disabled={loading}
@@ -47,6 +51,6 @@ export function AccountSelect({
           No accounts yet
         </span>
       )}
-    </label>
+    </div>
   );
 }

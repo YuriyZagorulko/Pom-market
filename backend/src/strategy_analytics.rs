@@ -77,6 +77,10 @@ pub struct StrategyMetrics {
     pub reserved_capital_usd: Decimal,
     pub available_capital_usd: Decimal,
     pub invested_capital_usd: Decimal,
+    /// `paper_ledger_only` when the figure is the paper cash ledger, not live exchange capital.
+    pub invested_capital_quality: &'static str,
+    /// `known`, `partial`, or `unavailable` when a fee rate could not be converted to dollars.
+    pub fees_quality: &'static str,
     pub positions_market_value_usd: Decimal,
     pub realized_pnl_usd: Decimal,
     pub unrealized_pnl_usd: Decimal,
@@ -93,6 +97,8 @@ pub struct StrategyMetrics {
     pub capital_funding_status: CapitalFundingStatus,
     pub mark_quality: &'static str,
     pub mark_quality_note: Option<String>,
+    /// True when at least one confirmed live position has no fresh book mark.
+    pub unrealized_withheld: bool,
     /// Primary ROI/PnL view uses CLOB fills only; legacy position lots may pre-date labeling.
     pub performance_fill_scope: &'static str,
     pub clob_fill_count: i64,
@@ -148,6 +154,8 @@ pub struct ActivityFillLeg {
     pub notional_usd: Decimal,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fee_usd: Option<Decimal>,
+    #[serde(default)]
+    pub fee_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -179,6 +187,7 @@ pub struct ActivityRow {
     pub sizing_explanation: Option<String>,
     pub order_id: Option<Uuid>,
     pub order_status: Option<String>,
+    pub accounting_state: Option<String>,
     pub submitted_at: Option<DateTime<Utc>>,
     pub fill_id: Option<Uuid>,
     pub filled_at: Option<DateTime<Utc>>,
@@ -291,6 +300,35 @@ async fn token_mark(
     token_id: &str,
     avg_price: Decimal,
 ) -> anyhow::Result<TokenMark> {
+    let live_mark: Option<(Option<Decimal>, Option<DateTime<Utc>>, String)> = sqlx::query_as(
+        "SELECT mark_price_usd, mark_observed_at, quantity_reliability
+         FROM positions
+         WHERE strategy_id = $1 AND token_id = $2 AND operating_mode = 'live_trading' AND open_shares > 0
+         LIMIT 1",
+    )
+    .bind(strategy_id)
+    .bind(token_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some((mark, observed, reliability)) = live_mark {
+        if reliability == "exchange_confirmed" {
+            if let (Some(price), Some(at)) = (mark, observed) {
+                let stale = Utc::now().signed_duration_since(at).num_seconds() > STALE_MARK_SECONDS;
+                if !stale && price > Decimal::ZERO {
+                    return Ok(TokenMark {
+                        price,
+                        source: "order_book",
+                        observed_at: Some(at),
+                    });
+                }
+            }
+            return Ok(TokenMark {
+                price: avg_price,
+                source: "unmarked",
+                observed_at: observed,
+            });
+        }
+    }
     let row: Option<(Decimal, DateTime<Utc>)> = sqlx::query_as(
         "SELECT f.price, f.filled_at FROM fills f
          JOIN orders o ON o.id = f.order_id
@@ -405,7 +443,25 @@ pub async fn compute_metrics(
          FROM fills f
          JOIN orders o ON o.id = f.order_id
          JOIN copy_decisions d ON d.id = o.decision_id
-         WHERE d.strategy_id = $1 AND f.paper_execution_mode = 'clob'",
+         WHERE d.strategy_id = $1
+           AND f.fee_status <> 'unknown'
+           AND (f.paper_execution_mode = 'clob' OR f.ledger_basis = 'exchange_confirmed')",
+    )
+    .bind(strategy_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let unknown_fee_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM fills f
+         JOIN orders o ON o.id = f.order_id
+         JOIN copy_decisions d ON d.id = o.decision_id
+         WHERE d.strategy_id = $1 AND f.fee_status = 'unknown' AND f.fee_usd IS NULL",
+    )
+    .bind(strategy_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let operating_mode: String = sqlx::query_scalar(
+        "SELECT operating_mode FROM copy_strategies WHERE id = $1",
     )
     .bind(strategy_id)
     .fetch_one(&mut *tx)
@@ -462,14 +518,20 @@ pub async fn compute_metrics(
     let mut market_value = Decimal::ZERO;
     let mut saw_estimate = false;
     let mut saw_stale = false;
+    let mut saw_unmarked = false;
 
-    for (_, token_id, _, _, open_shares, avg_price, _, _) in &position_rows {
+    for (_, token_id, _, _, open_shares, avg_price, cost_basis, _) in &position_rows {
         let tm = token_mark(&mut tx, strategy_id, token_id, *avg_price).await?;
         if tm.source == "cost_basis_estimate" {
             saw_estimate = true;
         }
         if tm.source == "last_fill_stale" {
             saw_stale = true;
+        }
+        if tm.source == "unmarked" {
+            saw_unmarked = true;
+            market_value += *cost_basis;
+            continue;
         }
         let mv = (open_shares * tm.price).round_dp(8);
         market_value += mv;
@@ -596,6 +658,18 @@ pub async fn compute_metrics(
         reserved_capital_usd: reserved_cap,
         available_capital_usd: available_cap,
         invested_capital_usd: invested_cap,
+        invested_capital_quality: if operating_mode == "live_trading" {
+            "paper_ledger_only"
+        } else {
+            "strategy_ledger"
+        },
+        fees_quality: if unknown_fee_count > 0 && fees <= Decimal::ZERO {
+            "unavailable"
+        } else if unknown_fee_count > 0 {
+            "partial"
+        } else {
+            "known"
+        },
         positions_market_value_usd: market_value,
         realized_pnl_usd: realized,
         unrealized_pnl_usd: unrealized,
@@ -607,6 +681,8 @@ pub async fn compute_metrics(
         total_trades_count: trades,
         mark_quality: if position_rows.is_empty() {
             "n/a"
+        } else if saw_unmarked {
+            "unmarked"
         } else if saw_estimate {
             "estimated"
         } else if saw_stale {
@@ -614,8 +690,14 @@ pub async fn compute_metrics(
         } else {
             "last_fill"
         },
+        unrealized_withheld: saw_unmarked,
         mark_quality_note: if position_rows.is_empty() {
             None
+        } else if saw_unmarked {
+            Some(
+                "A confirmed live position has no fresh order-book mark, so its unrealized PnL is withheld."
+                    .into(),
+            )
         } else if saw_estimate {
             Some(
                 "Some marks use average entry (no strategy fill yet); not a live market price."
@@ -898,14 +980,26 @@ fn sizing_audit_decimal(audit: &serde_json::Value, key: &str) -> Option<Decimal>
     audit.get(key).and_then(json_decimal)
 }
 
-fn execution_status(decision_status: &str, order_status: Option<&str>) -> String {
+#[cfg(test)]
+fn execution_status(
+    decision_status: &str,
+    order_status: Option<&str>,
+    accounting_state: Option<&str>,
+) -> String {
     if decision_status == "rejected" || decision_status == "skipped" {
         return "skipped".into();
     }
+    match accounting_state {
+        Some("fully_confirmed") => return "executed".into(),
+        Some("partially_confirmed") => return "partial".into(),
+        _ => {}
+    }
     match order_status {
-        Some("filled") => "executed".into(),
-        Some("partially_filled") => "partial".into(),
-        Some("failed") | Some("rejected") | Some("cancelled") => "failed".into(),
+        Some("failed") | Some("rejected") | Some("cancelled")
+            if accounting_state.unwrap_or("not_confirmed") == "not_confirmed" =>
+        {
+            "failed".into()
+        }
         Some(_) => "pending".into(),
         None if decision_status == "approved" => "no_order".into(),
         _ => "skipped".into(),
@@ -944,10 +1038,11 @@ WITH decision_feed AS (
         (f.fill_id IS NOT NULL) AS has_fill,
         CASE
             WHEN d.status IN ('rejected', 'skipped') THEN 'skipped'
-            WHEN o.status = 'filled' THEN 'executed'
-            WHEN o.status = 'partially_filled' THEN 'partial'
-            WHEN o.status IN ('failed', 'rejected', 'cancelled') THEN 'failed'
-            WHEN o.status IS NOT NULL THEN 'pending'
+            WHEN o.accounting_state = 'fully_confirmed' THEN 'executed'
+            WHEN o.accounting_state = 'partially_confirmed' THEN 'partial'
+            WHEN o.status IN ('failed', 'rejected', 'cancelled')
+                 AND COALESCE(o.accounting_state, 'not_confirmed') = 'not_confirmed' THEN 'failed'
+            WHEN o.id IS NOT NULL THEN 'pending'
             WHEN d.status = 'approved' THEN 'no_order'
             ELSE 'skipped'
         END AS exec_status,
@@ -976,6 +1071,7 @@ WITH decision_feed AS (
         d.checks,
         o.id AS order_id,
         o.status AS order_status,
+        o.accounting_state,
         o.submitted_at,
         o.size_shares AS order_target_shares,
         f.fill_id,
@@ -1028,7 +1124,8 @@ WITH decision_feed AS (
                         'price', ff.price,
                         'shares', ff.shares,
                         'notional_usd', ff.notional_usd,
-                        'fee_usd', ff.fee_usd
+                        'fee_usd', ff.fee_usd,
+                        'fee_status', ff.fee_status
                     )
                     ORDER BY ff.filled_at ASC
                 ) FILTER (WHERE ff.id IS NOT NULL),
@@ -1065,6 +1162,7 @@ capital_feed AS (
         '{}'::jsonb AS checks,
         cle.order_id,
         NULL::text AS order_status,
+        NULL::text AS accounting_state,
         NULL::timestamptz AS submitted_at,
         NULL::numeric AS order_target_shares,
         cle.fill_id,
@@ -1126,6 +1224,7 @@ close_feed AS (
         '{}'::jsonb AS checks,
         NULL::uuid AS order_id,
         NULL::text AS order_status,
+        NULL::text AS accounting_state,
         NULL::timestamptz AS submitted_at,
         NULL::numeric AS order_target_shares,
         NULL::uuid AS fill_id,
@@ -1268,6 +1367,7 @@ pub async fn list_activity(
             let sizing_explanation = audit.and_then(crate::copy_sizing::explain_sizing_audit);
             let order_id: Option<Uuid> = row.get("order_id");
             let order_status: Option<String> = row.get("order_status");
+            let accounting_state: Option<String> = row.get("accounting_state");
             let submitted_at: Option<DateTime<Utc>> = row.get("submitted_at");
             let fill_id: Option<Uuid> = row.get("fill_id");
             let filled_at: Option<DateTime<Utc>> = row.get("filled_at");
@@ -1340,6 +1440,7 @@ pub async fn list_activity(
                 sizing_explanation,
                 order_id,
                 order_status,
+                accounting_state,
                 submitted_at,
                 fill_id,
                 filled_at,
@@ -1756,9 +1857,19 @@ mod tests {
 
     #[test]
     fn execution_status_skipped_vs_executed() {
-        assert_eq!(execution_status("skipped", None), "skipped");
-        assert_eq!(execution_status("approved", Some("filled")), "executed");
-        assert_eq!(execution_status("approved", Some("pending")), "pending");
+        assert_eq!(execution_status("skipped", None, None), "skipped");
+        assert_eq!(
+            execution_status("approved", Some("filled"), Some("fully_confirmed")),
+            "executed"
+        );
+        assert_eq!(
+            execution_status("approved", Some("filled"), Some("awaiting_confirmation")),
+            "pending"
+        );
+        assert_eq!(
+            execution_status("approved", Some("pending"), Some("not_confirmed")),
+            "pending"
+        );
     }
 
     #[test]

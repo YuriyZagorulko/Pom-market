@@ -1,0 +1,870 @@
+//! GDSM historical run. Decisions, fills, and merges come from `gdsm::step`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rust_decimal::prelude::MathematicalOps;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use crate::gdsm::{step, Aggressor, EngineState, GdsmConfig, Leg, MarketSnap, QuoteMode, SimMode, StepInput};
+
+use super::catalog::{Catalog, MarketEntry};
+use super::replay::{apply_book, sort_events, ReplayEvent, ReplayKind};
+
+pub const STRATEGY_VERSION: &str = "gdsm-step-1";
+pub const EXECUTION_MODEL: &str = "gdsm-paper-step";
+
+#[derive(Clone, Debug)]
+pub struct MarketSpec {
+    pub condition_id: String,
+    pub yes_token: String,
+    pub no_token: String,
+    pub title: String,
+    pub event_group: String,
+    pub end_ts: i64,
+    pub tags: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunSpec {
+    pub capital: Decimal,
+    pub markets: Vec<MarketSpec>,
+    pub quote_mode: QuoteMode,
+    pub sim_mode: SimMode,
+    pub config: GdsmConfig,
+    pub slippage_bps: i32,
+    pub latency_ms: i64,
+    pub max_steps: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ExecutionModel {
+    pub strategy_version: String,
+    pub execution_model: String,
+    pub fee_model: String,
+    pub slippage_model: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CurvePoint {
+    pub ts: i64,
+    pub value: Decimal,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DailyPnl {
+    pub day: i64,
+    pub pnl: Decimal,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct JournalEntry {
+    pub ts: i64,
+    pub notes: Vec<String>,
+    pub placed: Vec<String>,
+    pub fills: u64,
+    pub merges: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct InventoryView {
+    pub condition_id: String,
+    pub yes_shares: Decimal,
+    pub no_shares: Decimal,
+    pub paired: Decimal,
+    pub residual_yes: Decimal,
+    pub residual_no: Decimal,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SegmentRef {
+    pub sha256: String,
+    pub provider: String,
+    pub dataset: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct HistoricalReport {
+    pub strategy_id: String,
+    pub strategy_version: String,
+    pub execution_model: String,
+    pub fee_model: String,
+    pub slippage_model: String,
+    pub initial_capital: Decimal,
+    pub final_capital: Decimal,
+    pub net_pnl: Decimal,
+    pub roi: Decimal,
+    pub max_drawdown: Decimal,
+    pub equity_curve: Vec<CurvePoint>,
+    pub cumulative_pnl: Vec<CurvePoint>,
+    pub drawdown_curve: Vec<CurvePoint>,
+    pub daily_pnl: Vec<DailyPnl>,
+    pub orders: u64,
+    pub fills: u64,
+    pub partial_fills: u64,
+    pub rejected: u64,
+    pub paired_markets: u64,
+    pub merges: u64,
+    pub fees: Decimal,
+    pub open_inventory: Vec<InventoryView>,
+    pub realized_pnl: Decimal,
+    pub unrealized_pnl: Decimal,
+    pub journal: Vec<JournalEntry>,
+    pub segments: Vec<SegmentRef>,
+    pub fingerprint: String,
+    pub assumptions: Vec<String>,
+    pub gaps: u64,
+    pub stopped: bool,
+    pub next_step: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Resume {
+    pub state: EngineState,
+    pub next_step: usize,
+    /// Report series produced by the steps before `next_step`.
+    /// A process restart keeps them so the finished report matches a continuous run.
+    #[serde(default)]
+    pub journal: Vec<JournalEntry>,
+    #[serde(default)]
+    pub equity_curve: Vec<CurvePoint>,
+    #[serde(default)]
+    pub drawdown_curve: Vec<CurvePoint>,
+    #[serde(default)]
+    pub daily_pnl: Vec<DailyPnl>,
+    #[serde(default)]
+    pub rejected_notes: BTreeSet<String>,
+}
+
+impl Resume {
+    pub fn carry(output: &RunOutput) -> Self {
+        Self {
+            state: output.state.clone(),
+            next_step: output.report.next_step,
+            journal: output.report.journal.clone(),
+            equity_curve: output.report.equity_curve.clone(),
+            drawdown_curve: output.report.drawdown_curve.clone(),
+            daily_pnl: output.report.daily_pnl.clone(),
+            rejected_notes: output
+                .report
+                .journal
+                .iter()
+                .flat_map(|entry| entry.notes.iter().cloned())
+                .filter(|note| note.contains("insufficient") || note.contains("capital limit") || note.contains("rejected"))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Coverage {
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunOutput {
+    pub report: HistoricalReport,
+    pub state: EngineState,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Preflight {
+    pub ready: bool,
+    pub reasons: Vec<String>,
+    pub markets: usize,
+    pub assumptions: Vec<String>,
+}
+
+pub fn assumptions() -> Vec<String> {
+    vec![
+        "GDSM uses its paper step. A quote is not a live order and a merge is not a Polygon transaction.".into(),
+        "The GDSM clock is Unix seconds. Rows inside one second apply in (timestamp, ordinal, sha, row) order before the step.".into(),
+        "A new quote cannot fill on a print from the same second. The fill price is the later print, not the price seen when the quote was chosen.".into(),
+        "The archive does not contain our queue position. Conservative mode ignores a print at the limit. An optimistic queue fill is an estimate.".into(),
+        "Configured slippage worsens the print before the step. It is not a measured historical slippage.".into(),
+        "YES/NO labels and the market end time come from the run when the parquet row does not carry them.".into(),
+        "Volatility and jump use only mids already seen. A gap makes both books unusable until each token has a new snapshot.".into(),
+        "Inside one second the step sees the book after every row of that second. A print can fill an older order at the print price. It cannot fill the quote placed by the same step.".into(),
+        "Residual unpaired shares stay invested. They are not marked to market and are not realized profit.".into(),
+        "Daily PnL uses UTC unix days (timestamp / 86400).".into(),
+        "One print size is shared across resting orders. A later order cannot take shares an earlier order already took.".into(),
+        "RTDS, Data API, and Polygon rows can add prints. They do not contain an L2 book, so they cannot carry a GDSM backtest alone.".into(),
+        "Paper accounting, Copy Trading, and the archive checkpoints are not written.".into(),
+    ]
+}
+
+pub fn preflight(catalog: &Catalog, markets: &[MarketSpec], sources: &[String], coverage: &Coverage) -> Preflight {
+    let mut reasons = Vec::new();
+    if markets.is_empty() {
+        reasons.push("select at least one market".into());
+    }
+    if coverage.from_ms.is_some_and(|from| coverage.to_ms.is_some_and(|to| from > to)) {
+        reasons.push("the requested period ends before it starts".into());
+    }
+    let wants_l2 = sources.is_empty() || sources.iter().any(|source| source.contains("l2_capture"));
+    if !wants_l2 {
+        reasons.push("GDSM needs the CLOB L2 capture. Trade-only sources do not restore the book.".into());
+    }
+    for market in markets {
+        if let Err(err) = validate_market(market) {
+            reasons.push(err);
+            continue;
+        }
+        match catalog.markets.get(&market.condition_id) {
+            None => reasons.push(format!("{} is not in the catalog", market.condition_id)),
+            Some(entry) => reasons.extend(market_blockers(entry, market, coverage)),
+        }
+    }
+    Preflight { ready: reasons.is_empty(), reasons, markets: markets.len(), assumptions: assumptions() }
+}
+
+pub fn validate_market(market: &MarketSpec) -> Result<(), String> {
+    if market.condition_id.is_empty() {
+        return Err("condition id is empty".into());
+    }
+    if market.yes_token.is_empty() || market.no_token.is_empty() {
+        return Err(format!("{} needs explicit YES and NO token ids", market.condition_id));
+    }
+    if market.yes_token == market.no_token {
+        return Err(format!("{} YES and NO token ids are the same", market.condition_id));
+    }
+    if market.end_ts <= 0 {
+        return Err(format!("{} needs an explicit expiration timestamp", market.condition_id));
+    }
+    Ok(())
+}
+
+fn market_blockers(entry: &MarketEntry, market: &MarketSpec, coverage: &Coverage) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let yes = entry.tokens.get(&market.yes_token);
+    let no = entry.tokens.get(&market.no_token);
+    if yes.map(|token| token.books).unwrap_or(0) == 0 || no.map(|token| token.books).unwrap_or(0) == 0 {
+        reasons.push(format!("{} needs L2 snapshots for both YES and NO. Trade prints alone are not a GDSM backtest.", market.condition_id));
+    }
+    if entry.gaps > 0 {
+        reasons.push(format!("{} has {} gaps. A full GDSM run stays blocked while a gap is inside the catalogued history.", market.condition_id, entry.gaps));
+    }
+    if !entry.manifest_ok {
+        reasons.push(format!("{} has a manifest or checksum problem", market.condition_id));
+    }
+    if let Some(from) = coverage.from_ms {
+        match entry.min_ts_ms {
+            Some(min) if min <= from => {}
+            _ => reasons.push(format!("{} does not cover the start of the requested period", market.condition_id)),
+        }
+    }
+    if let Some(to) = coverage.to_ms {
+        match entry.max_ts_ms {
+            Some(max) if max >= to => {}
+            _ => reasons.push(format!("{} does not cover the end of the requested period", market.condition_id)),
+        }
+    }
+    reasons
+}
+
+pub fn run_gdsm(events: Vec<ReplayEvent>, spec: &RunSpec, resume: Option<Resume>) -> Result<RunOutput, String> {
+    if spec.capital <= Decimal::ZERO {
+        return Err("capital must be positive".into());
+    }
+    if spec.markets.is_empty() {
+        return Err("select at least one market".into());
+    }
+    for market in &spec.markets {
+        validate_market(market)?;
+    }
+    let mut events = events;
+    sort_events(&mut events);
+    let groups = group_seconds(events);
+    let carried = match resume {
+        Some(item) => {
+            if item.next_step > groups.len() {
+                return Err("resume step is past the tape".into());
+            }
+            if item.state.capital.bankroll != spec.capital {
+                return Err("resume bankroll does not match this run".into());
+            }
+            if !item.state.capital.identity_ok() {
+                return Err("resume capital identity is broken".into());
+            }
+            if item.next_step == 0 && (!item.state.fills.is_empty() || !item.state.orders.is_empty() || !item.state.merges.is_empty()) {
+                return Err("resume cursor is at the start but the saved state already has activity".into());
+            }
+            let daily = item.daily_pnl.into_iter().map(|row| (row.day, row.pnl)).collect::<BTreeMap<_, _>>();
+            (item.state, item.next_step, item.journal, item.equity_curve, item.drawdown_curve, daily, item.rejected_notes)
+        }
+        None => (EngineState::new(spec.capital), 0, Vec::new(), Vec::new(), Vec::new(), BTreeMap::new(), BTreeSet::new()),
+    };
+    let (mut state, start, mut journal, mut equity, mut drawdown, mut daily, mut rejected_notes) = carried;
+    let mut books: BTreeMap<String, TokenBook> = BTreeMap::new();
+    let mut history: Vec<(i64, BTreeMap<String, TokenBook>)> = Vec::new();
+    let mut last_mid: BTreeMap<String, Decimal> = BTreeMap::new();
+    let mut mid_window: BTreeMap<String, Vec<Decimal>> = BTreeMap::new();
+    let mut gaps = 0u64;
+    let mut stopped = false;
+    let mut next_step = groups.len();
+    let mut executed = 0usize;
+    for (index, (second, rows)) in groups.iter().enumerate() {
+        let mut prints: BTreeMap<String, Vec<crate::gdsm::Print>> = BTreeMap::new();
+        for event in rows {
+            let book = books.entry(event.token_id.clone()).or_default();
+            match &event.kind {
+                ReplayKind::Gap { .. } => {
+                    gaps += 1;
+                    book.gap = true;
+                    book.bids.clear();
+                    book.asks.clear();
+                }
+                ReplayKind::Trade { id, price, size, aggressor_sell } => {
+                    if book.gap {
+                        continue;
+                    }
+                    let Some(leg) = leg_of(event, spec) else {
+                        continue;
+                    };
+                    let worsened = worsen(*price, spec.slippage_bps);
+                    prints.entry(event.condition_id.clone()).or_default().push(crate::gdsm::Print {
+                        id: id.clone(),
+                        leg,
+                        price: worsened,
+                        size: *size,
+                        ts: *second,
+                        aggressor: if *aggressor_sell { Aggressor::Sell } else { Aggressor::Buy },
+                    });
+                }
+                other => {
+                    if matches!(other, ReplayKind::Book { .. }) {
+                        book.gap = false;
+                        book.snapshot_ms = Some(event.ts_ms);
+                    }
+                    if !book.gap {
+                        apply_book(&mut book.bids, &mut book.asks, other);
+                        if let ReplayKind::Book { tick, .. } = other {
+                            book.tick = *tick;
+                        }
+                    }
+                }
+            }
+        }
+        history.push((*second * 1000, books.clone()));
+        let visible = books_at(&history, *second * 1000 - spec.latency_ms.max(0));
+        let snaps = snaps_of(spec, *second, &visible, &prints, &mut last_mid, &mut mid_window);
+        if index < start {
+            continue;
+        }
+        let before_fills = state.fills.len();
+        let before_realized = state.capital.realized;
+        let report = step(
+            &mut state,
+            StepInput { now: *second, mode: spec.quote_mode, sim: spec.sim_mode, config: &spec.config, snaps: &snaps },
+        );
+        for note in &report.notes {
+            if note.contains("insufficient") || note.contains("capital limit") || note.contains("rejected") {
+                rejected_notes.insert(note.clone());
+            }
+        }
+        journal.push(JournalEntry {
+            ts: *second,
+            notes: report.notes,
+            placed: report.placed,
+            fills: (state.fills.len() - before_fills) as u64,
+            merges: report.new_merges.len() as u64,
+        });
+        let eq = state.capital.equity();
+        equity.push(CurvePoint { ts: *second, value: eq });
+        drawdown.push(CurvePoint { ts: *second, value: state.max_drawdown });
+        let day = second.div_euclid(86_400);
+        *daily.entry(day).or_insert(Decimal::ZERO) += state.capital.realized - before_realized;
+        executed += 1;
+        if spec.max_steps.is_some_and(|limit| executed >= limit) {
+            stopped = true;
+            next_step = index + 1;
+            break;
+        }
+    }
+    let initial = spec.capital;
+    let final_capital = state.capital.equity();
+    let net = final_capital - initial;
+    let roi = if initial > Decimal::ZERO { net / initial } else { Decimal::ZERO };
+    let fees: Decimal = state.fills.iter().map(|fill| fill.fee).sum();
+    let segments = segment_refs(&groups);
+    let fingerprint = idempotency_key(spec, &segments.iter().map(|segment| segment.sha256.clone()).collect::<Vec<_>>());
+    let report = HistoricalReport {
+        strategy_id: "gdsm".into(),
+        strategy_version: STRATEGY_VERSION.into(),
+        execution_model: EXECUTION_MODEL.into(),
+        fee_model: format!("gdsm-fee-bps:{}", spec.config.fee_bps),
+        slippage_model: format!("worse-print-bps:{}", spec.slippage_bps),
+        initial_capital: initial,
+        final_capital,
+        net_pnl: net,
+        roi,
+        max_drawdown: state.max_drawdown,
+        cumulative_pnl: equity.iter().map(|point| CurvePoint { ts: point.ts, value: point.value - initial }).collect(),
+        equity_curve: equity,
+        drawdown_curve: drawdown,
+        daily_pnl: daily.into_iter().map(|(day, pnl)| DailyPnl { day, pnl }).collect(),
+        orders: state.orders.len() as u64,
+        fills: state.fills.len() as u64,
+        partial_fills: count_partials(&state),
+        rejected: rejected_notes.len() as u64,
+        paired_markets: state.stats.markets_paired,
+        merges: state.merges.len() as u64,
+        fees,
+        open_inventory: state
+            .markets
+            .values()
+            .map(|market| InventoryView {
+                condition_id: market.condition_id.clone(),
+                yes_shares: market.yes_shares,
+                no_shares: market.no_shares,
+                paired: market.paired(),
+                residual_yes: market.unpaired(Leg::Yes),
+                residual_no: market.unpaired(Leg::No),
+            })
+            .collect(),
+        realized_pnl: state.capital.realized,
+        unrealized_pnl: state.unrealized_pair_pnl(&spec.config),
+        journal,
+        segments,
+        fingerprint,
+        assumptions: assumptions(),
+        gaps,
+        stopped,
+        next_step,
+    };
+    Ok(RunOutput { report, state })
+}
+
+#[derive(Clone, Debug, Default)]
+struct TokenBook {
+    bids: BTreeMap<Decimal, Decimal>,
+    asks: BTreeMap<Decimal, Decimal>,
+    tick: Decimal,
+    snapshot_ms: Option<i64>,
+    gap: bool,
+}
+
+fn group_seconds(events: Vec<ReplayEvent>) -> Vec<(i64, Vec<ReplayEvent>)> {
+    let mut groups: Vec<(i64, Vec<ReplayEvent>)> = Vec::new();
+    for event in events {
+        let second = event.ts_ms.div_euclid(1000);
+        if groups.last().map(|(second_key, _)| *second_key) != Some(second) {
+            groups.push((second, Vec::new()));
+        }
+        groups.last_mut().unwrap().1.push(event);
+    }
+    groups
+}
+
+fn books_at(history: &[(i64, BTreeMap<String, TokenBook>)], at_ms: i64) -> BTreeMap<String, TokenBook> {
+    history.iter().rev().find(|(ts, _)| *ts <= at_ms).map(|(_, books)| books.clone()).unwrap_or_default()
+}
+
+fn snaps_of(
+    spec: &RunSpec,
+    now: i64,
+    books: &BTreeMap<String, TokenBook>,
+    prints: &BTreeMap<String, Vec<crate::gdsm::Print>>,
+    last_mid: &mut BTreeMap<String, Decimal>,
+    window: &mut BTreeMap<String, Vec<Decimal>>,
+) -> Vec<MarketSnap> {
+    spec.markets
+        .iter()
+        .filter_map(|market| {
+            let yes = books.get(&market.yes_token)?;
+            let no = books.get(&market.no_token)?;
+            let yes_book = to_book(yes);
+            let no_book = to_book(no);
+            let mid = yes_book.microprice();
+            let jump = mid.and_then(|price| last_mid.get(&market.condition_id).map(|prior| (price - *prior).abs())).unwrap_or(Decimal::ZERO);
+            let samples = window.entry(market.condition_id.clone()).or_default();
+            let volatility = deviation(samples);
+            if let Some(price) = mid {
+                samples.push(price);
+                if samples.len() > 8 {
+                    samples.remove(0);
+                }
+                last_mid.insert(market.condition_id.clone(), price);
+            }
+            let expired = now >= market.end_ts;
+            let data_ok = !expired && !yes.gap && !no.gap && yes.snapshot_ms.is_some() && no.snapshot_ms.is_some() && yes_book.valid() && no_book.valid();
+            let book_ts = yes.snapshot_ms.unwrap_or(0).min(no.snapshot_ms.unwrap_or(0)) / 1000;
+            Some(MarketSnap {
+                condition_id: market.condition_id.clone(),
+                event_group: market.event_group.clone(),
+                title: market.title.clone(),
+                yes_token: market.yes_token.clone(),
+                no_token: market.no_token.clone(),
+                liquidity_usd: yes_book.bid_depth_usd() + no_book.bid_depth_usd(),
+                yes: yes_book,
+                no: no_book,
+                trades: prints.get(&market.condition_id).cloned().unwrap_or_default(),
+                data_ok,
+                book_ts,
+                jump,
+                volatility,
+                neg_risk: false,
+                closed: expired,
+                resolved: false,
+                end_ts: market.end_ts,
+                tags: market.tags.clone(),
+                binary: true,
+                signed_flow: Decimal::ZERO,
+            })
+        })
+        .collect()
+}
+
+fn to_book(book: &TokenBook) -> crate::gdsm::Book {
+    crate::gdsm::Book {
+        bids: book.bids.iter().map(|(price, size)| crate::gdsm::Level { price: *price, size: *size }).collect(),
+        asks: book.asks.iter().map(|(price, size)| crate::gdsm::Level { price: *price, size: *size }).collect(),
+        tick_size: if book.tick > Decimal::ZERO { book.tick } else { Decimal::new(1, 2) },
+    }
+}
+
+fn leg_of(event: &ReplayEvent, spec: &RunSpec) -> Option<Leg> {
+    let market = spec.markets.iter().find(|market| market.condition_id == event.condition_id)?;
+    if event.token_id == market.yes_token && market.yes_token != market.no_token {
+        Some(Leg::Yes)
+    } else if event.token_id == market.no_token {
+        Some(Leg::No)
+    } else {
+        None
+    }
+}
+
+fn count_partials(state: &EngineState) -> u64 {
+    state
+        .orders
+        .iter()
+        .filter(|order| {
+            let fills = state.fills.iter().filter(|fill| fill.order_id == order.id).count();
+            if fills == 0 {
+                return false;
+            }
+            let completed_at_once = fills == 1 && order.filled_shares + Decimal::new(1, 7) >= order.original_shares;
+            !completed_at_once
+        })
+        .count() as u64
+}
+
+fn worsen(price: Decimal, bps: i32) -> Decimal {
+    if bps <= 0 {
+        return price;
+    }
+    price + (price * Decimal::from(bps) / Decimal::from(10_000))
+}
+
+fn deviation(samples: &[Decimal]) -> Decimal {
+    if samples.len() < 2 {
+        return Decimal::ZERO;
+    }
+    let count = Decimal::from(samples.len() as u64);
+    let mean = samples.iter().copied().sum::<Decimal>() / count;
+    let variance = samples.iter().map(|sample| (*sample - mean) * (*sample - mean)).sum::<Decimal>() / count;
+    variance.sqrt().unwrap_or(Decimal::ZERO)
+}
+
+fn segment_refs(groups: &[(i64, Vec<ReplayEvent>)]) -> Vec<SegmentRef> {
+    let mut seen = BTreeSet::new();
+    let mut refs = Vec::new();
+    for (_, rows) in groups {
+        for event in rows {
+            if event.segment_sha.is_empty() || !seen.insert(event.segment_sha.clone()) {
+                continue;
+            }
+            refs.push(SegmentRef { sha256: event.segment_sha.clone(), provider: event.provider.clone(), dataset: event.dataset.clone() });
+        }
+    }
+    refs
+}
+
+fn fingerprint_inputs(spec: &RunSpec, segments: &[String]) -> serde_json::Value {
+    let mut segments = segments.to_vec();
+    segments.sort();
+    json!({
+        "strategy": STRATEGY_VERSION,
+        "execution": EXECUTION_MODEL,
+        "capital": spec.capital,
+        "fee_bps": spec.config.fee_bps,
+        "slippage_bps": spec.slippage_bps,
+        "latency_ms": spec.latency_ms,
+        "sim": spec.sim_mode,
+        "quote": spec.quote_mode,
+        "config": spec.config,
+        "markets": spec.markets.iter().map(|market| json!({
+            "condition_id": market.condition_id,
+            "yes_token": market.yes_token,
+            "no_token": market.no_token,
+            "end_ts": market.end_ts,
+            "title": market.title,
+            "event_group": market.event_group,
+            "tags": market.tags,
+        })).collect::<Vec<_>>(),
+        "segments": segments,
+    })
+}
+
+pub fn write_synthetic_tape(dir: &std::path::Path) -> Result<(), String> {
+    use crate::clob_capture::parquet::PartWriter;
+    use crate::clob_capture::CapturedRow;
+    let base = 1_700_000_000_000i64;
+    for (token, session, bid, ask) in [("yes-tok", "yes", "0.40", "0.42"), ("no-tok", "no", "0.50", "0.52")] {
+        let mut writer = PartWriter::create(dir, "cond-hist", token, "2023-11-14", session)?;
+        for second in 0..4 {
+            let ts = base + second * 1000;
+            writer.push(second, ts * 1000, session, CapturedRow {
+                event_kind: "book".into(),
+                exchange_ts_ms: Some(ts),
+                condition_id: Some("cond-hist".into()),
+                token_id: Some(token.into()),
+                price_raw: None,
+                size_raw: None,
+                side: None,
+                source_hash: None,
+                best_bid_raw: None,
+                best_ask_raw: None,
+                bids_json: Some(format!("[{{\"price\":\"{bid}\",\"size\":\"1000\"}}]")),
+                asks_json: Some(format!("[{{\"price\":\"{ask}\",\"size\":\"1000\"}}]")),
+                tick_size_raw: Some("0.01".into()),
+                detail_raw: None,
+                raw_payload: "{}".into(),
+            });
+        }
+        if token == "yes-tok" {
+            writer.push(10, (base + 2000) * 1000, session, CapturedRow {
+                event_kind: "last_trade_price".into(),
+                exchange_ts_ms: Some(base + 2000),
+                condition_id: Some("cond-hist".into()),
+                token_id: Some(token.into()),
+                price_raw: Some("0.39".into()),
+                size_raw: Some("100".into()),
+                side: Some("SELL".into()),
+                source_hash: Some("yes-print".into()),
+                best_bid_raw: None,
+                best_ask_raw: None,
+                bids_json: None,
+                asks_json: None,
+                tick_size_raw: None,
+                detail_raw: None,
+                raw_payload: "{}".into(),
+            });
+        } else {
+            writer.push(10, (base + 2000) * 1000, session, CapturedRow {
+                event_kind: "last_trade_price".into(),
+                exchange_ts_ms: Some(base + 2000),
+                condition_id: Some("cond-hist".into()),
+                token_id: Some(token.into()),
+                price_raw: Some("0.49".into()),
+                size_raw: Some("80".into()),
+                side: Some("SELL".into()),
+                source_hash: Some("no-print".into()),
+                best_bid_raw: None,
+                best_ask_raw: None,
+                bids_json: None,
+                asks_json: None,
+                tick_size_raw: None,
+                detail_raw: None,
+                raw_payload: "{}".into(),
+            });
+        }
+        writer.close("complete")?;
+    }
+    Ok(())
+}
+
+pub fn synthetic_spec(capital: Decimal, fee_bps: i32) -> RunSpec {
+    let mut config = crate::gdsm::paper_10k();
+    config.all_binary = true;
+    config.fee_bps = fee_bps;
+    config.max_daily_loss_usd = Decimal::ZERO;
+    config.min_clip_usd = Decimal::new(10, 0);
+    config.max_clip_usd = Decimal::new(40, 0);
+    RunSpec {
+        capital,
+        markets: vec![MarketSpec {
+            condition_id: "cond-hist".into(),
+            yes_token: "yes-tok".into(),
+            no_token: "no-tok".into(),
+            title: "Synthetic binary".into(),
+            event_group: "synthetic".into(),
+            end_ts: 1_700_000_000 + 30 * 86_400,
+            tags: vec![],
+        }],
+        quote_mode: QuoteMode::Simultaneous,
+        sim_mode: SimMode::Conservative,
+        config,
+        slippage_bps: 0,
+        latency_ms: 0,
+        max_steps: None,
+    }
+}
+
+pub fn idempotency_key(spec: &RunSpec, segments: &[String]) -> String {
+    let body = fingerprint_inputs(spec, segments);
+    hex::encode(Sha256::digest(body.to_string().as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clob_capture::parquet::PartWriter;
+    use crate::clob_capture::CapturedRow;
+    use crate::gdsm::paper_10k;
+    use std::str::FromStr;
+
+    use super::super::catalog::refresh_catalog;
+    use super::super::replay::{load_events, EventFilter};
+
+    fn dec(text: &str) -> Decimal {
+        Decimal::from_str(text).unwrap()
+    }
+
+    fn spec(capital: &str, fee_bps: i32) -> RunSpec {
+        let mut config = paper_10k();
+        config.all_binary = true;
+        config.fee_bps = fee_bps;
+        config.max_daily_loss_usd = Decimal::ZERO;
+        config.min_clip_usd = dec("10");
+        config.max_clip_usd = dec("40");
+        RunSpec {
+            capital: dec(capital),
+            markets: vec![MarketSpec {
+                condition_id: "cond-hist".into(),
+                yes_token: "yes-tok".into(),
+                no_token: "no-tok".into(),
+                title: "Synthetic".into(),
+                event_group: "synthetic".into(),
+                end_ts: 1_700_000_000 + 30 * 86_400,
+                tags: vec![],
+            }],
+            quote_mode: QuoteMode::Simultaneous,
+            sim_mode: SimMode::Conservative,
+            config,
+            slippage_bps: 0,
+            latency_ms: 0,
+            max_steps: None,
+        }
+    }
+
+    fn row(kind: &str, token: &str, ts: i64, price: Option<&str>, size: Option<&str>, side: Option<&str>, bids: bool) -> CapturedRow {
+        let (bid, ask) = if token == "yes-tok" { ("0.40", "0.42") } else { ("0.50", "0.52") };
+        CapturedRow {
+            event_kind: kind.into(),
+            exchange_ts_ms: Some(ts),
+            condition_id: Some("cond-hist".into()),
+            token_id: Some(token.into()),
+            price_raw: price.map(str::to_string),
+            size_raw: size.map(str::to_string),
+            side: side.map(str::to_string),
+            source_hash: Some(format!("{kind}-{token}-{ts}")),
+            best_bid_raw: None,
+            best_ask_raw: None,
+            bids_json: bids.then(|| format!("[{{\"price\":\"{bid}\",\"size\":\"1000\"}}]")),
+            asks_json: bids.then(|| format!("[{{\"price\":\"{ask}\",\"size\":\"1000\"}}]")),
+            tick_size_raw: Some("0.01".into()),
+            detail_raw: None,
+            raw_payload: "{}".into(),
+        }
+    }
+
+    fn write_tape(dir: &std::path::Path, partial_print: bool, with_gap: bool) {
+        let base = 1_700_000_000_000i64;
+        for (token, session) in [("yes-tok", "yes"), ("no-tok", "no")] {
+            let mut writer = PartWriter::create(dir, "cond-hist", token, "2023-11-14", session).unwrap();
+            for second in 0..4 {
+                let ts = base + second * 1000;
+                writer.push(second, ts * 1000, session, row("book", token, ts, None, None, None, true));
+            }
+            if token == "yes-tok" {
+                let size = if partial_print { "10" } else { "100" };
+                writer.push(10, (base + 2000) * 1000, session, row("last_trade_price", token, base + 2000, Some("0.39"), Some(size), Some("SELL"), false));
+            } else if !partial_print {
+                writer.push(10, (base + 2000) * 1000, session, row("last_trade_price", token, base + 2000, Some("0.49"), Some("80"), Some("SELL"), false));
+            }
+            if with_gap && token == "yes-tok" {
+                writer.push(11, (base + 3000) * 1000, session, row("gap", token, base + 3000, None, None, None, false));
+            }
+            writer.close("complete").unwrap();
+        }
+    }
+
+    #[test]
+    fn synthetic_tape_pairs_merges_and_replays_the_same_result() {
+        let dir = std::env::temp_dir().join(format!("hist-run-{}", uuid::Uuid::new_v4()));
+        write_tape(&dir, false, false);
+        let catalog = refresh_catalog(&dir).unwrap();
+        let ready = preflight(&catalog, &spec("10000", 0).markets, &["polymarket_clob/l2_capture".into()], &Coverage::default());
+        assert!(ready.ready, "{:?}", ready.reasons);
+        let events = load_events(&dir, &EventFilter::default()).unwrap();
+        let once = run_gdsm(events.clone(), &spec("10000", 0), None).unwrap();
+        let twice = run_gdsm(events, &spec("10000", 0), None).unwrap();
+        assert_eq!(once.report.fingerprint, twice.report.fingerprint);
+        assert!(once.report.fills >= 2, "fills {}", once.report.fills);
+        assert!(once.report.merges >= 1, "merges {}", once.report.merges);
+        assert!(once.state.fills.iter().any(|fill| fill.price == dec("0.39")));
+        let inventory = &once.report.open_inventory[0];
+        assert!(inventory.residual_yes > Decimal::ZERO);
+        assert_eq!(inventory.paired, Decimal::ZERO);
+        assert!(once.state.capital.identity_ok());
+        assert!(once.report.assumptions.iter().any(|item| item.contains("Paper accounting")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn partial_fee_slippage_balance_gap_and_resume_match_the_full_run() {
+        let dir = std::env::temp_dir().join(format!("hist-edge-{}", uuid::Uuid::new_v4()));
+        write_tape(&dir, true, true);
+        let events = load_events(&dir, &EventFilter::default()).unwrap();
+        let mut partial_spec = spec("10000", 100);
+        partial_spec.slippage_bps = 10;
+        let partial = run_gdsm(events.clone(), &partial_spec, None).unwrap();
+        assert!(partial.report.partial_fills >= 1);
+        assert!(partial.report.fees > Decimal::ZERO);
+        assert!(partial.report.journal.iter().any(|entry| entry.notes.iter().any(|note| note.contains("gap") || note.contains("stale") || note.contains("unusable"))) || partial.report.gaps > 0);
+        let fill = partial.state.fills.iter().find(|fill| fill.leg == Leg::Yes).unwrap();
+        assert!(fill.price > dec("0.39"));
+        let poor = run_gdsm(events.clone(), &spec("5", 0), None).unwrap();
+        assert!(poor.report.rejected >= 1 || poor.report.journal.iter().any(|entry| entry.notes.iter().any(|note| note.contains("insufficient") || note.contains("capital"))));
+        let clean = std::env::temp_dir().join(format!("hist-clean-{}", uuid::Uuid::new_v4()));
+        write_tape(&clean, false, false);
+        let clean_events = load_events(&clean, &EventFilter::default()).unwrap();
+        let mut limited = spec("10000", 0);
+        limited.max_steps = Some(1);
+        let stopped = run_gdsm(clean_events.clone(), &limited, None).unwrap();
+        assert!(stopped.report.stopped);
+        let resumed = run_gdsm(clean_events.clone(), &spec("10000", 0), Some(Resume::carry(&stopped))).unwrap();
+        let full = run_gdsm(clean_events, &spec("10000", 0), None).unwrap();
+        assert_eq!(resumed.report.fills, full.report.fills);
+        assert_eq!(resumed.report.merges, full.report.merges);
+        let _ = std::fs::remove_dir_all(clean);
+        let encoded = serde_json::to_string(&resumed.state).unwrap();
+        let decoded: EngineState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.fills.len(), resumed.state.fills.len());
+        let key_a = idempotency_key(&spec("10000", 0), &["abc".into()]);
+        let key_b = idempotency_key(&spec("10000", 0), &["abc".into()]);
+        assert_eq!(key_a, key_b);
+        let trades_only = Catalog {
+            markets: [(
+                "cond-hist".into(),
+                MarketEntry {
+                    condition_id: "cond-hist".into(),
+                    trades_present: true,
+                    manifest_ok: true,
+                    ..MarketEntry::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Catalog::default()
+        };
+        let blocked = preflight(&trades_only, &spec("10000", 0).markets, &["polymarket_rtds/trades".into()], &Coverage::default());
+        assert!(!blocked.ready);
+        assert!(blocked.reasons.iter().any(|reason| reason.contains("L2")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

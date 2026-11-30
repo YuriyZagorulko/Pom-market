@@ -45,6 +45,12 @@ use crate::strategy_accounting::{
 use crate::strategy_budget::utilization_report_for_user;
 
 mod account_control;
+mod backtest_http;
+mod historical_backtest_http;
+mod gdsm_http;
+mod clob_capture_http;
+mod historical_data_http;
+mod market_data_http;
 mod strategy_control;
 mod json_num;
 mod page;
@@ -108,7 +114,7 @@ struct ErrBody {
     error: String,
 }
 
-struct ApiError(StatusCode, String);
+pub(super) struct ApiError(StatusCode, String);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
@@ -116,7 +122,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-fn bad(message: impl Into<String>) -> ApiError {
+pub(super) fn bad(message: impl Into<String>) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, message.into())
 }
 
@@ -417,7 +423,17 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/activity", get(list_activity))
         .route("/api/v1/source-trades", get(list_source_trades))
         .route("/api/v1/decisions", get(list_decisions))
+        .merge(backtest_http::routes())
+        .merge(historical_backtest_http::routes())
+        .merge(gdsm_http::routes())
+        .merge(clob_capture_http::routes())
+        .merge(historical_data_http::routes())
+        .merge(market_data_http::routes())
         .route("/api/v1/orders", get(list_orders))
+        .route(
+            "/api/v1/orders/{id}/resolve-unknown",
+            post(resolve_unknown_order),
+        )
         .route("/api/v1/fills", get(list_fills))
         .route("/api/v1/positions", get(list_positions))
         .route("/api/v1/closed-positions", get(list_closed))
@@ -3719,6 +3735,35 @@ async fn list_decisions(
     }))
 }
 
+#[derive(Deserialize)]
+struct ResolveUnknownBody {
+    action: String,
+    exchange_order_id: Option<String>,
+}
+
+async fn resolve_unknown_order(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ResolveUnknownBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    let state_name = crate::pipeline::resolve_unknown_live_post(
+        &state.pool,
+        user.id,
+        id,
+        body.action.trim(),
+        body.exchange_order_id.as_deref(),
+    )
+    .await
+    .map_err(|err| ApiError(StatusCode::CONFLICT, crate::security::redact(&err.to_string())))?;
+    Ok(Json(json!({
+        "order_id": id,
+        "accounting_state": state_name,
+        "resent": false,
+    })))
+}
+
 async fn list_orders(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3758,7 +3803,8 @@ async fn list_orders(
     .map_err(internal)?;
     let rows = sqlx::query_as::<_, OrderListRow>(
         "SELECT o.id, o.trading_account_id, o.decision_id, o.source_event_id, o.exchange_order_id, o.operating_mode, o.order_type, o.side,
-                o.token_id, o.limit_price, o.size_shares, o.status, o.error, o.created_at, o.submitted_at, o.updated_at,
+                o.token_id, o.limit_price, o.size_shares, o.status, o.accounting_state, o.size_matched,
+                o.post_resolution, o.error, o.created_at, o.submitted_at, o.updated_at,
                 se.market_title, se.outcome, se.market_icon, se.market_slug
          FROM orders o
          LEFT JOIN source_events se ON se.id = o.source_event_id
@@ -3989,7 +4035,8 @@ async fn trade_detail(
     .map_err(internal)?;
     let orders = sqlx::query_as::<_, OrderRow>(
         "SELECT id, trading_account_id, decision_id, source_event_id, exchange_order_id, operating_mode, order_type, side,
-                token_id, limit_price, size_shares, status, error, created_at, submitted_at, updated_at
+                token_id, limit_price, size_shares, status, accounting_state, size_matched, post_resolution,
+                error, created_at, submitted_at, updated_at
          FROM orders WHERE source_event_id = $1 AND user_id = $2",
     )
     .bind(id)
@@ -4062,6 +4109,10 @@ fn sizing_breakdown(
             },
             "estimated_fee_usd": fill.and_then(|fill| if fill.fee_status == "estimated" { fill.fee_usd } else { None }),
             "actual_fee_usd": fill.and_then(|fill| if fill.fee_status == "actual" { fill.fee_usd } else { None }),
+            "fee_usd": fill.and_then(|fill| match fill.fee_status.as_str() {
+                "unknown" => None,
+                _ => fill.fee_usd,
+            }),
             "fee_status": fill.map(|fill| fill.fee_status.clone())
         })
     }).collect()
@@ -4100,7 +4151,7 @@ async fn pump(mut socket: WebSocket, rx: &mut broadcast::Receiver<String>, user_
     }
 }
 
-fn require_user(
+pub(super) fn require_user(
     state: &AppState,
     headers: &HeaderMap,
     role: Option<&str>,
@@ -4140,11 +4191,13 @@ fn user_json(user: &AuthUser) -> Value {
     })
 }
 
-fn refresh_cookie(token: &str, _ttl: i64) -> Cookie<'static> {
+fn refresh_cookie(token: &str, ttl: i64) -> Cookie<'static> {
+    let max_age = ttl.clamp(60, 365 * 24 * 60 * 60);
     Cookie::build(("pom_refresh", token.to_string()))
         .http_only(true)
         .path("/")
         .same_site(axum_extra::extract::cookie::SameSite::Lax)
+        .max_age(cookie::time::Duration::seconds(max_age))
         .build()
 }
 
@@ -4389,7 +4442,7 @@ async fn audit(tx: &mut crate::db::Tx<'_>, actor: Option<Uuid>, action: &str, ta
         .await;
 }
 
-fn internal(err: impl std::fmt::Display) -> ApiError {
+pub(super) fn internal(err: impl std::fmt::Display) -> ApiError {
     tracing::error!(error = %crate::security::redact(&err.to_string()), "request failed");
     ApiError(StatusCode::INTERNAL_SERVER_ERROR, "request failed".into())
 }
@@ -4579,6 +4632,9 @@ struct OrderListRow {
     limit_price: Decimal,
     size_shares: Decimal,
     status: String,
+    accounting_state: String,
+    size_matched: Option<Decimal>,
+    post_resolution: Option<String>,
     error: Option<String>,
     created_at: chrono::DateTime<Utc>,
     submitted_at: Option<chrono::DateTime<Utc>>,
@@ -4603,6 +4659,9 @@ struct OrderRow {
     limit_price: Decimal,
     size_shares: Decimal,
     status: String,
+    accounting_state: String,
+    size_matched: Option<Decimal>,
+    post_resolution: Option<String>,
     error: Option<String>,
     created_at: chrono::DateTime<Utc>,
     submitted_at: Option<chrono::DateTime<Utc>>,

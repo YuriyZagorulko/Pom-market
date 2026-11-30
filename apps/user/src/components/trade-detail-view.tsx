@@ -80,7 +80,7 @@ export function TradeDetailView({ data }: { data: TradeBundle }) {
             </a>
           )}
           <Link className="ghost button" href="/trades">
-            Back to activity
+            Back to Leader Trades
           </Link>
         </div>
       </section>

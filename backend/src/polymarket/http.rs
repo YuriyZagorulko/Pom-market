@@ -28,6 +28,14 @@ pub struct PublicProfile {
 }
 
 impl PublicClient {
+    pub fn gamma_host(&self) -> &str {
+        &self.gamma
+    }
+
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     pub fn new(data_api: String, clob: String, gamma: String) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))

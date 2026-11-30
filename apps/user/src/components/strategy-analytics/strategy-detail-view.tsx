@@ -54,6 +54,9 @@ type Metrics = {
   funded_capital_usd: string;
   capital_funding_status: CapitalFundingStatus;
   invested_capital_usd: string;
+  invested_capital_quality?: string;
+  fees_quality?: string;
+  unrealized_withheld?: boolean;
   available_capital_usd: string;
   realized_pnl_usd: string;
   unrealized_pnl_usd: string;
@@ -207,7 +210,7 @@ export function StrategyDetailView({ id }: { id: string }) {
   return (
     <section className="strategy-detail" style={{ display: "grid", gap: 16, maxWidth: 960 }}>
       <p style={{ margin: 0 }}>
-        <Link href="/strategies">← Strategies</Link>
+        <Link href="/strategies">← Copy Strategies</Link>
       </p>
       <div className="row" style={{ alignItems: "flex-start", flexWrap: "wrap" }}>
         <div style={{ display: "grid", gap: 8 }}>
@@ -270,9 +273,18 @@ export function StrategyDetailView({ id }: { id: string }) {
                 <MetricCard label="Strategy equity" value={usd(m.equity.strategy_equity_usd)} hint={m.equity.equity_label} />
                 <MetricCard label="Total P&L" value={usd(m.total_pnl_usd)} className={pnlClass(Number(m.total_pnl_usd))} />
                 <MetricCard label="ROI" value={m.roi_percent != null ? pct(String(m.roi_percent)) : "—"} />
-                <MetricCard label="Invested" value={usd(m.invested_capital_usd)} />
+                <MetricCard
+                  label="Invested"
+                  value={usd(m.invested_capital_usd)}
+                  hint={m.invested_capital_quality === "paper_ledger_only" ? "Paper ledger only, not live capital" : undefined}
+                />
                 <MetricCard label="Realized P&L" value={usd(m.realized_pnl_usd)} className={pnlClass(Number(m.realized_pnl_usd))} />
-                <MetricCard label="Unrealized P&L" value={usd(m.unrealized_pnl_usd)} className={pnlClass(Number(m.unrealized_pnl_usd))} />
+                <MetricCard
+                  label="Unrealized P&L"
+                  value={m.unrealized_withheld ? "—" : usd(m.unrealized_pnl_usd)}
+                  className={m.unrealized_withheld ? undefined : pnlClass(Number(m.unrealized_pnl_usd))}
+                  hint={m.unrealized_withheld ? "No fresh mark" : undefined}
+                />
                 <MetricCard label="Open positions" value={String(m.open_positions_count)} />
                 <MetricCard label="Decisions" value={String(m.total_trades_count)} />
               </div>
@@ -341,7 +353,7 @@ export function StrategyDetailView({ id }: { id: string }) {
           )}
           {isEvmWalletAddress(id) && walletResolve === "not_found" && (
             <p className="warn panel" style={{ margin: 0 }}>
-              No strategy found for source wallet <code>{id}</code>. Open <Link href="/strategies">Strategies</Link>{" "}
+              No strategy found for source wallet <code>{id}</code>. Open <Link href="/strategies">Copy Strategies</Link>{" "}
               and use the account link (strategy UUID), not the trader wallet address.
             </p>
           )}

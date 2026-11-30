@@ -33,7 +33,7 @@ Browser traffic: HTTPS → Coolify proxy → **user** / **admin**. Next.js proxi
    - Build context: repo root (default)
 5. **Environment variables:** paste from `.env.production.example`, run `./scripts/generate-secrets.sh` locally, fill all `CHANGE_ME_*`. Upload or paste in Coolify secrets UI.
 6. **Domains** (Coolify UI, HTTPS). All hosts are single-level names under `pomvix.com` (wildcard cert `*.pomvix.com`):
-   - `user` → `https://pommarket.pomvix.com` → port **4323**
+   - `user` → `https://market.pomvix.com` (primary) → port **4323**
    - `admin` → `https://pommarket-admin.pomvix.com` → port **4322**
    - `api` → `https://pommarket-api.pomvix.com` → port **4321** (optional if all traffic uses Next.js `/api` proxy)
 7. **DNS** (Cloudflare or your DNS; point to Coolify/VPS IP):

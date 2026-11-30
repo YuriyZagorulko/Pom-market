@@ -32,6 +32,9 @@ type Dashboard = {
     unrealized_pnl_usd: string;
     roi_percent?: string | null;
     invested_capital_usd: string;
+    invested_capital_quality?: string;
+    fees_quality?: string;
+    unrealized_withheld?: boolean;
     available_capital_usd: string;
     reserved_capital_usd: string;
     open_positions_count: number;
@@ -204,11 +207,16 @@ export function StrategyPerformancePanel({ strategyId }: { strategyId: string })
             />
             <MetricCard
               label="Unrealized P&amp;L"
-              value={usd(m.unrealized_pnl_usd)}
-              className={pnlClass(Number(m.unrealized_pnl_usd))}
+              value={m.unrealized_withheld ? "—" : usd(m.unrealized_pnl_usd)}
+              className={m.unrealized_withheld ? undefined : pnlClass(Number(m.unrealized_pnl_usd))}
+              hint={m.unrealized_withheld ? "No fresh mark" : undefined}
             />
             <MetricCard label="ROI" value={m.roi_percent != null ? pct(m.roi_percent) : "—"} hint="vs invested cost basis" />
-            <MetricCard label="Invested" value={usd(m.invested_capital_usd)} />
+            <MetricCard
+              label="Invested"
+              value={usd(m.invested_capital_usd)}
+              hint={m.invested_capital_quality === "paper_ledger_only" ? "Paper ledger only, not live capital" : undefined}
+            />
             <MetricCard label="Available" value={usd(m.available_capital_usd)} />
             <MetricCard label="Reserved" value={usd(m.reserved_capital_usd)} />
           </MotionSection>
@@ -221,7 +229,17 @@ export function StrategyPerformancePanel({ strategyId }: { strategyId: string })
             <MetricCard label="Total trades (CLOB fills)" value={String(m.total_trades_count)} />
             <MetricCard label="Profit factor" value={p.profit_factor != null ? String(p.profit_factor) : "—"} />
             <MetricCard label="Max drawdown" value={p.max_drawdown_percent != null ? pct(p.max_drawdown_percent) : "—"} />
-            <MetricCard label="Fees (CLOB)" value={usd(p.fees_usd)} />
+            <MetricCard
+              label="Fees (CLOB)"
+              value={m.fees_quality === "unavailable" ? "unavailable" : usd(p.fees_usd)}
+              hint={
+                m.fees_quality === "partial"
+                  ? "Some fees are unknown"
+                  : m.fees_quality === "unavailable"
+                    ? "Fee rate is known, dollar fee is not"
+                    : undefined
+              }
+            />
           </MotionSection>
 
           <EquityChart

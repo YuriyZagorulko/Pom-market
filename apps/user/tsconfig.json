@@ -28,6 +28,9 @@
       ],
       "@pom/format": [
         "../../packages/format/src/numeric-input.ts"
+      ],
+      "@pom/historical-data-ui/*": [
+        "../../packages/historical-data-ui/src/*"
       ]
     }
   },

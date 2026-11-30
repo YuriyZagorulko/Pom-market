@@ -22,7 +22,7 @@ export function DateRangePresets({
   const active = detectPreset(from, to);
 
   return (
-    <div className="date-presets row" role="group" aria-label="Date presets">
+    <div className="date-presets" role="group" aria-label="Date presets">
       {PRESETS.map((p) => (
         <button
           key={p.id}

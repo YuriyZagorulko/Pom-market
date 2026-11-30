@@ -1,0 +1,67 @@
+# Capture only. This file does not define postgres, api, worker, admin, or user.
+# Start CLOB capture only through scripts/clob-capture-up.sh so the host UUID check runs first.
+# restart is "no": a reboot does not start capture while the HDD is absent.
+# RTDS, Data API, and Polygon collectors use the archive profile and stay stopped
+# until that profile is requested. They do not replace clob-capture.
+
+name: pom-market-capture
+
+x-capture: &capture
+  build:
+    context: .
+    dockerfile: docker/backend.Dockerfile
+  image: pom-market-api:prod
+  user: "65534:65534"
+  restart: "no"
+  stop_grace_period: 20s
+  env_file:
+    - path: .env
+      required: true
+  environment:
+    ENVIRONMENT: ${ENVIRONMENT:-production}
+    LOG_FORMAT: ${LOG_FORMAT:-json}
+    CONFIRM_LIVE_TRADING: "false"
+    POM_SKIP_STARTUP_MIGRATION: "true"
+    CLOB_CAPTURE_DATA_DIR: /data/market_capture
+    CLOB_CAPTURE_MOUNT_GUARD: "1"
+    CLOB_CAPTURE_DISK_UUID: 2074496e-f50e-431a-a74d-1abe609ee656
+  volumes:
+    - type: bind
+      source: /mnt/pommarket-clob/market_capture
+      target: /data/market_capture
+      bind:
+        create_host_path: false
+    - type: bind
+      source: /dev/disk/by-uuid
+      target: /dev/disk/by-uuid
+      read_only: true
+  dns:
+    - 1.1.1.1
+    - 8.8.8.8
+  networks:
+    - market
+
+services:
+  clob-capture:
+    <<: *capture
+    command: ["pom-clob-capture"]
+
+  rtds-archive:
+    <<: *capture
+    profiles: ["archive"]
+    command: ["pom-clob-capture", "rtds"]
+
+  data-api-archive:
+    <<: *capture
+    profiles: ["archive"]
+    command: ["pom-clob-capture", "data-api"]
+
+  polygon-archive:
+    <<: *capture
+    profiles: ["archive"]
+    command: ["pom-clob-capture", "polygon"]
+
+networks:
+  market:
+    external: true
+    name: pom-market_internal

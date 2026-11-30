@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { buildProxyResponseHeaders } from "@/lib/proxy-upstream";
 
 const API = process.env.API_INTERNAL_URL || "http://127.0.0.1:4321";
 /** Next rewrite proxy times out at ~30s; heavy calculate runs need a dedicated route. */
@@ -33,7 +34,7 @@ export async function POST(
     const text = await upstream.text();
     return new NextResponse(text, {
       status: upstream.status,
-      headers: { "content-type": upstream.headers.get("content-type") || "application/json" },
+      headers: buildProxyResponseHeaders(upstream),
     });
   } catch (err) {
     if (controller.signal.aborted) {

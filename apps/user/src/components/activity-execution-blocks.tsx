@@ -84,13 +84,16 @@ export function YourExecutionBlock({
       : row.fill_shares != null && row.fill_price != null
         ? formatUsd(String(Number(row.fill_shares) * Number(row.fill_price)))
         : null;
-  const fee = row.fee_usd != null ? usd(row.fee_usd) : null;
+  const feeUnknown = row.fill_legs?.some((leg) => leg.fee_status === "unknown" && leg.fee_usd == null) ?? false;
+  const fee = feeUnknown ? "unavailable" : row.fee_usd != null ? usd(row.fee_usd) : null;
   const grossNum = Number(row.fill_notional_usd ?? 0);
   const feeNum = Number(row.fee_usd ?? 0);
   const net =
-    grossNum > 0
-      ? formatUsd(String(side === "BUY" ? grossNum + feeNum : Math.max(grossNum - feeNum, 0)))
-      : null;
+    feeUnknown
+      ? null
+      : grossNum > 0
+        ? formatUsd(String(side === "BUY" ? grossNum + feeNum : Math.max(grossNum - feeNum, 0)))
+        : null;
 
   return (
     <div className="activity-exec-block yours">
@@ -145,7 +148,11 @@ export function YourExecutionBlock({
             <li key={leg.fill_id}>
               {formatEventTime(leg.filled_at)} · {formatShares(leg.shares)} @ {formatPricePerShare(leg.price)} →{" "}
               {formatUsd(leg.notional_usd)}
-              {leg.fee_usd ? ` · fee ${usd(leg.fee_usd)}` : ""}
+              {leg.fee_status === "unknown" && leg.fee_usd == null
+                ? " · fee unavailable"
+                : leg.fee_usd
+                  ? ` · fee ${usd(leg.fee_usd)}`
+                  : ""}
             </li>
           ))}
         </ul>
