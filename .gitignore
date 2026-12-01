@@ -1,19 +1,64 @@
+# Environment and secrets (keep committed *.example templates)
 .env
-.env.prodlike.test
-.env.smoke
-backups/
-*.dump
-backups/*.sql
-target/
-.gdsm-soak/
+.env.*
+!.env.example
+!.env.*.example
+
+# Dependencies
 node_modules/
-.next/
-dist/
 .pnpm-store/
-*.log
-var/backtest-cache/
-e2e/.env.local
-e2e/.env.user.local
+
+# Rust / Cargo
+target/
+
+# Next.js and Node build output
+# distDir defaults to .next; NEXT_DIST_DIR is also used as .next-local, .next-release, .next-audit, .next-host
+.next/
+.next-*/
+out/
+dist/
+
+# TypeScript incremental caches
+*.tsbuildinfo
+
+# Test, coverage, and e2e artifacts
+coverage/
+.nyc_output/
 test-results/
 playwright-report/
 blob-report/
+
+# Tooling caches
+.turbo/
+.cache/
+.eslintcache
+.prettiercache
+
+# Logs, temp files, crash dumps
+*.log
+*.tmp
+*.temp
+*.pid
+*.core
+
+# Local data, DB dumps, soak runs
+backups/
+*.dump
+.gdsm-soak/
+var/backtest-cache/
+
+# Local SQLite files (do not use *.db — too broad)
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+
+# IDE and OS
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
