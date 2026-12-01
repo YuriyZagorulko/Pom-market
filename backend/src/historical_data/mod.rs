@@ -6,6 +6,7 @@ mod import;
 mod purge;
 pub mod retention;
 pub mod recording;
+mod recording_events;
 mod sources;
 pub mod supervisor_client;
 
@@ -19,6 +20,7 @@ pub use import::{
     ImportPreview, OutcomeToken, ResolvedMarket,
 };
 pub use purge::{execute_archive_purge, plan_archive_purge};
+pub use recording_events::{insert_recording_event, list_recording_events, recording_quality_summary, RecordingEventWrite};
 
 use serde_json::{json, Value};
 use uuid::Uuid;

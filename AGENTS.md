@@ -36,6 +36,14 @@ Geopolitical Dual-Sided + Merge (GDSM) is documented in the project skill:
 
 Before any change touching GDSM (backend `gdsm/`, `gdsm_http.rs`, worker paper loop, GDSM UI, or GDSM-related tests/backtests), **read that skill end-to-end** and update the skill when business rules or parameters change.
 
+## Historical Data Recording
+
+CLOB capture, Parquet archive, Capture Supervisor, gaps, retention, and Historical Replay are documented in the project skill:
+
+**`.cursor/skills/historical-data-recording/SKILL.md`**
+
+Before any change touching `backend/src/clob_capture/`, `capture_supervisor/`, `historical_data/`, `historical_backtest/` replay paths, `historical_replay/`, capture compose/scripts, or `packages/historical-data-ui` recording surfaces, **read that skill end-to-end** and update the skill when architecture or integrity rules change.
+
 ## Database and migrations
 
 - Schema changes **only** via the next file in `backend/migrations/00NN_*.sql`. Never edit SQL that is already applied (checksum mismatch stops API/worker). Run `scripts/verify-migration-checksums.sh` when debugging startup failures.

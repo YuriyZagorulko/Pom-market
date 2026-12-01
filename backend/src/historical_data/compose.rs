@@ -6,7 +6,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::capture_supervisor::{process_running, recording_phase, RecordingPhase};
+use crate::capture_supervisor::{admin_recording_status, admin_recording_status_label, process_running, recording_phase, RecordingPhase};
+use crate::historical_data::recording_events::recording_quality_summary;
 use crate::clob_capture::{desired_tokens, health, open_gap_count, settings, supervisor_state, watchlist, Health, Settings};
 use crate::historical_data::grouping::{group_market_items, group_matches_query, market_matches_query, paginate_catalog_rows};
 use crate::historical_data::sources::{sources_payload, unified_markets, UnifiedMarket};
@@ -94,6 +95,9 @@ pub async fn status_overview(tx: &mut Tx<'_>) -> Result<Value, String> {
         .unwrap_or(false);
     let phase = recording_phase(&live, running, target_token_count, open_gaps);
     let phase_str = recording_phase_label(&phase);
+    let admin_status = admin_recording_status(&live, &phase, running, open_gaps, sup.supervisor_last_error.as_deref());
+    let admin_status_str = admin_recording_status_label(&admin_status);
+    let quality = recording_quality_summary(tx).await?;
     let service_warning = sup.supervisor_desired == "running"
         && matches!(phase, RecordingPhase::Stopped | RecordingPhase::Error | RecordingPhase::Starting)
         && prefs.enabled;
@@ -107,6 +111,7 @@ pub async fn status_overview(tx: &mut Tx<'_>) -> Result<Value, String> {
         "supervisor_last_error_stage": sup.supervisor_last_error_stage,
         "supervisor_last_reconcile_at": sup.supervisor_last_reconcile_at,
         "recording_phase": phase_str,
+        "admin_recording_status": admin_status_str,
         "target_token_count": target_token_count,
         "capture_process_running": running,
         "heartbeat_fresh": heartbeat_fresh,
@@ -136,6 +141,7 @@ pub async fn status_overview(tx: &mut Tx<'_>) -> Result<Value, String> {
         } else {
             ""
         },
+        "data_quality": quality,
         "capture_workflow": [
             "Import markets and enable per-market recording.",
             "Use Start recording to set desired state and start pom-clob-capture via the capture supervisor on the host.",
@@ -427,9 +433,11 @@ pub async fn quality_overview(tx: &mut Tx<'_>, catalog: &Catalog) -> Result<Valu
             })
         })
         .collect();
+    let quality = recording_quality_summary(tx).await?;
     Ok(json!({
         "items": items,
         "reconnects": format!("Connection status: {}", live.connection_status),
+        "summary": quality,
     }))
 }
 

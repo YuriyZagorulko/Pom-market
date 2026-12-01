@@ -640,7 +640,9 @@ pub async fn gaps(tx: &mut Tx<'_>) -> Result<Vec<GapRow>, String> {
 }
 
 pub async fn close_open_gaps(tx: &mut Tx<'_>) -> Result<u64, String> {
-    sqlx::query("UPDATE clob_capture_gaps SET ended_at = now() WHERE ended_at IS NULL")
+    sqlx::query(
+        "UPDATE clob_capture_gaps SET ended_at = now(), recovered_at = now(), recovery_status = 'recovered' WHERE ended_at IS NULL",
+    )
         .execute(&mut **tx)
         .await
         .map(|result| result.rows_affected())
@@ -655,14 +657,19 @@ pub async fn open_gap_count(tx: &mut Tx<'_>) -> Result<i64, String> {
 }
 
 pub async fn insert_gap(tx: &mut Tx<'_>, session_id: Option<Uuid>, condition_id: Option<&str>, token_id: Option<&str>, reason: &str, detail: Option<&str>) -> Result<(), String> {
+    let normalized = super::gap_reasons::normalize_reason(reason);
+    let source = "capture_runtime";
     sqlx::query(
-        "INSERT INTO clob_capture_gaps (session_id, condition_id, token_id, reason, detail) VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO clob_capture_gaps (session_id, condition_id, token_id, reason, detail, normalized_reason, source, recovery_status, backfill_status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', 'unavailable')",
     )
     .bind(session_id)
     .bind(condition_id)
     .bind(token_id)
     .bind(reason)
     .bind(detail)
+    .bind(normalized)
+    .bind(source)
     .execute(&mut **tx)
     .await
     .map(|_| ())

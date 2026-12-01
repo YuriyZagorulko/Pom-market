@@ -8,6 +8,7 @@ use crate::capture_supervisor::{process_running, recording_phase, RecordingPhase
 use crate::clob_capture::{desired_tokens, finish_supervisor_operation, health, open_gap_count, request_recording_start, request_recording_stop, supervisor_state};
 use crate::db::{begin_as, Tx};
 use crate::historical_data::insert_audit;
+use crate::historical_data::{insert_recording_event, RecordingEventWrite};
 use crate::historical_data::supervisor_client::{supervisor_detail, CaptureSupervisorClient};
 
 fn start_wait_secs() -> u64 {
@@ -44,6 +45,19 @@ pub async fn start_recording(pool: &sqlx::PgPool, actor: Uuid, client: &CaptureS
         )
         .await
         .map_err(RecordingError::internal)?;
+        let _ = insert_recording_event(
+            &mut tx,
+            &RecordingEventWrite {
+                event_type: "recording_start_requested".into(),
+                outcome: "info",
+                summary: Some("Recording start requested".into()),
+                detail: json!({ "supervisor_version": version, "desired_changed": desired_changed }),
+                duration_ms: None,
+                condition_id: None,
+                token_id: None,
+            },
+        )
+        .await;
         tx.commit().await.map_err(RecordingError::internal)?;
         (version, desired_changed)
     };

@@ -53,6 +53,8 @@ struct ReplayConfig {
     speed_factor: Option<f64>,
     #[serde(default)]
     batch_steps: Option<usize>,
+    #[serde(default)]
+    replay_integrity_mode: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -113,6 +115,7 @@ fn parse_config(raw: &Value) -> Result<(ReplayConfig, RunSpec, EventFilter), Str
         slippage_bps: cfg.slippage_bps.unwrap_or(0),
         latency_ms: cfg.latency_ms.unwrap_or(0),
         max_steps: None,
+        integrity_mode: crate::historical_backtest::ReplayIntegrityMode::parse(cfg.replay_integrity_mode.as_deref()),
     };
     let mut filter = EventFilter::default();
     filter.from_ms = cfg.from_ms;

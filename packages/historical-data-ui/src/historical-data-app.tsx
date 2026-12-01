@@ -20,6 +20,16 @@ type AuditRow = {
   detail?: Record<string, unknown>;
 };
 
+type RecordingEventRow = {
+  id: string;
+  event_type: string;
+  outcome: string;
+  summary?: string | null;
+  detail?: Record<string, unknown>;
+  duration_ms?: number | null;
+  created_at: string;
+};
+
 type Market = {
   kind?: string;
   id?: string | null;
@@ -103,6 +113,14 @@ type Status = {
   parquet_bytes?: number;
   gap_count?: number;
   open_gaps?: number;
+  admin_recording_status?: string;
+  data_quality?: {
+    open_gaps?: number;
+    closed_gaps?: number;
+    total_gap_downtime_ms?: number;
+    damaged_segments?: number;
+    backfill_pending?: number;
+  };
   degraded?: boolean;
   heartbeat_fresh?: boolean;
   catalog_markets?: number;
@@ -148,6 +166,7 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
   const isAdmin = mode === "admin";
   const [tab, setTab] = useState<"markets" | "storage" | "quality" | "audit">("markets");
   const [audit, setAudit] = useState<AuditRow[]>([]);
+  const [recordingEvents, setRecordingEvents] = useState<RecordingEventRow[]>([]);
   const [status, setStatus] = useState<Status | null>(null);
   const [storage, setStorage] = useState<Storage | null>(null);
   const [catalog, setCatalog] = useState<CatalogItem[]>([]);
@@ -195,8 +214,12 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
         await client.request("/api/v1/historical-data/quality?refresh=true");
       }
       if (isAdmin && tab === "audit") {
-        const rows = await client.request<{ items: AuditRow[] }>("/api/v1/historical-data/audit?limit=100");
+        const [rows, events] = await Promise.all([
+          client.request<{ items: AuditRow[] }>("/api/v1/historical-data/audit?limit=100"),
+          client.request<{ items: RecordingEventRow[] }>("/api/v1/historical-data/recording/events?limit=100"),
+        ]);
         setAudit(rows.items || []);
+        setRecordingEvents(events.items || []);
       }
     } catch (err) {
       setMessage(err instanceof Error ? err.message : String(err));
@@ -525,7 +548,11 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
                 : ""}
             </li>
             <li>
-              <strong>Phase:</strong> {status.recording_phase ?? (status.recording_active ? "recording_active" : "stopped")}
+              <strong>Admin status:</strong>{" "}
+              {status.admin_recording_status ?? status.recording_phase ?? (status.recording_active ? "recording_active" : "stopped")}
+            </li>
+            <li>
+              <strong>Phase (gate):</strong> {status.recording_phase ?? (status.recording_active ? "recording_active" : "stopped")}
             </li>
             <li>
               <strong>Global permission:</strong> {status.capture_permission_enabled ?? status.capture_enabled ? "allowed" : "off"}
@@ -567,6 +594,13 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
               {typeof status.open_gaps === "number" ? ` · open gaps: ${status.open_gaps}` : null}
               {status.degraded ? " · degraded" : ""}
             </li>
+            {status.data_quality ? (
+              <li>
+                <strong>Data quality:</strong> open {status.data_quality.open_gaps ?? 0} · recovered{" "}
+                {status.data_quality.closed_gaps ?? 0} · downtime {status.data_quality.total_gap_downtime_ms ?? 0} ms · damaged segments{" "}
+                {status.data_quality.damaged_segments ?? 0}
+              </li>
+            ) : null}
           </ol>
           {status.degraded ? (
             <p className="warn">
@@ -740,6 +774,29 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
         </>
       ) : null}
       {tab === "audit" && isAdmin ? (
+        <>
+        <h3>Recording events</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>When</th>
+              <th>Event</th>
+              <th>Outcome</th>
+              <th>Summary</th>
+            </tr>
+          </thead>
+          <tbody>
+            {recordingEvents.map((row) => (
+              <tr key={row.id}>
+                <td>{fmtTime(row.created_at)}</td>
+                <td>{row.event_type}</td>
+                <td>{row.outcome}</td>
+                <td>{row.summary || "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <h3>Catalog audit</h3>
         <table>
           <thead>
             <tr>
@@ -760,6 +817,7 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
             ))}
           </tbody>
         </table>
+        </>
       ) : null}
     </section>
   );

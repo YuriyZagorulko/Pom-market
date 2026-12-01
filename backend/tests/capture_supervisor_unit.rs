@@ -1,4 +1,4 @@
-use pommarket::capture_supervisor::{recording_phase, RecordingPhase};
+use pommarket::capture_supervisor::{admin_recording_status, admin_recording_status_label, recording_phase, AdminRecordingStatus, RecordingPhase};
 use pommarket::capture_supervisor::hdd::check_host_hdd;
 use pommarket::clob_capture::Health;
 use std::path::PathBuf;
@@ -111,7 +111,7 @@ fn reconnecting_with_fresh_heartbeat_is_not_recording_active() {
     assert!(pommarket::capture_supervisor::process_running(&health));
     assert_eq!(
         recording_phase(&health, true, 36, 0),
-        RecordingPhase::Connecting
+        RecordingPhase::Degraded
     );
 }
 
@@ -136,6 +136,48 @@ fn stopped_process_with_stale_live_heartbeat_shows_stopped_phase() {
         recording_phase(&health, false, 36, 0),
         RecordingPhase::Stopped
     );
+}
+
+#[test]
+fn admin_status_marks_reconnecting() {
+    let health = pommarket::clob_capture::Health {
+        connection_status: "reconnecting".into(),
+        last_heartbeat_at: Some(chrono::Utc::now()),
+        last_event_at: None,
+        subscribed_markets: 1,
+        subscribed_tokens: 2,
+        events_today: 0,
+        parquet_bytes: 0,
+        gap_count: 1,
+        degraded: true,
+        disk_warning: false,
+        token_sync: serde_json::json!([]),
+        detail: None,
+    };
+    let phase = recording_phase(&health, true, 2, 1);
+    let admin = admin_recording_status(&health, &phase, true, 1, None);
+    assert_eq!(admin_recording_status_label(&admin), "reconnecting");
+}
+
+#[test]
+fn admin_status_storage_unavailable_on_disk_warning() {
+    let health = pommarket::clob_capture::Health {
+        connection_status: "live".into(),
+        last_heartbeat_at: Some(chrono::Utc::now()),
+        last_event_at: Some(chrono::Utc::now()),
+        subscribed_markets: 1,
+        subscribed_tokens: 2,
+        events_today: 1,
+        parquet_bytes: 1,
+        gap_count: 0,
+        degraded: false,
+        disk_warning: true,
+        token_sync: serde_json::json!([]),
+        detail: None,
+    };
+    let phase = RecordingPhase::RecordingActive;
+    let admin = admin_recording_status(&health, &phase, true, 0, None);
+    assert_eq!(admin, AdminRecordingStatus::StorageUnavailable);
 }
 
 #[test]

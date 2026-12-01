@@ -141,6 +141,8 @@ struct CreateBody {
     playback_speed: Option<String>,
     #[serde(default)]
     speed_factor: Option<f64>,
+    #[serde(default)]
+    replay_integrity_mode: Option<String>,
 }
 
 async fn create(
@@ -323,6 +325,7 @@ fn build_config(body: &CreateBody) -> Result<Value, ApiError> {
         "to_ms": body.to_ms,
         "playback_speed": body.playback_speed.clone().unwrap_or_else(|| "max".into()),
         "speed_factor": body.speed_factor.unwrap_or(10.0),
+        "replay_integrity_mode": body.replay_integrity_mode.clone().unwrap_or_else(|| "gap_aware".into()),
     }))
 }
 
@@ -380,6 +383,7 @@ fn run_spec_from_body(body: &CreateBody, markets: Vec<MarketSpec>) -> Result<cra
         slippage_bps: body.slippage_bps.unwrap_or(0),
         latency_ms: body.latency_ms.unwrap_or(0),
         max_steps: None,
+        integrity_mode: crate::historical_backtest::ReplayIntegrityMode::parse(body.replay_integrity_mode.as_deref()),
     })
 }
 

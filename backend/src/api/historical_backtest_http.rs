@@ -215,6 +215,7 @@ fn run_spec(body: &RunBody, markets: Vec<MarketSpec>) -> Result<RunSpec, ApiErro
         slippage_bps: body.slippage_bps.unwrap_or(0),
         latency_ms: body.latency_ms.unwrap_or(0),
         max_steps: None,
+        integrity_mode: crate::historical_backtest::ReplayIntegrityMode::GapAware,
     })
 }
 

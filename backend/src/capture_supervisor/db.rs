@@ -38,6 +38,32 @@ pub async fn note_reconcile_or_warn(pool: &PgPool, error: Option<&str>, stage: O
     }
 }
 
+pub async fn insert_recording_event_pool(
+    pool: &PgPool,
+    event_type: &str,
+    outcome: &str,
+    summary: Option<&str>,
+    detail: Value,
+) -> Result<(), String> {
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    sqlx::query("SELECT set_config('app.role', 'worker', true)")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query(
+        "INSERT INTO capture_recording_events (event_type, outcome, summary, detail) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(event_type)
+    .bind(outcome)
+    .bind(summary)
+    .bind(detail)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub async fn insert_recovery_audit(pool: &PgPool, action: &str, detail: Value) -> Result<(), String> {
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     sqlx::query("SELECT set_config('app.role', 'worker', true)")

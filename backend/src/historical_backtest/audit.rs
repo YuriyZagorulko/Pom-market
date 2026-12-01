@@ -50,6 +50,7 @@ fn spec(capital: &str, fee_bps: i32, sim: SimMode) -> RunSpec {
         slippage_bps: 0,
         latency_ms: 0,
         max_steps: None,
+        integrity_mode: crate::historical_backtest::ReplayIntegrityMode::GapAware,
     }
 }
 

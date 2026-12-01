@@ -79,6 +79,14 @@ pub async fn reconcile_once(cfg: &SupervisorConfig, pool: &PgPool, docker_guard:
                 json!({ "stage": stage, "error": err }),
             )
             .await;
+            let _ = db::insert_recording_event_pool(
+                pool,
+                "storage_unavailable",
+                "interrupted",
+                Some("HDD preflight failed"),
+                json!({ "stage": stage, "error": err }),
+            )
+            .await;
             db::note_reconcile_or_warn(pool, Some(&err), Some(&stage)).await;
             if container == "running" {
                 let _ = docker::compose_stop(&docker_cfg);
@@ -131,6 +139,14 @@ pub async fn reconcile_once(cfg: &SupervisorConfig, pool: &PgPool, docker_guard:
             let _ = db::insert_recovery_audit(
                 pool,
                 "recording_recovery_started",
+                json!({ "version": fresh.supervisor_version }),
+            )
+            .await;
+            let _ = db::insert_recording_event_pool(
+                pool,
+                "recovery_completed",
+                "success",
+                Some("Capture container restarted after reconcile"),
                 json!({ "version": fresh.supervisor_version }),
             )
             .await;

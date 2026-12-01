@@ -10,6 +10,8 @@ mod server;
 
 pub use config::SupervisorConfig;
 pub use crate::clob_capture::SupervisorState;
-pub use gate::{process_running, recording_phase, RecordingPhase};
+pub use gate::{
+    admin_recording_status, admin_recording_status_label, process_running, recording_phase, AdminRecordingStatus, RecordingPhase,
+};
 pub use reconcile::reconcile_once;
 pub use server::run_server;

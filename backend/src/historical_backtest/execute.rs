@@ -40,6 +40,7 @@ pub struct RunSpec {
     pub slippage_bps: i32,
     pub latency_ms: i64,
     pub max_steps: Option<usize>,
+    pub integrity_mode: super::replay_integrity::ReplayIntegrityMode,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -144,6 +145,12 @@ pub struct HistoricalReport {
     pub gaps: u64,
     pub stopped: bool,
     pub next_step: usize,
+    #[serde(default)]
+    pub integrity_gaps_seen: u64,
+    #[serde(default)]
+    pub integrity_snapshots_after_gap: u64,
+    #[serde(default)]
+    pub integrity_notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -317,6 +324,8 @@ pub fn run_gdsm_with_records(
     for market in &spec.markets {
         validate_market(market)?;
     }
+    let mut integrity = super::replay_integrity::ReplayIntegrityReport::default();
+    super::replay_integrity::assess_tape(&events, spec.integrity_mode)?;
     let mut events = events;
     sort_events(&mut events);
     let groups = group_seconds(events);
@@ -358,6 +367,10 @@ pub fn run_gdsm_with_records(
                     book.gap = true;
                     book.bids.clear();
                     book.asks.clear();
+                    super::replay_integrity::on_gap_event(&mut integrity, spec.integrity_mode);
+                    if spec.integrity_mode == super::replay_integrity::ReplayIntegrityMode::Diagnostic {
+                        continue;
+                    }
                 }
                 ReplayKind::Trade { id, price, size, aggressor_sell } => {
                     if book.gap {
@@ -378,6 +391,9 @@ pub fn run_gdsm_with_records(
                 }
                 other => {
                     if matches!(other, ReplayKind::Book { .. }) {
+                        if book.gap {
+                            super::replay_integrity::on_snapshot_after_gap(&mut integrity);
+                        }
                         book.gap = false;
                         book.snapshot_ms = Some(event.ts_ms);
                     }
@@ -513,6 +529,9 @@ pub fn run_gdsm_with_records(
         gaps,
         stopped,
         next_step,
+        integrity_notes: integrity.notes,
+        integrity_gaps_seen: integrity.gaps_seen,
+        integrity_snapshots_after_gap: integrity.snapshots_after_gap,
     };
     Ok(RunOutput { report, state })
 }
@@ -851,6 +870,7 @@ pub fn synthetic_spec(capital: Decimal, fee_bps: i32) -> RunSpec {
         slippage_bps: 0,
         latency_ms: 0,
         max_steps: None,
+        integrity_mode: super::replay_integrity::ReplayIntegrityMode::GapAware,
     }
 }
 
@@ -898,6 +918,7 @@ mod tests {
             slippage_bps: 0,
             latency_ms: 0,
             max_steps: None,
+            integrity_mode: super::replay_integrity::ReplayIntegrityMode::GapAware,
         }
     }
 

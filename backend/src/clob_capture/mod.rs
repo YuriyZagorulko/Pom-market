@@ -3,6 +3,7 @@
 mod analytics;
 mod archive;
 mod drive;
+mod gap_reasons;
 mod segment_lock;
 mod logic;
 pub mod market_data;
@@ -22,6 +23,7 @@ pub use mount_guard::{
     is_mount_point, resolve_capture_dir, CAPTURE_GID, CAPTURE_UID, MARKER_NAME, PRODUCTION_DISK_UUID, PRODUCTION_HOST_DATA_DIR,
     PRODUCTION_HOST_MOUNT,
 };
+pub use gap_reasons::{event_label_for_gap, normalize_reason, NormalizedGapReason};
 pub use logic::{
     adapt_events, disk_decision, fact_key, initial_subscribe, merge_targets, parse_frame, settle_status, CapturedRow, DesiredToken,
     DiskDecision, Frame, SCHEMA_VERSION,

@@ -15,8 +15,8 @@ use crate::clob_capture::{
 use crate::db::begin_as;
 use crate::historical_backtest::{load_catalog, refresh_catalog};
 use crate::historical_data::{
-    apply_polymarket_import, audit_log, backfill_watchlist_icons, execute_archive_purge, insert_audit, list_markets, market_detail,
-    plan_archive_purge, preview_polymarket_import, quality_overview, recording, status_overview, storage_overview,
+    apply_polymarket_import, audit_log, backfill_watchlist_icons, execute_archive_purge, insert_audit, list_markets, list_recording_events,
+    market_detail, plan_archive_purge, preview_polymarket_import, quality_overview, recording, status_overview, storage_overview,
     supervisor_client::CaptureSupervisorClient, MarketListQuery,
 };
 
@@ -38,6 +38,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/historical-data/archive/purge", post(purge))
         .route("/api/v1/historical-data/audit", get(audit))
         .route("/api/v1/historical-data/quality", get(quality))
+        .route("/api/v1/historical-data/recording/events", get(recording_events))
 }
 
 #[derive(Deserialize)]
@@ -534,6 +535,24 @@ async fn audit(State(state): State<AppState>, headers: HeaderMap, Query(query): 
         query.limit.unwrap_or(50).clamp(1, 200),
         query.condition.as_deref(),
         query.action.as_deref(),
+    )
+    .await
+    .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    Ok(Json(json!({ "items": rows })))
+}
+
+async fn recording_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListParams>,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = require_user(&state, &headers, Some("admin"))?;
+    let mut tx = begin_as(&state.pool, None, "admin").await.map_err(internal)?;
+    let rows = list_recording_events(
+        &mut tx,
+        query.limit.unwrap_or(50).clamp(1, 200),
+        query.condition.as_deref(),
     )
     .await
     .map_err(internal)?;

@@ -7,6 +7,7 @@ mod audit;
 mod catalog;
 mod execute;
 mod replay;
+mod replay_integrity;
 mod store;
 
 pub use catalog::{load_catalog, refresh_catalog, Catalog, MarketEntry, SegmentEntry, TokenEntry};
@@ -16,6 +17,7 @@ pub use execute::{
     STRATEGY_VERSION,
 };
 pub use replay::{load_events, sort_events, visible_book, EventFilter, ReplayEvent, ReplayKind};
+pub use replay_integrity::{assess_tape, on_gap_event, on_snapshot_after_gap, ReplayIntegrityMode, ReplayIntegrityReport};
 pub use store::{
     finish_run, find_by_fingerprint, get_run, list_runs, start_run, HistoricalRunRow,
 };
