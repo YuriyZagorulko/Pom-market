@@ -174,13 +174,8 @@ pub fn wiremock_report(desired: &str, container: &str, hdd_ok: bool, error: Opti
     })
 }
 
-pub async fn reset_supervisor(_pool: &sqlx::PgPool) {
-    let pool = pommarket::db::connect(
-        &std::env::var("APP_DATABASE_URL").expect("APP_DATABASE_URL"),
-    )
-    .await
-    .expect("app pool");
-    let mut tx = pommarket::db::begin_as(&pool, None, "admin")
+pub async fn reset_supervisor(pool: &sqlx::PgPool) {
+    let mut tx = pommarket::db::begin_as(pool, None, "admin")
         .await
         .expect("admin tx");
     sqlx::query(

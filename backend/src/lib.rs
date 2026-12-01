@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+
 pub mod account_allocation;
 pub mod backtest;
 pub mod api;
@@ -18,6 +20,8 @@ pub mod engine;
 pub mod gdsm;
 pub mod historical_backtest;
 pub mod historical_data;
+pub mod historical_replay;
+pub mod strategy_lab;
 pub mod hard_close;
 pub mod liquidity_retry;
 pub mod paper_settlement;

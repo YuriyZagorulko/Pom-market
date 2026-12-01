@@ -47,6 +47,8 @@ use crate::strategy_budget::utilization_report_for_user;
 mod account_control;
 mod backtest_http;
 mod historical_backtest_http;
+mod historical_replay_http;
+mod strategy_lab_http;
 mod gdsm_http;
 mod clob_capture_http;
 mod historical_data_http;
@@ -425,6 +427,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/decisions", get(list_decisions))
         .merge(backtest_http::routes())
         .merge(historical_backtest_http::routes())
+        .merge(historical_replay_http::routes())
+        .merge(strategy_lab_http::routes())
         .merge(gdsm_http::routes())
         .merge(clob_capture_http::routes())
         .merge(historical_data_http::routes())

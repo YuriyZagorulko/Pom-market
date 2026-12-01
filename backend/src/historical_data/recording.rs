@@ -17,6 +17,13 @@ fn start_wait_secs() -> u64 {
         .unwrap_or(90)
 }
 
+fn resume_wait_secs() -> u64 {
+    std::env::var("CAPTURE_RECORDING_RESUME_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8)
+}
+
 fn stop_wait_secs() -> u64 {
     std::env::var("CAPTURE_RECORDING_STOP_WAIT_SECS")
         .ok()
@@ -25,20 +32,20 @@ fn stop_wait_secs() -> u64 {
 }
 
 pub async fn start_recording(pool: &sqlx::PgPool, actor: Uuid, client: &CaptureSupervisorClient) -> Result<Value, RecordingError> {
-    let version = {
+    let (version, desired_changed) = {
         let mut tx = begin_as(pool, Some(actor), "admin").await.map_err(RecordingError::internal)?;
-        let (version, _prefs) = request_recording_start(&mut tx).await.map_err(RecordingError::from_store)?;
+        let (version, _prefs, desired_changed) = request_recording_start(&mut tx).await.map_err(RecordingError::from_store)?;
         insert_audit(
             &mut tx,
             Some(actor),
             "recording_start_requested",
             None,
-            json!({ "supervisor_version": version }),
+            json!({ "supervisor_version": version, "desired_changed": desired_changed }),
         )
         .await
         .map_err(RecordingError::internal)?;
         tx.commit().await.map_err(RecordingError::internal)?;
-        version
+        (version, desired_changed)
     };
     let report = match client.start(version).await {
         Ok(report) => report,
@@ -46,21 +53,41 @@ pub async fn start_recording(pool: &sqlx::PgPool, actor: Uuid, client: &CaptureS
             return finish_supervisor_unreachable(pool, actor, version, "start", &err).await;
         }
     };
-    let phase = if trust_supervisor_report(&report) {
+    let wait_secs = if desired_changed {
+        start_wait_secs()
+    } else {
+        resume_wait_secs()
+    };
+    let phase = if desired_changed && trust_supervisor_report(&report) {
         RecordingPhase::Starting
     } else {
-        wait_start_phase(pool, version, start_wait_secs()).await?
+        wait_start_phase(pool, version, wait_secs).await?
     };
+    let process_up = report.container == "running";
     let (audit_action, err, stage) = match phase {
         RecordingPhase::RecordingActive | RecordingPhase::Degraded => ("recording_started", None, None),
         RecordingPhase::Starting | RecordingPhase::Connecting => {
-            ("recording_started", Some("process up; awaiting subscriptions"), Some("awaiting_active"))
+            if !desired_changed && process_up {
+                ("recording_started", None, None)
+            } else {
+                ("recording_started", Some("process up; awaiting subscriptions"), Some("awaiting_active"))
+            }
         }
-        RecordingPhase::Stopped | RecordingPhase::Error => (
-            "recording_start_failed",
-            Some("capture process did not become active"),
-            Some("start_timeout"),
-        ),
+        RecordingPhase::Stopped | RecordingPhase::Error => {
+            if !desired_changed && process_up {
+                (
+                    "recording_started",
+                    Some("capture container running; process not fully active yet"),
+                    Some("awaiting_process"),
+                )
+            } else {
+                (
+                    "recording_start_failed",
+                    Some("capture process did not become active"),
+                    Some("start_timeout"),
+                )
+            }
+        }
     };
     let mut tx = begin_as(pool, Some(actor), "admin").await.map_err(RecordingError::internal)?;
     finish_supervisor_operation(&mut tx, err, stage).await.map_err(RecordingError::from_store)?;

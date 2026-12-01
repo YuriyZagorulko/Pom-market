@@ -98,6 +98,12 @@ fn run(events: Vec<ReplayEvent>, spec: &RunSpec) -> RunOutput {
     run_gdsm(events, spec, None).unwrap()
 }
 
+fn run_with_audit(events: Vec<ReplayEvent>, spec: &RunSpec) -> (RunOutput, Vec<super::execute::StepAuditEnvelope>) {
+    let mut audit = Some(Vec::new());
+    let output = super::execute::run_gdsm_with_records(events, spec, None, &mut None, &mut audit).unwrap();
+    (output, audit.unwrap_or_default())
+}
+
 fn same(left: &RunOutput, right: &RunOutput) {
     assert_eq!(left.state.capital, right.state.capital);
     assert_eq!(left.state.fills, right.state.fills);
@@ -124,6 +130,60 @@ fn flat_tape() -> Vec<ReplayEvent> {
     events.push(trade("yes-tok", BASE_MS + 2_000, 5, "yes-print", "0.39", "100", true));
     events.push(trade("no-tok", BASE_MS + 2_000, 5, "no-print", "0.49", "80", true));
     events
+}
+
+#[test]
+fn replay_audit_decisions_are_deterministic_across_two_runs() {
+    let tape = flat_tape();
+    let spec = spec("10000", 0, SimMode::Conservative);
+    let left = run_with_audit(tape.clone(), &spec);
+    let right = run_with_audit(tape, &spec);
+    let left_ids: Vec<String> = left
+        .1
+        .iter()
+        .flat_map(|env| env.decisions.iter().map(|row| format!("{}:{}:{}", env.step_index, row.seq, row.action)))
+        .collect();
+    let right_ids: Vec<String> = right
+        .1
+        .iter()
+        .flat_map(|env| env.decisions.iter().map(|row| format!("{}:{}:{}", env.step_index, row.seq, row.action)))
+        .collect();
+    assert_eq!(left_ids, right_ids);
+    assert_eq!(left.0.report.fingerprint, right.0.report.fingerprint);
+}
+
+#[test]
+fn replay_audits_include_rejected_alternatives_on_quote_rejects() {
+    let poor = run(pair_books(0), &spec("5", 0, SimMode::Conservative));
+    assert!(poor.state.orders.is_empty());
+    let (_, envelopes) = run_with_audit(pair_books(0), &spec("5", 0, SimMode::Conservative));
+    let capital_reject = envelopes
+        .iter()
+        .flat_map(|env| env.decisions.iter())
+        .find(|row| row.action == "REJECT_QUOTE_CAPITAL_LIMIT" || row.action == "REJECT");
+    assert!(capital_reject.is_some(), "expected capital-related reject audit");
+    assert!(
+        capital_reject
+            .unwrap()
+            .rejected_alternatives
+            .iter()
+            .any(|alt| alt.contains("PLACE_BID")),
+        "reject should list bid alternatives"
+    );
+}
+
+#[test]
+fn replay_audit_tracks_fill_merge_and_hold_cycles() {
+    let (output, envelopes) = run_with_audit(flat_tape(), &spec("10000", 0, SimMode::Conservative));
+    assert!(!envelopes.is_empty());
+    let actions: std::collections::BTreeSet<String> = envelopes
+        .iter()
+        .flat_map(|env| env.decisions.iter().map(|row| row.action.clone()))
+        .collect();
+    assert!(actions.iter().any(|row| row.starts_with("FILL_")));
+    assert!(actions.iter().any(|row| row == "MERGE"));
+    assert!(envelopes.iter().all(|env| !env.triggers.is_empty() || env.historical_ts > 0));
+    assert!(output.state.merges.len() >= 1);
 }
 
 #[test]

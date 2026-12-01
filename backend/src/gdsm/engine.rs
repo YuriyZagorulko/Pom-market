@@ -560,6 +560,38 @@ impl EngineState {
         }).sum()
     }
 
+    pub fn state_slice(&self, condition: &str, cfg: &GdsmConfig) -> super::audit::StateSlice {
+        use super::audit::{dec_str, CapitalSlice, InventorySlice, StateSlice};
+        let inv = self.markets.get(condition);
+        let inventory = inv.map(|market| InventorySlice {
+            yes_shares: dec_str(market.yes_shares),
+            no_shares: dec_str(market.no_shares),
+            paired: dec_str(market.paired()),
+        }).unwrap_or(InventorySlice {
+            yes_shares: dec_str(zero()),
+            no_shares: dec_str(zero()),
+            paired: dec_str(zero()),
+        });
+        StateSlice {
+            capital: CapitalSlice {
+                equity: dec_str(self.capital.equity()),
+                available: dec_str(self.capital.available),
+                reserved: dec_str(self.capital.reserved),
+                invested: dec_str(self.capital.invested),
+                realized: dec_str(self.capital.realized),
+            },
+            inventory,
+        }
+    }
+
+    pub fn pnl_slice(&self, cfg: &GdsmConfig) -> super::audit::PnlSlice {
+        use super::audit::{dec_str, PnlSlice};
+        PnlSlice {
+            realized: dec_str(self.capital.realized),
+            unrealized_pair: dec_str(self.unrealized_pair_pnl(cfg)),
+        }
+    }
+
     pub fn note_equity(&mut self) {
         let eq = self.capital.equity();
         if eq > self.peak_equity {
@@ -623,6 +655,10 @@ pub struct StepReport {
     pub placed: Vec<String>,
     pub cancelled: Vec<String>,
     pub notes: Vec<String>,
+    #[serde(default)]
+    pub audits: Vec<super::audit::DecisionAudit>,
+    #[serde(skip)]
+    pub audit_seq: u32,
 }
 
 pub fn screen_meta(
@@ -667,8 +703,10 @@ pub fn screen_meta(
     Ok(())
 }
 
-pub fn screen_market(snap: &MarketSnap, cfg: &GdsmConfig, now: i64) -> Result<(), String> {
-    screen_meta(
+pub fn screen_market_checks(snap: &MarketSnap, cfg: &GdsmConfig, now: i64) -> Vec<super::audit::AuditCheck> {
+    use super::audit::{dec_str, AuditCheck};
+    let mut checks = Vec::new();
+    let meta = screen_meta(
         &snap.condition_id,
         &snap.tags,
         snap.neg_risk,
@@ -678,27 +716,85 @@ pub fn screen_market(snap: &MarketSnap, cfg: &GdsmConfig, now: i64) -> Result<()
         snap.end_ts,
         cfg,
         now,
-    )?;
-    if !snap.yes.valid() || !snap.no.valid() {
-        return Err("unusable book".into());
+    );
+    checks.push(AuditCheck {
+        name: "market_metadata".into(),
+        passed: meta.is_ok(),
+        explanation: meta.as_ref().err().cloned().unwrap_or_else(|| "metadata accepted".into()),
+        observed: None,
+        limit: None,
+    });
+    let books_ok = snap.yes.valid() && snap.no.valid();
+    checks.push(AuditCheck {
+        name: "order_book_valid".into(),
+        passed: books_ok,
+        explanation: if books_ok {
+            "YES and NO books have bid and ask".into()
+        } else {
+            "unusable book".into()
+        },
+        observed: None,
+        limit: None,
+    });
+    let liq_ok = snap.liquidity_usd >= cfg.min_liquidity_usd;
+    checks.push(AuditCheck {
+        name: "min_liquidity_usd".into(),
+        passed: liq_ok,
+        explanation: if liq_ok { "liquidity above minimum".into() } else { "liquidity below minimum".into() },
+        observed: Some(dec_str(snap.liquidity_usd)),
+        limit: Some(dec_str(cfg.min_liquidity_usd)),
+    });
+    let vol_ok = snap.volatility <= cfg.max_volatility;
+    checks.push(AuditCheck {
+        name: "max_volatility".into(),
+        passed: vol_ok,
+        explanation: if vol_ok { "volatility within limit".into() } else { "volatility".into() },
+        observed: Some(dec_str(snap.volatility)),
+        limit: Some(dec_str(cfg.max_volatility)),
+    });
+    for (label, book) in [("YES", &snap.yes), ("NO", &snap.no)] {
+        let spread = book.spread();
+        let spread_ok = spread.is_some_and(|value| value <= cfg.max_spread);
+        checks.push(AuditCheck {
+            name: format!("{label}_max_spread"),
+            passed: spread_ok,
+            explanation: if spread_ok {
+                format!("{label} spread within limit")
+            } else {
+                format!("{label} spread")
+            },
+            observed: spread.map(dec_str),
+            limit: Some(dec_str(cfg.max_spread)),
+        });
+        let depth = book.bid_depth_usd();
+        let depth_ok = depth >= cfg.min_depth_usd;
+        checks.push(AuditCheck {
+            name: format!("{label}_min_depth_usd"),
+            passed: depth_ok,
+            explanation: if depth_ok {
+                format!("{label} depth sufficient")
+            } else {
+                format!("{label} depth")
+            },
+            observed: Some(dec_str(depth)),
+            limit: Some(dec_str(cfg.min_depth_usd)),
+        });
     }
-    if snap.liquidity_usd < cfg.min_liquidity_usd {
-        return Err("liquidity".into());
-    }
-    if snap.volatility > cfg.max_volatility {
-        return Err("volatility".into());
-    }
-    for book in [&snap.yes, &snap.no] {
-        let spread = book.spread().ok_or("spread")?;
-        if spread > cfg.max_spread {
-            return Err("spread".into());
-        }
-        if book.bid_depth_usd() < cfg.min_depth_usd {
-            return Err("depth".into());
-        }
-    }
-    if !snap.data_ok || now - snap.book_ts > cfg.book_stale_secs {
-        return Err("stale book".into());
+    let stale = !snap.data_ok || now - snap.book_ts > cfg.book_stale_secs;
+    checks.push(AuditCheck {
+        name: "book_freshness".into(),
+        passed: !stale,
+        explanation: if stale { "stale book".into() } else { "book is fresh".into() },
+        observed: Some(format!("book_ts={} data_ok={}", snap.book_ts, snap.data_ok)),
+        limit: Some(format!("book_stale_secs={}", cfg.book_stale_secs)),
+    });
+    checks
+}
+
+pub fn screen_market(snap: &MarketSnap, cfg: &GdsmConfig, now: i64) -> Result<(), String> {
+    let checks = screen_market_checks(snap, cfg, now);
+    if let Some(fail) = checks.iter().find(|check| !check.passed) {
+        return Err(fail.explanation.clone());
     }
     Ok(())
 }
@@ -717,6 +813,162 @@ fn pair_ok(cfg: &GdsmConfig, yes_px: Decimal, no_px: Decimal) -> bool {
     all_in <= cfg.max_pair_cost && (one() - all_in) >= cfg.min_net_edge
 }
 
+fn push_audit(
+    report: &mut StepReport,
+    state: &EngineState,
+    cfg: &GdsmConfig,
+    condition: &str,
+    now: i64,
+    regime: Regime,
+    action: &str,
+    reason: &str,
+    checks: Vec<super::audit::AuditCheck>,
+    market: Option<super::audit::MarketContext>,
+    execution: Option<super::audit::ExecutionAudit>,
+    before: super::audit::StateSlice,
+    rejected: Vec<String>,
+    related_fill: Option<String>,
+    related_merge: Option<String>,
+    related_order: Option<String>,
+) {
+    report.audit_seq += 1;
+    let after = state.state_slice(condition, cfg);
+    let realized_before = before.capital.realized.parse::<Decimal>().unwrap_or(zero());
+    let pnl_delta = super::audit::PnlSlice {
+        realized: super::audit::dec_str(state.capital.realized - realized_before),
+        unrealized_pair: super::audit::dec_str(zero()),
+    };
+    report.audits.push(super::audit::DecisionAudit {
+        seq: report.audit_seq,
+        condition_id: condition.into(),
+        action: action.into(),
+        historical_ts: now,
+        regime: super::audit::regime_label(regime),
+        market,
+        checks,
+        decision_reason: reason.into(),
+        rejected_alternatives: rejected,
+        execution,
+        state_before: before,
+        state_after: after,
+        pnl_delta,
+        related_fill_id: related_fill,
+        related_merge_id: related_merge,
+        related_order_id: related_order,
+    });
+}
+
+fn quote_reject(
+    state: &EngineState,
+    cfg: &GdsmConfig,
+    snap: &MarketSnap,
+    now: i64,
+    regime: Regime,
+    report: &mut StepReport,
+    action: &str,
+    reason: &str,
+    checks: Vec<super::audit::AuditCheck>,
+    rejected: Vec<String>,
+) {
+    report.notes.push(format!("{} {}", snap.condition_id, reason));
+    push_audit(
+        report,
+        state,
+        cfg,
+        &snap.condition_id,
+        now,
+        regime,
+        action,
+        reason,
+        checks,
+        Some(super::audit::MarketContext::from_snap(snap)),
+        None,
+        state.state_slice(&snap.condition_id, cfg),
+        rejected,
+        None,
+        None,
+        None,
+    );
+}
+
+fn place_reject(
+    state: &EngineState,
+    cfg: &GdsmConfig,
+    snap: &MarketSnap,
+    now: i64,
+    regime: Regime,
+    report: &mut StepReport,
+    leg: Leg,
+    action: &str,
+    reason: &str,
+    check: super::audit::AuditCheck,
+) {
+    report.notes.push(format!("{} {}", snap.condition_id, reason));
+    push_audit(
+        report,
+        state,
+        cfg,
+        &snap.condition_id,
+        now,
+        regime,
+        action,
+        reason,
+        vec![check],
+        Some(super::audit::MarketContext::from_snap(snap)),
+        None,
+        state.state_slice(&snap.condition_id, cfg),
+        vec![format!("PLACE_BID_{}", super::audit::leg_label(leg))],
+        None,
+        None,
+        None,
+    );
+}
+
+fn fill_reject(
+    state: &EngineState,
+    cfg: &GdsmConfig,
+    snap: &MarketSnap,
+    now: i64,
+    regime: Regime,
+    report: &mut StepReport,
+    order: &RestingOrder,
+    print: &Print,
+    action: &str,
+    reason: &str,
+    checks: Vec<super::audit::AuditCheck>,
+) {
+    report.notes.push(format!("{} {}", snap.condition_id, reason));
+    push_audit(
+        report,
+        state,
+        cfg,
+        &snap.condition_id,
+        now,
+        regime,
+        action,
+        reason,
+        checks,
+        Some(super::audit::MarketContext::from_snap(snap)),
+        Some(super::audit::ExecutionAudit {
+            order_id: Some(order.id.clone()),
+            leg: Some(super::audit::leg_label(order.leg).into()),
+            requested_shares: Some(super::audit::dec_str(order.remaining())),
+            executed_shares: Some(super::audit::dec_str(zero())),
+            limit_price: Some(super::audit::dec_str(order.limit)),
+            fill_price: Some(super::audit::dec_str(print.price)),
+            fee: None,
+            merge_shares: None,
+            merge_pnl: None,
+            result: "rejected".into(),
+        }),
+        state.state_slice(&snap.condition_id, cfg),
+        vec![format!("FILL_{}", super::audit::leg_label(order.leg))],
+        None,
+        None,
+        Some(order.id.clone()),
+    );
+}
+
 pub fn step(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
     let mut report = StepReport {
         regime: Regime::Quiet,
@@ -725,24 +977,91 @@ pub fn step(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
         placed: vec![],
         cancelled: vec![],
         notes: vec![],
+        audits: vec![],
+        audit_seq: 0,
     };
     let regime = detect_regime(state, input.config, input.now, input.snaps);
     state.regime = regime;
     report.regime = regime;
 
+    let halt_fallback = input
+        .snaps
+        .first()
+        .map(|s| s.condition_id.as_str())
+        .unwrap_or("portfolio");
     if matches!(regime, Regime::Halted | Regime::Event) {
-        cancel_all(state, input.now, input.config, &mut report);
+        let trigger = if matches!(regime, Regime::Event) {
+            "REGIME_EVENT_HALT"
+        } else {
+            "REGIME_DATA_HALT"
+        };
+        let reason = if matches!(regime, Regime::Event) {
+            "regime event jump: mass cancel resting bids"
+        } else {
+            "stale or invalid book: mass cancel resting bids"
+        };
+        cancel_all(
+            state,
+            input.now,
+            input.config,
+            &mut report,
+            regime,
+            trigger,
+            reason,
+            halt_fallback,
+        );
     }
-    apply_cancels(state, input.now);
-    apply_trades(state, input.config, input.sim, input.snaps, &mut report);
+    apply_cancels(state, input.now, input.config, &mut report, regime);
+    apply_trades(state, input.config, input.sim, input.now, regime, input.snaps, &mut report);
     merge_ready(state, input.config, input.now, &mut report);
     let daily_stop = daily_loss_hit(state, input.config, input.now);
     if daily_stop {
-        cancel_all(state, input.now, input.config, &mut report);
+        cancel_all(
+            state,
+            input.now,
+            input.config,
+            &mut report,
+            regime,
+            "REGIME_DAILY_LOSS_HALT",
+            "daily loss limit: mass cancel resting bids",
+            halt_fallback,
+        );
         report.notes.push("daily loss limit: no new quotes".into());
     }
 
     if matches!(regime, Regime::Halted | Regime::Event) || daily_stop {
+        let action = if daily_stop { "REGIME_DAILY_LOSS_HALT" } else { "REGIME_EVENT_HALT" };
+        let reason = if daily_stop {
+            "daily loss limit: no new quotes"
+        } else {
+            "regime halted quoting (stale book or event jump)"
+        };
+        for snap in input.snaps {
+            push_audit(
+                &mut report,
+                state,
+                input.config,
+                &snap.condition_id,
+                input.now,
+                regime,
+                action,
+                reason,
+                vec![super::audit::AuditCheck {
+                    name: "regime".into(),
+                    passed: false,
+                    explanation: reason.into(),
+                    observed: Some(super::audit::regime_label(regime)),
+                    limit: None,
+                }],
+                Some(super::audit::MarketContext::from_snap(snap)),
+                None,
+                state.state_slice(&snap.condition_id, input.config),
+                vec!["PLACE_BID".into(), "MERGE".into()],
+                None,
+                None,
+                None,
+            );
+        }
         remember_mids(state, input.snaps);
         record_stats(state, &report, input.now);
         state.note_equity();
@@ -751,11 +1070,65 @@ pub fn step(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
     }
 
     for snap in input.snaps {
-        if let Err(reason) = screen_market(snap, input.config, input.now) {
-            report.notes.push(format!("{} skipped: {reason}", snap.condition_id));
+        let checks = screen_market_checks(snap, input.config, input.now);
+        if let Some(fail) = checks.iter().find(|check| !check.passed) {
+            let reason = fail.explanation.clone();
+            let before = state.state_slice(&snap.condition_id, input.config);
+            report.notes.push(format!("{} skipped: {}", snap.condition_id, reason));
+            push_audit(
+                &mut report,
+                state,
+                input.config,
+                &snap.condition_id,
+                input.now,
+                regime,
+                "REJECT",
+                &reason,
+                checks,
+                Some(super::audit::MarketContext::from_snap(snap)),
+                None,
+                before,
+                vec!["PLACE_BID".into(), "MERGE".into()],
+                None,
+                None,
+                None,
+            );
             continue;
         }
+        let quoted_before = state.state_slice(&snap.condition_id, input.config);
+        let audit_start = report.audits.len();
+        let placed_before = report.placed.len();
+        let notes_before = report.notes.len();
         quote(state, input.mode, input.config, input.now, snap, regime, &mut report);
+        if report.audits.len() == audit_start {
+            let placed_new = report.placed.len() > placed_before;
+            let notes_new = report.notes.len() > notes_before;
+            let hold_reason = if placed_new {
+                "orders placed in this step; see PLACE_BID audit rows"
+            } else if notes_new {
+                "quote left a note without a structured audit; treated as hold"
+            } else {
+                "quote cycle produced no order change"
+            };
+            push_audit(
+                &mut report,
+                state,
+                input.config,
+                &snap.condition_id,
+                input.now,
+                regime,
+                "HOLD",
+                hold_reason,
+                checks,
+                Some(super::audit::MarketContext::from_snap(snap)),
+                None,
+                quoted_before,
+                vec!["PLACE_BID_YES".into(), "PLACE_BID_NO".into()],
+                None,
+                None,
+                None,
+            );
+        }
     }
     remember_mids(state, input.snaps);
     record_stats(state, &report, input.now);
@@ -840,24 +1213,197 @@ fn detect_regime(state: &EngineState, cfg: &GdsmConfig, now: i64, snaps: &[Marke
     Regime::Quiet
 }
 
-fn cancel_all(state: &mut EngineState, now: i64, cfg: &GdsmConfig, report: &mut StepReport) {
-    for order in &mut state.orders {
-        if order.live() && order.status != OrderStatus::CancelPending {
-            order.status = OrderStatus::CancelPending;
-            order.cancel_effective_ts = Some(now + cfg.cancel_delay_secs);
-            report.cancelled.push(order.id.clone());
-        }
+fn cancel_all(
+    state: &mut EngineState,
+    now: i64,
+    cfg: &GdsmConfig,
+    report: &mut StepReport,
+    regime: Regime,
+    trigger_action: &str,
+    trigger_reason: &str,
+    fallback_condition: &str,
+) {
+    if state.orders.is_empty() {
+        push_audit(
+            report,
+            state,
+            cfg,
+            fallback_condition,
+            now,
+            regime,
+            "CANCEL_NONE",
+            "no resting orders to cancel",
+            vec![super::audit::AuditCheck {
+                name: "open_orders".into(),
+                passed: true,
+                explanation: "order book empty".into(),
+                observed: Some("0".into()),
+                limit: None,
+            }],
+            None,
+            None,
+            state.state_slice(fallback_condition, cfg),
+            vec!["PLACE_BID".into()],
+            None,
+            None,
+            None,
+        );
+        return;
+    }
+    for index in 0..state.orders.len() {
+        let order = state.orders[index].clone();
+        let before = state.state_slice(&order.condition_id, cfg);
+        let reserved_before = order.reserved_usd;
+        let (action, reason, schedule) = match order.status {
+            OrderStatus::Open | OrderStatus::Partial => {
+                let effective = now + cfg.cancel_delay_secs;
+                state.orders[index].status = OrderStatus::CancelPending;
+                state.orders[index].cancel_effective_ts = Some(effective);
+                report.cancelled.push(order.id.clone());
+                (
+                    "CANCEL_ORDER",
+                    format!("scheduled cancel; effective ts {effective} ({trigger_reason})"),
+                    Some(effective),
+                )
+            }
+            OrderStatus::CancelPending => (
+                "CANCEL_ORDER_ALREADY_PENDING",
+                format!("order already pending cancel ({trigger_reason})"),
+                order.cancel_effective_ts,
+            ),
+            OrderStatus::Cancelled => (
+                "CANCEL_ORDER_ALREADY_CANCELLED",
+                format!("order already cancelled ({trigger_reason})"),
+                None,
+            ),
+            OrderStatus::Filled => (
+                "CANCEL_ORDER_NOT_CANCELLABLE",
+                "filled order cannot be cancelled".into(),
+                None,
+            ),
+        };
+        let checks = vec![
+            super::audit::AuditCheck {
+                name: "cancel_trigger".into(),
+                passed: true,
+                explanation: trigger_reason.into(),
+                observed: Some(trigger_action.into()),
+                limit: None,
+            },
+            super::audit::AuditCheck {
+                name: "reserved_usd".into(),
+                passed: true,
+                explanation: if schedule.is_some() {
+                    "reserved collateral stays until cancel is effective".into()
+                } else {
+                    "no reserve change from this cancel decision".into()
+                },
+                observed: Some(super::audit::dec_str(reserved_before)),
+                limit: schedule.map(|ts| ts.to_string()),
+            },
+        ];
+        push_audit(
+            report,
+            state,
+            cfg,
+            &order.condition_id,
+            now,
+            regime,
+            action,
+            &reason,
+            checks,
+            None,
+            Some(super::audit::ExecutionAudit {
+                order_id: Some(order.id.clone()),
+                leg: Some(super::audit::leg_label(order.leg).into()),
+                requested_shares: Some(super::audit::dec_str(order.remaining())),
+                executed_shares: Some(super::audit::dec_str(zero())),
+                limit_price: Some(super::audit::dec_str(order.limit)),
+                fill_price: None,
+                fee: None,
+                merge_shares: None,
+                merge_pnl: None,
+                result: match action {
+                    "CANCEL_ORDER" => "cancel_pending".into(),
+                    "CANCEL_ORDER_ALREADY_PENDING" => "already_pending".into(),
+                    "CANCEL_ORDER_ALREADY_CANCELLED" => "already_cancelled".into(),
+                    _ => "not_cancellable".into(),
+                },
+            }),
+            before,
+            vec!["KEEP_ORDER".into()],
+            None,
+            None,
+            Some(order.id),
+        );
     }
 }
 
-fn apply_cancels(state: &mut EngineState, now: i64) {
+fn apply_cancels(
+    state: &mut EngineState,
+    now: i64,
+    cfg: &GdsmConfig,
+    report: &mut StepReport,
+    regime: Regime,
+) {
     let mut release = zero();
-    for order in &mut state.orders {
-        if order.status == OrderStatus::CancelPending && order.cancel_effective_ts.unwrap_or(i64::MAX) <= now {
-            release += order.reserved_usd;
-            order.reserved_usd = zero();
-            order.status = OrderStatus::Cancelled;
+    for index in 0..state.orders.len() {
+        if state.orders[index].status != OrderStatus::CancelPending {
+            continue;
         }
+        if state.orders[index].cancel_effective_ts.unwrap_or(i64::MAX) > now {
+            continue;
+        }
+        let order = state.orders[index].clone();
+        let before = state.state_slice(&order.condition_id, cfg);
+        let released = order.reserved_usd;
+        release += released;
+        state.orders[index].reserved_usd = zero();
+        state.orders[index].status = OrderStatus::Cancelled;
+        push_audit(
+            report,
+            state,
+            cfg,
+            &order.condition_id,
+            now,
+            regime,
+            "CANCEL_ORDER_EFFECTIVE",
+            "cancel delay elapsed; reserved collateral released",
+            vec![
+                super::audit::AuditCheck {
+                    name: "reserved_released".into(),
+                    passed: true,
+                    explanation: "collateral returned to available".into(),
+                    observed: Some(super::audit::dec_str(released)),
+                    limit: None,
+                },
+                super::audit::AuditCheck {
+                    name: "cancel_effective_ts".into(),
+                    passed: true,
+                    explanation: "cancel became effective".into(),
+                    observed: order.cancel_effective_ts.map(|ts| ts.to_string()),
+                    limit: Some(now.to_string()),
+                },
+            ],
+            None,
+            Some(super::audit::ExecutionAudit {
+                order_id: Some(order.id.clone()),
+                leg: Some(super::audit::leg_label(order.leg).into()),
+                requested_shares: Some(super::audit::dec_str(order.remaining())),
+                executed_shares: Some(super::audit::dec_str(zero())),
+                limit_price: Some(super::audit::dec_str(order.limit)),
+                fill_price: None,
+                fee: None,
+                merge_shares: None,
+                merge_pnl: None,
+                result: "cancelled".into(),
+            }),
+            before,
+            vec![],
+            None,
+            None,
+            Some(order.id),
+        );
     }
     state.capital.reserved = (state.capital.reserved - release).max(zero());
     state.capital.available += release;
@@ -867,6 +1413,8 @@ fn apply_trades(
     state: &mut EngineState,
     cfg: &GdsmConfig,
     sim: SimMode,
+    now: i64,
+    regime: Regime,
     snaps: &[MarketSnap],
     report: &mut StepReport,
 ) {
@@ -880,7 +1428,8 @@ fn apply_trades(
             // One print is a single traded size. Later orders on the same leg
             // only see what earlier live orders have not already taken.
             let mut left = print.size;
-            for order in state.orders.iter_mut() {
+            for order_index in 0..state.orders.len() {
+                let order = state.orders[order_index].clone();
                 if !order.live() || order.condition_id != snap.condition_id || order.leg != print.leg {
                     continue;
                 }
@@ -889,31 +1438,123 @@ fn apply_trades(
                     continue;
                 }
                 if print.ts < order.placed_ts {
+                    fill_reject(
+                        state,
+                        cfg,
+                        snap,
+                        now,
+                        regime,
+                        report,
+                        &order,
+                        print,
+                        "REJECT_FILL_BEFORE_ORDER",
+                        "print ts precedes order placement",
+                        vec![super::audit::AuditCheck {
+                            name: "print_ts".into(),
+                            passed: false,
+                            explanation: "print before order placed_ts".into(),
+                            observed: Some(format!("print_ts={} placed_ts={}", print.ts, order.placed_ts)),
+                            limit: None,
+                        }],
+                    );
                     seen.insert(key);
                     continue;
                 }
                 if order.cancel_effective_ts.is_some_and(|t| print.ts >= t) {
+                    fill_reject(
+                        state,
+                        cfg,
+                        snap,
+                        now,
+                        regime,
+                        report,
+                        &order,
+                        print,
+                        "REJECT_FILL_ORDER_CANCELLED",
+                        "print arrived after cancel became effective",
+                        vec![super::audit::AuditCheck {
+                            name: "cancel_effective_ts".into(),
+                            passed: false,
+                            explanation: "order already pending cancel".into(),
+                            observed: order.cancel_effective_ts.map(|t| t.to_string()),
+                            limit: None,
+                        }],
+                    );
                     seen.insert(key);
                     continue;
                 }
                 if print.aggressor == Aggressor::Buy {
+                    fill_reject(
+                        state,
+                        cfg,
+                        snap,
+                        now,
+                        regime,
+                        report,
+                        &order,
+                        print,
+                        "REJECT_FILL_BUY_AGGRESSOR",
+                        "buy aggressor does not lift resting bid",
+                        vec![super::audit::AuditCheck {
+                            name: "aggressor".into(),
+                            passed: false,
+                            explanation: "resting bid needs sell-through print".into(),
+                            observed: Some("BUY".into()),
+                            limit: None,
+                        }],
+                    );
                     seen.insert(key);
                     continue;
                 }
-                if pair_price_breaks(&state.markets, order, print.price, cfg) {
-                    report.notes.push(format!(
-                        "{} rejected fill at {}: actual purchase breaks the pair limit",
-                        order.condition_id, print.price
-                    ));
+                if pair_price_breaks(&state.markets, &order, print.price, cfg) {
+                    let inv = state.markets.get(&order.condition_id);
+                    let (yes, no) = match order.leg {
+                        Leg::Yes => (print.price, inv.map(|m| m.avg(Leg::No)).unwrap_or(zero())),
+                        Leg::No => (inv.map(|m| m.avg(Leg::Yes)).unwrap_or(zero()), print.price),
+                    };
+                    fill_reject(
+                        state,
+                        cfg,
+                        snap,
+                        now,
+                        regime,
+                        report,
+                        &order,
+                        print,
+                        "REJECT_FILL_PAIR_LIMIT",
+                        &format!("actual purchase breaks the pair limit at yes={yes} no={no}"),
+                        vec![super::audit::AuditCheck {
+                            name: "pair_economics".into(),
+                            passed: false,
+                            explanation: "marginal fill breaks pair_ok".into(),
+                            observed: Some(format!("yes={yes} no={no}")),
+                            limit: Some(super::audit::dec_str(cfg.max_pair_cost)),
+                        }],
+                    );
                     seen.insert(key);
                     continue;
                 }
                 let (take, quality) = match (sim, print.aggressor) {
                     (SimMode::Conservative, Aggressor::Unknown) => {
-                        report.notes.push(format!(
-                            "{} ignored print {}: aggressor side is missing",
-                            order.condition_id, print.id
-                        ));
+                        fill_reject(
+                            state,
+                            cfg,
+                            snap,
+                            now,
+                            regime,
+                            report,
+                            &order,
+                            print,
+                            "REJECT_FILL_MISSING_AGGRESSOR",
+                            "conservative mode ignores print with unknown aggressor",
+                            vec![super::audit::AuditCheck {
+                                name: "aggressor".into(),
+                                passed: false,
+                                explanation: "aggressor side is missing".into(),
+                                observed: Some("UNKNOWN".into()),
+                                limit: Some("conservative".into()),
+                            }],
+                        );
                         (zero(), FillQuality::EstimatedUnknownSide)
                     }
                     (_, aggressor) => {
@@ -927,8 +1568,6 @@ fn apply_trades(
                         } else if sim == SimMode::Optimistic && print.price == order.limit {
                             let ahead = order.queue_ahead.unwrap_or(zero());
                             let after_queue = (left - ahead).max(zero());
-                            order.queue_estimated = true;
-                            order.queue_ahead = Some((ahead - left).max(zero()));
                             let quality = if aggressor == Aggressor::Sell {
                                 FillQuality::EstimatedQueue
                             } else {
@@ -941,6 +1580,27 @@ fn apply_trades(
                     }
                 };
                 if take <= zero() {
+                    if !matches!((sim, print.aggressor), (SimMode::Conservative, Aggressor::Unknown)) {
+                        fill_reject(
+                            state,
+                            cfg,
+                            snap,
+                            now,
+                            regime,
+                            report,
+                            &order,
+                            print,
+                            "REJECT_FILL_PRICE",
+                            "print price did not cross resting bid for available liquidity",
+                            vec![super::audit::AuditCheck {
+                                name: "limit_price".into(),
+                                passed: false,
+                                explanation: "no fill at this print".into(),
+                                observed: Some(format!("print={} limit={}", print.price, order.limit)),
+                                limit: Some(super::audit::dec_str(order.limit)),
+                            }],
+                        );
+                    }
                     seen.insert(key);
                     continue;
                 }
@@ -948,17 +1608,43 @@ fn apply_trades(
                 let fee = fee_on(notional, cfg.fee_bps);
                 let cost = notional + fee;
                 if cost > order.reserved_usd + dec("0.0000001") {
+                    fill_reject(
+                        state,
+                        cfg,
+                        snap,
+                        now,
+                        regime,
+                        report,
+                        &order,
+                        print,
+                        "REJECT_FILL_INSUFFICIENT_RESERVE",
+                        "fill notional exceeds order reserved collateral",
+                        vec![super::audit::AuditCheck {
+                            name: "reserved_usd".into(),
+                            passed: false,
+                            explanation: "notional+fee above order reserve".into(),
+                            observed: Some(format!("cost={cost} reserved={}", order.reserved_usd)),
+                            limit: Some(super::audit::dec_str(order.reserved_usd)),
+                        }],
+                    );
+                    seen.insert(key);
                     continue;
                 }
-                order.filled_shares += take;
-                order.reserved_usd -= cost;
-                let leftover = if order.remaining() <= dec("0.0000001") {
-                    let left = order.reserved_usd;
-                    order.reserved_usd = zero();
-                    order.status = OrderStatus::Filled;
+                let live = &mut state.orders[order_index];
+                if sim == SimMode::Optimistic && print.price == live.limit {
+                    let ahead = live.queue_ahead.unwrap_or(zero());
+                    live.queue_estimated = true;
+                    live.queue_ahead = Some((ahead - left).max(zero()));
+                }
+                live.filled_shares += take;
+                live.reserved_usd -= cost;
+                let leftover = if live.remaining() <= dec("0.0000001") {
+                    let left = live.reserved_usd;
+                    live.reserved_usd = zero();
+                    live.status = OrderStatus::Filled;
                     left
                 } else {
-                    order.status = OrderStatus::Partial;
+                    live.status = OrderStatus::Partial;
                     zero()
                 };
                 state.seq += 1;
@@ -981,6 +1667,7 @@ fn apply_trades(
         }
     }
     for (leftover, rec, group, key) in produced {
+        let before = state.state_slice(&rec.condition_id, cfg);
         state.capital.reserved = (state.capital.reserved - rec.notional - rec.fee - leftover).max(zero());
         state.capital.invested += rec.notional;
         state.capital.available += leftover;
@@ -1004,21 +1691,179 @@ fn apply_trades(
         }
         state.fill_keys.insert(key);
         report.new_fills.push(rec.clone());
-        state.fills.push(rec);
+        state.fills.push(rec.clone());
+        push_audit(
+            report,
+            state,
+            cfg,
+            &rec.condition_id,
+            now,
+            regime,
+            &format!("FILL_{}", super::audit::leg_label(rec.leg)),
+            "print matched resting bid",
+            vec![super::audit::AuditCheck {
+                name: "fill_simulation".into(),
+                passed: true,
+                explanation: format!("{:?}", rec.quality),
+                observed: Some(super::audit::dec_str(rec.price)),
+                limit: None,
+            }],
+            None,
+            Some(super::audit::fill_execution(&rec)),
+            before,
+            vec![],
+            Some(rec.id.clone()),
+            None,
+            Some(rec.order_id.clone()),
+        );
     }
     state.fill_keys.extend(seen);
 }
 
+enum MergePlan {
+    SkipNoInventory,
+    SkipNoPaired,
+    SkipUnpairedInventory { yes: Decimal, no: Decimal },
+    SkipAlreadyMerged { key: String },
+    RejectEconomics { reason: String },
+    Execute,
+}
+
+fn merge_plan(state: &EngineState, cfg: &GdsmConfig, condition: &str) -> MergePlan {
+    let Some(inv) = state.markets.get(condition) else {
+        return MergePlan::SkipNoInventory;
+    };
+    let shares = inv.paired();
+    if shares <= dec("0.0000001") {
+        if inv.yes_shares > dec("0.0000001") || inv.no_shares > dec("0.0000001") {
+            return MergePlan::SkipUnpairedInventory {
+                yes: inv.yes_shares,
+                no: inv.no_shares,
+            };
+        }
+        return MergePlan::SkipNoPaired;
+    }
+    let next_merged = inv.merged_shares + shares;
+    let key = format!("merge:{condition}:{next_merged}");
+    if state.merge_keys.contains(&key) {
+        return MergePlan::SkipAlreadyMerged { key };
+    }
+    let yes_avg = inv.avg(Leg::Yes);
+    let no_avg = inv.avg(Leg::No);
+    if !pair_ok(cfg, yes_avg, no_avg) {
+        return MergePlan::RejectEconomics {
+            reason: format!(
+                "pair economics fail: yes_avg={yes_avg} no_avg={no_avg} max_pair_cost={}",
+                cfg.max_pair_cost
+            ),
+        };
+    }
+    MergePlan::Execute
+}
+
 fn merge_ready(state: &mut EngineState, cfg: &GdsmConfig, now: i64, report: &mut StepReport) {
     let ids: Vec<String> = state.markets.keys().cloned().collect();
+    let regime = state.regime;
     for id in ids {
-        if let Some(rec) = merge_market(state, cfg, &id, now) {
-            report.new_merges.push(rec);
+        let before = state.state_slice(&id, cfg);
+        match merge_plan(state, cfg, &id) {
+            MergePlan::SkipNoInventory | MergePlan::SkipNoPaired => {}
+            MergePlan::SkipUnpairedInventory { yes, no } => {
+                push_audit(
+                    report,
+                    state,
+                    cfg,
+                    &id,
+                    now,
+                    regime,
+                    "MERGE_SKIP_UNPAIRED",
+                    "one-sided inventory; nothing paired to merge",
+                    vec![super::audit::AuditCheck {
+                        name: "paired_shares".into(),
+                        passed: false,
+                        explanation: "merge requires both legs".into(),
+                        observed: Some(format!("yes={yes} no={no}")),
+                        limit: Some("paired > 0".into()),
+                    }],
+                    None,
+                    None,
+                    before,
+                    vec!["MERGE".into()],
+                    None,
+                    None,
+                    None,
+                );
+            }
+            MergePlan::SkipAlreadyMerged { key } => {
+                push_audit(
+                    report,
+                    state,
+                    cfg,
+                    &id,
+                    now,
+                    regime,
+                    "MERGE_SKIP_ALREADY_MERGED",
+                    "merge already recorded for this paired tranche (idempotent)",
+                    vec![super::audit::AuditCheck {
+                        name: "merge_keys".into(),
+                        passed: true,
+                        explanation: "duplicate tranche key".into(),
+                        observed: Some(key.clone()),
+                        limit: None,
+                    }],
+                    None,
+                    None,
+                    before,
+                    vec!["MERGE".into()],
+                    None,
+                    Some(key),
+                    None,
+                );
+            }
+            MergePlan::RejectEconomics { reason } => {
+                push_audit(
+                    report,
+                    state,
+                    cfg,
+                    &id,
+                    now,
+                    regime,
+                    "MERGE_REJECT",
+                    &reason,
+                    vec![super::audit::AuditCheck {
+                        name: "pair_economics".into(),
+                        passed: false,
+                        explanation: reason.clone(),
+                        observed: None,
+                        limit: Some(format!("max_pair_cost={}", cfg.max_pair_cost)),
+                    }],
+                    None,
+                    None,
+                    before,
+                    vec!["MERGE".into()],
+                    None,
+                    None,
+                    None,
+                );
+            }
+            MergePlan::Execute => {
+                if let Some(rec) = merge_market(state, cfg, &id, now, report, regime) {
+                    report.new_merges.push(rec);
+                }
+            }
         }
     }
 }
 
-fn merge_market(state: &mut EngineState, cfg: &GdsmConfig, condition: &str, now: i64) -> Option<MergeRecord> {
+fn merge_market(
+    state: &mut EngineState,
+    cfg: &GdsmConfig,
+    condition: &str,
+    now: i64,
+    report: &mut StepReport,
+    regime: Regime,
+) -> Option<MergeRecord> {
+    let before = state.state_slice(condition, cfg);
     let inv = state.markets.get(condition)?;
     let shares = inv.paired();
     if shares <= dec("0.0000001") {
@@ -1065,6 +1910,30 @@ fn merge_market(state: &mut EngineState, cfg: &GdsmConfig, condition: &str, now:
         ts: now,
     };
     state.merges.push(rec.clone());
+    push_audit(
+        report,
+        state,
+        cfg,
+        condition,
+        now,
+        regime,
+        "MERGE",
+        "paired inventory passed economics and merge released collateral",
+        vec![super::audit::AuditCheck {
+            name: "pair_economics".into(),
+            passed: true,
+            explanation: "average pair within max_pair_cost".into(),
+            observed: Some(format!("shares={}", super::audit::dec_str(shares))),
+            limit: Some(super::audit::dec_str(cfg.max_pair_cost)),
+        }],
+        None,
+        Some(super::audit::merge_execution(&rec)),
+        before,
+        vec![],
+        None,
+        Some(rec.id.clone()),
+        None,
+    );
     Some(rec)
 }
 
@@ -1118,18 +1987,53 @@ fn quote(
     let yes_bid = yes_raw.and_then(|px| buy_on_tick(&snap.yes, px));
     let no_bid = no_raw.and_then(|px| buy_on_tick(&snap.no, px));
     let (Some(yes_bid), Some(no_bid)) = (yes_bid, no_bid) else {
-        let reason = if yes_raw.is_some() && no_raw.is_some() {
-            "tick rounding erased the edge"
+        let (action, reason) = if yes_raw.is_some() && no_raw.is_some() {
+            (
+                "REJECT_QUOTE_TICK_ROUNDING",
+                "tick rounding erased the edge on post-only bid",
+            )
         } else {
-            "no post-only price"
+            ("REJECT_QUOTE_NO_POST_ONLY", "no post-only price on one or both legs")
         };
-        report.notes.push(format!("{} {reason}", snap.condition_id));
+        quote_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            action,
+            reason,
+            vec![],
+            vec![
+                "PLACE_BID_YES".into(),
+                "PLACE_BID_NO".into(),
+                "PLACE_BID_FIRST_LEG".into(),
+            ],
+        );
         return;
     };
     let raw_pair = yes_raw.zip(no_raw).is_some_and(|(yes, no)| pair_ok(cfg, yes, no));
     let both = pair_ok(cfg, yes_bid, no_bid);
     if raw_pair && !both {
-        report.notes.push(format!("{} tick rounding erased the edge", snap.condition_id));
+        quote_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            "REJECT_QUOTE_TICK_ROUNDING",
+            "raw pair economic but tick-rounded bids are not",
+            vec![super::audit::AuditCheck {
+                name: "pair_economics".into(),
+                passed: false,
+                explanation: "tick rounding erased the edge".into(),
+                observed: Some(format!("yes_bid={yes_bid} no_bid={no_bid}")),
+                limit: Some(super::audit::dec_str(cfg.max_pair_cost)),
+            }],
+            vec!["PLACE_BID_YES".into(), "PLACE_BID_NO".into()],
+        );
     }
     let want_both = match mode {
         QuoteMode::Simultaneous => true,
@@ -1138,7 +2042,24 @@ fn quote(
     };
     if want_both {
         if !both {
-            report.notes.push(format!("{} simultaneous pair above limit", snap.condition_id));
+            quote_reject(
+                state,
+                cfg,
+                snap,
+                now,
+                regime,
+                report,
+                "REJECT_QUOTE_SIMULTANEOUS_PAIR",
+                "simultaneous pair above limit",
+                vec![super::audit::AuditCheck {
+                    name: "pair_economics".into(),
+                    passed: false,
+                    explanation: "yes_bid + no_bid exceeds max_pair_cost".into(),
+                    observed: Some(format!("yes={yes_bid} no={no_bid}")),
+                    limit: Some(super::audit::dec_str(cfg.max_pair_cost)),
+                }],
+                vec!["PLACE_BID_YES".into(), "PLACE_BID_NO".into()],
+            );
             return;
         }
         place_leg(state, cfg, now, snap, Leg::Yes, yes_bid, regime, report);
@@ -1151,7 +2072,24 @@ fn quote(
     let no_sh = inv.map(|m| m.no_shares).unwrap_or(zero());
     if yes_sh <= zero() && no_sh <= zero() {
         if matches!(regime, Regime::ReduceOnly) {
-            report.notes.push(format!("{} reduce-only, no new first leg", snap.condition_id));
+            quote_reject(
+                state,
+                cfg,
+                snap,
+                now,
+                regime,
+                report,
+                "REJECT_QUOTE_REDUCE_ONLY",
+                "reduce-only, no new first leg",
+                vec![super::audit::AuditCheck {
+                    name: "regime".into(),
+                    passed: false,
+                    explanation: "ReduceOnly blocks opening inventory".into(),
+                    observed: Some(super::audit::regime_label(regime)),
+                    limit: None,
+                }],
+                vec!["PLACE_BID_FIRST_LEG".into()],
+            );
             return;
         }
         let first = first_leg(snap);
@@ -1165,7 +2103,24 @@ fn quote(
     let px = if second == Leg::Yes { yes_bid } else { no_bid };
     let book = if second == Leg::Yes { &snap.yes } else { &snap.no };
     let Some(ask) = book.best_ask().map(|level| level.price) else {
-        report.notes.push(format!("{} second leg has no ask", snap.condition_id));
+        quote_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            "REJECT_QUOTE_SECOND_NO_ASK",
+            "second leg has no ask",
+            vec![super::audit::AuditCheck {
+                name: "second_leg_ask".into(),
+                passed: false,
+                explanation: "cannot size second leg without ask".into(),
+                observed: None,
+                limit: None,
+            }],
+            vec![format!("PLACE_BID_{}", super::audit::leg_label(second))],
+        );
         return;
     };
     let (yes_buy, no_buy) = match second {
@@ -1173,10 +2128,24 @@ fn quote(
         Leg::No => (own_avg, ask),
     };
     if !pair_ok(cfg, yes_buy, no_buy) {
-        report.notes.push(format!(
-            "{} second leg not placed: ask {ask} is the buy price and breaks the pair limit; the bid is not a purchase",
-            snap.condition_id
-        ));
+        quote_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            "REJECT_QUOTE_SECOND_PAIR_ASK",
+            &format!("second leg ask {ask} with filled leg breaks pair limit"),
+            vec![super::audit::AuditCheck {
+                name: "pair_economics".into(),
+                passed: false,
+                explanation: "ask is the buy price and breaks pair_ok".into(),
+                observed: Some(format!("yes={yes_buy} no={no_buy}")),
+                limit: Some(super::audit::dec_str(cfg.max_pair_cost)),
+            }],
+            vec![format!("PLACE_BID_{}", super::audit::leg_label(second))],
+        );
         return;
     }
     let (yes_limit, no_limit) = match second {
@@ -1184,16 +2153,47 @@ fn quote(
         Leg::No => (own_avg, px),
     };
     if !pair_ok(cfg, yes_limit, no_limit) {
-        report.notes.push(format!(
-            "{} second leg limit {px} plus the filled leg breaks the pair limit",
-            snap.condition_id
-        ));
+        quote_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            "REJECT_QUOTE_SECOND_PAIR_LIMIT",
+            &format!("second leg limit {px} plus filled leg breaks pair limit"),
+            vec![super::audit::AuditCheck {
+                name: "pair_economics".into(),
+                passed: false,
+                explanation: "resting bid limit breaks pair_ok".into(),
+                observed: Some(format!("yes={yes_limit} no={no_limit}")),
+                limit: Some(super::audit::dec_str(cfg.max_pair_cost)),
+            }],
+            vec![format!("PLACE_BID_{}", super::audit::leg_label(second))],
+        );
         return;
     }
     let shares = (cfg.max_clip_usd / px).floor();
     match book.ask_vwap(shares) {
         None => {
-            report.notes.push(format!("{} ask depth short of the clip", snap.condition_id));
+            quote_reject(
+                state,
+                cfg,
+                snap,
+                now,
+                regime,
+                report,
+                "REJECT_QUOTE_ASK_DEPTH",
+                "ask depth short of the clip",
+                vec![super::audit::AuditCheck {
+                    name: "min_depth_usd".into(),
+                    passed: false,
+                    explanation: "VWAP unavailable for clip size".into(),
+                    observed: Some(super::audit::dec_str(shares)),
+                    limit: Some(super::audit::dec_str(cfg.max_clip_usd)),
+                }],
+                vec![format!("PLACE_BID_{}", super::audit::leg_label(second))],
+            );
             return;
         }
         Some(vwap) => {
@@ -1202,10 +2202,24 @@ fn quote(
                 Leg::No => (own_avg, vwap),
             };
             if !pair_ok(cfg, yes_exe, no_exe) {
-                report.notes.push(format!(
-                    "{} executable ask for the clip breaks the pair limit",
-                    snap.condition_id
-                ));
+                quote_reject(
+                    state,
+                    cfg,
+                    snap,
+                    now,
+                    regime,
+                    report,
+                    "REJECT_QUOTE_EXECUTABLE_PAIR",
+                    "executable ask for the clip breaks the pair limit",
+                    vec![super::audit::AuditCheck {
+                        name: "pair_economics".into(),
+                        passed: false,
+                        explanation: "clip VWAP breaks pair_ok".into(),
+                        observed: Some(format!("yes={yes_exe} no={no_exe} vwap={vwap}")),
+                        limit: Some(super::audit::dec_str(cfg.max_pair_cost)),
+                    }],
+                    vec![format!("PLACE_BID_{}", super::audit::leg_label(second))],
+                );
                 return;
             }
         }
@@ -1301,11 +2315,56 @@ fn place_leg(
     regime: Regime,
     report: &mut StepReport,
 ) {
-    if state.orders.iter().any(|o| o.live() && o.condition_id == snap.condition_id && o.leg == leg) {
+    let regime = state.regime;
+    let before = state.state_slice(&snap.condition_id, cfg);
+  if state.orders.iter().any(|o| o.live() && o.condition_id == snap.condition_id && o.leg == leg) {
+        push_audit(
+            report,
+            state,
+            cfg,
+            &snap.condition_id,
+            now,
+            regime,
+            "HOLD",
+            &format!("resting {} order already live", super::audit::leg_label(leg)),
+            vec![],
+            Some(super::audit::MarketContext::from_snap(snap)),
+            None,
+            before,
+            vec![format!("PLACE_BID_{}", super::audit::leg_label(leg))],
+            None,
+            None,
+            None,
+        );
         return;
     }
     if cfg.max_open_orders > 0 && state.orders.iter().filter(|o| o.live()).count() >= cfg.max_open_orders as usize {
-        report.notes.push(format!("{} max open orders", snap.condition_id));
+        let reason = format!("{} max open orders", snap.condition_id);
+        report.notes.push(reason.clone());
+        push_audit(
+            report,
+            state,
+            cfg,
+            &snap.condition_id,
+            now,
+            regime,
+            "REJECT",
+            &reason,
+            vec![super::audit::AuditCheck {
+                name: "max_open_orders".into(),
+                passed: false,
+                explanation: reason.clone(),
+                observed: Some(format!("{}", cfg.max_open_orders)),
+                limit: Some(format!("{}", cfg.max_open_orders)),
+            }],
+            Some(super::audit::MarketContext::from_snap(snap)),
+            None,
+            before,
+            vec![format!("PLACE_BID_{}", super::audit::leg_label(leg))],
+            None,
+            None,
+            None,
+        );
         return;
     }
     let already_here = state.markets.get(&snap.condition_id).is_some_and(|m| m.yes_shares > zero() || m.no_shares > zero())
@@ -1321,7 +2380,24 @@ fn place_leg(
             })
             .count();
         if active >= cfg.max_concurrent_markets as usize {
-            report.notes.push(format!("{} max concurrent markets", snap.condition_id));
+            place_reject(
+                state,
+                cfg,
+                snap,
+                now,
+                regime,
+                report,
+                leg,
+                "REJECT_QUOTE_MAX_CONCURRENT",
+                "max concurrent markets",
+                super::audit::AuditCheck {
+                    name: "max_concurrent_markets".into(),
+                    passed: false,
+                    explanation: "active market cap reached".into(),
+                    observed: Some(format!("{active}")),
+                    limit: Some(format!("{}", cfg.max_concurrent_markets)),
+                },
+            );
             return;
         }
     }
@@ -1329,7 +2405,24 @@ fn place_leg(
     if matches!(regime, Regime::ReduceOnly) {
         let heavy = inv.map(|m| m.unpaired(leg) > m.unpaired(leg.other())).unwrap_or(false);
         if heavy || inv.map(|m| m.shares(leg) >= m.shares(leg.other()) && m.shares(leg) > zero()).unwrap_or(false) {
-            report.notes.push(format!("{} reduce-only blocks more {:?}", snap.condition_id, leg));
+            place_reject(
+                state,
+                cfg,
+                snap,
+                now,
+                regime,
+                report,
+                leg,
+                "REJECT_QUOTE_REDUCE_ONLY",
+                &format!("reduce-only blocks more {:?}", leg),
+                super::audit::AuditCheck {
+                    name: "regime".into(),
+                    passed: false,
+                    explanation: "ReduceOnly blocks adding to heavy leg".into(),
+                    observed: Some(super::audit::regime_label(regime)),
+                    limit: None,
+                },
+            );
             return;
         }
     }
@@ -1345,11 +2438,46 @@ fn place_leg(
     let room_cash = state.capital.available;
     clip = min_d(clip, min_d(room_deploy, room_cash));
     if clip + dec("0.0000001") < cfg.min_clip_usd {
-        report.notes.push(format!("{} capital limit", snap.condition_id));
+        place_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            leg,
+            "REJECT_QUOTE_CAPITAL_LIMIT",
+            "capital limit",
+            super::audit::AuditCheck {
+                name: "min_clip_usd".into(),
+                passed: false,
+                explanation: "deployed/cash room below min clip".into(),
+                observed: Some(super::audit::dec_str(clip)),
+                limit: Some(super::audit::dec_str(cfg.min_clip_usd)),
+            },
+        );
         return;
     }
     let shares = (clip / limit).floor();
     if shares <= zero() {
+        place_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            leg,
+            "REJECT_QUOTE_CLIP_ZERO",
+            &format!("clip rounds to zero shares at limit {limit}"),
+            super::audit::AuditCheck {
+                name: "clip_shares".into(),
+                passed: false,
+                explanation: "limit price too high for clip budget".into(),
+                observed: Some(super::audit::dec_str(limit)),
+                limit: Some(super::audit::dec_str(clip)),
+            },
+        );
         return;
     }
     let notional = shares * limit;
@@ -1359,22 +2487,97 @@ fn place_leg(
         + state.pending_usd(&snap.condition_id)
         + reserve;
     if projected_unpaired > cfg.max_unpaired_per_market_usd {
-        report.notes.push(format!("{} unpaired market limit", snap.condition_id));
+        place_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            leg,
+            "REJECT_QUOTE_UNPAIRED_MARKET",
+            "unpaired market limit",
+            super::audit::AuditCheck {
+                name: "max_unpaired_per_market_usd".into(),
+                passed: false,
+                explanation: "projected unpaired exceeds market cap".into(),
+                observed: Some(super::audit::dec_str(projected_unpaired)),
+                limit: Some(super::audit::dec_str(cfg.max_unpaired_per_market_usd)),
+            },
+        );
         return;
     }
     let pending_all: Decimal = state.orders.iter().filter(|o| o.live()).map(|o| o.reserved_usd).sum();
     if state.unpaired_total() + pending_all + reserve > cfg.max_unpaired_total_usd {
-        report.notes.push(format!("{} unpaired total limit", snap.condition_id));
+        place_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            leg,
+            "REJECT_QUOTE_UNPAIRED_TOTAL",
+            "unpaired total limit",
+            super::audit::AuditCheck {
+                name: "max_unpaired_total_usd".into(),
+                passed: false,
+                explanation: "portfolio unpaired cap".into(),
+                observed: Some(super::audit::dec_str(state.unpaired_total() + pending_all + reserve)),
+                limit: Some(super::audit::dec_str(cfg.max_unpaired_total_usd)),
+            },
+        );
         return;
     }
     if state.group_unpaired(&snap.event_group) + state.group_pending(&snap.event_group) + reserve
         > cfg.max_event_group_unpaired_usd
     {
-        report.notes.push(format!("{} event group limit", snap.event_group));
+        place_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            leg,
+            "REJECT_QUOTE_EVENT_GROUP",
+            "event group limit",
+            super::audit::AuditCheck {
+                name: "max_event_group_unpaired_usd".into(),
+                passed: false,
+                explanation: "event group unpaired cap".into(),
+                observed: Some(super::audit::dec_str(
+                    state.group_unpaired(&snap.event_group) + state.group_pending(&snap.event_group) + reserve,
+                )),
+                limit: Some(super::audit::dec_str(cfg.max_event_group_unpaired_usd)),
+            },
+        );
         return;
     }
     if state.capital.available < reserve || state.capital.deployed() + reserve > cfg.max_deployed_usd {
-        report.notes.push(format!("{} insufficient collateral", snap.condition_id));
+        place_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            leg,
+            "REJECT_QUOTE_INSUFFICIENT_COLLATERAL",
+            "insufficient collateral",
+            super::audit::AuditCheck {
+                name: "collateral".into(),
+                passed: false,
+                explanation: "available or max_deployed_usd".into(),
+                observed: Some(format!(
+                    "available={} reserve={} deployed={}",
+                    state.capital.available,
+                    reserve,
+                    state.capital.deployed()
+                )),
+                limit: Some(super::audit::dec_str(cfg.max_deployed_usd)),
+            },
+        );
         return;
     }
     state.seq += 1;
@@ -1400,7 +2603,42 @@ fn place_leg(
         queue_ahead,
         queue_estimated: true,
     });
-    report.placed.push(id);
+    report.placed.push(id.clone());
+    push_audit(
+        report,
+        state,
+        cfg,
+        &snap.condition_id,
+        now,
+        regime,
+        &format!("PLACE_BID_{}", super::audit::leg_label(leg)),
+        "resting post-only bid placed within capital and unpaired limits",
+        vec![super::audit::AuditCheck {
+            name: "capital_limits".into(),
+            passed: true,
+            explanation: "clip within deployed and cash".into(),
+            observed: Some(super::audit::dec_str(reserve)),
+            limit: Some(super::audit::dec_str(cfg.max_clip_usd)),
+        }],
+        Some(super::audit::MarketContext::from_snap(snap)),
+        Some(super::audit::ExecutionAudit {
+            order_id: Some(id.clone()),
+            leg: Some(super::audit::leg_label(leg).into()),
+            requested_shares: Some(super::audit::dec_str(shares)),
+            executed_shares: Some(super::audit::dec_str(zero())),
+            limit_price: Some(super::audit::dec_str(limit)),
+            fill_price: None,
+            fee: Some(super::audit::dec_str(fee)),
+            merge_shares: None,
+            merge_pnl: None,
+            result: "resting".into(),
+        }),
+        before,
+        vec![],
+        None,
+        None,
+        Some(id),
+    );
     state.markets.entry(snap.condition_id.clone()).or_insert_with(|| {
         Inventory::new(&snap.condition_id, &snap.event_group, &snap.title)
     });
@@ -1448,6 +2686,21 @@ pub fn replay(
         );
     }
     state
+}
+
+#[cfg(test)]
+fn merge_market_test(state: &mut EngineState, cfg: &GdsmConfig, condition: &str, now: i64) -> Option<MergeRecord> {
+    let mut report = StepReport {
+        regime: state.regime,
+        new_fills: vec![],
+        new_merges: vec![],
+        placed: vec![],
+        cancelled: vec![],
+        notes: vec![],
+        audits: vec![],
+        audit_seq: 0,
+    };
+    merge_market(state, cfg, condition, now, &mut report, state.regime)
 }
 
 #[cfg(test)]
@@ -1635,7 +2888,7 @@ mod tests {
         state.markets.insert("c1".into(), inv);
         assert_eq!(state.markets["c1"].paired(), dec("60"));
         assert_eq!(state.markets["c1"].unpaired(Leg::Yes), dec("40"));
-        let rec = merge_market(&mut state, &cfg, "c1", now).unwrap();
+        let rec = merge_market_test(&mut state, &cfg, "c1", now).unwrap();
         assert_eq!(rec.shares, dec("60"));
         assert_eq!(state.markets["c1"].unpaired(Leg::Yes), dec("40"));
         assert_eq!(state.markets["c1"].yes_shares, dec("40"));
@@ -1645,7 +2898,7 @@ mod tests {
         inv.add(Leg::No, dec("80"), dec("40"), now);
         inv.add(Leg::Yes, dec("25"), dec("10"), now);
         state.markets.insert("c2".into(), inv);
-        let rec = merge_market(&mut state, &cfg, "c2", now).unwrap();
+        let rec = merge_market_test(&mut state, &cfg, "c2", now).unwrap();
         assert_eq!(rec.shares, dec("25"));
         assert_eq!(state.markets["c2"].unpaired(Leg::No), dec("55"));
     }
@@ -1661,14 +2914,14 @@ mod tests {
         state.capital.available -= dec("9");
         state.capital.invested += dec("9");
         state.markets.insert("c1".into(), inv);
-        let first = merge_market(&mut state, &cfg, "c1", now).unwrap();
-        let again = merge_market(&mut state, &cfg, "c1", now);
+        let first = merge_market_test(&mut state, &cfg, "c1", now).unwrap();
+        let again = merge_market_test(&mut state, &cfg, "c1", now);
         assert!(again.is_none());
         assert_eq!(state.merges.len(), 1);
         assert_eq!(state.capital.realized, first.pnl);
         let dup = state.merge_keys.clone();
         state.merge_keys = dup;
-        assert!(merge_market(&mut state, &cfg, "c1", now).is_none());
+        assert!(merge_market_test(&mut state, &cfg, "c1", now).is_none());
     }
 
     #[test]
@@ -1770,10 +3023,10 @@ mod tests {
         state.capital.available -= dec("8");
         state.capital.invested += dec("8");
         state.markets.insert("c1".into(), inv);
-        merge_market(&mut state, &cfg, "c1", now).unwrap();
+        merge_market_test(&mut state, &cfg, "c1", now).unwrap();
         let raw = serde_json::to_string(&state).unwrap();
         let mut restored: EngineState = serde_json::from_str(&raw).unwrap();
-        assert!(merge_market(&mut restored, &cfg, "c1", now).is_none());
+        assert!(merge_market_test(&mut restored, &cfg, "c1", now).is_none());
         let mut leftover = Inventory::new("c1", "g", "t");
         leftover.add(Leg::Yes, dec("3"), dec("1.5"), now);
         restored.markets.insert("c1".into(), leftover);
@@ -1797,7 +3050,7 @@ mod tests {
         state.capital.available -= dec("7");
         state.capital.invested += dec("7");
         state.markets.insert("c1".into(), inv);
-        let merged = merge_market(&mut state, &cfg, "c1", now).unwrap();
+        let merged = merge_market_test(&mut state, &cfg, "c1", now).unwrap();
         assert_eq!(merged.shares, dec("6"));
         let realized_after_merge = state.capital.realized;
         let pay = settle(&mut state, "c1", Leg::Yes, now).unwrap();
@@ -1922,11 +3175,212 @@ mod tests {
             snaps: &[frame],
         });
         assert!(report.new_fills.is_empty());
+        let actions: std::collections::BTreeSet<_> = report.audits.iter().map(|row| row.action.as_str()).collect();
+        assert!(actions.contains("REJECT_FILL_BEFORE_ORDER"));
+        assert!(actions.contains("REJECT_FILL_BUY_AGGRESSOR"));
+        assert!(actions.contains("REJECT_FILL_MISSING_AGGRESSOR"));
         let inv = state.markets.get("c1").unwrap();
         assert_eq!(inv.yes_shares, zero());
         assert_eq!(inv.no_shares, zero());
         assert!(state.capital.identity_ok());
         assert_eq!(state.capital.invested, zero());
+    }
+
+    #[test]
+    fn structured_audit_actions_remain_wired_in_quote_and_fill_paths() {
+        const QUOTE_REJECT: &[&str] = &[
+            "REJECT_QUOTE_TICK_ROUNDING",
+            "REJECT_QUOTE_NO_POST_ONLY",
+            "REJECT_QUOTE_SIMULTANEOUS_PAIR",
+            "REJECT_QUOTE_REDUCE_ONLY",
+            "REJECT_QUOTE_SECOND_NO_ASK",
+            "REJECT_QUOTE_SECOND_PAIR_ASK",
+            "REJECT_QUOTE_SECOND_PAIR_LIMIT",
+            "REJECT_QUOTE_ASK_DEPTH",
+            "REJECT_QUOTE_EXECUTABLE_PAIR",
+            "REJECT_QUOTE_MAX_CONCURRENT",
+            "REJECT_QUOTE_CAPITAL_LIMIT",
+            "REJECT_QUOTE_CLIP_ZERO",
+            "REJECT_QUOTE_UNPAIRED_MARKET",
+            "REJECT_QUOTE_UNPAIRED_TOTAL",
+            "REJECT_QUOTE_EVENT_GROUP",
+            "REJECT_QUOTE_INSUFFICIENT_COLLATERAL",
+        ];
+        const FILL_REJECT: &[&str] = &[
+            "REJECT_FILL_BEFORE_ORDER",
+            "REJECT_FILL_ORDER_CANCELLED",
+            "REJECT_FILL_BUY_AGGRESSOR",
+            "REJECT_FILL_PAIR_LIMIT",
+            "REJECT_FILL_MISSING_AGGRESSOR",
+            "REJECT_FILL_PRICE",
+            "REJECT_FILL_INSUFFICIENT_RESERVE",
+        ];
+        const CANCEL: &[&str] = &[
+            "CANCEL_ORDER",
+            "CANCEL_ORDER_ALREADY_PENDING",
+            "CANCEL_ORDER_ALREADY_CANCELLED",
+            "CANCEL_ORDER_NOT_CANCELLABLE",
+            "CANCEL_ORDER_EFFECTIVE",
+            "CANCEL_NONE",
+        ];
+        const MERGE_SKIP: &[&str] = &["MERGE_SKIP_UNPAIRED", "MERGE_SKIP_ALREADY_MERGED"];
+        let source = include_str!("engine.rs");
+        for action in QUOTE_REJECT
+            .iter()
+            .chain(FILL_REJECT.iter())
+            .chain(CANCEL.iter())
+            .chain(MERGE_SKIP.iter())
+        {
+            assert!(source.contains(action), "engine.rs missing audit action {action}");
+        }
+    }
+
+    #[test]
+    fn regime_halt_emits_per_order_cancel_and_regime_audit() {
+        let cfg = cfg_small();
+        let now = 1_000_000;
+        let (mut state, _) = run(QuoteMode::Simultaneous, SimMode::Conservative, vec![snap(now)], now, &cfg);
+        assert_eq!(state.orders.iter().filter(|o| o.live()).count(), 2);
+        let mut jumped = snap(now + 1);
+        jumped.book_ts = now + 1;
+        jumped.jump = dec("0.10");
+        let report = step(
+            &mut state,
+            StepInput {
+                now: now + 1,
+                mode: QuoteMode::Simultaneous,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[jumped],
+            },
+        );
+        assert_eq!(report.regime, Regime::Event);
+        let cancel_audits: Vec<_> = report
+            .audits
+            .iter()
+            .filter(|row| row.action.starts_with("CANCEL_"))
+            .collect();
+        assert_eq!(cancel_audits.len(), 2);
+        assert!(cancel_audits.iter().all(|row| row.action == "CANCEL_ORDER"));
+        assert!(report.audits.iter().any(|row| row.action == "REGIME_EVENT_HALT"));
+        assert!(
+            cancel_audits
+                .iter()
+                .all(|row| row.checks.iter().any(|c| c.name == "cancel_trigger" && c.observed == Some("REGIME_EVENT_HALT".into())))
+        );
+    }
+
+    #[test]
+    fn cancel_none_when_portfolio_has_no_orders() {
+        let cfg = cfg_small();
+        let now = 1_000_000;
+        let mut state = EngineState::new(dec("10000"));
+        let mut stale = snap(now);
+        stale.book_ts = now - 100;
+        let report = step(
+            &mut state,
+            StepInput {
+                now,
+                mode: QuoteMode::Simultaneous,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[stale],
+            },
+        );
+        assert!(report.audits.iter().any(|row| row.action == "CANCEL_NONE"));
+        assert!(report.audits.iter().any(|row| row.action == "REGIME_EVENT_HALT"));
+        assert!(
+            report
+                .audits
+                .iter()
+                .find(|row| row.action == "CANCEL_NONE")
+                .unwrap()
+                .checks
+                .iter()
+                .any(|c| c.name == "cancel_trigger" || c.name == "open_orders")
+        );
+    }
+
+    #[test]
+    fn merge_idempotency_emits_skip_not_reject() {
+        let cfg = cfg_small();
+        let now = 50;
+        let mut state = EngineState::new(dec("1000"));
+        let mut inv = Inventory::new("c1", "g", "t");
+        inv.add(Leg::Yes, dec("10"), dec("4"), now);
+        inv.add(Leg::No, dec("10"), dec("4"), now);
+        state.markets.insert("c1".into(), inv);
+        let next_merged = dec("10");
+        let key = format!("merge:c1:{next_merged}");
+        state.merge_keys.insert(key);
+        let mut report = StepReport {
+            regime: Regime::Quiet,
+            new_fills: vec![],
+            new_merges: vec![],
+            placed: vec![],
+            cancelled: vec![],
+            notes: vec![],
+            audits: vec![],
+            audit_seq: 0,
+        };
+        merge_ready(&mut state, &cfg, now + 1, &mut report);
+        assert!(report.audits.iter().any(|row| row.action == "MERGE_SKIP_ALREADY_MERGED"));
+        assert!(!report.audits.iter().any(|row| row.action == "MERGE_REJECT"));
+    }
+
+    #[test]
+    fn one_sided_inventory_emits_merge_skip_unpaired() {
+        let cfg = cfg_small();
+        let now = 1_000_000;
+        let mut state = EngineState::new(dec("10000"));
+        let mut inv = Inventory::new("c1", "iran", "t");
+        inv.add(Leg::Yes, dec("5"), dec("2"), now);
+        state.markets.insert("c1".into(), inv);
+        let mut report = StepReport {
+            regime: Regime::Quiet,
+            new_fills: vec![],
+            new_merges: vec![],
+            placed: vec![],
+            cancelled: vec![],
+            notes: vec![],
+            audits: vec![],
+            audit_seq: 0,
+        };
+        merge_ready(&mut state, &cfg, now, &mut report);
+        assert!(report.audits.iter().any(|row| row.action == "MERGE_SKIP_UNPAIRED"));
+        assert!(!report.audits.iter().any(|row| row.action == "MERGE_REJECT"));
+    }
+
+    #[test]
+    fn successful_fill_audit_carries_pnl_delta_matching_state_change() {
+        let cfg = cfg_small();
+        let now = 1_000_000;
+        let (mut state, _) = run(QuoteMode::Asymmetric, SimMode::Conservative, vec![snap(now)], now, &cfg);
+        let leg = state.orders[0].leg;
+        let limit = state.orders[0].limit;
+        let mut frame = snap(now + 2);
+        frame.book_ts = now + 2;
+        frame.trades = vec![sell_at("through", leg, limit - dec("0.01"), dec("5"), now + 1)];
+        let report = step(
+            &mut state,
+            StepInput {
+                now: now + 2,
+                mode: QuoteMode::Asymmetric,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[frame],
+            },
+        );
+        let fill_audit = report
+            .audits
+            .iter()
+            .find(|row| row.action.starts_with("FILL_"))
+            .expect("fill audit");
+        assert!(fill_audit.decision_reason.contains("print matched"));
+        let before_realized = rust_decimal::Decimal::from_str(&fill_audit.state_before.capital.realized).unwrap();
+        let after_realized = rust_decimal::Decimal::from_str(&fill_audit.state_after.capital.realized).unwrap();
+        let delta_realized = rust_decimal::Decimal::from_str(&fill_audit.pnl_delta.realized).unwrap();
+        assert_eq!(after_realized - before_realized, delta_realized);
     }
 
     #[test]
@@ -1996,9 +3450,72 @@ mod tests {
         });
         assert!(avg + dec("0.36") <= cfg.max_pair_cost);
         assert!(avg + dec("0.40") > cfg.max_pair_cost);
-        assert!(report.notes.iter().any(|n| n.contains("bid is not a purchase")));
+        assert!(report.audits.iter().any(|row| row.action == "REJECT_QUOTE_SECOND_PAIR_ASK"));
         assert!(state.orders.iter().all(|o| !o.live()));
         assert!(state.capital.identity_ok());
+    }
+
+    #[test]
+    fn reject_fill_pair_limit_emits_audit_not_fill() {
+        let cfg = cfg_small();
+        let now = 1_000_000;
+        let mut state = EngineState::new(dec("10000"));
+        let mut inv = Inventory::new("c1", "iran", "Ceasefire");
+        inv.add(Leg::Yes, dec("10"), dec("7"), now);
+        state.capital.available -= dec("7");
+        state.capital.invested += dec("7");
+        state.markets.insert("c1".into(), inv);
+        let mut report = StepReport {
+            regime: Regime::Quiet,
+            new_fills: vec![],
+            new_merges: vec![],
+            placed: vec![],
+            cancelled: vec![],
+            notes: vec![],
+            audits: vec![],
+            audit_seq: 0,
+        };
+        place_leg(&mut state, &cfg, now, &snap(now), Leg::No, dec("0.40"), Regime::Quiet, &mut report);
+        let mut frame = snap(now + 2);
+        frame.book_ts = now + 2;
+        frame.trades = vec![sell_at("too-dear", Leg::No, dec("0.39"), dec("100"), now + 1)];
+        let out = step(
+            &mut state,
+            StepInput {
+                now: now + 2,
+                mode: QuoteMode::Asymmetric,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[frame],
+            },
+        );
+        assert!(out.audits.iter().any(|row| row.action == "REJECT_FILL_PAIR_LIMIT"));
+        assert!(out.new_fills.is_empty());
+    }
+
+    #[test]
+    fn each_screen_failure_emits_structured_reject_audit() {
+        let cfg = cfg_small();
+        let now = 1_000_000;
+        let mut thin = snap(now);
+        thin.liquidity_usd = dec("1");
+        let mut state = EngineState::new(dec("10000"));
+        let out = step(
+            &mut state,
+            StepInput {
+                now,
+                mode: QuoteMode::Simultaneous,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[thin],
+            },
+        );
+        assert!(out.audits.iter().any(|row| row.action == "REJECT"));
+        assert!(out
+            .audits
+            .iter()
+            .flat_map(|row| row.checks.iter())
+            .any(|check| !check.passed && check.name == "min_liquidity_usd"));
     }
 
     #[test]
@@ -2012,7 +3529,14 @@ mod tests {
         state.capital.invested += dec("7");
         state.markets.insert("c1".into(), inv);
         let mut report = StepReport {
-            regime: Regime::Quiet, new_fills: vec![], new_merges: vec![], placed: vec![], cancelled: vec![], notes: vec![],
+            regime: Regime::Quiet,
+            new_fills: vec![],
+            new_merges: vec![],
+            placed: vec![],
+            cancelled: vec![],
+            notes: vec![],
+            audits: vec![],
+            audit_seq: 0,
         };
         place_leg(&mut state, &cfg, now, &snap(now), Leg::No, dec("0.40"), Regime::Quiet, &mut report);
         assert_eq!(report.placed.len(), 1);
@@ -2023,7 +3547,7 @@ mod tests {
             now: now + 2, mode: QuoteMode::Asymmetric, sim: SimMode::Conservative, config: &cfg, snaps: &[frame],
         });
         assert!(out.new_fills.is_empty());
-        assert!(out.notes.iter().any(|n| n.contains("actual purchase breaks the pair limit")));
+        assert!(out.audits.iter().any(|row| row.action == "REJECT_FILL_PAIR_LIMIT"));
         assert_eq!(state.markets["c1"].no_shares, zero());
         assert!(state.capital.identity_ok());
     }
@@ -2040,10 +3564,21 @@ mod tests {
         state.capital.invested += dec("11");
         state.markets.insert("c1".into(), inv);
         let cash = state.capital.available;
-        assert!(merge_market(&mut state, &cfg, "c1", now).is_none());
+        let mut report = StepReport {
+            regime: Regime::Quiet,
+            new_fills: vec![],
+            new_merges: vec![],
+            placed: vec![],
+            cancelled: vec![],
+            notes: vec![],
+            audits: vec![],
+            audit_seq: 0,
+        };
+        merge_ready(&mut state, &cfg, now, &mut report);
         assert!(state.merges.is_empty());
         assert_eq!(state.capital.available, cash);
         assert_eq!(state.markets["c1"].yes_shares, dec("10"));
+        assert!(report.audits.iter().any(|row| row.action == "MERGE_REJECT"));
         assert!(state.capital.identity_ok());
     }
 

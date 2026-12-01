@@ -11,6 +11,7 @@ async fn reset_supervisor(pool: &PgPool) {
         "UPDATE clob_capture_settings SET
             supervisor_desired = 'stopped',
             enabled = false,
+            supervisor_version = 0,
             supervisor_operation = 'idle',
             supervisor_last_error = NULL,
             supervisor_last_error_stage = NULL
@@ -28,7 +29,7 @@ async fn supervisor_version_monotonic_and_stale_start_loses() {
     let pool = pommarket::db::connect(&url).await.unwrap();
     reset_supervisor(&pool).await;
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
-    let (v1, _) = request_recording_start(&mut tx).await.unwrap();
+    let (v1, _, _) = request_recording_start(&mut tx).await.unwrap();
     finish_supervisor_operation(&mut tx, None, None).await.unwrap();
     tx.commit().await.unwrap();
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
@@ -50,11 +51,11 @@ async fn idempotent_start_when_already_running() {
     let pool = pommarket::db::connect(&url).await.unwrap();
     reset_supervisor(&pool).await;
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
-    let (v1, _) = request_recording_start(&mut tx).await.unwrap();
+    let (v1, _, _) = request_recording_start(&mut tx).await.unwrap();
     finish_supervisor_operation(&mut tx, None, None).await.unwrap();
     tx.commit().await.unwrap();
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
-    let (v2, _) = request_recording_start(&mut tx).await.unwrap();
+    let (v2, _, _) = request_recording_start(&mut tx).await.unwrap();
     assert_eq!(v1, v2);
     tx.commit().await.unwrap();
 }
@@ -66,8 +67,9 @@ async fn concurrent_ops_serialize_via_advisory_lock() {
     let pool = pommarket::db::connect(&url).await.unwrap();
     reset_supervisor(&pool).await;
     let pool2 = pool.clone();
+    let pool3 = pool.clone();
     let a = tokio::spawn(async move {
-        let mut tx = begin_as(&pool, None, "admin").await.unwrap();
+        let mut tx = begin_as(&pool3, None, "admin").await.unwrap();
         let _ = request_recording_start(&mut tx).await;
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let _ = tx.commit().await;
@@ -80,4 +82,8 @@ async fn concurrent_ops_serialize_via_advisory_lock() {
     let (_a, b) = tokio::join!(a, b);
     let stop = b.unwrap();
     assert!(stop.is_ok() || stop.as_ref().err().map(String::as_str) == Some("operation_in_progress"));
+    let mut tx = begin_as(&pool, None, "admin").await.unwrap();
+    let _ = finish_supervisor_operation(&mut tx, None, None).await;
+    tx.commit().await.ok();
+    reset_supervisor(&pool).await;
 }

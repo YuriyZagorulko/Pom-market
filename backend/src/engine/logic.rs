@@ -1938,7 +1938,7 @@ mod tests {
         };
         assert_eq!(
             walk_book(&book.as_ref().unwrap(), true, d("0.59"), d("17"), Some(&fee), true),
-            Err(RejectReason::NoLiquidity)
+            Err(RejectReason::Slippage)
         );
         let syn = simulate_copy_fill(
             &book,

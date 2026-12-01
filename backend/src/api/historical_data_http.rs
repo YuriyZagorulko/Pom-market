@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::clob_capture::{
-    add_watch, remove_watch, set_gamma_event_recording, set_settings, set_watch_recording, settings, supervisor_state, update_watch,
+    add_watch, remove_watch, set_gamma_event_recording, set_settings, set_watch_recording, set_watch_retention, settings, supervisor_state,
+    update_watch,
 };
 use crate::db::begin_as;
 use crate::historical_backtest::{load_catalog, refresh_catalog};
@@ -176,6 +177,9 @@ struct MarketBody {
     end_ts_ms: Option<i64>,
     category: Option<String>,
     record_enabled: Option<bool>,
+    max_storage_bytes: Option<i64>,
+    retention_days: Option<i32>,
+    retention_enabled: Option<bool>,
     id: Option<Uuid>,
 }
 
@@ -235,6 +239,17 @@ async fn edit_market(
     .map_err(bad)?;
     if let Some(enabled) = body.record_enabled {
         set_watch_recording(&mut tx, id, enabled).await.map_err(bad)?;
+    }
+    if body.max_storage_bytes.is_some() || body.retention_days.is_some() || body.retention_enabled.is_some() {
+        set_watch_retention(
+            &mut tx,
+            id,
+            body.max_storage_bytes,
+            body.retention_days,
+            body.retention_enabled.unwrap_or(false),
+        )
+        .await
+        .map_err(bad)?;
     }
     insert_audit(&mut tx, Some(admin.id), "catalog_edit", Some(&condition), json!({ "id": id })).await.map_err(internal)?;
     tx.commit().await.map_err(internal)?;

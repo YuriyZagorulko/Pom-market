@@ -2,7 +2,13 @@
 
 POM Market uses **linear SQLx migrations** in `backend/migrations/`. There is **no Alembic** — a single embedded chain; head version is compiled into `pom-api` / `pom-worker` (`embedded_migration_head_version()`).
 
-**Current head (repo):** v**51** (`0051_historical_data_catalog.sql`). Includes Historical Data catalog, GDSM (`0048`–`0049`), CLOB capture (`0044`), historical backtest (`0050`).
+| Reference | Migration head |
+|-----------|----------------|
+| **Current code (this repo)** | **v63** (`0063_strategy_lab_batch_status.sql`) |
+| **Production (operator must verify)** | Query `_sqlx_migrations` on the server — historically documented as **v51** until first deploy of this release |
+| **Prior doc baseline** | v51 = `0051_historical_data_catalog.sql` (GDSM 0048–0049, backtest 0050, catalog 0051; plus 0052–0056 supervisor/watchlist in tree) |
+
+Full release notes for **0057–0063**: [RELEASE_SCOPE_0063.md](RELEASE_SCOPE_0063.md).
 
 ## Design rules
 
@@ -33,7 +39,7 @@ docker compose -f docker-compose.prod.yml exec -T postgres \
   "SELECT version, description, installed_on FROM _sqlx_migrations ORDER BY version DESC LIMIT 5;"
 ```
 
-Expected latest: **51**.
+After deploying **this** release, expected latest on production: **63** (only once migrate succeeded).
 
 ```bash
 # Binary vs database checksums (local tree)
@@ -41,7 +47,7 @@ bash scripts/verify-migration-checksums.sh
 bash scripts/verify-embedded-migrations.sh
 ```
 
-API/worker logs should show `migration ledger verified` and `migration_head = 51` (or current head).
+API/worker logs should show `migration ledger verified` and `migration_head = 63` (or current embedded head).
 
 ## Failure handling
 
@@ -57,6 +63,8 @@ cp .env.production.example .env
 COMPOSE_FILE=docker-compose.prod.yml bash scripts/deploy/validate.sh
 bash scripts/deploy/migrate.sh
 ```
+
+Integration tests use **`pommarket_test`** on port **5440** (`scripts/ensure-test-databases.sh`).
 
 ## What migrations do **not** include
 

@@ -169,6 +169,35 @@ async fn recording_hdd_preflight_reported() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL pommarket_test"]
+async fn recording_resume_calls_supervisor_when_desired_already_running() {
+    assert_all_test_database_urls();
+    let mock = MockServer::start().await;
+    set_supervisor_env(&mock.uri());
+    mock_start_ok(&mock).await;
+    let api = TestApi::boot().await;
+    reset_supervisor(&api.worker).await;
+    sqlx::query(
+        "UPDATE clob_capture_settings SET supervisor_desired = 'running', enabled = true, supervisor_operation = 'idle'
+         WHERE id = 1",
+    )
+    .execute(&api.worker)
+    .await
+    .unwrap();
+    let token = admin_token(&api).await;
+    let (status, body) = api
+        .request_json("POST", "/api/v1/historical-data/recording/start", Some(&token), Some(json!({})))
+        .await;
+    assert_eq!(status, 200, "{body:?}");
+    assert_eq!(
+        body.get("supervisor_desired").and_then(|v| v.as_str()),
+        Some("running")
+    );
+    let actions = audit_actions(&api.worker).await;
+    assert!(actions.contains(&"recording_start_requested".to_string()));
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL pommarket_test"]
 async fn recording_idempotent_start_stop() {
     assert_all_test_database_urls();
     let mock = MockServer::start().await;

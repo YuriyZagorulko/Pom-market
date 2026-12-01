@@ -2,7 +2,7 @@
 
 Legend: **DONE** (verified this session or by automated test), **PARTIAL**, **BLOCKED** (needs production operator), **NOT IMPLEMENTED**.
 
-Date of last review: **2025-11-30** (local repo prep only — production untouched).
+Date of last review: **2026-12-01** (local blocker remediation — production untouched).
 
 ## A. Core platform
 
@@ -24,7 +24,7 @@ Date of last review: **2025-11-30** (local repo prep only — production untouch
 
 | # | Requirement | Status | Evidence / notes |
 |---|-------------|--------|------------------|
-| B1 | Single migration head (SQLx, no Alembic) | DONE | Head v51; `verify-migration-checksums.sh` OK locally |
+| B1 | Single migration head (SQLx, no Alembic) | DONE | Code head **v63**; production head operator-verified; `verify-embedded-migrations.sh` OK |
 | B2 | One-shot migrate service | DONE | `pom-api --migrate-only` |
 | B3 | API/worker skip concurrent migrate | DONE | `POM_SKIP_STARTUP_MIGRATION=true` + ledger verify |
 | B4 | Migrate failure blocks api/worker | DONE | `service_completed_successfully` |

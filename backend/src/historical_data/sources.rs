@@ -22,6 +22,9 @@ pub struct UnifiedMarket {
     pub no_token_id: Option<String>,
     pub end_ts_ms: Option<i64>,
     pub record_enabled: bool,
+    pub max_storage_bytes: Option<i64>,
+    pub retention_days: Option<i32>,
+    pub retention_enabled: bool,
     pub created_at: Option<DateTime<Utc>>,
     pub sources: BTreeSet<String>,
     pub strategy_ids: BTreeSet<String>,
@@ -44,6 +47,9 @@ impl UnifiedMarket {
             no_token_id: None,
             end_ts_ms: None,
             record_enabled: false,
+            max_storage_bytes: None,
+            retention_days: None,
+            retention_enabled: false,
             created_at: None,
             sources: BTreeSet::new(),
             strategy_ids: BTreeSet::new(),
@@ -69,6 +75,9 @@ pub async fn unified_markets(tx: &mut Tx<'_>, catalog: &Catalog) -> Result<BTree
         entry.no_token_id = row.no_token_id.clone();
         entry.end_ts_ms = row.end_ts_ms;
         entry.record_enabled = row.record_enabled;
+        entry.max_storage_bytes = row.max_storage_bytes;
+        entry.retention_days = row.retention_days;
+        entry.retention_enabled = row.retention_enabled;
         entry.created_at = Some(row.created_at);
         entry.sources.insert("watchlist".into());
         if let Some(items) = watch_outcomes.get(&row.id) {

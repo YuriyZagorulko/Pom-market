@@ -54,9 +54,11 @@ Do not run live capture against production HDD.
 
 1. Set `CAPTURE_SUPERVISOR_TOKEN` (and optional `CAPTURE_SUPERVISOR_URL`) in `.env`.
 2. Ensure `docker-compose.dev.yml` is used so the API has `CAPTURE_SUPERVISOR_URL=http://host.docker.internal:9471`.
-3. On the **host**: `./scripts/run-capture-supervisor-dev.sh` (uses `docker-compose.capture.dev.yml`, `CLOB_CAPTURE_MOUNT_GUARD=0`, shared `capture-data-dev` volume).
+3. On the **host**: `./scripts/run-capture-supervisor-dev.sh` (uses `docker-compose.capture.dev.yml`, `CLOB_CAPTURE_MOUNT_GUARD=0`, shared `capture-data-dev` volume). Keep this running across reboots (systemd user unit or `deploy/pom-capture-supervisor.service` on servers).
 4. Recreate the **api** container after changing supervisor env vars.
-5. In Admin: import markets (recording enabled by default), then **Start recording**.
+5. In Admin: import markets (recording enabled by default), then **Start recording** once. With `supervisor_desired = running`, supervisor reconcile (every 30s) and `restart: unless-stopped` on the capture service restore the container after Docker restarts.
+
+Optional: `CAPTURE_RECORDING_RESUME_WAIT_SECS` (default `8`) limits how long a duplicate **Start** waits when desired state is already `running`.
 
 Without supervisor env on the API, start/stop returns **503** with a clear message; status shows `supervisor_configured: false`.
 

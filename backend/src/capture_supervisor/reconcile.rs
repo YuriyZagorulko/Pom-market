@@ -42,7 +42,7 @@ pub async fn reconcile_once(cfg: &SupervisorConfig, pool: &PgPool, docker_guard:
         Ok(ContainerState::Stopped) => "stopped",
         Ok(ContainerState::Absent) => "absent",
         Err(err) => {
-            let _ = db::note_reconcile(pool, Some(&err), Some("docker_inspect")).await;
+            db::note_reconcile_or_warn(pool, Some(&err), Some("docker_inspect")).await;
             return ReconcileReport {
                 desired: state.supervisor_desired.clone(),
                 version: state.supervisor_version,
@@ -79,7 +79,7 @@ pub async fn reconcile_once(cfg: &SupervisorConfig, pool: &PgPool, docker_guard:
                 json!({ "stage": stage, "error": err }),
             )
             .await;
-            let _ = db::note_reconcile(pool, Some(&err), Some(&stage)).await;
+            db::note_reconcile_or_warn(pool, Some(&err), Some(&stage)).await;
             if container == "running" {
                 let _ = docker::compose_stop(&docker_cfg);
             }
@@ -95,7 +95,7 @@ pub async fn reconcile_once(cfg: &SupervisorConfig, pool: &PgPool, docker_guard:
         if container != "running" {
             let fresh = db::load_state(pool).await.unwrap_or(state.clone());
             if fresh.supervisor_desired != "running" {
-                let _ = db::note_reconcile(pool, None, None).await;
+                db::note_reconcile_or_warn(pool, None, None).await;
                 return ReconcileReport {
                     desired: fresh.supervisor_desired,
                     version: fresh.supervisor_version,
@@ -118,7 +118,7 @@ pub async fn reconcile_once(cfg: &SupervisorConfig, pool: &PgPool, docker_guard:
                     json!({ "stage": "docker_up", "error": err }),
                 )
                 .await;
-                let _ = db::note_reconcile(pool, Some(&err), Some("docker_up")).await;
+                db::note_reconcile_or_warn(pool, Some(&err), Some("docker_up")).await;
                 return ReconcileReport {
                     desired: state.supervisor_desired,
                     version: state.supervisor_version,
@@ -135,7 +135,7 @@ pub async fn reconcile_once(cfg: &SupervisorConfig, pool: &PgPool, docker_guard:
             )
             .await;
         }
-        let _ = db::note_reconcile(pool, None, None).await;
+        db::note_reconcile_or_warn(pool, None, None).await;
         return ReconcileReport {
             desired: state.supervisor_desired,
             version: state.supervisor_version,
@@ -148,7 +148,7 @@ pub async fn reconcile_once(cfg: &SupervisorConfig, pool: &PgPool, docker_guard:
     if container == "running" {
         let fresh = db::load_state(pool).await.unwrap_or(state.clone());
         if fresh.supervisor_desired != "stopped" {
-            let _ = db::note_reconcile(pool, None, None).await;
+            db::note_reconcile_or_warn(pool, None, None).await;
             return ReconcileReport {
                 desired: fresh.supervisor_desired,
                 version: fresh.supervisor_version,
@@ -159,7 +159,7 @@ pub async fn reconcile_once(cfg: &SupervisorConfig, pool: &PgPool, docker_guard:
             };
         }
         if let Err(err) = docker::compose_stop_async(&docker_cfg).await {
-            let _ = db::note_reconcile(pool, Some(&err), Some("docker_stop")).await;
+            db::note_reconcile_or_warn(pool, Some(&err), Some("docker_stop")).await;
             return ReconcileReport {
                 desired: state.supervisor_desired,
                 version: state.supervisor_version,
@@ -170,7 +170,7 @@ pub async fn reconcile_once(cfg: &SupervisorConfig, pool: &PgPool, docker_guard:
             };
         }
     }
-    let _ = db::note_reconcile(pool, None, None).await;
+    db::note_reconcile_or_warn(pool, None, None).await;
     ReconcileReport {
         desired: state.supervisor_desired,
         version: state.supervisor_version,

@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::gdsm::{step, Aggressor, EngineState, GdsmConfig, Leg, MarketSnap, QuoteMode, SimMode, StepInput};
+use crate::gdsm::{
+    self, step, Aggressor, DecisionAudit, EngineState, EventTrigger, FillRecord, GdsmConfig, Leg, MarketSnap, QuoteMode,
+    SimMode, StepInput,
+};
 
 use super::catalog::{Catalog, MarketEntry};
 use super::replay::{apply_book, sort_events, ReplayEvent, ReplayKind};
@@ -66,6 +69,29 @@ pub struct JournalEntry {
     pub placed: Vec<String>,
     pub fills: u64,
     pub merges: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct StepAuditEnvelope {
+    pub step_index: i64,
+    pub historical_ts: i64,
+    pub triggers: Vec<EventTrigger>,
+    pub decisions: Vec<DecisionAudit>,
+}
+
+/// Per-second replay row for UI and `gdsm_replay_journal`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct StepRecord {
+    pub ts: i64,
+    pub yes_mid: Option<Decimal>,
+    pub no_mid: Option<Decimal>,
+    pub notes: Vec<String>,
+    pub placed: Vec<String>,
+    pub fills: u64,
+    pub merges: u64,
+    pub balance_after: Decimal,
+    pub yes_shares: Decimal,
+    pub no_shares: Decimal,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -265,7 +291,23 @@ fn market_blockers(entry: &MarketEntry, market: &MarketSpec, coverage: &Coverage
     reasons
 }
 
-pub fn run_gdsm(events: Vec<ReplayEvent>, spec: &RunSpec, resume: Option<Resume>) -> Result<RunOutput, String> {
+pub fn run_gdsm(
+    events: Vec<ReplayEvent>,
+    spec: &RunSpec,
+    resume: Option<Resume>,
+) -> Result<RunOutput, String> {
+    let mut none = None;
+    let mut no_audit = None;
+    run_gdsm_with_records(events, spec, resume, &mut none, &mut no_audit)
+}
+
+pub fn run_gdsm_with_records(
+    events: Vec<ReplayEvent>,
+    spec: &RunSpec,
+    resume: Option<Resume>,
+    step_records: &mut Option<Vec<StepRecord>>,
+    audit_envelopes: &mut Option<Vec<StepAuditEnvelope>>,
+) -> Result<RunOutput, String> {
     if spec.capital <= Decimal::ZERO {
         return Err("capital must be positive".into());
     }
@@ -351,15 +393,52 @@ pub fn run_gdsm(events: Vec<ReplayEvent>, spec: &RunSpec, resume: Option<Resume>
         history.push((*second * 1000, books.clone()));
         let visible = books_at(&history, *second * 1000 - spec.latency_ms.max(0));
         let snaps = snaps_of(spec, *second, &visible, &prints, &mut last_mid, &mut mid_window);
+        let (yes_mid, no_mid) = snap_mids(spec, &snaps);
         if index < start {
             continue;
         }
         let before_fills = state.fills.len();
         let before_realized = state.capital.realized;
+        let pre_state = state.clone();
         let report = step(
             &mut state,
             StepInput { now: *second, mode: spec.quote_mode, sim: spec.sim_mode, config: &spec.config, snaps: &snaps },
         );
+        let mut decisions: Vec<DecisionAudit> = Vec::new();
+        for fill in &report.new_fills {
+            if report
+                .audits
+                .iter()
+                .any(|row| row.related_fill_id.as_deref() == Some(fill.id.as_str()) || row.action == format!("FILL_{}", gdsm::leg_label(fill.leg)))
+            {
+                continue;
+            }
+            decisions.push(fill_audit(&pre_state, &state, spec, fill, *second, report.regime));
+        }
+        decisions.extend(report.audits.iter().cloned());
+        if let Some(envelopes) = audit_envelopes {
+            envelopes.push(StepAuditEnvelope {
+                step_index: index as i64,
+                historical_ts: *second,
+                triggers: triggers_from_rows(rows),
+                decisions,
+            });
+        }
+        if let Some(records) = step_records {
+            let (yes_shares, no_shares) = inventory_totals(spec, &state);
+            records.push(StepRecord {
+                ts: *second,
+                yes_mid,
+                no_mid,
+                notes: report.notes.clone(),
+                placed: report.placed.clone(),
+                fills: (state.fills.len() - before_fills) as u64,
+                merges: report.new_merges.len() as u64,
+                balance_after: state.capital.equity(),
+                yes_shares,
+                no_shares,
+            });
+        }
         for note in &report.notes {
             if note.contains("insufficient") || note.contains("capital limit") || note.contains("rejected") {
                 rejected_notes.insert(note.clone());
@@ -367,8 +446,8 @@ pub fn run_gdsm(events: Vec<ReplayEvent>, spec: &RunSpec, resume: Option<Resume>
         }
         journal.push(JournalEntry {
             ts: *second,
-            notes: report.notes,
-            placed: report.placed,
+            notes: report.notes.clone(),
+            placed: report.placed.clone(),
             fills: (state.fills.len() - before_fills) as u64,
             merges: report.new_merges.len() as u64,
         });
@@ -447,7 +526,78 @@ struct TokenBook {
     gap: bool,
 }
 
-fn group_seconds(events: Vec<ReplayEvent>) -> Vec<(i64, Vec<ReplayEvent>)> {
+fn triggers_from_rows(rows: &[ReplayEvent]) -> Vec<EventTrigger> {
+    rows.iter()
+        .map(|event| EventTrigger {
+            segment_sha: event.segment_sha.clone(),
+            row_index: event.row_index,
+            ordinal: event.ordinal,
+            kind: format!("{:?}", event.kind).split('(').next().unwrap_or("event").to_string(),
+            token_id: event.token_id.clone(),
+        })
+        .collect()
+}
+
+fn fill_audit(
+    pre: &EngineState,
+    post: &EngineState,
+    spec: &RunSpec,
+    fill: &FillRecord,
+    now: i64,
+    regime: gdsm::Regime,
+) -> DecisionAudit {
+    let before = pre.state_slice(&fill.condition_id, &spec.config);
+    let after = post.state_slice(&fill.condition_id, &spec.config);
+    DecisionAudit {
+        seq: 0,
+        condition_id: fill.condition_id.clone(),
+        action: format!("FILL_{}", gdsm::leg_label(fill.leg)),
+        historical_ts: now,
+        regime: gdsm::regime_label(regime),
+        market: None,
+        checks: vec![gdsm::AuditCheck {
+            name: "fill_simulation".into(),
+            passed: true,
+            explanation: format!("print matched resting order {}", fill.order_id),
+            observed: Some(gdsm::dec_str(fill.price)),
+            limit: None,
+        }],
+        decision_reason: "print crossed resting bid".into(),
+        rejected_alternatives: vec![],
+        execution: Some(gdsm::fill_execution(fill)),
+        state_before: before,
+        state_after: after,
+        pnl_delta: gdsm::PnlSlice {
+            realized: gdsm::dec_str(post.capital.realized - pre.capital.realized),
+            unrealized_pair: gdsm::dec_str(Decimal::ZERO),
+        },
+        related_fill_id: Some(fill.id.clone()),
+        related_merge_id: None,
+        related_order_id: Some(fill.order_id.clone()),
+    }
+}
+
+fn snap_mids(spec: &RunSpec, snaps: &[MarketSnap]) -> (Option<Decimal>, Option<Decimal>) {
+    let snap = snaps.iter().find(|snap| spec.markets.iter().any(|market| market.condition_id == snap.condition_id));
+    let Some(snap) = snap else {
+        return (None, None);
+    };
+    (snap.yes.microprice(), snap.no.microprice())
+}
+
+fn inventory_totals(spec: &RunSpec, state: &EngineState) -> (Decimal, Decimal) {
+    let mut yes = Decimal::ZERO;
+    let mut no = Decimal::ZERO;
+    for market in &spec.markets {
+        if let Some(inv) = state.markets.get(&market.condition_id) {
+            yes += inv.yes_shares;
+            no += inv.no_shares;
+        }
+    }
+    (yes, no)
+}
+
+pub fn group_seconds(events: Vec<ReplayEvent>) -> Vec<(i64, Vec<ReplayEvent>)> {
     let mut groups: Vec<(i64, Vec<ReplayEvent>)> = Vec::new();
     for event in events {
         let second = event.ts_ms.div_euclid(1000);

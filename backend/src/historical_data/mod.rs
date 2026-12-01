@@ -4,6 +4,7 @@ mod compose;
 mod grouping;
 mod import;
 mod purge;
+pub mod retention;
 pub mod recording;
 mod sources;
 pub mod supervisor_client;

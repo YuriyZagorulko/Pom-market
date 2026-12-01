@@ -11,8 +11,9 @@ mod store;
 
 pub use catalog::{load_catalog, refresh_catalog, Catalog, MarketEntry, SegmentEntry, TokenEntry};
 pub use execute::{
-    assumptions, idempotency_key, preflight, run_gdsm, synthetic_spec, write_synthetic_tape, Coverage, ExecutionModel, HistoricalReport,
-    MarketSpec, Preflight, Resume, RunSpec, STRATEGY_VERSION,
+    assumptions, group_seconds, idempotency_key, preflight, run_gdsm, run_gdsm_with_records, synthetic_spec, write_synthetic_tape,
+    Coverage, ExecutionModel, HistoricalReport, MarketSpec, Preflight, Resume, RunSpec, StepAuditEnvelope, StepRecord,
+    STRATEGY_VERSION,
 };
 pub use replay::{load_events, sort_events, visible_book, EventFilter, ReplayEvent, ReplayKind};
 pub use store::{

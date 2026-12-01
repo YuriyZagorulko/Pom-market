@@ -26,17 +26,27 @@ pub fn recording_phase(health: &Health, process_running: bool, target_token_coun
     if matches!(conn, "stopped" | "idle" | "offline") {
         return RecordingPhase::Starting;
     }
+    let heartbeat_fresh = health
+        .last_heartbeat_at
+        .map(|at: DateTime<Utc>| Utc::now().signed_duration_since(at) <= chrono::Duration::seconds(45))
+        .unwrap_or(false);
     if matches!(conn, "reconnecting" | "awaiting_snapshot") {
+        if heartbeat_fresh && health.subscribed_tokens > 0 && (health.degraded || open_gaps > 0) {
+            return RecordingPhase::Degraded;
+        }
+        if heartbeat_fresh
+            && target_token_count > 0
+            && i64::from(health.subscribed_tokens) >= target_token_count
+            && health.last_event_at.is_some()
+        {
+            return RecordingPhase::Degraded;
+        }
         return RecordingPhase::Connecting;
     }
     if health.degraded || open_gaps > 0 {
         return RecordingPhase::Degraded;
     }
     let live = matches!(conn, "live" | "resubscribed" | "connected");
-    let heartbeat_fresh = health
-        .last_heartbeat_at
-        .map(|at: DateTime<Utc>| Utc::now().signed_duration_since(at) <= chrono::Duration::seconds(45))
-        .unwrap_or(false);
     if !live || !heartbeat_fresh {
         return RecordingPhase::Connecting;
     }

@@ -90,7 +90,9 @@ button.ghost { background: transparent; color: var(--ink); border: 1px solid var
 .status-badge.capital-funded { background: #d8efe4; color: var(--good); }
 .status-badge.capital-not-funded { background: #f5dede; color: var(--bad); }
 .status-badge.capital-partial { background: #f5ead8; color: var(--warn); }
-.metric-card { display: grid; gap: 4px; padding: 12px; }
+.metric-card { display: grid; gap: 4px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
+.metrics-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin: 12px 0 18px; }
+.row-actions button.active-tab { font-weight: 600; border-color: var(--ink); }
 .positive { color: var(--good); }
 .negative { color: var(--bad); }
 .data-table { font-size: 13px; }

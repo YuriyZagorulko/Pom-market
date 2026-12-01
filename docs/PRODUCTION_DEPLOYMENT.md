@@ -96,8 +96,9 @@ Full variable reference: `docs/deployment/ENVIRONMENT.md`.
    ```bash
    docker compose -f docker-compose.prod.yml up -d --build
    ```
-   - `migrate` runs → `pom-api --migrate-only`
-   - `api` / `worker` start only after migrate **success**
+   - `migrate` runs → `pom-api --migrate-only` (applies embedded SQLx head; see [deployment/MIGRATIONS.md](deployment/MIGRATIONS.md))
+   - `api` / `worker` start only after migrate **success** — **same image revision** for both binaries
+   - `user` / `admin` images after API is healthy (proxy to `http://api:4321`)
 6. **Health**
    - `curl -fsS https://market.pomvix.com/health` (user app)
    - `curl -fsS http://api:4321/health` (from inside network)

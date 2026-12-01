@@ -2,6 +2,9 @@
   "name": "@pom/historical-data-ui",
   "private": true,
   "version": "0.0.0",
+  "scripts": {
+    "test": "vitest run"
+  },
   "dependencies": {
     "next": "14.2.15",
     "react": "18.3.1",
@@ -10,6 +13,7 @@
   "devDependencies": {
     "@types/react": "18.3.11",
     "@types/react-dom": "18.3.0",
-    "typescript": "5.6.2"
+    "typescript": "5.6.2",
+    "vitest": "2.1.9"
   }
 }

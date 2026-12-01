@@ -27,6 +27,17 @@ pub async fn note_reconcile(pool: &PgPool, error: Option<&str>, stage: Option<&s
     Ok(state)
 }
 
+/// Logs and continues — reconcile metadata must not stop capture/supervisor loops.
+pub async fn note_reconcile_or_warn(pool: &PgPool, error: Option<&str>, stage: Option<&str>) {
+    if let Err(err) = note_reconcile(pool, error, stage).await {
+        tracing::warn!(
+            stage = stage.unwrap_or("reconcile"),
+            error = %err,
+            "supervisor reconcile metadata update failed"
+        );
+    }
+}
+
 pub async fn insert_recovery_audit(pool: &PgPool, action: &str, detail: Value) -> Result<(), String> {
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     sqlx::query("SELECT set_config('app.role', 'worker', true)")

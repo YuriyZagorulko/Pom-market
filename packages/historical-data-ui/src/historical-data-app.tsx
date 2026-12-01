@@ -3,6 +3,8 @@
 import Link from "next/link";
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 
+import { canStartRecording, startRecordingLabel } from "./recording-controls";
+
 import "./historical-data.css";
 import { MarketThumb } from "./market-thumb";
 
@@ -50,6 +52,11 @@ type Market = {
   historical_recording_requested?: boolean;
   flags?: Record<string, boolean>;
   icon_url?: string | null;
+  max_storage_bytes?: number | null;
+  retention_days?: number | null;
+  retention_enabled?: boolean;
+  storage_used_bytes?: number;
+  storage_limit_pct?: number;
 };
 
 type EventGroup = {
@@ -309,14 +316,34 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
     setExpanded((prev) => ({ ...prev, [id]: !prev[id] }));
   }
 
-  function renderMarketRow(row: Market, nested?: boolean) {
+  type NestCtx = { parentTitle: string; index: number; total: number };
+
+  function renderMarketRow(row: Market, nest?: NestCtx) {
     const title = marketTitle(row);
+    const isLast = nest != null && nest.index === nest.total - 1;
     return (
-      <tr key={row.condition_id} className={nested ? "nested" : undefined}>
+      <tr
+        key={row.condition_id}
+        data-group-level={nest ? "child" : undefined}
+        className={[nest ? "nested" : "", nest && isLast ? "hd-tree-last" : ""].filter(Boolean).join(" ") || undefined}
+      >
         <td className="col-market">
-          <div className="hd-market-label">
-            <MarketThumb label={title} imageUrl={row.icon_url} />
-            <div className="hd-market-title-wrap">
+          <div className={`hd-tree-node${nest ? " hd-tree-node--child" : ""}`}>
+            {nest ? (
+              <span className="hd-tree-gutter" aria-hidden="true">
+                <span className="hd-tree-rail" />
+                <span className="hd-tree-branch" />
+              </span>
+            ) : null}
+            <div className="hd-market-label">
+              <MarketThumb label={title} imageUrl={row.icon_url} />
+              <div className="hd-market-title-wrap">
+                <div className="hd-title-line">
+                  {nest ? (
+                    <span className="hd-row-badge hd-row-badge--child" title="Child market in event">
+                      Market
+                    </span>
+                  ) : null}
               <Link
                 className="hd-market-title"
                 title={title}
@@ -324,11 +351,21 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
               >
                 {title}
               </Link>
-              {row.market_slug ? (
-                <span className="hd-subtitle" title={row.market_slug}>
-                  {row.market_slug}
-                </span>
-              ) : null}
+              <Link className="hd-subtitle" href={`/historical-data/market?condition=${encodeURIComponent(row.condition_id)}`}>
+                Details →
+              </Link>
+                </div>
+                {nest ? (
+                  <span className="hd-subtitle hd-child-of" title={nest.parentTitle}>
+                    Child of: {nest.parentTitle}
+                  </span>
+                ) : null}
+                {row.market_slug ? (
+                  <span className="hd-subtitle" title={row.market_slug}>
+                    {row.market_slug}
+                  </span>
+                ) : null}
+              </div>
             </div>
           </div>
         </td>
@@ -343,7 +380,17 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
             {(row.sources || []).join(", ") || "—"}
           </span>
         </td>
-        <td className="col-recording">{row.recording_status}</td>
+        <td className="col-recording">
+          {row.recording_status}
+          {row.retention_enabled ? (
+            <span className="hd-subtitle" title="Per-market retention policy">
+              retention on
+              {row.max_storage_bytes ? ` · cap ${Math.round(row.max_storage_bytes / 1_048_576)}MB` : ""}
+              {row.retention_days ? ` · ${row.retention_days}d` : ""}
+              {row.storage_limit_pct != null && row.storage_limit_pct >= 75 ? ` · ${row.storage_limit_pct.toFixed(0)}% full` : ""}
+            </span>
+          ) : null}
+        </td>
         <td className="col-subscribed">{row.subscription_active ? "yes" : "no"}</td>
         <td className="col-span">
           {row.first_ms ? new Date(row.first_ms).toISOString().slice(0, 10) : "—"} –{" "}
@@ -378,17 +425,36 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
     const recordingOn = group.recording_markets ?? 0;
     return (
       <Fragment key={`group-${group.gamma_event_id}`}>
-        <tr className="group-row">
+        <tr className={`group-row${open ? " group-row--open" : ""}`} data-group-level="parent">
           <td className="col-market">
-            <button type="button" className="hd-group-toggle" onClick={() => toggleGroup(group.gamma_event_id)} aria-expanded={open}>
-              <MarketThumb label={title} imageUrl={group.icon_url} />
-              <span className="hd-market-title-wrap">
-                <span className="hd-market-title" title={title}>
-                  {open ? "▾" : "▸"} {title}
+            <div className="hd-tree-node hd-tree-node--parent">
+              <button
+                type="button"
+                className="hd-group-toggle"
+                onClick={() => toggleGroup(group.gamma_event_id)}
+                aria-expanded={open}
+                aria-label={`${open ? "Collapse" : "Expand"} event ${title}`}
+              >
+                <span className="hd-chevron" aria-hidden="true">
+                  {open ? "▾" : "▸"}
                 </span>
-                <span className="hd-subtitle">{group.market_count} markets in event</span>
-              </span>
-            </button>
+                <MarketThumb label={title} imageUrl={group.icon_url} />
+                <span className="hd-market-title-wrap">
+                  <div className="hd-title-line">
+                    <span className="hd-row-badge hd-row-badge--parent" title="Parent event (gamma event)">
+                      Event
+                    </span>
+                    <span className="hd-market-title" title={title}>
+                      {title}
+                    </span>
+                  </div>
+                  <span className="hd-subtitle">
+                    Parent · {group.market_count} markets
+                    {open ? " · expanded" : " · click to expand"}
+                  </span>
+                </span>
+              </button>
+            </div>
           </td>
           <td className="col-condition">
             <span className="hd-truncate" title={group.gamma_event_id}>
@@ -420,7 +486,11 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
             </td>
           ) : null}
         </tr>
-        {open ? group.markets.map((row) => renderMarketRow(row, true)) : null}
+        {open
+          ? group.markets.map((row, index) =>
+              renderMarketRow(row, { parentTitle: title, index, total: group.markets.length }),
+            )
+          : null}
       </Fragment>
     );
   }
@@ -525,14 +595,10 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
             <div className="hd-section-actions">
               <button
                 type="button"
-                disabled={
-                  recordingBusy !== null ||
-                  status.supervisor_desired === "running" ||
-                  status.supervisor_operation === "starting"
-                }
+                disabled={!canStartRecording(status, recordingBusy)}
                 onClick={() => void startRecording()}
               >
-                {recordingBusy === "start" ? "Starting…" : "Start recording"}
+                {startRecordingLabel(status, recordingBusy)}
               </button>
               <button
                 type="button"

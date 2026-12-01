@@ -29,7 +29,7 @@ export CAPTURE_SUPERVISOR_BIND="${CAPTURE_SUPERVISOR_BIND:-0.0.0.0:9471}"
 # Supervisor runs on the host; replace Docker service hostname with localhost.
 port="${POSTGRES_PORT:-5440}"
 if [[ -n "${WORKER_DATABASE_URL:-}" ]]; then
-  export SUPERVISOR_DATABASE_URL="${WORKER_DATABASE_URL/@postgres:/@127.0.0.1:${port}}"
+  export SUPERVISOR_DATABASE_URL="${WORKER_DATABASE_URL/@postgres:5432/@127.0.0.1:${port}}"
 else
   echo "WORKER_DATABASE_URL is required in .env" >&2
   exit 1
@@ -39,6 +39,6 @@ chmod +x "$ROOT/scripts/clob-capture-hdd-check-dev.sh"
 
 echo "Supervisor bind: $CAPTURE_SUPERVISOR_BIND"
 echo "Compose: $CAPTURE_COMPOSE_FILE"
-echo "Postgres: $SUPERVISOR_DATABASE_URL (masked)"
+echo "Postgres: ${SUPERVISOR_DATABASE_URL%%@*}@127.0.0.1:${port}/… (masked)"
 
 exec cargo run --bin pom-capture-supervisor

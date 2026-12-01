@@ -11,7 +11,7 @@ services:
       dockerfile: docker/backend.Dockerfile.capture-dev
     image: pom-market-capture-dev:local
     command: ["/src/target/release/pom-clob-capture"]
-    restart: "no"
+    restart: unless-stopped
     stop_grace_period: 20s
     env_file:
       - path: .env
@@ -20,7 +20,7 @@ services:
       POM_SKIP_STARTUP_MIGRATION: "true"
       CLOB_CAPTURE_DATA_DIR: /var/lib/pommarket-capture
       CLOB_CAPTURE_MOUNT_GUARD: "0"
-      CLOB_CAPTURE_DEBUG: "1"
+      CLOB_CAPTURE_DEBUG: "0"
       CLOB_CAPTURE_SEGMENT_SECS: "15"
       RUST_LOG: "info,pommarket::clob_capture=debug"
       CONFIRM_LIVE_TRADING: "false"

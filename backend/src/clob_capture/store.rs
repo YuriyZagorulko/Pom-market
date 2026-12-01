@@ -60,6 +60,9 @@ pub struct WatchRow {
     pub category: Option<String>,
     pub icon_url: Option<String>,
     pub record_enabled: bool,
+    pub max_storage_bytes: Option<i64>,
+    pub retention_days: Option<i32>,
+    pub retention_enabled: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -140,7 +143,8 @@ async fn clear_stale_supervisor_operation(tx: &mut Tx<'_>) -> Result<(), String>
     .map_err(|e| e.to_string())
 }
 
-pub async fn request_recording_start(tx: &mut Tx<'_>) -> Result<(i64, Settings), String> {
+/// Returns `(supervisor_version, settings, desired_state_changed)`.
+pub async fn request_recording_start(tx: &mut Tx<'_>) -> Result<(i64, Settings, bool), String> {
     try_supervisor_op_lock(tx).await?;
     clear_stale_supervisor_operation(tx).await?;
     let current = supervisor_state(tx).await?;
@@ -149,7 +153,7 @@ pub async fn request_recording_start(tx: &mut Tx<'_>) -> Result<(i64, Settings),
     }
     if current.supervisor_desired == "running" {
         let prefs = settings(tx).await?;
-        return Ok((current.supervisor_version, prefs));
+        return Ok((current.supervisor_version, prefs, false));
     }
     let row: (i64, i64, i64, i64, bool) = sqlx::query_as(
         "UPDATE clob_capture_settings SET
@@ -172,7 +176,7 @@ pub async fn request_recording_start(tx: &mut Tx<'_>) -> Result<(i64, Settings),
         limit_bytes: row.2,
         free_floor_bytes: row.3,
     };
-    Ok((row.0, prefs))
+    Ok((row.0, prefs, true))
 }
 
 pub async fn request_recording_stop(tx: &mut Tx<'_>) -> Result<i64, String> {
@@ -225,21 +229,12 @@ pub async fn record_supervisor_reconcile(
     error: Option<&str>,
     stage: Option<&str>,
 ) -> Result<SupervisorState, String> {
-    sqlx::query(
-        "UPDATE clob_capture_settings SET
-            supervisor_last_reconcile_at = now(),
-            supervisor_last_error = $1,
-            supervisor_last_error_stage = $2,
-            supervisor_operation = CASE
-                WHEN supervisor_operation IN ('starting', 'stopping') THEN supervisor_operation
-                ELSE 'idle'
-            END,
-            updated_at = now()
-         WHERE id = 1",
+    sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+        "SELECT capture_supervisor_note_reconcile($1, $2)",
     )
     .bind(error)
     .bind(stage)
-    .execute(&mut **tx)
+    .fetch_one(&mut **tx)
     .await
     .map_err(|err| err.to_string())?;
     supervisor_state(tx).await
@@ -548,6 +543,37 @@ pub async fn update_watch(
     .map_err(|err| err.to_string())
 }
 
+pub fn normalize_max_storage_bytes(bytes: Option<i64>) -> Result<Option<i64>, String> {
+    match bytes {
+        None => Ok(None),
+        Some(0) => Err("max_storage_bytes must be positive or omitted".into()),
+        Some(v) if v < 0 => Err("max_storage_bytes must be positive".into()),
+        Some(v) => Ok(Some(v)),
+    }
+}
+
+pub async fn set_watch_retention(
+    tx: &mut Tx<'_>,
+    id: Uuid,
+    max_storage_bytes: Option<i64>,
+    retention_days: Option<i32>,
+    retention_enabled: bool,
+) -> Result<(), String> {
+    let max_storage_bytes = normalize_max_storage_bytes(max_storage_bytes)?;
+    let retention_days = crate::clob_capture::market_data::normalize_retention(retention_days)?;
+    sqlx::query(
+        "UPDATE clob_capture_watchlist SET max_storage_bytes = $2, retention_days = $3, retention_enabled = $4 WHERE id = $1 AND removed_at IS NULL",
+    )
+    .bind(id)
+    .bind(max_storage_bytes)
+    .bind(retention_days)
+    .bind(retention_enabled)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
 pub async fn set_watch_recording(tx: &mut Tx<'_>, id: Uuid, record_enabled: bool) -> Result<(), String> {
     sqlx::query("UPDATE clob_capture_watchlist SET record_enabled = $2 WHERE id = $1 AND removed_at IS NULL")
         .bind(id)
@@ -586,7 +612,8 @@ pub async fn remove_watch(tx: &mut Tx<'_>, id: Uuid) -> Result<(), String> {
 
 pub async fn watchlist(tx: &mut Tx<'_>) -> Result<Vec<WatchRow>, String> {
     sqlx::query_as(
-        "SELECT id, condition_id, yes_token_id, no_token_id, question, market_slug, event_slug, gamma_event_id, gamma_event_title, end_ts_ms, category, icon_url, record_enabled, created_at
+        "SELECT id, condition_id, yes_token_id, no_token_id, question, market_slug, event_slug, gamma_event_id, gamma_event_title, end_ts_ms, category, icon_url, record_enabled,
+                max_storage_bytes, retention_days, retention_enabled, created_at
          FROM clob_capture_watchlist WHERE removed_at IS NULL ORDER BY created_at",
     )
     .fetch_all(&mut **tx)
@@ -754,28 +781,34 @@ pub async fn interrupt_capturing(tx: &mut Tx<'_>) -> Result<u64, String> {
 
 pub async fn desired_tokens(tx: &mut Tx<'_>) -> Result<Vec<DesiredToken>, String> {
     let mut parts = Vec::new();
-    let strategies = sqlx::query_as::<_, StrategyToken>(
-        "SELECT s.id::text AS consumer, s.allowed_markets, e.condition_id, e.token_id, COALESCE(e.outcome, '') AS outcome
-         FROM copy_strategies s
-         JOIN source_traders t ON t.id = s.source_trader_id
-         JOIN source_events e ON lower(e.source_wallet) = lower(t.wallet_address)
-         WHERE s.enabled AND e.condition_id IS NOT NULL AND e.event_ts > now() - interval '7 days'
-         UNION
-         SELECT s.id::text, s.allowed_markets, p.condition_id, p.token_id, COALESCE(p.outcome, '')
-         FROM copy_strategies s
-         JOIN positions p ON p.strategy_id = s.id
-         WHERE s.enabled AND p.condition_id IS NOT NULL AND p.open_shares > 0",
-    )
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(|err| err.to_string())?;
-    for row in strategies {
-        if !market_allowed(&row.allowed_markets, &row.condition_id, &row.token_id) {
-            continue;
+    let enabled_strategies: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM copy_strategies WHERE enabled")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|err| err.to_string())?;
+    if enabled_strategies > 0 {
+        let strategies = sqlx::query_as::<_, StrategyToken>(
+            "SELECT s.id::text AS consumer, s.allowed_markets, e.condition_id, e.token_id, COALESCE(e.outcome, '') AS outcome
+             FROM copy_strategies s
+             JOIN source_traders t ON t.id = s.source_trader_id
+             JOIN source_events e ON lower(e.source_wallet) = lower(t.wallet_address)
+             WHERE s.enabled AND e.condition_id IS NOT NULL AND e.event_ts > now() - interval '7 days'
+             UNION
+             SELECT s.id::text, s.allowed_markets, p.condition_id, p.token_id, COALESCE(p.outcome, '')
+             FROM copy_strategies s
+             JOIN positions p ON p.strategy_id = s.id
+             WHERE s.enabled AND p.condition_id IS NOT NULL AND p.open_shares > 0",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|err| err.to_string())?;
+        for row in strategies {
+            if !market_allowed(&row.allowed_markets, &row.condition_id, &row.token_id) {
+                continue;
+            }
+            let mut consumers = std::collections::BTreeSet::new();
+            consumers.insert(format!("strategy:{}", row.consumer));
+            parts.push(DesiredToken { condition_id: row.condition_id, token_id: row.token_id, outcome: row.outcome, consumers });
         }
-        let mut consumers = std::collections::BTreeSet::new();
-        consumers.insert(format!("strategy:{}", row.consumer));
-        parts.push(DesiredToken { condition_id: row.condition_id, token_id: row.token_id, outcome: row.outcome, consumers });
     }
     let watches = watchlist(tx).await?;
     let outcome_map = outcomes_by_watchlist(tx).await.unwrap_or_default();

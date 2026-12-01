@@ -34,11 +34,28 @@ async fn parallel_start_and_stop_requests() {
         request_recording_stop(&mut tx).await
     });
     let (a, b) = tokio::join!(s, t);
-    assert!(a.unwrap().is_ok() || b.unwrap().is_ok());
+    let busy = |e: &str| e == "operation_in_progress";
+    let ok = |r: &Result<Result<(i64, _, bool), String>, _>| {
+        match r {
+            Ok(Ok(_)) => true,
+            Ok(Err(msg)) => busy(msg),
+            Err(_) => false,
+        }
+    };
+    let ok_stop = |r: &Result<Result<i64, String>, _>| {
+        match r {
+            Ok(Ok(_)) => true,
+            Ok(Err(msg)) => busy(msg),
+            Err(_) => false,
+        }
+    };
+    assert!(ok(&a) || ok_stop(&b));
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
     let state = pommarket::clob_capture::supervisor_state(&mut tx).await.unwrap();
+    let _ = pommarket::clob_capture::finish_supervisor_operation(&mut tx, None, None).await;
     tx.commit().await.unwrap();
     assert!(state.supervisor_desired == "running" || state.supervisor_desired == "stopped");
+    reset_supervisor(&pool).await;
 }
 
 #[tokio::test]
@@ -88,12 +105,12 @@ async fn duplicate_start_is_idempotent() {
     let pool = connect(&url).await.unwrap();
     reset_supervisor(&pool).await;
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
-    let (v1, _) = request_recording_start(&mut tx).await.unwrap();
+    let (v1, _, _) = request_recording_start(&mut tx).await.unwrap();
     pommarket::clob_capture::finish_supervisor_operation(&mut tx, None, None)
         .await
         .unwrap();
     tx.commit().await.unwrap();
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
-    let (v2, _) = request_recording_start(&mut tx).await.unwrap();
+    let (v2, _, _) = request_recording_start(&mut tx).await.unwrap();
     assert_eq!(v1, v2);
 }

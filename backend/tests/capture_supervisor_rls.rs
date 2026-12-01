@@ -1,0 +1,58 @@
+//! Direct worker UPDATE on settings remains blocked; 0058 function is the supported path.
+
+mod test_support;
+
+use chrono::{Duration, Utc};
+use pommarket::clob_capture::record_supervisor_reconcile;
+use pommarket::db::{begin_as, connect, migrate};
+use test_support::assert_test_database_url;
+
+fn assert_local(url: &str) {
+    assert_test_database_url(url);
+    assert!(url.contains("@127.0.0.1:5440/") || url.contains("@localhost:5440/"));
+}
+
+#[tokio::test]
+#[ignore = "requires local PostgreSQL pommarket_test on port 5440"]
+async fn worker_direct_settings_update_still_blocked_when_enabled() {
+    let url = std::env::var("MIGRATION_DATABASE_URL").expect("MIGRATION_DATABASE_URL");
+    assert_local(&url);
+    migrate(&url).await.unwrap();
+    let admin_pool = connect(&url).await.unwrap();
+    let worker_url = std::env::var("WORKER_DATABASE_URL").expect("WORKER_DATABASE_URL");
+    assert_test_database_url(&worker_url);
+    let worker_pool = connect(&worker_url).await.unwrap();
+    let before = Utc::now() - Duration::hours(1);
+    {
+        let mut tx = begin_as(&admin_pool, None, "admin").await.unwrap();
+        sqlx::query(
+            "UPDATE clob_capture_settings SET enabled = true, supervisor_last_reconcile_at = $1 WHERE id = 1",
+        )
+        .bind(before)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let mut tx = begin_as(&worker_pool, None, "worker").await.unwrap();
+    let direct = sqlx::query(
+        "UPDATE clob_capture_settings SET supervisor_last_reconcile_at = now() WHERE id = 1",
+    )
+    .execute(&mut *tx)
+    .await;
+    assert!(direct.is_err() || direct.as_ref().map(|r| r.rows_affected()).unwrap_or(0) == 0);
+    tx.rollback().await.ok();
+
+    let mut tx = begin_as(&worker_pool, None, "worker").await.unwrap();
+    record_supervisor_reconcile(&mut tx, None, None).await.expect("0058 function");
+    tx.commit().await.unwrap();
+    let mut read = begin_as(&worker_pool, None, "worker").await.unwrap();
+    let after: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "SELECT supervisor_last_reconcile_at FROM clob_capture_settings WHERE id = 1",
+    )
+    .fetch_one(&mut *read)
+    .await
+    .unwrap();
+    read.commit().await.ok();
+    assert!(after > before);
+}

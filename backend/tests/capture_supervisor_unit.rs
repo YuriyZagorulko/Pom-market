@@ -70,6 +70,75 @@ fn recording_phase_degraded_when_open_gaps() {
 }
 
 #[test]
+fn process_running_false_when_heartbeat_stale_even_if_ws_connected() {
+    let health = Health {
+        connection_status: "live".into(),
+        last_heartbeat_at: Some(chrono::Utc::now() - chrono::Duration::seconds(120)),
+        last_event_at: Some(chrono::Utc::now()),
+        subscribed_markets: 18,
+        subscribed_tokens: 36,
+        events_today: 1000,
+        parquet_bytes: 1_000_000,
+        gap_count: 0,
+        degraded: false,
+        disk_warning: false,
+        token_sync: serde_json::json!([]),
+        detail: None,
+    };
+    assert!(!pommarket::capture_supervisor::process_running(&health));
+    assert_eq!(
+        recording_phase(&health, false, 36, 0),
+        RecordingPhase::Stopped
+    );
+}
+
+#[test]
+fn reconnecting_with_fresh_heartbeat_is_not_recording_active() {
+    let health = Health {
+        connection_status: "reconnecting".into(),
+        last_heartbeat_at: Some(chrono::Utc::now()),
+        last_event_at: Some(chrono::Utc::now()),
+        subscribed_markets: 18,
+        subscribed_tokens: 36,
+        events_today: 0,
+        parquet_bytes: 0,
+        gap_count: 0,
+        degraded: true,
+        disk_warning: false,
+        token_sync: serde_json::json!([]),
+        detail: None,
+    };
+    assert!(pommarket::capture_supervisor::process_running(&health));
+    assert_eq!(
+        recording_phase(&health, true, 36, 0),
+        RecordingPhase::Connecting
+    );
+}
+
+#[test]
+fn stopped_process_with_stale_live_heartbeat_shows_stopped_phase() {
+    let health = Health {
+        connection_status: "live".into(),
+        last_heartbeat_at: Some(chrono::Utc::now() - chrono::Duration::seconds(300)),
+        last_event_at: Some(chrono::Utc::now() - chrono::Duration::seconds(300)),
+        subscribed_markets: 18,
+        subscribed_tokens: 36,
+        events_today: 0,
+        parquet_bytes: 100,
+        gap_count: 0,
+        degraded: false,
+        disk_warning: false,
+        token_sync: serde_json::json!([]),
+        detail: None,
+    };
+    assert!(!pommarket::capture_supervisor::process_running(&health));
+    assert_eq!(
+        recording_phase(&health, false, 36, 0),
+        RecordingPhase::Stopped
+    );
+}
+
+#[test]
 fn hdd_missing_mount_fails_closed() {
     let status = check_host_hdd(
         "00000000-0000-0000-0000-DEADBEEF0001",

@@ -512,6 +512,119 @@ struct JobSegment {
     detail: Value,
 }
 
+#[derive(Clone, Debug)]
+pub struct WatchlistRetentionExecutePolicy {
+    pub watchlist_id: Uuid,
+    pub condition_id: String,
+    pub retention_enabled: bool,
+    pub retention_days: Option<i32>,
+    pub max_storage_bytes: Option<i64>,
+}
+
+/// Per-watchlist historical retention for admin catalog. Does not touch `market_data_preferences`.
+pub async fn run_watchlist_capture_retention(
+    pool: &sqlx::PgPool,
+    root: &Path,
+    policy: &WatchlistRetentionExecutePolicy,
+    dry_run: bool,
+) -> Result<Value, String> {
+    if !policy.retention_enabled {
+        return Ok(json!({
+            "condition_id": policy.condition_id,
+            "skipped": true,
+            "reason": "retention_disabled",
+        }));
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let mut tx = crate::db::begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+    let floor = settings(&mut tx).await?.free_floor_bytes.max(0) as u64;
+    let segments: Vec<JobSegment> = sqlx::query_as(
+        "SELECT s.id, s.condition_id, s.status, s.data_start_ms, s.data_end_ms, s.byte_size, s.path, s.checksum, st.state,
+                COALESCE(st.detail, '{}'::jsonb) AS detail
+         FROM clob_capture_segments s
+         LEFT JOIN market_data_segment_state st ON st.segment_id = s.id
+         WHERE s.condition_id = $1",
+    )
+    .bind(&policy.condition_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    tx.commit().await.map_err(|err| err.to_string())?;
+
+    let plan_input: Vec<(Uuid, String, Option<i64>, Option<i64>, i64)> = segments
+        .iter()
+        .map(|s| (s.id, s.status.clone(), s.data_start_ms, s.data_end_ms, s.byte_size))
+        .collect();
+    let plan_policy = crate::clob_capture::market_data::WatchlistRetentionPolicy {
+        retention_enabled: policy.retention_enabled,
+        retention_days: policy.retention_days,
+        max_storage_bytes: policy.max_storage_bytes,
+    };
+    let planned_ids = crate::clob_capture::market_data::plan_watchlist_retention(&plan_input, &plan_policy, now_ms);
+    let trigger_reason = if policy.retention_days.is_some() && policy.max_storage_bytes.is_some() {
+        "age_and_storage"
+    } else if policy.max_storage_bytes.is_some() {
+        "storage_limit"
+    } else {
+        "age_limit"
+    };
+    if dry_run {
+        let bytes: i64 = segments
+            .iter()
+            .filter(|s| planned_ids.contains(&s.id))
+            .map(|s| s.byte_size.max(0))
+            .sum();
+        return Ok(json!({
+            "condition_id": policy.condition_id,
+            "watchlist_id": policy.watchlist_id,
+            "dry_run": true,
+            "trigger_reason": trigger_reason,
+            "segments_deleted": planned_ids.len(),
+            "bytes_freed": bytes,
+            "planned_ids": planned_ids,
+        }));
+    }
+    let free = crate::clob_capture::parquet::free_bytes(root);
+    let mut freed = 0_i64;
+    let mut deleted = 0_i64;
+    for segment in segments.iter().filter(|s| planned_ids.contains(&s.id)) {
+        if segment.status == "capturing" {
+            continue;
+        }
+        let Some(path) = segment.path.as_deref().and_then(|path| confined(root, Path::new(path))) else {
+            continue;
+        };
+        let Some(guard) = super::segment_lock::SegmentGuard::try_acquire(pool, vec![segment.id]).await? else {
+            continue;
+        };
+        let outcome = apply_delete(pool, segment, &path, SegmentFate::Delete, free, floor).await;
+        guard.release().await;
+        match outcome {
+            Ok(bytes) => {
+                freed += bytes;
+                deleted += 1;
+            }
+            Err(err) => {
+                return Ok(json!({
+                    "condition_id": policy.condition_id,
+                    "error": err,
+                    "trigger_reason": trigger_reason,
+                    "segments_deleted": deleted,
+                    "bytes_freed": freed,
+                }));
+            }
+        }
+    }
+    Ok(json!({
+        "condition_id": policy.condition_id,
+        "watchlist_id": policy.watchlist_id,
+        "dry_run": false,
+        "trigger_reason": trigger_reason,
+        "segments_deleted": deleted,
+        "bytes_freed": freed,
+    }))
+}
+
 pub async fn run_retention(pool: &sqlx::PgPool, root: &Path, dry_run: bool) -> Result<Value, String> {
     let now_ms = Utc::now().timestamp_millis();
     let mut tx = crate::db::begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;

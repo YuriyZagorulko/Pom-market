@@ -32,6 +32,6 @@ pub use store::{
     open_gap_count,
     interrupt_capturing, open_session, outcomes_by_watchlist, record_supervisor_reconcile, remove_watch, replace_watch_outcomes,
     request_recording_start, request_recording_stop, segments, set_settings, set_watch_recording, settings, supervisor_state, sync_subscriptions,
-    set_gamma_event_recording, update_segment, update_watch, upsert_watch, watchlist, write_health, GapRow, Health, SegmentRow, SegmentWrite, Settings,
+    set_gamma_event_recording, set_watch_retention, update_segment, update_watch, upsert_watch, watchlist, write_health, GapRow, Health, SegmentRow, SegmentWrite, Settings,
     SupervisorState, WatchOutcome, WatchRow,
 };

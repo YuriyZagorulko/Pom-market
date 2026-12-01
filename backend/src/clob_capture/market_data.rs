@@ -111,6 +111,69 @@ pub fn fate_for_policy(span: &SegmentSpan, policy: RetentionPolicy, now_ms: i64)
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct WatchlistRetentionPolicy {
+    pub retention_enabled: bool,
+    pub retention_days: Option<i32>,
+    pub max_storage_bytes: Option<i64>,
+}
+
+/// Oldest-first deletes for age and storage cap. Never includes `capturing` segments.
+pub fn plan_watchlist_retention(
+    segments: &[(uuid::Uuid, String, Option<i64>, Option<i64>, i64)],
+    policy: &WatchlistRetentionPolicy,
+    now_ms: i64,
+) -> Vec<uuid::Uuid> {
+    let mut to_delete = Vec::new();
+    if !policy.retention_enabled {
+        return to_delete;
+    }
+    let age_policy = RetentionPolicy {
+        days: policy.retention_days,
+        auto_delete: policy.retention_enabled,
+    };
+    for (id, status, start, end, bytes) in segments {
+        if status == "capturing" {
+            continue;
+        }
+        let span = SegmentSpan {
+            id: id.to_string(),
+            start_ms: *start,
+            end_ms: *end,
+            status: status.clone(),
+            bytes: (*bytes).max(0) as u64,
+        };
+        if fate_for_policy(&span, age_policy, now_ms) == SegmentFate::Delete {
+            to_delete.push(*id);
+        }
+    }
+    let Some(cap) = policy.max_storage_bytes.filter(|c| *c > 0) else {
+        return to_delete;
+    };
+    let mut remaining: Vec<(uuid::Uuid, i64, i64)> = segments
+        .iter()
+        .filter(|(id, status, _, end, bytes)| {
+            status != "capturing" && !to_delete.contains(id) && *bytes > 0 && end.is_some()
+        })
+        .map(|(id, _, _, end, bytes)| (*id, end.unwrap_or(0), *bytes))
+        .collect();
+    let mut total: i64 = remaining.iter().map(|(_, _, b)| b).sum();
+    if total <= cap {
+        return to_delete;
+    }
+    remaining.sort_by_key(|(_, end, _)| *end);
+    for (id, _, bytes) in remaining {
+        if total <= cap {
+            break;
+        }
+        if !to_delete.contains(&id) {
+            to_delete.push(id);
+            total -= bytes;
+        }
+    }
+    to_delete
+}
+
 pub fn shared_fate(fates: &[SegmentFate]) -> SegmentFate {
     if fates.is_empty() || fates.iter().any(|fate| *fate == SegmentFate::Keep) {
         SegmentFate::Keep
@@ -270,6 +333,117 @@ mod tests {
         let mut open = span(0, 10);
         open.status = "capturing".into();
         assert_eq!(fate_for_policy(&open, RetentionPolicy { days: Some(7), auto_delete: true }, now), SegmentFate::Keep);
+    }
+
+    #[test]
+    fn watchlist_plan_respects_storage_cap_and_skips_capturing() {
+        let now = 1_700_000_000_000_i64;
+        let policy = WatchlistRetentionPolicy {
+            retention_enabled: true,
+            retention_days: None,
+            max_storage_bytes: Some(100),
+        };
+        let id_old = uuid::Uuid::new_v4();
+        let id_new = uuid::Uuid::new_v4();
+        let id_cap = uuid::Uuid::new_v4();
+        let segments = vec![
+            (id_old, "complete".into(), Some(now - 10_000), Some(now - 9_000), 80),
+            (id_new, "complete".into(), Some(now - 1_000), Some(now - 500), 80),
+            (id_cap, "capturing".into(), Some(now - 1_000), None, 50),
+        ];
+        let plan = plan_watchlist_retention(&segments, &policy, now);
+        assert_eq!(plan, vec![id_old]);
+        assert!(!plan.contains(&id_cap));
+        assert!(!plan.contains(&id_new));
+    }
+
+    #[test]
+    fn watchlist_plan_disabled_returns_empty() {
+        let now = 1_700_000_000_000_i64;
+        let id = uuid::Uuid::new_v4();
+        let segments = vec![(id, "complete".into(), Some(0), Some(now - 1), 1_000_000)];
+        let plan = plan_watchlist_retention(
+            &segments,
+            &WatchlistRetentionPolicy {
+                retention_enabled: false,
+                retention_days: Some(1),
+                max_storage_bytes: Some(1),
+            },
+            now,
+        );
+        assert!(plan.is_empty());
+    }
+
+    #[test]
+    fn watchlist_plan_age_deletes_only_segments_past_window() {
+        let day = 86_400_000_i64;
+        let now = 100 * day;
+        let old = uuid::Uuid::new_v4();
+        let recent = uuid::Uuid::new_v4();
+        let segments = vec![
+            (old, "complete".into(), Some(0), Some(now - 10 * day), 10),
+            (recent, "complete".into(), Some(now - day), Some(now - 1), 10),
+        ];
+        let plan = plan_watchlist_retention(
+            &segments,
+            &WatchlistRetentionPolicy {
+                retention_enabled: true,
+                retention_days: Some(7),
+                max_storage_bytes: None,
+            },
+            now,
+        );
+        assert_eq!(plan, vec![old]);
+        assert!(!plan.contains(&recent));
+    }
+
+    #[test]
+    fn watchlist_plan_storage_drops_oldest_until_under_cap() {
+        let now = 1_700_000_000_000_i64;
+        let a = uuid::Uuid::new_v4();
+        let b = uuid::Uuid::new_v4();
+        let c = uuid::Uuid::new_v4();
+        let segments = vec![
+            (a, "complete".into(), Some(now - 3_000), Some(now - 2_000), 40),
+            (b, "complete".into(), Some(now - 2_000), Some(now - 1_000), 40),
+            (c, "complete".into(), Some(now - 1_000), Some(now - 500), 40),
+        ];
+        let plan = plan_watchlist_retention(
+            &segments,
+            &WatchlistRetentionPolicy {
+                retention_enabled: true,
+                retention_days: None,
+                max_storage_bytes: Some(80),
+            },
+            now,
+        );
+        assert_eq!(plan, vec![a]);
+        assert!(!plan.contains(&b));
+        assert!(!plan.contains(&c));
+    }
+
+    #[test]
+    fn watchlist_plan_storage_may_delete_multiple_oldest() {
+        let now = 1_700_000_000_000_i64;
+        let a = uuid::Uuid::new_v4();
+        let b = uuid::Uuid::new_v4();
+        let c = uuid::Uuid::new_v4();
+        let segments = vec![
+            (a, "complete".into(), Some(now - 3_000), Some(now - 2_000), 40),
+            (b, "complete".into(), Some(now - 2_000), Some(now - 1_000), 40),
+            (c, "complete".into(), Some(now - 1_000), Some(now - 500), 40),
+        ];
+        let plan = plan_watchlist_retention(
+            &segments,
+            &WatchlistRetentionPolicy {
+                retention_enabled: true,
+                retention_days: None,
+                max_storage_bytes: Some(50),
+            },
+            now,
+        );
+        assert_eq!(plan, vec![a, b]);
+        assert!(!plan.contains(&c));
     }
 
     #[test]

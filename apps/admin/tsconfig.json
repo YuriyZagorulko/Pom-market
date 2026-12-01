@@ -35,14 +35,18 @@
     "next-env.d.ts",
     "src/**/*.ts",
     "src/**/*.tsx",
-    "../../packages/historical-data-ui/src/**/*.ts",
-    "../../packages/historical-data-ui/src/**/*.tsx",
+    "../../packages/historical-data-ui/src/*.ts",
+    "../../packages/historical-data-ui/src/*.tsx",
     ".next/types/**/*.ts",
-    ".next-local/types/**/*.ts"
+    ".next-local/types/**/*.ts",
+    ".next-audit/types/**/*.ts",
+    ".next-release/types/**/*.ts"
   ],
   "exclude": [
     "node_modules",
     "**/*.test.ts",
-    "**/*.test.tsx"
+    "**/*.test.tsx",
+    "../../packages/historical-data-ui/src/**/*.test.ts",
+    "../../packages/historical-data-ui/src/**/*.test.tsx"
   ]
 }

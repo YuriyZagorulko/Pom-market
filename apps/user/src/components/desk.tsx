@@ -16,6 +16,8 @@ const mainLinks: NavItem[] = [
   { href: "/trading", label: "Trading", icon: "⇄" },
   { href: "/gdsm", label: "GDSM", icon: "⊞" },
   { href: "/backtesting", label: "Backtesting", icon: "▤" },
+  { href: "/historical-replay", label: "Hist. Replay", icon: "⏵" },
+  { href: "/strategy-lab", label: "Strategy Lab", icon: "⚗" },
   { href: "/settings", label: "Settings", icon: "⚙" },
 ];
 
@@ -45,6 +47,8 @@ function pathMatches(pathname: string, href: string): boolean {
   if (href === "/accounts") return pathname === "/accounts" || pathname.startsWith("/accounts/");
   if (href === "/gdsm") return pathname === "/gdsm" || pathname.startsWith("/gdsm/");
   if (href === "/historical-data") return pathname === "/historical-data" || pathname.startsWith("/historical-data/");
+  if (href === "/historical-replay") return pathname === "/historical-replay" || pathname.startsWith("/historical-replay/");
+  if (href === "/strategy-lab") return pathname === "/strategy-lab" || pathname.startsWith("/strategy-lab/");
   if (href === "/market-data") return pathname === "/market-data" || pathname.startsWith("/market-data/");
   return pathname === href || pathname.startsWith(`${href}/`);
 }

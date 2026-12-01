@@ -129,7 +129,7 @@ pub async fn status_overview(tx: &mut Tx<'_>) -> Result<Value, String> {
         "catalog_markets": watches.len(),
         "active_subscriptions": token_targets,
         "recording_configured": prefs.enabled && watches.iter().any(|w| w.record_enabled),
-        "recording_active": phase == RecordingPhase::RecordingActive,
+        "recording_active": matches!(phase, RecordingPhase::RecordingActive | RecordingPhase::Degraded),
         "capture_service_warning": service_warning,
         "capture_service_warning_note": if service_warning {
             "Recording was requested, but capture is not fully active yet. Check supervisor errors and HDD mount on the capture host."
@@ -273,12 +273,137 @@ pub async fn market_detail(tx: &mut Tx<'_>, catalog: &Catalog, condition_id: &st
     .collect();
     let recording = recording_label(&flags);
     let quality = quality_label(catalog_entry, &stat, backtest.ready);
+    let event_kinds = segment_event_kind_totals(tx, condition_id).await?;
+    let by_token = segment_totals_by_token(tx, condition_id).await?;
+    let retention_history = crate::historical_data::retention::retention_history(tx, condition_id, 20).await.unwrap_or_default();
+    let capture_progress = parse_capture_progress(&live);
     Ok(json!({
         "market": market_json(&row, &stat, catalog_entry, &flags, &recording, &quality, backtest),
+        "overview": market_overview_json(&row, &stat, &flags, &subs, condition_id, &recording),
+        "storage": market_storage_json(&row, &stat, &by_token),
+        "events_by_kind": event_kinds,
+        "capture_progress": capture_progress,
+        "quality_detail": market_quality_json(&live, &stat, catalog_entry),
+        "retention": {
+            "max_storage_bytes": row.max_storage_bytes,
+            "retention_days": row.retention_days,
+            "retention_enabled": row.retention_enabled,
+            "history": retention_history,
+        },
         "segments": segments,
         "gaps": gaps,
+        "stats_updated_at": Utc::now(),
         "timeline_note": "Segment rows are the accumulation timeline. Wall-clock gap intervals are listed separately.",
     }))
+}
+
+fn parse_capture_progress(live: &Health) -> Value {
+    let parsed: Value = live
+        .detail
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(json!({}));
+    json!({
+        "websocket_received": parsed.get("events_received"),
+        "persisted": parsed.get("events_persisted"),
+        "duplicates": parsed.get("duplicates"),
+        "parse_errors": parsed.get("parse_errors"),
+        "reconnects": parsed.get("reconnects"),
+        "note": "Global capture process metrics; not per-market.",
+    })
+}
+
+fn market_overview_json(
+    row: &UnifiedMarket,
+    stat: &ConditionStats,
+    flags: &RecordingFlags,
+    subs: &BTreeSet<String>,
+    condition_id: &str,
+    recording: &str,
+) -> Value {
+    json!({
+        "question": row.question,
+        "condition_id": condition_id,
+        "recording_status": recording,
+        "record_enabled": row.record_enabled,
+        "subscribed_tokens": row.outcomes.iter().filter(|(_, t)| subs.contains(t)).count(),
+        "outcome_count": row.outcomes.len(),
+        "events": stat.events,
+        "bytes": stat.bytes,
+        "segments_complete": stat.segments,
+        "capturing_segments": stat.capturing,
+        "first_ms": stat.first_ms,
+        "last_ms": stat.last_ms,
+        "subscription_active": flags.token_subscribed,
+        "websocket_status": flags.websocket_phase,
+    })
+}
+
+fn market_storage_json(row: &UnifiedMarket, stat: &ConditionStats, by_token: &[Value]) -> Value {
+    let cap = row.max_storage_bytes.filter(|c| *c > 0);
+    json!({
+        "used_bytes": stat.bytes,
+        "max_bytes": cap,
+        "fill_pct": cap.map(|c| (stat.bytes as f64 / c as f64 * 100.0).min(100.0)),
+        "unlimited_storage": cap.is_none(),
+        "by_token": by_token,
+    })
+}
+
+fn market_quality_json(live: &Health, stat: &ConditionStats, catalog_entry: Option<&MarketEntry>) -> Value {
+    json!({
+        "gaps": stat.gaps.max(catalog_entry.map(|e| e.gaps as i64).unwrap_or(0)),
+        "lifetime_gap_count": live.gap_count,
+        "degraded": live.degraded,
+        "connection_status": live.connection_status,
+    })
+}
+
+async fn segment_event_kind_totals(tx: &mut Tx<'_>, condition_id: &str) -> Result<Value, String> {
+    let row: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(snapshot_count),0), COALESCE(SUM(delta_count),0), COALESCE(SUM(trade_count),0), COALESCE(SUM(row_count),0)
+         FROM clob_capture_segments WHERE condition_id = $1 AND status = 'complete'",
+    )
+    .bind(condition_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let (snap, delta, trade, rows) = row;
+    let other = rows.saturating_sub(snap + delta + trade);
+    Ok(json!({
+        "book": { "rows": snap, "note": "snapshot_count in segment manifests" },
+        "price_change": { "rows": delta, "note": "delta_count maps to price_change rows" },
+        "last_trade_price": { "rows": trade },
+        "other_kinds": { "rows": other.max(0) },
+        "total_rows": rows,
+    }))
+}
+
+async fn segment_totals_by_token(tx: &mut Tx<'_>, condition_id: &str) -> Result<Vec<Value>, String> {
+    let rows: Vec<(String, i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT token_id, COUNT(*)::bigint, COALESCE(SUM(row_count),0), COALESCE(SUM(byte_size),0),
+                COALESCE(SUM(snapshot_count),0), COALESCE(SUM(delta_count),0), COALESCE(SUM(trade_count),0)
+         FROM clob_capture_segments WHERE condition_id = $1 AND status = 'complete'
+         GROUP BY token_id ORDER BY token_id",
+    )
+    .bind(condition_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|(token_id, files, rows, bytes, snap, delta, trade)| {
+            json!({
+                "token_id": token_id,
+                "segment_count": files,
+                "rows": rows,
+                "bytes": bytes,
+                "snapshots": snap,
+                "deltas": delta,
+                "trades": trade,
+            })
+        })
+        .collect())
 }
 
 pub async fn quality_overview(tx: &mut Tx<'_>, catalog: &Catalog) -> Result<Value, String> {
@@ -382,6 +507,10 @@ fn market_json(
         (Some(a), Some(b)) if b >= a => Some(b - a),
         _ => None,
     };
+    let storage_limit_pct = row
+        .max_storage_bytes
+        .filter(|cap| *cap > 0)
+        .map(|cap| (stat.bytes as f64 / cap as f64 * 100.0).min(100.0));
     let outcomes: Vec<Value> = row
         .outcomes
         .iter()
@@ -436,6 +565,11 @@ fn market_json(
         "catalog_events": catalog_entry.map(|e| e.events).unwrap_or(0),
         "catalog_min_ms": catalog_entry.and_then(|e| e.min_ts_ms),
         "catalog_max_ms": catalog_entry.and_then(|e| e.max_ts_ms),
+        "max_storage_bytes": row.max_storage_bytes,
+        "retention_days": row.retention_days,
+        "retention_enabled": row.retention_enabled,
+        "storage_used_bytes": stat.bytes,
+        "storage_limit_pct": storage_limit_pct,
     })
 }
 
