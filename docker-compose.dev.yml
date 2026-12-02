@@ -1,5 +1,14 @@
-# Local development overlay. Keeps postgres volume and ports from docker-compose.yml.
-# Usage: docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+# Development overlay — merge with docker-compose.yml (never use alone).
+# Preferred: make dev   or   ./scripts/docker-dev.sh up -d --build
+#
+# | Service | Watch mechanism        | Source mount        |
+# |---------|------------------------|---------------------|
+# | api     | cargo-watch → pom-api  | ./backend           |
+# | worker  | cargo-watch → pom-worker | ./backend       |
+# | admin   | next dev (Fast Refresh)| ./apps/admin, packages |
+# | user    | next dev (Fast Refresh)| ./apps/user, packages  |
+#
+# Cargo target/registry and capture data use named volumes (not wiped on down).
 
 x-capture-dev-env: &capture_dev_env
   CLOB_CAPTURE_DATA_DIR: /var/lib/pommarket-capture
@@ -13,6 +22,16 @@ services:
     image: pom-market-api-dev
     command: ["/bin/sh", "/docker/dev-api-watch.sh"]
     user: root
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "${API_PORT:-4321}:4321"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    labels:
+      pommarket.stack: dev
     volumes:
       - ./docker:/docker:ro
       - ./backend:/src
@@ -35,6 +54,14 @@ services:
     image: pom-market-worker-dev
     command: ["/bin/sh", "/docker/dev-worker-watch.sh"]
     user: root
+    env_file:
+      - path: .env
+        required: false
+    depends_on:
+      postgres:
+        condition: service_healthy
+    labels:
+      pommarket.stack: dev
     volumes:
       - ./docker:/docker:ro
       - ./backend:/src
@@ -51,6 +78,12 @@ services:
       dockerfile: docker/admin.Dockerfile.dev
     image: pom-market-admin-dev
     command: ["pnpm", "--filter", "@pom/admin", "dev"]
+    ports:
+      - "${ADMIN_PORT:-4322}:4322"
+    depends_on:
+      - api
+    labels:
+      pommarket.stack: dev
     environment:
       API_INTERNAL_URL: http://api:4321
       NODE_ENV: development
@@ -74,6 +107,12 @@ services:
       dockerfile: docker/user.Dockerfile.dev
     image: pom-market-user-dev
     command: ["pnpm", "--filter", "@pom/user", "dev"]
+    ports:
+      - "${USER_PORT:-4323}:4323"
+    depends_on:
+      - api
+    labels:
+      pommarket.stack: dev
     environment:
       API_INTERNAL_URL: http://api:4321
       NODE_ENV: development

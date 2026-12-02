@@ -21,8 +21,9 @@ function BacktestingInner() {
     <section>
       <h1>Backtesting</h1>
       <p className="muted" style={{ maxWidth: 720 }}>
-        Copy Strategy Backtest uses a synthetic sample ledger. GDSM Historical replays captured archive markets. Neither
-        changes Paper or Live balances.
+        Test trading strategies on historical market data without placing real orders. Copy Strategy uses a synthetic
+        leader ledger; GDSM Historical reads captured Parquet through the archive backtest API (not the full replay worker).
+        Neither tab changes Paper or Live balances.
       </p>
       <SectionTabs basePath="/backtesting" tabs={TABS} active={tab} />
       {tab === "copy" ? <CopyStrategyBacktestPanel showTitle /> : <GdsmHistoricalBacktestPanel showTitle />}

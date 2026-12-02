@@ -55,7 +55,8 @@ GDSM implements a **dual-sided accumulation** strategy on **binary Polymarket ma
 | 1. Create | Draft strategy, default config (`paper_10k()` unless overridden), empty universe | `POST /api/v1/gdsm` → `store::create_strategy` → `gdsm_strategies` |
 | 2. Configure | Name, `quote_mode`, `sim_mode`, `GdsmConfig` JSON | `PATCH /api/v1/gdsm/{id}` → `patch_strategy` |
 | 3. Add markets | User or scan picks markets; metadata screened | `POST /api/v1/gdsm/{id}/markets` → `add_market` + `screen_meta`; stored in `engine_state.universe` |
-| 4. Start | Status `running` | `POST /api/v1/gdsm/{id}/start` → `set_status(true)` |
+| 3b. Auto admission | Automatic mode only while `running` | Worker `tick_selection` → scan → `plan_lifecycle` → `add_market_worker` |
+| 4. Start | Status `running` | `POST /api/v1/gdsm/{id}/start` → `set_status` (manual requires universe; automatic allows empty + immediate scan) |
 | 5. Worker tick | For each running id | `tick_running` → `collect_snaps` → `store::apply_snaps` |
 | 6. Regime | Quiet / Trending / Event / ReduceOnly / Halted | `detect_regime` in `engine.rs` |
 | 7. Screen | Per-snapshot liquidity, spread, depth, staleness | `screen_market` |
@@ -72,7 +73,9 @@ GDSM implements a **dual-sided accumulation** strategy on **binary Polymarket ma
 
 **DB status values:** `draft`, `running`, `stopped`, `halted` (CHECK in `0048_gdsm.sql`). **Note:** `halted` is in schema; current Rust paths primarily set `draft` / `running` / `stopped` — **no automatic write of `halted` found in `backend/src/gdsm/*`.**
 
-**Paper start/stop guards (`store::set_status`):** start is rejected when `universe` is empty; start/stop are idempotent (already `running` / already `stopped` or `draft` → success, no duplicate `release_orders`). UI busy state uses `Starting…` / `Stopping…` (no `starting`/`stopping` DB statuses).
+**Paper start/stop guards (`store::set_status`):** manual mode rejects empty universe (`No markets selected. Add markets before starting.`). Automatic mode allows empty universe and resets `selection_lifecycle.last_scan_at` so the worker runs a scan on the next selection tick. Start/stop are idempotent. UI busy state uses `Starting…` / `Stopping…`.
+
+**Selection mode** (`GdsmConfig.selection_mode`): `manual` (default), `assisted` (metadata only today), `automatic` (worker scans on interval + admission). Status API: `GET /api/v1/gdsm/{id}/selection`. Surface labels include `Running — Discovering markets` when automatic, running, and universe empty.
 
 ---
 

@@ -15,20 +15,29 @@ Garnet (`github.com/AndreySchurko/garnet-polymarket`) is licensed under BUSL-1.1
 cp .env.example .env
 ./scripts/generate-secrets.sh
 # paste the generated values into .env and set BOOTSTRAP_ADMIN_EMAIL
-
-docker compose up -d --build
 ```
 
-### Docker development (hot reload)
+### Local development (recommended)
 
-Production images bake a `next build` output, so UI changes require a rebuild (`docker compose up -d --build user`). For day-to-day work, use the development overlay:
+`docker compose up` alone uses **production** images (`pnpm start`, baked `pom-api`). Source edits then need a full image rebuild.
+
+For hot reload on API, worker, admin, and user:
 
 ```bash
-./scripts/docker-dev.sh up --build
-# or: docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+make dev
+# equivalent: ./scripts/docker-dev.sh up -d --build
+make dev-status   # verify dev images and bind mounts
+make dev-logs     # tail api worker admin user
+make dev-down     # stop (keeps postgres-data volume)
 ```
 
-This keeps the same Postgres volume and ports, runs Next.js in dev mode (Fast Refresh) for admin and user, and runs `cargo watch` for the API and worker. Stop with `./scripts/docker-dev.sh down` (omit `-v` so `postgres-data` is preserved).
+Details: [docs/LOCAL_DEVELOPMENT.md](docs/LOCAL_DEVELOPMENT.md).
+
+### Production-like stack (no hot reload)
+
+```bash
+docker compose up -d --build
+```
 
 On an empty database the API applies `backend/migrations/0001_init.sql`, creates login passwords for `pommarket_app` and `pommarket_worker`, and inserts the bootstrap administrator if none exists.
 

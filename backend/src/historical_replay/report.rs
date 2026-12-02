@@ -323,6 +323,9 @@ mod tests {
             gaps: 0,
             stopped: false,
             next_step: 1,
+            integrity_gaps_seen: 0,
+            integrity_snapshots_after_gap: 0,
+            integrity_notes: vec![],
         }
     }
 

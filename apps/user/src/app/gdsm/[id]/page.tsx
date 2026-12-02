@@ -5,10 +5,12 @@ import { useParams } from "next/navigation";
 import { FormEvent, useState } from "react";
 import { Desk, useResource } from "@/components/desk";
 import {
+  AUTOMATIC_EMPTY_UNIVERSE_HINT,
   canStartPaper,
   canStopPaper,
   EMPTY_UNIVERSE_START_HINT,
   isPaperRunning,
+  parseSelectionMode,
   startPaperLabel,
   stopPaperLabel,
   type GdsmPaperBusy,
@@ -71,6 +73,28 @@ type Detail = {
   journal: Array<{ kind: string; payload: Record<string, unknown>; at: string }>;
 };
 
+type SelectionStatus = {
+  selection_mode: string;
+  surface_label: string;
+  active_markets: number;
+  max_active_markets: number;
+  scan_interval_secs: number;
+  last_scan_at: string | null;
+  next_scan_at: string | null;
+  consecutive_scan_failures: number;
+  lifecycle: { scan_in_progress?: boolean };
+  counts: { admitted: number; rejected_or_skipped: number; decision_rows: number };
+  last_run?: { status: string; error?: string | null; stats?: Record<string, unknown> } | null;
+  recent_decisions: Array<{
+    condition_id: string;
+    action: string;
+    tier?: string | null;
+    score?: string | number | null;
+    detail?: Record<string, unknown>;
+    at: string;
+  }>;
+};
+
 export default function Page() {
   return (
     <Desk>
@@ -83,6 +107,11 @@ function Detail() {
   const params = useParams<{ id: string }>();
   const id = params.id;
   const { data, error, reload } = useResource<Detail>(`/api/v1/gdsm/${id}`, { refreshMs: 8000 });
+  const selectionMode = parseSelectionMode(data?.strategy.config);
+  const { data: selectionStatus, reload: reloadSelection } = useResource<SelectionStatus>(
+    `/api/v1/gdsm/${id}/selection`,
+    { refreshMs: 10000, enabled: selectionMode === "automatic" || isPaperRunning(data?.strategy.status ?? "") },
+  );
   const { client } = useSession();
   const [message, setMessage] = useState("");
   const [paperBusy, setPaperBusy] = useState<GdsmPaperBusy>(null);
@@ -90,10 +119,13 @@ function Detail() {
   const [frames, setFrames] = useState("");
   const [comparison, setComparison] = useState<CompareResult | null>(null);
 
-  async function act(path: string, body?: unknown) {
+  async function act(path: string, body?: unknown, method: "POST" | "PATCH" = "POST") {
     setMessage("");
     try {
-      await client.request(path, { method: "POST", body: body ? JSON.stringify(body) : "{}" });
+      await client.request(path, {
+        method,
+        body: body !== undefined ? JSON.stringify(body) : method === "POST" ? "{}" : undefined,
+      });
       reload();
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "request failed");
@@ -103,12 +135,14 @@ function Detail() {
   async function startPaper() {
     const status = data?.strategy.status ?? "draft";
     const universeLen = data?.strategy.engine_state.universe.length ?? 0;
-    if (!canStartPaper(status, universeLen, paperBusy)) return;
+    const mode = parseSelectionMode(data?.strategy.config);
+    if (!canStartPaper(status, universeLen, paperBusy, mode)) return;
     setMessage("");
     setPaperBusy("start");
     try {
       await client.request(`/api/v1/gdsm/${id}/start`, { method: "POST", body: "{}" });
       await reload();
+      reloadSelection();
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "request failed");
     } finally {
@@ -160,15 +194,20 @@ function Detail() {
   const equity = Number(s.available_cash_usd) + Number(s.reserved_cash_usd) + Number(s.invested_capital_usd);
   const roi = Number(s.bankroll_usd) ? (Number(s.realized_pnl_usd) / Number(s.bankroll_usd)) * 100 : 0;
   const universeLen = s.engine_state.universe.length;
-  const startEnabled = canStartPaper(s.status, universeLen, paperBusy);
+  const selectionModeLive = parseSelectionMode(s.config);
+  const startEnabled = canStartPaper(s.status, universeLen, paperBusy, selectionModeLive);
   const stopEnabled = canStopPaper(s.status, paperBusy);
-  const showEmptyUniverseHint = !isPaperRunning(s.status) && universeLen === 0;
+  const showManualEmptyHint = !isPaperRunning(s.status) && universeLen === 0 && selectionModeLive !== "automatic";
+  const showAutomaticEmptyHint = !isPaperRunning(s.status) && universeLen === 0 && selectionModeLive === "automatic";
+  const tradingStatusLabel = selectionStatus?.surface_label ?? s.status;
 
   return (
     <section className="gdsm-detail">
       <p><Link href="/gdsm">← GDSM</Link></p>
       <h1>{s.name}</h1>
-      <p className="gdsm-hero-meta">{s.status} · {s.quote_mode} · {s.sim_mode} · regime {engine.regime}</p>
+      <p className="gdsm-hero-meta">
+        {tradingStatusLabel} · {selectionModeLive} selection · {s.quote_mode} · {s.sim_mode} · regime {engine.regime}
+      </p>
       <div className="gdsm-actions">
         <button type="button" disabled={!startEnabled} onClick={() => void startPaper()}>
           {startPaperLabel(s.status, paperBusy)}
@@ -177,9 +216,109 @@ function Detail() {
           {stopPaperLabel(s.status, paperBusy)}
         </button>
       </div>
-      {showEmptyUniverseHint && <p className="muted">{EMPTY_UNIVERSE_START_HINT}</p>}
+      {showManualEmptyHint && <p className="muted">{EMPTY_UNIVERSE_START_HINT}</p>}
+      {showAutomaticEmptyHint && <p className="muted">{AUTOMATIC_EMPTY_UNIVERSE_HINT}</p>}
       <p className="muted">Stop Paper and Remove cancel all resting GDSM orders for this strategy. They do not cancel orders of other strategies.</p>
       {message && <p>{message}</p>}
+
+      <h2>Market selection mode</h2>
+      <div className="panel gdsm-section">
+        <p className="muted">
+          Manual: only markets you add are traded. Automatic: the selection engine discovers and admits eligible markets while Paper is running (Excellent/Good tiers).
+        </p>
+        <form
+          className="form-grid"
+          onSubmit={async (event) => {
+            event.preventDefault();
+            const form = new FormData(event.currentTarget);
+            const mode = String(form.get("selection_mode") || "manual");
+            const config: Record<string, unknown> = { ...s.config, selection_mode: mode };
+            config.selection_scan_interval_secs = Number(form.get("selection_scan_interval_secs") || 900);
+            config.selection_auto_max_adds_per_scan = Number(form.get("selection_auto_max_adds_per_scan") || 3);
+            await act(`/api/v1/gdsm/${id}`, { config }, "PATCH");
+            reloadSelection();
+          }}
+        >
+          <label className="gdsm-check">
+            <input
+              type="radio"
+              name="selection_mode"
+              value="manual"
+              defaultChecked={selectionModeLive === "manual"}
+              disabled={isPaperRunning(s.status)}
+            />
+            <span>
+              <strong>Manual Selection</strong> — Select markets manually. Only selected markets will be traded.
+            </span>
+          </label>
+          <label className="gdsm-check">
+            <input
+              type="radio"
+              name="selection_mode"
+              value="automatic"
+              defaultChecked={selectionModeLive === "automatic"}
+              disabled={isPaperRunning(s.status)}
+            />
+            <span>
+              <strong>Automatic Selection</strong> — GDSM automatically discovers, evaluates and adds eligible markets while the strategy is running.
+            </span>
+          </label>
+          <div className="form-field">
+            <label className="simple-field-label" htmlFor="gdsm-scan-interval">Scan interval (seconds)</label>
+            <input
+              id="gdsm-scan-interval"
+              name="selection_scan_interval_secs"
+              type="number"
+              min={60}
+              defaultValue={String(s.config.selection_scan_interval_secs ?? 900)}
+              disabled={isPaperRunning(s.status)}
+            />
+          </div>
+          <div className="form-field">
+            <label className="simple-field-label" htmlFor="gdsm-max-adds">Max markets added per scan</label>
+            <input
+              id="gdsm-max-adds"
+              name="selection_auto_max_adds_per_scan"
+              type="number"
+              min={0}
+              defaultValue={String(s.config.selection_auto_max_adds_per_scan ?? 3)}
+              disabled={isPaperRunning(s.status)}
+            />
+          </div>
+          <button type="submit" disabled={isPaperRunning(s.status)}>
+            Save selection settings
+          </button>
+        </form>
+      </div>
+
+      {selectionStatus && (
+        <>
+          <h2>Market selection activity</h2>
+          <div className="grid">
+            <div className="card"><b>Selection status</b><div>{selectionStatus.surface_label}</div></div>
+            <div className="card"><b>Active markets</b><div>{selectionStatus.active_markets} / {selectionStatus.max_active_markets || "∞"}</div></div>
+            <div className="card"><b>Admitted (all time)</b><div>{selectionStatus.counts.admitted}</div></div>
+            <div className="card"><b>Skipped / rejected rows</b><div>{selectionStatus.counts.rejected_or_skipped}</div></div>
+            <div className="card"><b>Last scan</b><div>{selectionStatus.last_scan_at ? new Date(selectionStatus.last_scan_at).toLocaleString() : "—"}</div></div>
+            <div className="card"><b>Next scan (est.)</b><div>{selectionStatus.next_scan_at ? new Date(selectionStatus.next_scan_at).toLocaleString() : selectionStatus.lifecycle.scan_in_progress ? "In progress" : "—"}</div></div>
+            <div className="card"><b>Scan failures</b><div>{selectionStatus.consecutive_scan_failures}</div></div>
+          </div>
+          {selectionStatus.last_run?.error && (
+            <p className="error">Last scan error: {selectionStatus.last_run.error}</p>
+          )}
+          <h3>Recent selection decisions</h3>
+          {!selectionStatus.recent_decisions.length && <p className="muted">No selection decisions yet.</p>}
+          <ul className="gdsm-list">
+            {selectionStatus.recent_decisions.slice(0, 15).map((d) => (
+              <li key={`${d.condition_id}-${d.at}-${d.action}`} className="gdsm-list-row">
+                <span>
+                  {d.action} · {d.tier ?? "—"} · score {d.score ?? "—"} · <code>{d.condition_id.slice(0, 12)}…</code> · {new Date(d.at).toLocaleString()}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
 
       <h2>Portfolio</h2>
       <div className="grid">
@@ -397,7 +536,7 @@ function Detail() {
           config.all_binary = form.get("all_binary") === "on";
           config.max_open_orders = Number(form.get("max_open_orders") || 0);
           config.max_concurrent_markets = Number(form.get("max_concurrent_markets") || 0);
-          void act(`/api/v1/gdsm/${id}`, { config });
+          void act(`/api/v1/gdsm/${id}`, { config }, "PATCH");
         }}
       >
         {(

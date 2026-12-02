@@ -279,17 +279,28 @@ pub async fn patch_strategy(pool: &PgPool, user_id: Uuid, id: Uuid, body: PatchG
 pub(crate) fn paper_start_transition(
     current: &str,
     universe_len: usize,
+    mode: SelectionMode,
 ) -> Result<Option<&'static str>, String> {
     if current == "running" {
         return Ok(None);
     }
-    if universe_len == 0 {
-        return Err("no markets selected; add markets before starting".into());
+    if universe_len == 0 && mode != SelectionMode::Automatic {
+        return Err("No markets selected. Add markets before starting.".into());
     }
     if matches!(current, "draft" | "stopped" | "halted") {
         return Ok(Some("running"));
     }
     Err(format!("cannot start from status {current}"))
+}
+
+fn selection_lifecycle_ready_for_immediate_scan() -> SelectionLifecycleState {
+    SelectionLifecycleState {
+        scan_in_progress: false,
+        scan_started_at: None,
+        last_scan_at: None,
+        last_run_id: None,
+        consecutive_failures: 0,
+    }
 }
 
 /// `None` means no state write; caller should return `current` unchanged.
@@ -305,26 +316,40 @@ pub(crate) fn paper_stop_transition(current: &str) -> Option<&'static str> {
 
 pub async fn set_status(pool: &PgPool, user_id: Uuid, id: Uuid, running: bool) -> Result<String, String> {
     let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
-    let row: Option<(String, Value)> = sqlx::query_as(
-        "SELECT status, engine_state FROM gdsm_strategies WHERE id = $1 AND user_id = $2 FOR UPDATE",
+    let row: Option<(String, Value, Value)> = sqlx::query_as(
+        "SELECT status, config, engine_state FROM gdsm_strategies WHERE id = $1 AND user_id = $2 FOR UPDATE",
     )
     .bind(id)
     .bind(user_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
-    let Some((current, state_json)) = row else {
+    let Some((current, cfg_json, state_json)) = row else {
         return Err("strategy not found".into());
     };
+    let cfg: GdsmConfig = serde_json::from_value(cfg_json).map_err(|e| e.to_string())?;
     let mut persisted: Persisted = serde_json::from_value(state_json).map_err(|e| e.to_string())?;
     if running {
-        match paper_start_transition(&current, persisted.universe.len())? {
+        match paper_start_transition(&current, persisted.universe.len(), cfg.selection_mode)? {
             None => {
                 tx.commit().await.map_err(|e| e.to_string())?;
                 return Ok("running".into());
             }
             Some(next) => {
                 save_locked(&mut tx, user_id, id, &persisted, next).await?;
+                if cfg.selection_mode == SelectionMode::Automatic {
+                    let lc = serde_json::to_value(selection_lifecycle_ready_for_immediate_scan())
+                        .map_err(|e| e.to_string())?;
+                    sqlx::query(
+                        "UPDATE gdsm_strategies SET selection_lifecycle = $3, updated_at = now() WHERE id = $1 AND user_id = $2",
+                    )
+                    .bind(id)
+                    .bind(user_id)
+                    .bind(lc)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                }
                 tx.commit().await.map_err(|e| e.to_string())?;
                 return Ok(next.into());
             }
@@ -975,19 +1000,172 @@ pub async fn remove_market_worker(pool: &PgPool, id: Uuid, condition_id: &str) -
     Ok(())
 }
 
+pub async fn get_selection_status(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<Value, String> {
+    use super::selection::{
+        estimate_next_scan_at, selection_surface_label, selection_surface_status,
+    };
+
+    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+    let row: Option<(String, Value, Value, Value)> = sqlx::query_as(
+        "SELECT status, config, engine_state, selection_lifecycle
+         FROM gdsm_strategies WHERE id = $1 AND user_id = $2",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((status, cfg_json, state_json, lifecycle_json)) = row else {
+        return Err("strategy not found".into());
+    };
+  let cfg: GdsmConfig = serde_json::from_value(cfg_json).map_err(|e| e.to_string())?;
+    let persisted: Persisted = serde_json::from_value(state_json).map_err(|e| e.to_string())?;
+    let lifecycle: SelectionLifecycleState =
+        serde_json::from_value(lifecycle_json).unwrap_or_default();
+    let surface = selection_surface_status(
+        &status,
+        cfg.selection_mode,
+        persisted.universe.len(),
+        &lifecycle,
+    );
+    let next_scan = estimate_next_scan_at(
+        lifecycle.last_scan_at,
+        cfg.selection_scan_interval_secs,
+        lifecycle.scan_in_progress,
+    );
+
+    let last_run: Option<(Uuid, String, Option<chrono::DateTime<Utc>>, Value, Option<String>)> =
+        sqlx::query_as(
+            "SELECT id, status, finished_at, stats, error FROM gdsm_selection_runs
+             WHERE strategy_id = $1 ORDER BY started_at DESC LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let decision_counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            COUNT(*) FILTER (WHERE action = 'auto_add')::bigint,
+            COUNT(*) FILTER (WHERE action LIKE 'auto_add%skipped%' OR action = 'auto_add_revalidate_skipped')::bigint,
+            COUNT(*)::bigint
+         FROM gdsm_selection_decisions WHERE strategy_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let recent_decisions: Vec<(
+        String,
+        String,
+        Option<String>,
+        Option<Decimal>,
+        Value,
+        chrono::DateTime<Utc>,
+    )> =
+        sqlx::query_as(
+            "SELECT condition_id, action, tier, score, detail, created_at
+             FROM gdsm_selection_decisions WHERE strategy_id = $1
+             ORDER BY created_at DESC LIMIT 30",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let recent_runs: Vec<(Uuid, String, chrono::DateTime<Utc>, Option<chrono::DateTime<Utc>>, Value, Option<String>)> =
+        sqlx::query_as(
+            "SELECT id, status, started_at, finished_at, stats, error
+             FROM gdsm_selection_runs WHERE strategy_id = $1
+             ORDER BY started_at DESC LIMIT 10",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    tx.commit().await.map_err(|e| e.to_string())?;
+
+    let mode_str = match cfg.selection_mode {
+        SelectionMode::Manual => "manual",
+        SelectionMode::Assisted => "assisted",
+        SelectionMode::Automatic => "automatic",
+    };
+
+    Ok(json!({
+        "selection_mode": mode_str,
+        "strategy_status": status,
+        "surface_status": surface,
+        "surface_label": selection_surface_label(surface),
+        "active_markets": persisted.universe.len(),
+        "max_active_markets": cfg.max_concurrent_markets,
+        "scan_interval_secs": cfg.selection_scan_interval_secs,
+        "max_adds_per_scan": cfg.selection_auto_max_adds_per_scan,
+        "minimum_auto_tier": "good",
+        "lifecycle": lifecycle,
+        "next_scan_at": next_scan,
+        "last_scan_at": lifecycle.last_scan_at,
+        "consecutive_scan_failures": lifecycle.consecutive_failures,
+        "counts": {
+            "admitted": decision_counts.0,
+            "rejected_or_skipped": decision_counts.1,
+            "decision_rows": decision_counts.2,
+        },
+        "last_run": last_run.map(|(run_id, st, fin, stats, err)| json!({
+            "id": run_id,
+            "status": st,
+            "finished_at": fin,
+            "stats": stats,
+            "error": err,
+        })),
+        "recent_runs": recent_runs.into_iter().map(|(run_id, st, started, fin, stats, err)| json!({
+            "id": run_id,
+            "status": st,
+            "started_at": started,
+            "finished_at": fin,
+            "stats": stats,
+            "error": err,
+        })).collect::<Vec<_>>(),
+        "recent_decisions": recent_decisions.into_iter().map(|(cid, action, tier, score, detail, at)| json!({
+            "condition_id": cid,
+            "action": action,
+            "tier": tier,
+            "score": score,
+            "detail": detail,
+            "at": at,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
 #[cfg(test)]
 mod paper_status_tests {
     use super::{paper_start_transition, paper_stop_transition};
+    use crate::gdsm::SelectionMode;
 
     #[test]
     fn start_is_idempotent_when_running() {
-        assert_eq!(paper_start_transition("running", 1).unwrap(), None);
+        assert_eq!(
+            paper_start_transition("running", 1, SelectionMode::Manual).unwrap(),
+            None
+        );
     }
 
     #[test]
-    fn start_requires_universe() {
-        assert!(paper_start_transition("stopped", 0).is_err());
-        assert_eq!(paper_start_transition("stopped", 2).unwrap(), Some("running"));
+    fn start_requires_universe_in_manual_mode() {
+        assert!(paper_start_transition("stopped", 0, SelectionMode::Manual).is_err());
+        assert_eq!(
+            paper_start_transition("stopped", 2, SelectionMode::Manual).unwrap(),
+            Some("running")
+        );
+    }
+
+    #[test]
+    fn start_allows_empty_universe_in_automatic_mode() {
+        assert_eq!(
+            paper_start_transition("stopped", 0, SelectionMode::Automatic).unwrap(),
+            Some("running")
+        );
     }
 
     #[test]

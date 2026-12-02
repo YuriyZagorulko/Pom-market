@@ -57,7 +57,7 @@ Before any change touching `backend/src/clob_capture/`, `capture_supervisor/`, `
 
 ## Local development vs production
 
-- Local stack: `docker-compose.dev.yml` (hot reload; `docker/dev-api-watch.sh` keeps last good API binary if `cargo build` fails).
+- Local stack: `make dev` or `./scripts/docker-dev.sh` (merges `docker-compose.dev.yml`; hot reload). Plain `docker compose up` uses production images — avoid for daily work. `make dev-status` verifies dev images/mounts.
 - **Do not** deploy, run production migrations, or change production infra/Coolify/capture unless the user explicitly asks.
 
 ## Git and deploy

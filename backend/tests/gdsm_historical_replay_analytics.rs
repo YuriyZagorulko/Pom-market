@@ -53,6 +53,9 @@ async fn analytics_reconciliation_on_empty_report_shape() {
         gaps: 0,
         stopped: false,
         next_step: 1,
+        integrity_gaps_seen: 0,
+        integrity_snapshots_after_gap: 0,
+        integrity_notes: vec![],
     };
     let snap = build_analytics_report(&report, &json!({ "events_loaded": 3 }), &json!({}), &[]);
     assert_eq!(snap["reconciliation"]["matches"], true);

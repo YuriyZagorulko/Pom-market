@@ -42,8 +42,9 @@ export default function StrategyLabPage() {
           New experiment
         </Link>
       </div>
-      <p className="subtitle">
-        Fair GDSM parameter studies on historical Parquet — each variant runs as its own Historical Replay.
+      <p className="subtitle" style={{ maxWidth: 720 }}>
+        Run and compare GDSM parameter experiments on identical historical datasets. Each variant uses the existing
+        Historical Replay worker — Strategy Lab does not run a separate engine.
       </p>
       {error && <p className="notice error">{error}</p>}
       <table className="data">

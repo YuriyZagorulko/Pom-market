@@ -149,7 +149,7 @@ mod tests {
             closed: m.closed,
         };
         let cfg = crate::gdsm::paper_10k();
-        let state = EngineState::new(Decimal::from(10_000));
+        let state = EngineState::new(rust_decimal::Decimal::from(10_000));
         let rt = tokio::runtime::Runtime::new().unwrap();
         let client = PublicClient::new(
             "http://127.0.0.1:9".into(),

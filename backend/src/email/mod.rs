@@ -399,6 +399,7 @@ mod tests {
             paper_allow_synthetic_fills: false,
             marketlens_api_key: None,
             backtest_cache_dir: "var/backtest-cache".into(),
+            gdsm_selection_poll_seconds: 60,
         }
     }
 

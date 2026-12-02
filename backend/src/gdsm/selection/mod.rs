@@ -8,8 +8,13 @@ mod lifecycle;
 mod metadata;
 mod revalidate;
 mod score;
+mod status;
 mod tick;
 mod universe;
+
+pub use status::{
+    estimate_next_scan_at, selection_surface_label, selection_surface_status, SelectionSurfaceStatus,
+};
 
 pub use evaluate::{evaluate_candidate, CandidateEvaluation, EvaluateInput};
 pub use score::{

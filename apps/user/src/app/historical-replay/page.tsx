@@ -172,8 +172,9 @@ export default function HistoricalReplayPage() {
   return (
     <section className="panel">
       <h1>GDSM Historical Replay</h1>
-      <p className="subtitle">
-        Replays captured Parquet through the same <code>gdsm::step</code> engine as live paper. No live CLOB orders.
+      <p className="subtitle" style={{ maxWidth: 720 }}>
+        Replay recorded market events through the GDSM engine using virtual capital. Uses captured Parquet and the same{" "}
+        <code>gdsm::step</code> path as paper — no live CLOB orders.
       </p>
       {message && <p className="notice">{message}</p>}
 

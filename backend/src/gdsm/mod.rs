@@ -27,7 +27,8 @@ pub use selection::{
     evaluate_candidate, merge_listing_metadata, revalidate_auto_add, ApplyRevalidation,
     normalize_scan_limits, plan_lifecycle, run_strategy_selection_scan, selection_context_from_persisted,
     tick_selection, CandidateEvaluation, EvaluateInput, LifecyclePlan, SelectionContext,
-    SelectionScanLimits, SelectionScanReport, Tier, SELECTION_SCAN_STALE_SECS,
+    SelectionScanLimits, SelectionScanReport, SelectionSurfaceStatus, Tier, SELECTION_SCAN_STALE_SECS,
+    estimate_next_scan_at, selection_surface_label, selection_surface_status,
 };
 pub use selection::{codes, fixtures};
 pub use runtime::{
@@ -39,6 +40,6 @@ pub use store::{
     Persisted,
     PatchGdsm, SelectionLifecycleState, add_market_worker, finish_selection_scan,
     insert_selection_decision, refresh_universe_metadata_worker, remove_market_worker,
-    selection_run_owns_lock, try_begin_selection_scan,
+    selection_run_owns_lock, try_begin_selection_scan, get_selection_status,
     StrategyRow,
 };

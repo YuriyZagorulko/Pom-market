@@ -105,6 +105,9 @@ mod tests {
             gaps: 0,
             stopped: false,
             next_step: 0,
+            integrity_gaps_seen: 0,
+            integrity_snapshots_after_gap: 0,
+            integrity_notes: vec![],
         };
         let snap = build_analytics_report(&report, &json!({}), &json!({}), &[]);
         assert_eq!(snap["version"], ANALYTICS_VERSION);

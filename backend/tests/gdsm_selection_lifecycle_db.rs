@@ -57,6 +57,45 @@ async fn cleanup_gdsm_fixtures(migration: &sqlx::PgPool) {
         .ok();
 }
 
+async fn seed_gdsm_automatic_empty(app: &sqlx::PgPool, migration: &sqlx::PgPool) -> (Uuid, Uuid) {
+    cleanup_gdsm_fixtures(migration).await;
+    let user: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (email, display_name, password_hash, role, status, email_verified_at)
+         VALUES ($1,'GdsmSel','x','user','active',now()) RETURNING id",
+    )
+    .bind(format!("gdsm-sel-{}@example.com", Uuid::new_v4()))
+    .fetch_one(migration)
+    .await
+    .unwrap();
+    let account: Uuid = sqlx::query_scalar(
+        "INSERT INTO trading_accounts (user_id, name, operating_mode, account_type, status)
+         VALUES ($1,'Paper','paper_trading','paper','connected')
+         RETURNING id",
+    )
+    .bind(user)
+    .fetch_one(migration)
+    .await
+    .unwrap();
+    let mut cfg = paper_10k();
+    cfg.selection_mode = SelectionMode::Automatic;
+    cfg.selection_scan_interval_secs = 900;
+    let id = create_strategy(
+        app,
+        user,
+        CreateGdsm {
+            trading_account_id: account,
+            name: "sel-db".into(),
+            quote_mode: QuoteMode::Hybrid,
+            sim_mode: SimMode::Conservative,
+            bankroll_usd: Decimal::from(10_000),
+            config: Some(cfg),
+        },
+    )
+    .await
+    .unwrap();
+    (user, id)
+}
+
 async fn seed_gdsm_running(worker: &sqlx::PgPool, migration: &sqlx::PgPool) -> (Uuid, Uuid) {
     cleanup_gdsm_fixtures(migration).await;
     let user: Uuid = sqlx::query_scalar(
@@ -412,4 +451,174 @@ async fn finish_owner_conditional_after_interval_allows_next_scan() {
         .await
         .unwrap();
     assert!(run_b.is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL pointed at pommarket_test"]
+async fn automatic_start_empty_universe_and_immediate_scan() {
+    let (_m, worker, _) = boot().await;
+    let app = connect(&std::env::var("APP_DATABASE_URL").unwrap()).await.unwrap();
+    let (user, strategy_id) = seed_gdsm_automatic_empty(&app, &_m).await;
+
+    let len_before: i64 = sqlx::query_scalar(
+        "SELECT jsonb_array_length(engine_state->'universe')::bigint FROM gdsm_strategies WHERE id = $1",
+    )
+    .bind(strategy_id)
+    .fetch_one(&_m)
+    .await
+    .unwrap();
+    assert_eq!(len_before, 0);
+
+    let status = set_status(&app, user, strategy_id, true).await.unwrap();
+    assert_eq!(status, "running");
+
+    let lifecycle: serde_json::Value = sqlx::query_scalar(
+        "SELECT selection_lifecycle FROM gdsm_strategies WHERE id = $1",
+    )
+    .bind(strategy_id)
+    .fetch_one(&_m)
+    .await
+    .unwrap();
+    assert_eq!(lifecycle["last_scan_at"], serde_json::Value::Null);
+    assert_eq!(lifecycle["scan_in_progress"], false);
+
+    let run = try_begin_selection_scan(&worker, strategy_id, 900, SELECTION_SCAN_STALE_SECS)
+        .await
+        .unwrap();
+    assert!(run.is_some(), "first scan should begin without waiting interval");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL pointed at pommarket_test"]
+async fn manual_start_rejects_empty_universe() {
+    let (_m, _worker, _) = boot().await;
+    let app = connect(&std::env::var("APP_DATABASE_URL").unwrap()).await.unwrap();
+    let (user, strategy_id) = seed_gdsm_automatic_empty(&app, &_m).await;
+    sqlx::query(
+        "UPDATE gdsm_strategies SET config = jsonb_set(config, '{selection_mode}', '\"manual\"'::jsonb) WHERE id = $1",
+    )
+    .bind(strategy_id)
+    .execute(&_m)
+    .await
+    .unwrap();
+    let err = set_status(&app, user, strategy_id, true).await.unwrap_err();
+    assert!(err.contains("No markets selected"));
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL pointed at pommarket_test"]
+async fn lifecycle_survives_worker_pool_reconnect() {
+    let (_m, worker, worker_url) = boot().await;
+    let (_, strategy_id) = seed_gdsm_running(&worker, &_m).await;
+    let lifecycle: serde_json::Value = sqlx::query_scalar(
+        "SELECT selection_lifecycle FROM gdsm_strategies WHERE id = $1",
+    )
+    .bind(strategy_id)
+    .fetch_one(&_m)
+    .await
+    .unwrap();
+    drop(worker);
+    let worker2 = connect(&worker_url).await.unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM gdsm_strategies WHERE id = $1")
+        .bind(strategy_id)
+        .fetch_one(&_m)
+        .await
+        .unwrap();
+    assert_eq!(status, "running");
+    let lifecycle2: serde_json::Value = sqlx::query_scalar(
+        "SELECT selection_lifecycle FROM gdsm_strategies WHERE id = $1",
+    )
+    .bind(strategy_id)
+    .fetch_one(&_m)
+    .await
+    .unwrap();
+    assert_eq!(lifecycle, lifecycle2);
+    let _ = try_begin_selection_scan(&worker2, strategy_id, 60, SELECTION_SCAN_STALE_SECS)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL pointed at pommarket_test"]
+async fn automatic_scan_does_not_touch_manual_strategy() {
+    let (_m, worker, _) = boot().await;
+    let app = connect(&std::env::var("APP_DATABASE_URL").unwrap()).await.unwrap();
+    let (user_auto, auto_id) = seed_gdsm_automatic_empty(&app, &_m).await;
+    set_status(&app, user_auto, auto_id, true).await.unwrap();
+
+    let user_manual: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (email, display_name, password_hash, role, status, email_verified_at)
+         VALUES ($1,'GdsmSelMan','x','user','active',now()) RETURNING id",
+    )
+    .bind(format!("gdsm-sel-man-{}@example.com", Uuid::new_v4()))
+    .fetch_one(&_m)
+    .await
+    .unwrap();
+    let account: Uuid = sqlx::query_scalar(
+        "INSERT INTO trading_accounts (user_id, name, operating_mode, account_type, status)
+         VALUES ($1,'Paper','paper_trading','paper','connected') RETURNING id",
+    )
+    .bind(user_manual)
+    .fetch_one(&_m)
+    .await
+    .unwrap();
+    let mut cfg = paper_10k();
+    cfg.selection_mode = SelectionMode::Manual;
+    let manual_id = create_strategy(
+        &app,
+        user_manual,
+        CreateGdsm {
+            trading_account_id: account,
+            name: "sel-db-manual".into(),
+            quote_mode: QuoteMode::Hybrid,
+            sim_mode: SimMode::Conservative,
+            bankroll_usd: Decimal::from(10_000),
+            config: Some(cfg),
+        },
+    )
+    .await
+    .unwrap();
+    let now = Utc::now().timestamp();
+    let snap = rich_snap(now);
+    let market = ListedMarket {
+        condition_id: snap.condition_id.clone(),
+        event_group: snap.event_group.clone(),
+        title: snap.title.clone(),
+        yes_token: snap.yes_token.clone(),
+        no_token: snap.no_token.clone(),
+        end_ts: snap.end_ts,
+        tags: snap.tags.clone(),
+        neg_risk: snap.neg_risk,
+        closed: snap.closed,
+    };
+    add_market(&app, user_manual, manual_id, market).await.unwrap();
+    set_status(&app, user_manual, manual_id, true).await.unwrap();
+    let manual_universe_before: i64 = sqlx::query_scalar(
+        "SELECT jsonb_array_length(engine_state->'universe')::bigint FROM gdsm_strategies WHERE id = $1",
+    )
+    .bind(manual_id)
+    .fetch_one(&_m)
+    .await
+    .unwrap();
+
+    let run = try_begin_selection_scan(&worker, auto_id, 60, SELECTION_SCAN_STALE_SECS)
+        .await
+        .unwrap()
+        .expect("auto strategy scan");
+    finish_selection_scan(&worker, auto_id, run, "completed", json!({}), None, false)
+        .await
+        .unwrap();
+
+    let manual_universe_after: i64 = sqlx::query_scalar(
+        "SELECT jsonb_array_length(engine_state->'universe')::bigint FROM gdsm_strategies WHERE id = $1",
+    )
+    .bind(manual_id)
+    .fetch_one(&_m)
+    .await
+    .unwrap();
+    assert_eq!(manual_universe_before, manual_universe_after);
+    assert!(try_begin_selection_scan(&worker, manual_id, 60, SELECTION_SCAN_STALE_SECS)
+        .await
+        .unwrap()
+        .is_none());
 }

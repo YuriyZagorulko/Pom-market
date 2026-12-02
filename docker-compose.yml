@@ -1,3 +1,8 @@
+# Base stack (production-like images). For day-to-day development use:
+#   make dev
+# or: ./scripts/docker-dev.sh up -d --build
+# Plain `docker compose up` bakes Next.js and Rust; source edits need image rebuilds.
+
 services:
   postgres:
     image: postgres:16-alpine
