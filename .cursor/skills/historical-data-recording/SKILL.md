@@ -284,7 +284,8 @@ Use temp dirs for Parquet corruption tests — **never** prod mount paths.
 - **`GET /health`**: supervisor process ok + DB ping + last reconcile stage/error.
 - **`GET /status`**: supervisor DB fields, container state, HDD check, **`clob_capture_health` snapshot** (connection, subscriptions, events, detail JSON).
 - **systemd** `Restart=always` on supervisor; capture container `restart: no` — only supervisor starts capture when HDD ok and `supervisor_desired=running`.
-- **Database URL**: use stable host (`127.0.0.1` published port or host gateway), not a changing Docker container IP. Optional `SUPERVISOR_DATABASE_URL` overrides `WORKER_DATABASE_URL`.
+- **Database URL**: capture container → `@postgres:5432` on `pom-market_internal`; supervisor on host → stable host (`127.0.0.1` published Postgres or proxy), **never** `docker inspect` IP. See [docs/deployment/CAPTURE_POSTGRES_CONNECTIVITY.md](../../../docs/deployment/CAPTURE_POSTGRES_CONNECTIVITY.md). Optional `SUPERVISOR_DATABASE_URL` overrides `WORKER_DATABASE_URL`.
+- **`ResilientDbPool`** (`db_resilience.rs`): supervisor + capture replace the sqlx pool on outage (fresh DNS/TCP); supervisor exposes `database.reconnects` on `/status` and `/health`.
 
 ### CLOB capture process (`pom-clob-capture`)
 
@@ -293,6 +294,7 @@ Use temp dirs for Parquet corruption tests — **never** prod mount paths.
 - **Fast reconcile**: confirmed segments verify manifest SHA256 only; full Parquet decode only when `CLOB_CAPTURE_RECONCILE_DECODE=1`.
 - **WebSocket recovery**: bounded queue backpressure → gap → reconnect with backoff inside `run_drive` (no second supervisor).
 - **Disk metering**: `directory_bytes` cached ~2s (not per frame) to reduce HDD latency on large archives.
+- **DB outage**: `CLOB_CAPTURE_DB_*` env (retry/acquire/max) + worker tx retries; Parquet on HDD unchanged during transient Postgres loss.
 - **Health levels** (DB `clob_capture_health` + gate): process/container (supervisor), connection (`connection_status`, heartbeat), data (`events_persisted`, `parquet_bytes`, segment closes via `remember_closed`).
 
 ### Automatic recovery vs backfill

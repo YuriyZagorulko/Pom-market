@@ -10,7 +10,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use tokio::sync::Mutex;
 
 use crate::capture_supervisor::config::SupervisorConfig;
@@ -18,12 +17,12 @@ use crate::capture_supervisor::db;
 use crate::capture_supervisor::docker::{self, docker_from, ContainerState};
 use crate::capture_supervisor::hdd;
 use crate::capture_supervisor::reconcile::{reconcile_once, ReconcileReport};
-use crate::capture_supervisor::resilience::{self, ping_database};
+use crate::capture_supervisor::resilience::{self, bootstrap_supervisor_db};
 
 #[derive(Clone)]
 struct AppState {
     cfg: SupervisorConfig,
-    pool: PgPool,
+    db: Arc<resilience::ResilientDbPool>,
     docker_guard: Arc<Mutex<()>>,
     last_reconcile: Arc<Mutex<Option<ReconcileReport>>>,
     db_transient_streak: Arc<Mutex<u32>>,
@@ -45,17 +44,11 @@ struct VersionBody {
 }
 
 pub async fn run_server(cfg: SupervisorConfig) -> Result<(), String> {
-    let pool = resilience::wait_for_supervisor_pool(
-        &cfg.database_url,
-        cfg.db_acquire_timeout(),
-        cfg.db_max_connections,
-        cfg.db_retry_initial(),
-        cfg.db_retry_max_interval(),
-    )
-    .await;
+    let db = bootstrap_supervisor_db(&cfg).await;
+    db.clone().spawn_watchdog();
     let state = AppState {
         cfg: cfg.clone(),
-        pool: pool.clone(),
+        db: db.clone(),
         docker_guard: Arc::new(Mutex::new(())),
         last_reconcile: Arc::new(Mutex::new(None)),
         db_transient_streak: Arc::new(Mutex::new(0)),
@@ -75,17 +68,18 @@ pub async fn run_server(cfg: SupervisorConfig) -> Result<(), String> {
         .map_err(|e| format!("bind {}: {e}", cfg.bind))?;
     tracing::info!(bind = %cfg.bind, "capture supervisor listening");
     let reconcile_cfg = cfg.clone();
-    let reconcile_pool = pool.clone();
+    let reconcile_db = db.clone();
     let guard = state.docker_guard.clone();
     let last = state.last_reconcile.clone();
     let streak = state.db_transient_streak.clone();
     let initial_cfg = cfg.clone();
-    let initial_pool = pool.clone();
+    let initial_db = db.clone();
     let initial_guard = state.docker_guard.clone();
     let initial_last = state.last_reconcile.clone();
     let initial_streak = state.db_transient_streak.clone();
     tokio::spawn(async move {
-        let report = run_reconcile_tracked(&initial_cfg, &initial_pool, &*initial_guard, &initial_last, &initial_streak).await;
+        let report =
+            run_reconcile_tracked(&initial_cfg, &initial_db, &*initial_guard, &initial_last, &initial_streak).await;
         if let Some(stage) = report.stage.as_deref() {
             tracing::info!(stage, desired = %report.desired, container = %report.container, "startup reconcile");
         }
@@ -94,8 +88,7 @@ pub async fn run_server(cfg: SupervisorConfig) -> Result<(), String> {
         let period = std::time::Duration::from_secs(reconcile_cfg.reconcile_seconds.max(5));
         loop {
             tokio::time::sleep(period).await;
-            let report =
-                run_reconcile_tracked(&reconcile_cfg, &reconcile_pool, &*guard, &last, &streak).await;
+            let report = run_reconcile_tracked(&reconcile_cfg, &reconcile_db, &*guard, &last, &streak).await;
             if report.error.is_some() {
                 tracing::warn!(
                     stage = report.stage.as_deref().unwrap_or("unknown"),
@@ -111,12 +104,14 @@ pub async fn run_server(cfg: SupervisorConfig) -> Result<(), String> {
 
 async fn run_reconcile_tracked(
     cfg: &SupervisorConfig,
-    pool: &PgPool,
+    db: &Arc<resilience::ResilientDbPool>,
     docker_guard: &Mutex<()>,
     last_reconcile: &Arc<Mutex<Option<ReconcileReport>>>,
     streak: &Arc<Mutex<u32>>,
 ) -> ReconcileReport {
-    let report = reconcile_once(cfg, pool, docker_guard).await;
+    let _ = db.ensure_healthy().await;
+    let pool = db.pool().await;
+    let report = reconcile_once(cfg, &pool, docker_guard).await;
     if report.stage.as_deref() == Some("database") {
         let mut s = streak.lock().await;
         *s += 1;
@@ -142,7 +137,7 @@ async fn require_bearer(State(state): State<AppState>, request: Request, next: N
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
-    let db = match ping_database(&state.pool).await {
+    let db = match state.db.ping().await {
         Ok(()) => "ok",
         Err(err) => {
             if resilience::is_transient_db_error(&err) {
@@ -157,6 +152,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "status": if db == "ok" { "ok" } else { "degraded" },
         "database": db,
+        "database_reconnects": state.db.reconnect_count(),
         "transient_db_failures": streak,
         "last_reconcile_stage": last.as_ref().and_then(|r| r.stage.clone()),
         "last_reconcile_error": last.as_ref().and_then(|r| r.error.clone()),
@@ -164,12 +160,10 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn status(State(state): State<AppState>) -> Json<StatusBody> {
-    let db_status = if ping_database(&state.pool).await.is_ok() {
-        "ok"
-    } else {
-        "degraded"
-    };
-    let sup = db::load_state(&state.pool).await.ok();
+    let _ = state.db.ensure_healthy().await;
+    let pool = state.db.pool().await;
+    let db_status = if state.db.ping().await.is_ok() { "ok" } else { "degraded" };
+    let sup = db::load_state(&pool).await.ok();
     let docker_cfg = docker_from(&state.cfg);
     let container = match docker::container_state_async(&docker_cfg).await {
         Ok(ContainerState::Running) => "running",
@@ -185,7 +179,7 @@ async fn status(State(state): State<AppState>) -> Json<StatusBody> {
         state.cfg.disk_source.as_deref(),
         state.cfg.hdd_script.as_deref(),
     );
-    let capture = db::load_capture_health(&state.pool).await.ok().map(|row| {
+    let capture = db::load_capture_health(&pool).await.ok().map(|row| {
         json!({
             "connection_status": row.connection_status,
             "last_heartbeat_at": row.last_heartbeat_at,
@@ -211,7 +205,7 @@ async fn status(State(state): State<AppState>) -> Json<StatusBody> {
         container,
         hdd: json!({ "ok": hdd.ok, "error": hdd.error, "stage": hdd.stage }),
         last_reconcile,
-        database: json!({ "status": db_status }),
+        database: json!({ "status": db_status, "reconnects": state.db.reconnect_count() }),
         capture,
     })
 }
@@ -220,7 +214,7 @@ async fn reconcile(State(state): State<AppState>) -> Json<ReconcileReport> {
     Json(
         run_reconcile_tracked(
             &state.cfg,
-            &state.pool,
+            &state.db,
             &*state.docker_guard,
             &state.last_reconcile,
             &state.db_transient_streak,
@@ -234,7 +228,8 @@ async fn start(
     body: Option<Json<VersionBody>>,
 ) -> Result<Json<ReconcileReport>, ApiError> {
     let min_ver = body.and_then(|b| b.supervisor_version);
-    let sup = db::load_state(&state.pool).await.map_err(ApiError::bad)?;
+    let pool = state.db.pool().await;
+    let sup = db::load_state(&pool).await.map_err(ApiError::bad)?;
     if let Some(v) = min_ver {
         if sup.supervisor_version < v {
             return Err(ApiError::conflict("stale supervisor_version"));
@@ -246,7 +241,7 @@ async fn start(
     Ok(Json(
         run_reconcile_tracked(
             &state.cfg,
-            &state.pool,
+            &state.db,
             &*state.docker_guard,
             &state.last_reconcile,
             &state.db_transient_streak,
@@ -260,7 +255,8 @@ async fn stop(
     body: Option<Json<VersionBody>>,
 ) -> Result<Json<ReconcileReport>, ApiError> {
     let min_ver = body.and_then(|b| b.supervisor_version);
-    let sup = db::load_state(&state.pool).await.map_err(ApiError::bad)?;
+    let pool = state.db.pool().await;
+    let sup = db::load_state(&pool).await.map_err(ApiError::bad)?;
     if let Some(v) = min_ver {
         if sup.supervisor_version < v {
             return Err(ApiError::conflict("stale supervisor_version"));
@@ -272,7 +268,7 @@ async fn stop(
     Ok(Json(
         run_reconcile_tracked(
             &state.cfg,
-            &state.pool,
+            &state.db,
             &*state.docker_guard,
             &state.last_reconcile,
             &state.db_transient_streak,

@@ -22,6 +22,7 @@ x-capture: &capture
     LOG_FORMAT: ${LOG_FORMAT:-json}
     CONFIRM_LIVE_TRADING: "false"
     POM_SKIP_STARTUP_MIGRATION: "true"
+    # WORKER_DATABASE_URL must use host `postgres` (Compose service), not a container IP — see docs/deployment/CAPTURE_POSTGRES_CONNECTIVITY.md
     CLOB_CAPTURE_DATA_DIR: /data/market_capture
     CLOB_CAPTURE_MOUNT_GUARD: "1"
     CLOB_CAPTURE_DISK_UUID: 2074496e-f50e-431a-a74d-1abe609ee656

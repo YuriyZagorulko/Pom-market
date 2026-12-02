@@ -15,6 +15,7 @@ pub mod sizing_mode;
 pub mod source_trade_staleness;
 pub mod data_api_ingest;
 pub mod db;
+pub mod db_resilience;
 pub mod email;
 pub mod engine;
 pub mod gdsm;
