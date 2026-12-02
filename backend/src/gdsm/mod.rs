@@ -14,7 +14,8 @@ pub use audit::{
 };
 pub use engine::{
     friction, pair_ok, paper_10k, post_only_bid, release_orders, replay, resting_pair_economics, screen_market,
-    screen_market_checks, screen_meta, step, Aggressor, Book, EngineState, FillQuality, FillRecord, GdsmConfig,
+    normalize_engine_after_load, reconcile_duplicates_after_load, screen_market_checks, screen_meta, step,
+    Aggressor, Book, EngineState, FillQuality, FillRecord, GdsmConfig,
     SelectionMode,
     Inventory, Leg, Level, MarketSnap, OrderStatus, Print, QuoteMode, Regime, RestingOrder, RestingPairEconomics,
     SimMode, StepInput, StepReport,
@@ -36,10 +37,10 @@ pub use runtime::{
 };
 pub use store::{
     add_market, apply_snaps, compare_modes, create_strategy, get_strategy, list_admin, list_strategies,
-    load_selection_context, patch_strategy, remove_market, set_status, CreateGdsm, ListedMarket,
+    delete_strategy, load_selection_context, patch_strategy, remove_market, set_status, CreateGdsm, ListedMarket,
     Persisted,
     PatchGdsm, SelectionLifecycleState, add_market_worker, finish_selection_scan,
     insert_selection_decision, refresh_universe_metadata_worker, remove_market_worker,
-    selection_run_owns_lock, try_begin_selection_scan, get_selection_status,
+    selection_run_owns_lock, try_begin_selection_scan,     get_selection_status, running_ids_sql,
     StrategyRow,
 };

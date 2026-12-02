@@ -151,6 +151,18 @@ pub struct GdsmConfig {
     /// Cap automatic adds per scan (Excellent/Good only).
     #[serde(default = "default_selection_max_adds")]
     pub selection_auto_max_adds_per_scan: u32,
+    /// Minimum tick distance before a resting bid is cancel/replaced.
+    #[serde(default = "default_min_reprice_ticks")]
+    pub min_reprice_ticks: Decimal,
+    /// Minimum seconds between reprices on the same market leg.
+    #[serde(default = "default_reprice_cooldown_secs")]
+    pub reprice_cooldown_secs: i64,
+    /// Cap cancel/replace cycles per market per rolling hour.
+    #[serde(default = "default_max_reprices_per_market")]
+    pub max_reprices_per_market: u32,
+    /// Cancel resting bids older than this (seconds) even when price is stable.
+    #[serde(default = "default_max_order_age_secs")]
+    pub max_order_age_secs: i64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -168,6 +180,22 @@ fn default_selection_scan_interval() -> i64 {
 
 fn default_selection_max_adds() -> u32 {
     3
+}
+
+fn default_min_reprice_ticks() -> Decimal {
+    Decimal::ONE
+}
+
+fn default_reprice_cooldown_secs() -> i64 {
+    30
+}
+
+fn default_max_reprices_per_market() -> u32 {
+    12
+}
+
+fn default_max_order_age_secs() -> i64 {
+    3600
 }
 
 pub fn paper_10k() -> GdsmConfig {
@@ -213,6 +241,10 @@ pub fn paper_10k() -> GdsmConfig {
         selection_mode: SelectionMode::Manual,
         selection_scan_interval_secs: default_selection_scan_interval(),
         selection_auto_max_adds_per_scan: default_selection_max_adds(),
+        min_reprice_ticks: default_min_reprice_ticks(),
+        reprice_cooldown_secs: default_reprice_cooldown_secs(),
+        max_reprices_per_market: default_max_reprices_per_market(),
+        max_order_age_secs: default_max_order_age_secs(),
     }
 }
 
@@ -553,6 +585,34 @@ pub struct EngineState {
     pub day_stamp: i64,
     #[serde(default)]
     pub day_realized_base: Decimal,
+    /// Replace queued after cancel acknowledgement (one row per leg).
+    #[serde(default)]
+    pub pending_replaces: Vec<PendingReplace>,
+    #[serde(default)]
+    pub reprice_trackers: BTreeMap<String, RepriceTracker>,
+    /// Diagnostics from load/tick recovery (not user-facing trading signals).
+    #[serde(default)]
+    pub recovery_events: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PendingReplace {
+    pub condition_id: String,
+    pub leg: Leg,
+    pub limit: Decimal,
+    pub queued_ts: i64,
+    /// Remaining shares to re-post after cancel (updated if partially filled while pending).
+    #[serde(default)]
+    pub target_shares: Option<Decimal>,
+    #[serde(default)]
+    pub replaces_order_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct RepriceTracker {
+    pub last_reprice_ts: i64,
+    pub reprices_in_window: u32,
+    pub window_start_ts: i64,
 }
 
 impl EngineState {
@@ -574,7 +634,26 @@ impl EngineState {
             last_yes_mid: BTreeMap::new(),
             day_stamp: 0,
             day_realized_base: zero(),
+            pending_replaces: vec![],
+            reprice_trackers: BTreeMap::new(),
+            recovery_events: vec![],
         }
+    }
+
+    pub fn order_reserved_total(&self) -> Decimal {
+        self.orders.iter().map(|o| o.reserved_usd).sum()
+    }
+
+    pub fn live_leg_count(&self, condition_id: &str, leg: Leg) -> usize {
+        self.orders
+            .iter()
+            .filter(|o| {
+                o.condition_id == condition_id
+                    && o.leg == leg
+                    && o.live()
+                    && o.remaining() > dec("0.0000001")
+            })
+            .count()
     }
 
     /// Paper value of shares that could merge, using fill averages. Not a mid mark.
@@ -1096,8 +1175,18 @@ pub fn step(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
             halt_fallback,
         );
     }
-    apply_cancels(state, input.now, input.config, &mut report, regime);
+    reconcile_engine_state(state);
     apply_trades(state, input.config, input.sim, input.now, regime, input.snaps, &mut report);
+    apply_cancels(state, input.now, input.config, &mut report, regime);
+    apply_pending_replaces(
+        state,
+        input.config,
+        input.mode,
+        input.now,
+        regime,
+        input.snaps,
+        &mut report,
+    );
     merge_ready(state, input.config, input.now, &mut report);
     let daily_stop = daily_loss_hit(state, input.config, input.now);
     if daily_stop {
@@ -1148,6 +1237,7 @@ pub fn step(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
             );
         }
         remember_mids(state, input.snaps);
+        purge_satisfied_pending_replaces(state);
         record_stats(state, &report, input.now);
         state.note_equity();
         debug_assert!(state.capital.identity_ok());
@@ -1216,17 +1306,191 @@ pub fn step(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
         }
     }
     remember_mids(state, input.snaps);
+    purge_satisfied_pending_replaces(state);
     record_stats(state, &report, input.now);
     state.note_equity();
     debug_assert!(state.capital.identity_ok());
     report
 }
 
+fn record_recovery_event(state: &mut EngineState, msg: impl Into<String>) {
+    state.recovery_events.push(msg.into());
+}
+
+fn backfill_legacy_pending_replaces(state: &mut EngineState) {
+    let pending = std::mem::take(&mut state.pending_replaces);
+    let orders = state.orders.clone();
+    let mut kept = Vec::with_capacity(pending.len());
+    let mut events = Vec::new();
+    for mut p in pending {
+        if p.target_shares.is_some_and(|s| s > dec("0.0000001")) {
+            kept.push(p);
+            continue;
+        }
+        if p.target_shares.is_some_and(|s| s <= dec("0.0000001")) {
+            events.push(format!(
+                "pending_replace_skipped: target_shares zero ({}, {:?})",
+                p.condition_id, p.leg
+            ));
+            continue;
+        }
+        if let Some(ref oid) = p.replaces_order_id {
+            match orders.iter().find(|o| o.id == *oid) {
+                Some(order) if order.remaining() > dec("0.0000001") => {
+                    p.target_shares = Some(order.remaining());
+                    kept.push(p);
+                }
+                Some(order) => {
+                    events.push(format!(
+                        "pending_replace_skipped: source order {} remaining {} status {:?}",
+                        oid,
+                        super::audit::dec_str(order.remaining()),
+                        order.status
+                    ));
+                }
+                None => {
+                    events.push(format!("pending_replace_skipped: source order {oid} missing"));
+                }
+            }
+            continue;
+        }
+        let matches: Vec<_> = orders
+            .iter()
+            .filter(|o| {
+                o.condition_id == p.condition_id
+                    && o.leg == p.leg
+                    && o.live()
+                    && o.remaining() > dec("0.0000001")
+            })
+            .collect();
+        if matches.len() == 1 {
+            p.target_shares = Some(matches[0].remaining());
+            p.replaces_order_id = Some(matches[0].id.clone());
+            kept.push(p);
+        } else {
+            events.push(format!(
+                "pending_replace_skipped: ambiguous legacy pending ({} {:?}, {} live matches)",
+                p.condition_id,
+                p.leg,
+                matches.len()
+            ));
+        }
+    }
+    state.pending_replaces = kept;
+    state.recovery_events.extend(events);
+}
+
+fn sync_pending_replace_after_order(state: &mut EngineState, order: &RestingOrder) {
+    let remaining = order.remaining();
+    for pending in &mut state.pending_replaces {
+        let matches = pending.replaces_order_id.as_deref() == Some(order.id.as_str())
+            || (pending.condition_id == order.condition_id && pending.leg == order.leg);
+        if !matches {
+            continue;
+        }
+        pending.target_shares = Some(remaining);
+        if remaining <= dec("0.0000001") {
+            pending.target_shares = Some(zero());
+        }
+    }
+    state.pending_replaces.retain(|p| p.target_shares.is_none_or(|s| s > dec("0.0000001")));
+}
+
+fn reconcile_engine_state(state: &mut EngineState) {
+    if state
+        .pending_replaces
+        .iter()
+        .any(|p| p.target_shares.is_none())
+    {
+        backfill_legacy_pending_replaces(state);
+    }
+    for pending in &mut state.pending_replaces {
+        if let Some(ref oid) = pending.replaces_order_id {
+            if let Some(order) = state.orders.iter().find(|o| o.id == *oid) {
+                pending.target_shares = Some(order.remaining());
+            }
+        }
+    }
+    state.pending_replaces.retain(|p| p.target_shares.is_none_or(|s| s > dec("0.0000001")));
+
+    let reserve_sum = state.order_reserved_total();
+    if (reserve_sum - state.capital.reserved).abs() > dec("0.02") {
+        let delta = reserve_sum - state.capital.reserved;
+        state.capital.reserved = reserve_sum;
+        state.capital.available = (state.capital.available - delta).max(zero());
+    }
+    debug_assert!(state.capital.identity_ok());
+}
+
+/// After DB/json restore: sync pending replace sizes, fix reserve drift, drop duplicate live legs.
+pub fn normalize_engine_after_load(state: &mut EngineState) {
+    reconcile_duplicates_after_load(state);
+    reconcile_engine_state(state);
+}
+
+/// Called after JSON restore when duplicate live orders indicate a crash mid-replace.
+pub fn reconcile_duplicates_after_load(state: &mut EngineState) {
+    let mut keeper: BTreeMap<(String, Leg), usize> = BTreeMap::new();
+    let mut drop: Vec<(usize, Decimal)> = Vec::new();
+    for (idx, order) in state.orders.iter().enumerate() {
+        if !matches!(
+            order.status,
+            OrderStatus::Open | OrderStatus::Partial | OrderStatus::CancelPending
+        ) || order.remaining() <= dec("0.0000001")
+        {
+            continue;
+        }
+        let key = (order.condition_id.clone(), order.leg);
+        if let Some(&first) = keeper.get(&key) {
+            let drop_idx = if state.orders[idx].placed_ts > state.orders[first].placed_ts {
+                idx
+            } else {
+                keeper.insert(key.clone(), idx);
+                first
+            };
+            drop.push((drop_idx, state.orders[drop_idx].reserved_usd));
+            if drop_idx != idx {
+                keeper.insert(key, idx);
+            }
+        } else {
+            keeper.insert(key, idx);
+        }
+    }
+    for (drop_idx, release) in drop {
+        state.orders[drop_idx].status = OrderStatus::Cancelled;
+        state.orders[drop_idx].reserved_usd = zero();
+        state.orders[drop_idx].cancel_effective_ts = None;
+        state.capital.reserved = (state.capital.reserved - release).max(zero());
+        state.capital.available += release;
+    }
+}
+
+fn purge_satisfied_pending_replaces(state: &mut EngineState) {
+    state.pending_replaces.retain(|p| {
+        let cancel_pending = state.orders.iter().any(|o| {
+            o.condition_id == p.condition_id
+                && o.leg == p.leg
+                && o.status == OrderStatus::CancelPending
+        });
+        if cancel_pending {
+            return true;
+        }
+        !state.orders.iter().any(|o| {
+            o.condition_id == p.condition_id
+                && o.leg == p.leg
+                && matches!(o.status, OrderStatus::Open | OrderStatus::Partial)
+        })
+    });
+}
+
 fn record_stats(state: &mut EngineState, report: &StepReport, now: i64) {
-    state.stats.cancelled += report.cancelled.len() as u64;
-    for note in &report.notes {
-        let key = bucket_note(note);
-        *state.stats.refusals.entry(key).or_insert(0) += 1;
+    for audit in &report.audits {
+        if audit.action == "CANCEL_ORDER_EFFECTIVE" {
+            state.stats.cancelled += 1;
+        }
+        if let Some(key) = refusal_bucket(audit) {
+            *state.stats.refusals.entry(key).or_insert(0) += 1;
+        }
     }
     let locked = state.unpaired_total();
     if locked > state.stats.max_unpaired_usd {
@@ -1250,22 +1514,84 @@ fn record_stats(state: &mut EngineState, report: &StepReport, now: i64) {
 }
 
 fn bucket_note(note: &str) -> String {
-    const KEYS: &[&str] = &[
-        "tick rounding erased the edge",
-        "ask depth short of the clip",
-        "executable ask for the clip breaks the pair limit",
-        "daily loss",
-        "second leg not placed",
-        "second leg limit",
-        "max open orders",
-        "max concurrent markets",
-        "skipped: depth",
-        "skipped: spread",
-        "skipped: stale",
-        "capital limit",
-        "unpaired",
-    ];
-    KEYS.iter().find(|key| note.contains(**key)).map(|key| (*key).to_string()).unwrap_or_else(|| "other".into())
+    let lower = note.to_ascii_lowercase();
+    if lower.contains("depth") && (lower.contains("short") || lower.contains("insufficient") || lower.contains("min_depth")) {
+        return "insufficient_depth".into();
+    }
+    if lower.contains("no post-only") || lower.contains("post-only price") {
+        return "no_post_only_price".into();
+    }
+    if lower.contains("spread") {
+        return "spread_too_wide".into();
+    }
+    if lower.contains("pair") && (lower.contains("limit") || lower.contains("exceed") || lower.contains("breaks")) {
+        return "pair_cost_exceeded".into();
+    }
+    if lower.contains("net edge") || lower.contains("tick rounding erased") {
+        return "net_edge_below_minimum".into();
+    }
+    if lower.contains("stale") || lower.contains("max order age") {
+        return "stale_order".into();
+    }
+    if lower.contains("reprice cooldown") {
+        return "reprice_cooldown".into();
+    }
+    if lower.contains("capital") || lower.contains("collateral") || lower.contains("insufficient collateral") {
+        return "insufficient_capital".into();
+    }
+    if lower.contains("skipped:") || lower.contains("screen") || lower.contains("liquidity") || lower.contains("neg risk") {
+        return "market_not_eligible".into();
+    }
+    if lower.contains("unpaired") {
+        return "insufficient_capital".into();
+    }
+    if lower.contains("daily loss") {
+        return "insufficient_capital".into();
+    }
+    if lower.contains("max open orders") {
+        return "insufficient_capital".into();
+    }
+    if lower.contains("max concurrent") {
+        return "market_not_eligible".into();
+    }
+    "other".into()
+}
+
+fn refusal_bucket(audit: &super::audit::DecisionAudit) -> Option<String> {
+    match audit.action.as_str() {
+        "REJECT_QUOTE_NO_POST_ONLY" => Some("no_post_only_price".into()),
+        "REJECT_QUOTE_TICK_ROUNDING" => Some("net_edge_below_minimum".into()),
+        "REJECT_QUOTE_SIMULTANEOUS_PAIR" | "REJECT_QUOTE_SECOND_PAIR_ASK" | "REJECT_QUOTE_SECOND_PAIR_LIMIT" => {
+            Some("pair_cost_exceeded".into())
+        }
+        "REJECT_QUOTE_ASK_DEPTH" => Some("insufficient_depth".into()),
+        "REJECT_QUOTE_CAPITAL_LIMIT" | "REJECT_QUOTE_INSUFFICIENT_COLLATERAL" | "REJECT_QUOTE_CLIP_ZERO" => {
+            Some("insufficient_capital".into())
+        }
+        "REJECT_QUOTE_UNPAIRED_MARKET" | "REJECT_QUOTE_UNPAIRED_TOTAL" | "REJECT_QUOTE_EVENT_GROUP" => {
+            Some("insufficient_capital".into())
+        }
+        "REJECT_QUOTE_MAX_CONCURRENT" => Some("market_not_eligible".into()),
+        "REJECT" => {
+            if audit.checks.iter().any(|c| c.name.contains("depth")) {
+                Some("insufficient_depth".into())
+            } else if audit.checks.iter().any(|c| c.name.contains("spread")) {
+                Some("spread_too_wide".into())
+            } else if audit.checks.iter().any(|c| c.name.contains("stale")) {
+                Some("stale_order".into())
+            } else {
+                Some("market_not_eligible".into())
+            }
+        }
+        "REPRICE_HOLD" if audit.decision_reason.contains("reprice cooldown") => Some("reprice_cooldown".into()),
+        "REPRICE_HOLD" | "REPRICE_REPLACE" | "REPRICE_CANCEL" => None,
+        "REJECT_QUOTE_EXECUTABLE_PAIR" => Some("pair_cost_exceeded".into()),
+        action if action.starts_with("REJECT_QUOTE_") || action.starts_with("REJECT_FILL_") => {
+            let b = bucket_note(&audit.decision_reason);
+            if b == "other" { None } else { Some(b) }
+        }
+        _ => None,
+    }
 }
 
 fn remember_mids(state: &mut EngineState, snaps: &[MarketSnap]) {
@@ -1440,6 +1766,11 @@ fn apply_cancels(
             continue;
         }
         let order = state.orders[index].clone();
+        if order.remaining() <= dec("0.0000001") {
+            state.orders[index].status = OrderStatus::Cancelled;
+            state.orders[index].cancel_effective_ts = None;
+            continue;
+        }
         let before = state.state_slice(&order.condition_id, cfg);
         let released = order.reserved_usd;
         release += released;
@@ -1715,23 +2046,26 @@ fn apply_trades(
                     seen.insert(key);
                     continue;
                 }
-                let live = &mut state.orders[order_index];
-                if sim == SimMode::Optimistic && print.price == live.limit {
-                    let ahead = live.queue_ahead.unwrap_or(zero());
-                    live.queue_estimated = true;
-                    live.queue_ahead = Some((ahead - left).max(zero()));
+                if sim == SimMode::Optimistic && print.price == order.limit {
+                    let ahead = state.orders[order_index].queue_ahead.unwrap_or(zero());
+                    state.orders[order_index].queue_estimated = true;
+                    state.orders[order_index].queue_ahead = Some((ahead - left).max(zero()));
                 }
-                live.filled_shares += take;
-                live.reserved_usd -= cost;
-                let leftover = if live.remaining() <= dec("0.0000001") {
-                    let left = live.reserved_usd;
-                    live.reserved_usd = zero();
-                    live.status = OrderStatus::Filled;
+                state.orders[order_index].filled_shares += take;
+                state.orders[order_index].reserved_usd -= cost;
+                let leftover = if state.orders[order_index].remaining() <= dec("0.0000001") {
+                    let left = state.orders[order_index].reserved_usd;
+                    state.orders[order_index].reserved_usd = zero();
+                    state.orders[order_index].status = OrderStatus::Filled;
                     left
+                } else if state.orders[order_index].status == OrderStatus::CancelPending {
+                    zero()
                 } else {
-                    live.status = OrderStatus::Partial;
+                    state.orders[order_index].status = OrderStatus::Partial;
                     zero()
                 };
+                let filled_order = state.orders[order_index].clone();
+                sync_pending_replace_after_order(state, &filled_order);
                 state.seq += 1;
                 let rec = FillRecord {
                     id: format!("fill-{}", state.seq),
@@ -2057,6 +2391,63 @@ pub fn settle(state: &mut EngineState, condition: &str, winner: Leg, now: i64) -
     Ok(payout)
 }
 
+fn reprice_resting_for_market(
+    state: &mut EngineState,
+    cfg: &GdsmConfig,
+    now: i64,
+    snap: &MarketSnap,
+    yes_bid: Option<Decimal>,
+    no_bid: Option<Decimal>,
+    regime: Regime,
+    report: &mut StepReport,
+) {
+    for leg in [Leg::Yes, Leg::No] {
+        let target = if leg == Leg::Yes { yes_bid } else { no_bid };
+        let other = if leg == Leg::Yes { no_bid } else { yes_bid };
+        let Some(index) = state.orders.iter().position(|o| {
+            o.condition_id == snap.condition_id
+                && o.leg == leg
+                && matches!(o.status, OrderStatus::Open | OrderStatus::Partial)
+        }) else {
+            continue;
+        };
+        if let Some(px) = target {
+            manage_resting_leg(state, cfg, now, snap, leg, px, other, regime, report);
+        } else {
+            let order = state.orders[index].clone();
+            schedule_order_cancel(
+                state,
+                cfg,
+                now,
+                index,
+                report,
+                regime,
+                "REPRICE_NO_TARGET",
+                "no post-only price: cancel resting bid",
+            );
+            state.pending_replaces.retain(|p| !(p.condition_id == snap.condition_id && p.leg == leg));
+            push_audit(
+                report,
+                state,
+                cfg,
+                &snap.condition_id,
+                now,
+                regime,
+                "REPRICE_CANCEL",
+                "no_post_only_price: scheduled cancel",
+                vec![],
+                Some(super::audit::MarketContext::from_snap(snap)),
+                None,
+                state.state_slice(&snap.condition_id, cfg),
+                vec![format!("PLACE_BID_{}", super::audit::leg_label(leg))],
+                None,
+                None,
+                Some(order.id),
+            );
+        }
+    }
+}
+
 fn quote(
     state: &mut EngineState,
     mode: QuoteMode,
@@ -2071,6 +2462,7 @@ fn quote(
     let no_raw = post_only_bid(&snap.no, regime, skew(state, snap, Leg::No, cfg), flow);
     let yes_bid = yes_raw.and_then(|px| buy_on_tick(&snap.yes, px));
     let no_bid = no_raw.and_then(|px| buy_on_tick(&snap.no, px));
+    reprice_resting_for_market(state, cfg, now, snap, yes_bid, no_bid, regime, report);
     let (Some(yes_bid), Some(no_bid)) = (yes_bid, no_bid) else {
         let (action, reason) = if yes_raw.is_some() && no_raw.is_some() {
             (
@@ -2147,8 +2539,32 @@ fn quote(
             );
             return;
         }
-        place_leg(state, cfg, now, snap, Leg::Yes, yes_bid, regime, report);
-        place_leg(state, cfg, now, snap, Leg::No, no_bid, regime, report);
+        place_leg_internal(
+            state,
+            cfg,
+            now,
+            snap,
+            Leg::Yes,
+            yes_bid,
+            Some(no_bid),
+            regime,
+            report,
+            false,
+            None,
+        );
+        place_leg_internal(
+            state,
+            cfg,
+            now,
+            snap,
+            Leg::No,
+            no_bid,
+            Some(yes_bid),
+            regime,
+            report,
+            false,
+            None,
+        );
         return;
     }
     // Asymmetric, or hybrid when a simultaneous pair is not available.
@@ -2179,7 +2595,7 @@ fn quote(
         }
         let first = first_leg(snap);
         let px = if first == Leg::Yes { yes_bid } else { no_bid };
-        place_leg(state, cfg, now, snap, first, px, regime, report);
+        place_leg_internal(state, cfg, now, snap, first, px, None, regime, report, false, None);
         return;
     }
     let heavy = if yes_sh >= no_sh { Leg::Yes } else { Leg::No };
@@ -2309,7 +2725,7 @@ fn quote(
             }
         }
     }
-    place_leg(state, cfg, now, snap, second, px, regime, report);
+    place_leg_internal(state, cfg, now, snap, second, px, None, regime, report, false, None);
 }
 
 fn pair_price_breaks(
@@ -2378,6 +2794,416 @@ pub fn post_only_bid(book: &Book, regime: Regime, skew_penalty: Decimal, flow_sh
     Some(price)
 }
 
+fn reprice_leg_key(condition_id: &str, leg: Leg) -> String {
+    format!("{condition_id}:{}", leg_tag(leg))
+}
+
+fn tick_distance(book: &Book, from: Decimal, to: Decimal) -> Decimal {
+    let tick = book.tick_size.max(dec("0.0001"));
+    ((from - to).abs() / tick).round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
+}
+
+fn pair_limits_for_leg(
+    leg: Leg,
+    limit: Decimal,
+    other_leg_limit: Option<Decimal>,
+    state: &EngineState,
+    snap: &MarketSnap,
+) -> (Decimal, Decimal) {
+    let inv = state.markets.get(&snap.condition_id);
+    let other_live = state.orders.iter().find(|o| {
+        o.live() && o.condition_id == snap.condition_id && o.leg == leg.other() && !matches!(o.status, OrderStatus::CancelPending)
+    });
+    let other_from_order = other_live.map(|o| o.limit);
+    let other_px = other_leg_limit.or(other_from_order);
+    match leg {
+        Leg::Yes => {
+            let no_px = other_px.unwrap_or_else(|| {
+                inv.filter(|m| m.no_shares > zero())
+                    .map(|m| m.avg(Leg::No))
+                    .or_else(|| snap.no.best_ask().map(|l| l.price))
+                    .unwrap_or(dec("0.50"))
+            });
+            (limit, no_px)
+        }
+        Leg::No => {
+            let yes_px = other_px.unwrap_or_else(|| {
+                inv.filter(|m| m.yes_shares > zero())
+                    .map(|m| m.avg(Leg::Yes))
+                    .or_else(|| snap.yes.best_ask().map(|l| l.price))
+                    .unwrap_or(dec("0.50"))
+            });
+            (yes_px, limit)
+        }
+    }
+}
+
+fn touch_reprice_tracker(state: &mut EngineState, key: &str, now: i64) {
+    let tracker = state.reprice_trackers.entry(key.to_string()).or_default();
+    if tracker.window_start_ts == 0 || now - tracker.window_start_ts >= 3600 {
+        tracker.window_start_ts = now;
+        tracker.reprices_in_window = 0;
+    }
+    tracker.last_reprice_ts = now;
+    tracker.reprices_in_window += 1;
+}
+
+fn schedule_order_cancel(
+    state: &mut EngineState,
+    cfg: &GdsmConfig,
+    now: i64,
+    index: usize,
+    report: &mut StepReport,
+    regime: Regime,
+    trigger: &str,
+    reason: &str,
+) {
+    let order = state.orders[index].clone();
+    let before = state.state_slice(&order.condition_id, cfg);
+    let reserved_before = order.reserved_usd;
+    if !matches!(order.status, OrderStatus::Open | OrderStatus::Partial) {
+        return;
+    }
+    let effective = now + cfg.cancel_delay_secs;
+    state.orders[index].status = OrderStatus::CancelPending;
+    state.orders[index].cancel_effective_ts = Some(effective);
+    report.cancelled.push(order.id.clone());
+    push_audit(
+        report,
+        state,
+        cfg,
+        &order.condition_id,
+        now,
+        regime,
+        "CANCEL_ORDER",
+        &format!("{reason}; effective ts {effective}"),
+        vec![
+            super::audit::AuditCheck {
+                name: "cancel_trigger".into(),
+                passed: true,
+                explanation: reason.into(),
+                observed: Some(trigger.into()),
+                limit: None,
+            },
+            super::audit::AuditCheck {
+                name: "reserved_usd".into(),
+                passed: true,
+                explanation: "reserved collateral stays until cancel is effective".into(),
+                observed: Some(super::audit::dec_str(reserved_before)),
+                limit: Some(effective.to_string()),
+            },
+        ],
+        None,
+        Some(super::audit::ExecutionAudit {
+            order_id: Some(order.id.clone()),
+            leg: Some(super::audit::leg_label(order.leg).into()),
+            requested_shares: Some(super::audit::dec_str(order.remaining())),
+            executed_shares: Some(super::audit::dec_str(zero())),
+            limit_price: Some(super::audit::dec_str(order.limit)),
+            fill_price: None,
+            fee: None,
+            merge_shares: None,
+            merge_pnl: None,
+            result: "cancel_pending".into(),
+        }),
+        before,
+        vec!["KEEP_ORDER".into()],
+        None,
+        None,
+        Some(order.id),
+    );
+}
+
+fn manage_resting_leg(
+    state: &mut EngineState,
+    cfg: &GdsmConfig,
+    now: i64,
+    snap: &MarketSnap,
+    leg: Leg,
+    target: Decimal,
+    other_leg_limit: Option<Decimal>,
+    regime: Regime,
+    report: &mut StepReport,
+) -> bool {
+    let Some(index) = state.orders.iter().position(|o| {
+        o.condition_id == snap.condition_id
+            && o.leg == leg
+            && matches!(o.status, OrderStatus::Open | OrderStatus::Partial)
+    }) else {
+        return false;
+    };
+    let order = state.orders[index].clone();
+    let before = state.state_slice(&snap.condition_id, cfg);
+    let book = if leg == Leg::Yes { &snap.yes } else { &snap.no };
+    let distance = tick_distance(book, order.limit, target);
+    let (yes_px, no_px) = pair_limits_for_leg(leg, target, other_leg_limit, state, snap);
+    let economics_ok = pair_ok(cfg, yes_px, no_px);
+    let age = now - order.placed_ts;
+    let stale = cfg.max_order_age_secs > 0 && age >= cfg.max_order_age_secs;
+    let tracker_key = reprice_leg_key(&snap.condition_id, leg);
+    let tracker = state.reprice_trackers.get(&tracker_key);
+    let in_cooldown = tracker
+        .map(|t| cfg.reprice_cooldown_secs > 0 && now - t.last_reprice_ts < cfg.reprice_cooldown_secs)
+        .unwrap_or(false);
+    let reprices_capped = tracker
+        .map(|t| cfg.max_reprices_per_market > 0 && t.reprices_in_window >= cfg.max_reprices_per_market)
+        .unwrap_or(false);
+
+    if matches!(regime, Regime::ReduceOnly) {
+        let inv = state.markets.get(&snap.condition_id);
+        let heavy = inv.map(|m| m.unpaired(leg) > m.unpaired(leg.other())).unwrap_or(false);
+        if heavy {
+            schedule_order_cancel(state, cfg, now, index, report, regime, "REPRICE_REDUCE_ONLY", "reduce-only: cancel resting bid");
+            state.pending_replaces.retain(|p| !(p.condition_id == snap.condition_id && p.leg == leg));
+            push_audit(
+                report,
+                state,
+                cfg,
+                &snap.condition_id,
+                now,
+                regime,
+                "REPRICE_CANCEL",
+                "reduce-only blocked leg; scheduled cancel",
+                vec![],
+                Some(super::audit::MarketContext::from_snap(snap)),
+                None,
+                before,
+                vec![format!("PLACE_BID_{}", super::audit::leg_label(leg))],
+                None,
+                None,
+                Some(order.id),
+            );
+            return true;
+        }
+    }
+
+    if !economics_ok {
+        schedule_order_cancel(
+            state,
+            cfg,
+            now,
+            index,
+            report,
+            regime,
+            "REPRICE_PAIR_FAIL",
+            "pair economics no longer valid",
+        );
+        state.pending_replaces.retain(|p| !(p.condition_id == snap.condition_id && p.leg == leg));
+        push_audit(
+            report,
+            state,
+            cfg,
+            &snap.condition_id,
+            now,
+            regime,
+            "REPRICE_CANCEL",
+            "pair_cost_exceeded: scheduled cancel",
+            vec![super::audit::AuditCheck {
+                name: "pair_economics".into(),
+                passed: false,
+                explanation: "target pair fails pair_ok".into(),
+                observed: Some(format!("yes={yes_px} no={no_px}")),
+                limit: Some(super::audit::dec_str(cfg.max_pair_cost)),
+            }],
+            Some(super::audit::MarketContext::from_snap(snap)),
+            None,
+            before,
+            vec![format!("PLACE_BID_{}", super::audit::leg_label(leg))],
+            None,
+            None,
+            Some(order.id),
+        );
+        return true;
+    }
+
+    if stale {
+        schedule_order_cancel(state, cfg, now, index, report, regime, "REPRICE_STALE", "max order age reached");
+        state.pending_replaces.retain(|p| !(p.condition_id == snap.condition_id && p.leg == leg));
+        push_audit(
+            report,
+            state,
+            cfg,
+            &snap.condition_id,
+            now,
+            regime,
+            "REPRICE_CANCEL",
+            "stale_order: scheduled cancel",
+            vec![],
+            Some(super::audit::MarketContext::from_snap(snap)),
+            None,
+            before,
+            vec![format!("PLACE_BID_{}", super::audit::leg_label(leg))],
+            None,
+            None,
+            Some(order.id),
+        );
+        return true;
+    }
+
+    let needs_move = distance >= cfg.min_reprice_ticks;
+    if needs_move && !in_cooldown && !reprices_capped {
+        schedule_order_cancel(
+            state,
+            cfg,
+            now,
+            index,
+            report,
+            regime,
+            "REPRICE_REPLACE",
+            &format!("reprice: {distance} ticks from target"),
+        );
+        state.pending_replaces.retain(|p| !(p.condition_id == snap.condition_id && p.leg == leg));
+        state.pending_replaces.push(PendingReplace {
+            condition_id: snap.condition_id.clone(),
+            leg,
+            limit: target,
+            queued_ts: now,
+            target_shares: Some(order.remaining()),
+            replaces_order_id: Some(order.id.clone()),
+        });
+        touch_reprice_tracker(state, &tracker_key, now);
+        push_audit(
+            report,
+            state,
+            cfg,
+            &snap.condition_id,
+            now,
+            regime,
+            "REPRICE_REPLACE",
+            &format!("scheduled cancel/replace at {target}"),
+            vec![super::audit::AuditCheck {
+                name: "tick_distance".into(),
+                passed: true,
+                explanation: "price move exceeds min_reprice_ticks".into(),
+                observed: Some(super::audit::dec_str(distance)),
+                limit: Some(super::audit::dec_str(cfg.min_reprice_ticks)),
+            }],
+            Some(super::audit::MarketContext::from_snap(snap)),
+            None,
+            before,
+            vec![format!("PLACE_BID_{}", super::audit::leg_label(leg))],
+            None,
+            None,
+            Some(order.id),
+        );
+        return true;
+    }
+
+    let hold_reason = if !needs_move {
+        "resting bid within min_reprice_ticks of target".to_string()
+    } else if in_cooldown {
+        "reprice cooldown: hold resting bid".to_string()
+    } else if reprices_capped {
+        "max reprices per market: hold resting bid".to_string()
+    } else {
+        "resting bid held".to_string()
+    };
+    if hold_reason.contains("reprice cooldown") || hold_reason.contains("max reprices") {
+        report.notes.push(format!("{} {}", snap.condition_id, hold_reason));
+    }
+    push_audit(
+        report,
+        state,
+        cfg,
+        &snap.condition_id,
+        now,
+        regime,
+        "REPRICE_HOLD",
+        &hold_reason,
+        vec![],
+        Some(super::audit::MarketContext::from_snap(snap)),
+        None,
+        before,
+        vec![format!("PLACE_BID_{}", super::audit::leg_label(leg))],
+        None,
+        None,
+        Some(order.id),
+    );
+    true
+}
+
+fn apply_pending_replaces(
+    state: &mut EngineState,
+    cfg: &GdsmConfig,
+    mode: QuoteMode,
+    now: i64,
+    regime: Regime,
+    snaps: &[MarketSnap],
+    report: &mut StepReport,
+) {
+    if state.pending_replaces.is_empty() {
+        return;
+    }
+    let pending: Vec<PendingReplace> = state.pending_replaces.clone();
+    for req in pending {
+        let leg_busy = state.orders.iter().any(|o| {
+            o.condition_id == req.condition_id && o.leg == req.leg && o.live()
+        });
+        if leg_busy {
+            continue;
+        }
+        if req.target_shares.is_none_or(|s| s <= dec("0.0000001")) {
+            record_recovery_event(
+                state,
+                format!(
+                    "pending_replace_skipped: missing or zero target_shares ({}, {:?})",
+                    req.condition_id, req.leg
+                ),
+            );
+            state.pending_replaces.retain(|p| {
+                !(p.condition_id == req.condition_id && p.leg == req.leg && p.queued_ts == req.queued_ts)
+            });
+            continue;
+        }
+        if state.live_leg_count(&req.condition_id, req.leg) > 0 {
+            continue;
+        }
+        let Some(snap) = snaps.iter().find(|s| s.condition_id == req.condition_id) else {
+            continue;
+        };
+        let other_limit = other_leg_target_for_replace(state, snap, req.leg, mode, cfg, now, regime);
+        let placed_before = report.placed.len();
+        place_leg_internal(
+            state,
+            cfg,
+            now,
+            snap,
+            req.leg,
+            req.limit,
+            other_limit,
+            regime,
+            report,
+            false,
+            req.target_shares,
+        );
+        if report.placed.len() > placed_before {
+            state.pending_replaces.retain(|p| {
+                !(p.condition_id == req.condition_id && p.leg == req.leg && p.queued_ts == req.queued_ts)
+            });
+        }
+    }
+}
+
+fn other_leg_target_for_replace(
+    state: &EngineState,
+    snap: &MarketSnap,
+    leg: Leg,
+    _mode: QuoteMode,
+    cfg: &GdsmConfig,
+    _now: i64,
+    regime: Regime,
+) -> Option<Decimal> {
+    let flow = (snap.signed_flow.abs() / dec("1000")).min(dec("0.01"));
+    let other = leg.other();
+    let raw = post_only_bid(
+        if other == Leg::Yes { &snap.yes } else { &snap.no },
+        regime,
+        skew(state, snap, other, cfg),
+        flow,
+    );
+    raw.and_then(|px| buy_on_tick(if other == Leg::Yes { &snap.yes } else { &snap.no }, px))
+}
+
 fn daily_loss_hit(state: &mut EngineState, cfg: &GdsmConfig, now: i64) -> bool {
     if cfg.max_daily_loss_usd <= zero() {
         return false;
@@ -2397,30 +3223,39 @@ fn place_leg(
     snap: &MarketSnap,
     leg: Leg,
     limit: Decimal,
+    other_leg_limit: Option<Decimal>,
     regime: Regime,
     report: &mut StepReport,
 ) {
+    place_leg_internal(state, cfg, now, snap, leg, limit, other_leg_limit, regime, report, true, None);
+}
+
+fn place_leg_internal(
+    state: &mut EngineState,
+    cfg: &GdsmConfig,
+    now: i64,
+    snap: &MarketSnap,
+    leg: Leg,
+    limit: Decimal,
+    other_leg_limit: Option<Decimal>,
+    regime: Regime,
+    report: &mut StepReport,
+    manage_existing: bool,
+    share_budget: Option<Decimal>,
+) {
     let regime = state.regime;
+    if manage_existing {
+        if manage_resting_leg(state, cfg, now, snap, leg, limit, other_leg_limit, regime, report) {
+            return;
+        }
+        if state.orders.iter().any(|o| {
+            o.condition_id == snap.condition_id && o.leg == leg && matches!(o.status, OrderStatus::CancelPending)
+        }) {
+            return;
+        }
+    }
     let before = state.state_slice(&snap.condition_id, cfg);
-  if state.orders.iter().any(|o| o.live() && o.condition_id == snap.condition_id && o.leg == leg) {
-        push_audit(
-            report,
-            state,
-            cfg,
-            &snap.condition_id,
-            now,
-            regime,
-            "HOLD",
-            &format!("resting {} order already live", super::audit::leg_label(leg)),
-            vec![],
-            Some(super::audit::MarketContext::from_snap(snap)),
-            None,
-            before,
-            vec![format!("PLACE_BID_{}", super::audit::leg_label(leg))],
-            None,
-            None,
-            None,
-        );
+    if state.live_leg_count(&snap.condition_id, leg) > 0 {
         return;
     }
     if cfg.max_open_orders > 0 && state.orders.iter().filter(|o| o.live()).count() >= cfg.max_open_orders as usize {
@@ -2543,7 +3378,13 @@ fn place_leg(
         );
         return;
     }
-    let shares = (clip / limit).floor();
+    let mut shares = (clip / limit).floor();
+    if let Some(budget) = share_budget {
+        if budget <= dec("0.0000001") {
+            return;
+        }
+        shares = min_d(shares, budget.floor());
+    }
     if shares <= zero() {
         place_reject(
             state,
@@ -3560,7 +4401,7 @@ mod tests {
             audits: vec![],
             audit_seq: 0,
         };
-        place_leg(&mut state, &cfg, now, &snap(now), Leg::No, dec("0.40"), Regime::Quiet, &mut report);
+        place_leg(&mut state, &cfg, now, &snap(now), Leg::No, dec("0.40"), None, Regime::Quiet, &mut report);
         let mut frame = snap(now + 2);
         frame.book_ts = now + 2;
         frame.trades = vec![sell_at("too-dear", Leg::No, dec("0.39"), dec("100"), now + 1)];
@@ -3623,7 +4464,7 @@ mod tests {
             audits: vec![],
             audit_seq: 0,
         };
-        place_leg(&mut state, &cfg, now, &snap(now), Leg::No, dec("0.40"), Regime::Quiet, &mut report);
+        place_leg(&mut state, &cfg, now, &snap(now), Leg::No, dec("0.40"), None, Regime::Quiet, &mut report);
         assert_eq!(report.placed.len(), 1);
         let mut frame = snap(now + 2);
         frame.book_ts = now + 2;
@@ -3891,5 +4732,775 @@ mod tests {
         assert_eq!(state.orders[1].filled_shares, dec("10"));
         assert!(report.new_fills.iter().all(|fill| fill.price == dec("0.39")));
         assert!(state.capital.identity_ok());
+    }
+
+    #[test]
+    fn reprice_hold_when_price_moves_less_than_one_tick() {
+        let mut cfg = cfg_small();
+        cfg.cancel_delay_secs = 0;
+        cfg.reprice_cooldown_secs = 0;
+        let now = 2_000_000;
+        let (mut state, _) = run(QuoteMode::Simultaneous, SimMode::Conservative, vec![snap(now)], now, &cfg);
+        let yes_limit = state.orders.iter().find(|o| o.leg == Leg::Yes).unwrap().limit;
+        let mut bumped = snap(now + 1);
+        bumped.book_ts = now + 1;
+        bumped.yes.bids[0].price = yes_limit + dec("0.005");
+        let report = step(
+            &mut state,
+            StepInput {
+                now: now + 1,
+                mode: QuoteMode::Simultaneous,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[bumped],
+            },
+        );
+        assert!(report.audits.iter().any(|a| a.action == "REPRICE_HOLD"));
+        assert_eq!(state.orders.iter().filter(|o| o.leg == Leg::Yes && o.live()).count(), 1);
+    }
+
+    #[test]
+    fn reprice_replace_when_bid_moves_two_ticks() {
+        let mut cfg = cfg_small();
+        cfg.cancel_delay_secs = 0;
+        cfg.reprice_cooldown_secs = 0;
+        let now = 2_100_000;
+        let (mut state, _) = run(QuoteMode::Simultaneous, SimMode::Conservative, vec![snap(now)], now, &cfg);
+        let yes_limit = state.orders.iter().find(|o| o.leg == Leg::Yes).unwrap().limit;
+        let mut moved = snap(now + 1);
+        moved.book_ts = now + 1;
+        moved.yes.bids[0].price = yes_limit - dec("0.02");
+        step(
+            &mut state,
+            StepInput {
+                now: now + 1,
+                mode: QuoteMode::Simultaneous,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[moved.clone()],
+            },
+        );
+        let report = step(
+            &mut state,
+            StepInput {
+                now: now + 2,
+                mode: QuoteMode::Simultaneous,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[moved],
+            },
+        );
+        assert!(
+            report.audits.iter().any(|a| a.action == "REPRICE_REPLACE")
+                || report.placed.len() == 1
+        );
+        let live_yes: Vec<_> = state.orders.iter().filter(|o| o.leg == Leg::Yes && o.live()).collect();
+        assert_eq!(live_yes.len(), 1);
+    }
+
+    #[test]
+    fn reprice_cancel_when_pair_economics_break() {
+        let mut cfg = cfg_small();
+        cfg.cancel_delay_secs = 0;
+        let now = 2_200_000;
+        let (mut state, _) = run(QuoteMode::Simultaneous, SimMode::Conservative, vec![snap(now)], now, &cfg);
+        let mut rich = snap(now + 1);
+        rich.book_ts = now + 1;
+        rich.yes = book("0.56", "500", "0.58", "500");
+        rich.no = book("0.50", "500", "0.52", "500");
+        let report = step(
+            &mut state,
+            StepInput {
+                now: now + 1,
+                mode: QuoteMode::Simultaneous,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[rich],
+            },
+        );
+        assert!(report.audits.iter().any(|a| a.action == "REPRICE_CANCEL"));
+        assert!(state.orders.iter().all(|o| !o.live() || o.status == OrderStatus::CancelPending));
+    }
+
+    #[test]
+    fn reprice_respects_cooldown_and_max_reprices() {
+        let mut cfg = cfg_small();
+        cfg.max_reprices_per_market = 1;
+        cfg.min_reprice_ticks = dec("1");
+        let now = 2_300_000;
+        let mut state = EngineState::new(dec("10000"));
+        state.orders.push(RestingOrder {
+            id: "ord-yes".into(),
+            condition_id: "c1".into(),
+            leg: Leg::Yes,
+            limit: dec("0.48"),
+            original_shares: dec("30"),
+            filled_shares: zero(),
+            reserved_usd: dec("14.4"),
+            status: OrderStatus::Open,
+            placed_ts: now,
+            cancel_effective_ts: None,
+            queue_ahead: None,
+            queue_estimated: false,
+        });
+        state.capital.available -= dec("14.4");
+        state.capital.reserved = dec("14.4");
+        state.reprice_trackers.insert(
+            "c1:yes".into(),
+            RepriceTracker {
+                last_reprice_ts: now,
+                reprices_in_window: 1,
+                window_start_ts: now,
+            },
+        );
+        let mut moved = snap(now + 1);
+        moved.book_ts = now + 1;
+        moved.yes.bids[0].price = dec("0.38");
+        let report = step(
+            &mut state,
+            StepInput {
+                now: now + 1,
+                mode: QuoteMode::Simultaneous,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[moved],
+            },
+        );
+        assert!(!report.audits.iter().any(|a| a.action == "REPRICE_REPLACE"));
+        let yes = state.orders.iter().find(|o| o.id == "ord-yes").unwrap();
+        assert_eq!(yes.limit, dec("0.48"));
+        assert_eq!(yes.status, OrderStatus::Open);
+    }
+
+    #[test]
+    fn cancelled_stat_counts_effective_not_scheduled() {
+        let mut cfg = cfg_small();
+        cfg.cancel_delay_secs = 5;
+        let now = 2_400_000;
+        let (mut state, _) = run(QuoteMode::Simultaneous, SimMode::Conservative, vec![snap(now)], now, &cfg);
+        let mut jumped = snap(now + 1);
+        jumped.jump = dec("0.12");
+        jumped.book_ts = now + 1;
+        let schedule = step(
+            &mut state,
+            StepInput {
+                now: now + 1,
+                mode: QuoteMode::Simultaneous,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[jumped.clone()],
+            },
+        );
+        assert_eq!(state.stats.cancelled, 0);
+        assert!(!schedule.cancelled.is_empty());
+        let effective = step(
+            &mut state,
+            StepInput {
+                now: now + 7,
+                mode: QuoteMode::Simultaneous,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[jumped],
+            },
+        );
+        assert!(effective.audits.iter().any(|a| a.action == "CANCEL_ORDER_EFFECTIVE"));
+        assert!(state.stats.cancelled >= 2);
+    }
+
+    #[test]
+    fn refusal_buckets_map_structured_rejects() {
+        let cfg = cfg_small();
+        let now = 2_500_000;
+        let mut thin = snap(now);
+        thin.liquidity_usd = dec("1");
+        let (state, report) = run(QuoteMode::Simultaneous, SimMode::Conservative, vec![thin], now, &cfg);
+        assert!(report.audits.iter().any(|a| a.action == "REJECT"));
+        let refused: u64 = state.stats.refusals.values().sum();
+        assert!(refused > 0);
+        assert!(state.stats.refusals.contains_key("market_not_eligible") || state.stats.refusals.contains_key("insufficient_depth"));
+    }
+
+    #[test]
+    fn pending_replace_survives_restart() {
+        let mut cfg = cfg_small();
+        cfg.cancel_delay_secs = 0;
+        cfg.reprice_cooldown_secs = 0;
+        cfg.min_reprice_ticks = dec("50");
+        let now = 2_600_000;
+        let mut state = EngineState::new(dec("10000"));
+        state.pending_replaces.push(PendingReplace {
+            condition_id: "c1".into(),
+            leg: Leg::Yes,
+            limit: dec("0.47"),
+            queued_ts: now,
+            target_shares: None,
+            replaces_order_id: None,
+        });
+        let raw = serde_json::to_vec(&state).unwrap();
+        let mut restored: EngineState = serde_json::from_slice(&raw).unwrap();
+        let report = step(
+            &mut restored,
+            StepInput {
+                now: now + 1,
+                mode: QuoteMode::Simultaneous,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[snap(now + 1)],
+            },
+        );
+        assert!(
+            !report.placed.is_empty() || restored.orders.iter().any(|o| o.leg == Leg::Yes && o.live())
+        );
+        assert!(restored.pending_replaces.is_empty());
+    }
+
+    #[test]
+    fn full_cycle_place_hold_reprice_fill_merge() {
+        let mut cfg = cfg_small();
+        cfg.cancel_delay_secs = 0;
+        cfg.reprice_cooldown_secs = 0;
+        let now = 3_000_000;
+        let (mut state, _) = run(QuoteMode::Simultaneous, SimMode::Conservative, vec![snap(now)], now, &cfg);
+        let yes0 = state.orders.iter().find(|o| o.leg == Leg::Yes).unwrap().limit;
+        let mut reprice = snap(now + 1);
+        reprice.book_ts = now + 1;
+        reprice.yes.bids[0].price = yes0 - dec("0.03");
+        step(
+            &mut state,
+            StepInput {
+                now: now + 1,
+                mode: QuoteMode::Simultaneous,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[reprice.clone()],
+            },
+        );
+        step(
+            &mut state,
+            StepInput {
+                now: now + 2,
+                mode: QuoteMode::Simultaneous,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[reprice],
+            },
+        );
+        let yes_limit = state.orders.iter().find(|o| o.leg == Leg::Yes && o.live()).map(|o| o.limit).unwrap();
+        let no_limit = state.orders.iter().find(|o| o.leg == Leg::No && o.live()).map(|o| o.limit).unwrap();
+        let mut hit = snap(now + 5);
+        hit.book_ts = now + 5;
+        hit.trades = vec![
+            sell_at("y", Leg::Yes, yes_limit - dec("0.01"), dec("500"), now + 4),
+            sell_at("n", Leg::No, no_limit - dec("0.01"), dec("500"), now + 4),
+        ];
+        let merged = step(
+            &mut state,
+            StepInput {
+                now: now + 5,
+                mode: QuoteMode::Simultaneous,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[hit],
+            },
+        );
+        assert!(!merged.new_fills.is_empty());
+        assert!(!merged.new_merges.is_empty() || !state.merges.is_empty());
+        assert!(state.capital.identity_ok());
+    }
+
+    fn seed_open_order(state: &mut EngineState, id: &str, leg: Leg, limit: Decimal, shares: Decimal, now: i64) {
+        let reserve = shares * limit;
+        state.orders.push(RestingOrder {
+            id: id.into(),
+            condition_id: "c1".into(),
+            leg,
+            limit,
+            original_shares: shares,
+            filled_shares: zero(),
+            reserved_usd: reserve,
+            status: OrderStatus::Open,
+            placed_ts: now,
+            cancel_effective_ts: None,
+            queue_ahead: None,
+            queue_estimated: false,
+        });
+        state.capital.available -= reserve;
+        state.capital.reserved += reserve;
+    }
+
+    #[test]
+    fn partial_fill_before_cancel_request() {
+        let cfg = cfg_small();
+        let now = 4_000_000;
+        let mut state = EngineState::new(dec("10000"));
+        seed_open_order(&mut state, "ord-y", Leg::Yes, dec("0.48"), dec("30"), now);
+        let mut frame = snap(now + 1);
+        frame.trades = vec![sell_at("p1", Leg::Yes, dec("0.47"), dec("10"), now + 1)];
+        let mut report = StepReport {
+            regime: Regime::Quiet,
+            new_fills: vec![],
+            new_merges: vec![],
+            placed: vec![],
+            cancelled: vec![],
+            notes: vec![],
+            audits: vec![],
+            audit_seq: 0,
+        };
+        state.regime = Regime::Quiet;
+        apply_trades(
+            &mut state,
+            &cfg,
+            SimMode::Conservative,
+            now + 1,
+            Regime::Quiet,
+            &[frame],
+            &mut report,
+        );
+        assert_eq!(report.new_fills.len(), 1);
+        let order = state.orders.iter().find(|o| o.id == "ord-y").unwrap();
+        assert_eq!(order.filled_shares, dec("10"));
+        assert_eq!(order.remaining(), dec("20"));
+        assert_eq!(order.status, OrderStatus::Partial);
+        assert_eq!(state.markets["c1"].yes_shares, dec("10"));
+        assert!(state.capital.identity_ok());
+    }
+
+    #[test]
+    fn partial_fill_while_cancel_is_pending_not_yet_effective() {
+        let mut cfg = cfg_small();
+        cfg.cancel_delay_secs = 10;
+        let now = 4_100_000;
+        let mut state = EngineState::new(dec("10000"));
+        seed_open_order(&mut state, "ord-y", Leg::Yes, dec("0.48"), dec("30"), now);
+        let effective = now + 10;
+        state.orders[0].status = OrderStatus::CancelPending;
+        state.orders[0].cancel_effective_ts = Some(effective);
+        let reserve_before = state.orders[0].reserved_usd;
+        let mut frame = snap(now + 2);
+        frame.trades = vec![sell_at("during", Leg::Yes, dec("0.47"), dec("8"), now + 2)];
+        let mut report = StepReport {
+            regime: Regime::Quiet,
+            new_fills: vec![],
+            new_merges: vec![],
+            placed: vec![],
+            cancelled: vec![],
+            notes: vec![],
+            audits: vec![],
+            audit_seq: 0,
+        };
+        apply_trades(
+            &mut state,
+            &cfg,
+            SimMode::Conservative,
+            now + 2,
+            Regime::Quiet,
+            &[frame],
+            &mut report,
+        );
+        assert_eq!(report.new_fills.len(), 1);
+        let order = &state.orders[0];
+        assert_eq!(order.status, OrderStatus::CancelPending);
+        assert_eq!(order.filled_shares, dec("8"));
+        assert_eq!(order.cancel_effective_ts, Some(effective));
+        assert!(order.reserved_usd < reserve_before);
+        assert!(state.capital.identity_ok());
+    }
+
+    #[test]
+    fn cancel_effective_after_partial_releases_remaining_reserve_only() {
+        let mut cfg = cfg_small();
+        cfg.cancel_delay_secs = 5;
+        let now = 4_200_000;
+        let mut state = EngineState::new(dec("10000"));
+        seed_open_order(&mut state, "ord-y", Leg::Yes, dec("0.48"), dec("20"), now);
+        state.orders[0].status = OrderStatus::CancelPending;
+        state.orders[0].cancel_effective_ts = Some(now + 5);
+        state.orders[0].filled_shares = dec("5");
+        state.orders[0].reserved_usd = dec("0.48") * dec("15");
+        let avail_before = state.capital.available;
+        let reserved_before = state.capital.reserved;
+        let mut report = StepReport {
+            regime: Regime::Quiet,
+            new_fills: vec![],
+            new_merges: vec![],
+            placed: vec![],
+            cancelled: vec![],
+            notes: vec![],
+            audits: vec![],
+            audit_seq: 0,
+        };
+        reconcile_engine_state(&mut state);
+        apply_cancels(&mut state, now + 5, &cfg, &mut report, Regime::Quiet);
+        assert!(report.audits.iter().any(|a| a.action == "CANCEL_ORDER_EFFECTIVE"));
+        assert_eq!(state.orders[0].status, OrderStatus::Cancelled);
+        assert_eq!(state.orders[0].filled_shares, dec("5"));
+        assert!(state.capital.available > avail_before);
+        assert!(state.capital.reserved < reserved_before);
+        assert!(state.capital.identity_ok());
+    }
+
+    #[test]
+    fn pending_replace_sizes_to_remaining_not_original_clip() {
+        let mut cfg = cfg_small();
+        cfg.cancel_delay_secs = 0;
+        cfg.min_clip_usd = dec("1");
+        cfg.max_clip_usd = dec("40");
+        let now = 4_300_000;
+        let mut state = EngineState::new(dec("10000"));
+        seed_open_order(&mut state, "ord-y", Leg::Yes, dec("0.48"), dec("30"), now);
+        state.orders[0].filled_shares = dec("22");
+        state.orders[0].reserved_usd = dec("0.48") * dec("8");
+        state.orders[0].status = OrderStatus::CancelPending;
+        state.pending_replaces.push(PendingReplace {
+            condition_id: "c1".into(),
+            leg: Leg::Yes,
+            limit: dec("0.47"),
+            queued_ts: now,
+            target_shares: Some(dec("8")),
+            replaces_order_id: Some("ord-y".into()),
+        });
+        state.orders[0].status = OrderStatus::Cancelled;
+        state.orders[0].reserved_usd = zero();
+        state.capital.reserved = zero();
+        state.capital.invested = dec("0.48") * dec("22");
+        state.capital.available = dec("10000") - state.capital.invested;
+        let report = step(
+            &mut state,
+            StepInput {
+                now: now + 1,
+                mode: QuoteMode::Simultaneous,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[snap(now + 1)],
+            },
+        );
+        assert!(!report.placed.is_empty());
+        let new = state.orders.iter().find(|o| o.live() && o.leg == Leg::Yes).unwrap();
+        assert!(new.original_shares <= dec("8"));
+        assert_eq!(new.original_shares, dec("8"));
+        assert!(state.capital.identity_ok());
+    }
+
+    #[test]
+    fn full_fill_during_cancel_pending_drops_pending_replace() {
+        let mut cfg = cfg_small();
+        cfg.cancel_delay_secs = 10;
+        let now = 4_400_000;
+        let mut state = EngineState::new(dec("10000"));
+        seed_open_order(&mut state, "ord-y", Leg::Yes, dec("0.48"), dec("10"), now);
+        state.orders[0].status = OrderStatus::CancelPending;
+        state.orders[0].cancel_effective_ts = Some(now + 10);
+        state.pending_replaces.push(PendingReplace {
+            condition_id: "c1".into(),
+            leg: Leg::Yes,
+            limit: dec("0.47"),
+            queued_ts: now,
+            target_shares: Some(dec("10")),
+            replaces_order_id: Some("ord-y".into()),
+        });
+        let mut frame = snap(now + 1);
+        frame.trades = vec![sell_at("all", Leg::Yes, dec("0.47"), dec("10"), now + 1)];
+        step(
+            &mut state,
+            StepInput {
+                now: now + 1,
+                mode: QuoteMode::Simultaneous,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[frame],
+            },
+        );
+        assert_eq!(state.orders[0].status, OrderStatus::Filled);
+        assert!(state.pending_replaces.is_empty());
+        assert!(state.orders.iter().filter(|o| o.live() && o.leg == Leg::Yes).count() <= 1);
+        assert!(state.capital.identity_ok());
+    }
+
+    #[test]
+    fn crash_recovery_duplicate_live_orders_reconciled() {
+        let cfg = cfg_small();
+        let now = 4_500_000;
+        let mut state = EngineState::new(dec("10000"));
+        seed_open_order(&mut state, "old", Leg::Yes, dec("0.48"), dec("10"), now);
+        seed_open_order(&mut state, "new", Leg::Yes, dec("0.47"), dec("10"), now + 1);
+        let raw = serde_json::to_vec(&state).unwrap();
+        let mut restored: EngineState = serde_json::from_slice(&raw).unwrap();
+        super::normalize_engine_after_load(&mut restored);
+        let live = restored.orders.iter().filter(|o| o.live() && o.leg == Leg::Yes).count();
+        assert_eq!(live, 1);
+        assert!(restored.capital.identity_ok());
+    }
+
+    #[test]
+    fn crash_recovery_after_cancel_before_replacement_place() {
+        let mut cfg = cfg_small();
+        cfg.cancel_delay_secs = 0;
+        let now = 4_600_000;
+        let mut state = EngineState::new(dec("10000"));
+        state.pending_replaces.push(PendingReplace {
+            condition_id: "c1".into(),
+            leg: Leg::Yes,
+            limit: dec("0.47"),
+            queued_ts: now,
+            target_shares: Some(dec("25")),
+            replaces_order_id: Some("gone".into()),
+        });
+        let raw = serde_json::to_vec(&state).unwrap();
+        let mut restored: EngineState = serde_json::from_slice(&raw).unwrap();
+        let mut report = StepReport {
+            regime: Regime::Quiet,
+            new_fills: vec![],
+            new_merges: vec![],
+            placed: vec![],
+            cancelled: vec![],
+            notes: vec![],
+            audits: vec![],
+            audit_seq: 0,
+        };
+        restored.regime = Regime::Quiet;
+        apply_pending_replaces(
+            &mut restored,
+            &cfg,
+            QuoteMode::Asymmetric,
+            now + 1,
+            Regime::Quiet,
+            &[snap(now + 1)],
+            &mut report,
+        );
+        assert!(!report.placed.is_empty());
+        assert_eq!(restored.orders.iter().filter(|o| o.live() && o.leg == Leg::Yes).count(), 1);
+        assert_eq!(restored.orders.iter().find(|o| o.live() && o.leg == Leg::Yes).unwrap().original_shares, dec("25"));
+        assert!(restored.capital.identity_ok());
+    }
+
+    #[test]
+    fn crash_recovery_pending_replace_roundtrip() {
+        let mut cfg = cfg_small();
+        cfg.cancel_delay_secs = 0;
+        let now = 4_700_000;
+        let mut state = EngineState::new(dec("10000"));
+        state.pending_replaces.push(PendingReplace {
+            condition_id: "c1".into(),
+            leg: Leg::Yes,
+            limit: dec("0.47"),
+            queued_ts: now,
+            target_shares: Some(dec("12")),
+            replaces_order_id: Some("ord-y".into()),
+        });
+        let raw = serde_json::to_vec(&state).unwrap();
+        let mut restored: EngineState = serde_json::from_slice(&raw).unwrap();
+        normalize_engine_after_load(&mut restored);
+        assert_eq!(restored.pending_replaces.len(), 1);
+        let mut report = StepReport {
+            regime: Regime::Quiet,
+            new_fills: vec![],
+            new_merges: vec![],
+            placed: vec![],
+            cancelled: vec![],
+            notes: vec![],
+            audits: vec![],
+            audit_seq: 0,
+        };
+        apply_pending_replaces(
+            &mut restored,
+            &cfg,
+            QuoteMode::Asymmetric,
+            now + 1,
+            Regime::Quiet,
+            &[snap(now + 1)],
+            &mut report,
+        );
+        assert!(!report.placed.is_empty());
+        assert!(restored.pending_replaces.is_empty());
+        assert!(restored.capital.identity_ok());
+    }
+
+    fn assert_capital_matches_orders(state: &EngineState) {
+        assert!(state.capital.identity_ok());
+        assert!(
+            (state.order_reserved_total() - state.capital.reserved).abs() <= dec("0.02"),
+            "reserved drift: orders={} capital.reserved={}",
+            state.order_reserved_total(),
+            state.capital.reserved
+        );
+    }
+
+    #[test]
+    fn legacy_pending_backfill_open_order() {
+        let now = 5_000_000;
+        let mut state = EngineState::new(dec("10000"));
+        seed_open_order(&mut state, "ord-y", Leg::Yes, dec("0.48"), dec("30"), now);
+        state.pending_replaces.push(PendingReplace {
+            condition_id: "c1".into(),
+            leg: Leg::Yes,
+            limit: dec("0.47"),
+            queued_ts: now,
+            target_shares: None,
+            replaces_order_id: Some("ord-y".into()),
+        });
+        normalize_engine_after_load(&mut state);
+        assert_eq!(state.pending_replaces[0].target_shares, Some(dec("30")));
+        assert_capital_matches_orders(&state);
+    }
+
+    #[test]
+    fn legacy_pending_backfill_partial_order() {
+        let now = 5_010_000;
+        let mut state = EngineState::new(dec("10000"));
+        seed_open_order(&mut state, "ord-y", Leg::Yes, dec("0.48"), dec("30"), now);
+        state.orders[0].filled_shares = dec("18");
+        state.orders[0].reserved_usd = dec("0.48") * dec("12");
+        state.pending_replaces.push(PendingReplace {
+            condition_id: "c1".into(),
+            leg: Leg::Yes,
+            limit: dec("0.47"),
+            queued_ts: now,
+            target_shares: None,
+            replaces_order_id: Some("ord-y".into()),
+        });
+        normalize_engine_after_load(&mut state);
+        assert_eq!(state.pending_replaces[0].target_shares, Some(dec("12")));
+    }
+
+    #[test]
+    fn legacy_pending_skips_missing_source_order() {
+        let mut state = EngineState::new(dec("10000"));
+        state.pending_replaces.push(PendingReplace {
+            condition_id: "c1".into(),
+            leg: Leg::Yes,
+            limit: dec("0.47"),
+            queued_ts: 1,
+            target_shares: None,
+            replaces_order_id: Some("missing".into()),
+        });
+        normalize_engine_after_load(&mut state);
+        assert!(state.pending_replaces.is_empty());
+        assert!(state.recovery_events.iter().any(|e| e.contains("missing")));
+    }
+
+    #[test]
+    fn legacy_pending_skips_fully_filled_source() {
+        let now = 5_020_000;
+        let mut state = EngineState::new(dec("10000"));
+        seed_open_order(&mut state, "ord-y", Leg::Yes, dec("0.48"), dec("10"), now);
+        state.orders[0].filled_shares = dec("10");
+        state.orders[0].reserved_usd = zero();
+        state.orders[0].status = OrderStatus::Filled;
+        state.pending_replaces.push(PendingReplace {
+            condition_id: "c1".into(),
+            leg: Leg::Yes,
+            limit: dec("0.47"),
+            queued_ts: now,
+            target_shares: None,
+            replaces_order_id: Some("ord-y".into()),
+        });
+        normalize_engine_after_load(&mut state);
+        assert!(state.pending_replaces.is_empty());
+        assert!(state.recovery_events.iter().any(|e| e.contains("ord-y")));
+    }
+
+    #[test]
+    fn normalize_engine_after_load_is_idempotent() {
+        let now = 5_030_000;
+        let mut state = EngineState::new(dec("10000"));
+        seed_open_order(&mut state, "ord-y", Leg::Yes, dec("0.48"), dec("20"), now);
+        state.pending_replaces.push(PendingReplace {
+            condition_id: "c1".into(),
+            leg: Leg::Yes,
+            limit: dec("0.47"),
+            queued_ts: now,
+            target_shares: None,
+            replaces_order_id: Some("ord-y".into()),
+        });
+        normalize_engine_after_load(&mut state);
+        let pending = state.pending_replaces.clone();
+        let events = state.recovery_events.len();
+        normalize_engine_after_load(&mut state);
+        normalize_engine_after_load(&mut state);
+        assert_eq!(state.pending_replaces, pending);
+        assert_eq!(state.recovery_events.len(), events);
+    }
+
+    #[test]
+    fn runtime_tick_does_not_duplicate_live_leg() {
+        let cfg = cfg_small();
+        let now = 5_040_000;
+        let (mut state, _) = run(QuoteMode::Asymmetric, SimMode::Conservative, vec![snap(now)], now, &cfg);
+        assert_eq!(state.live_leg_count("c1", state.orders[0].leg), 1);
+        step(
+            &mut state,
+            StepInput {
+                now: now + 1,
+                mode: QuoteMode::Asymmetric,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[snap(now + 1)],
+            },
+        );
+        for leg in [Leg::Yes, Leg::No] {
+            assert!(
+                state.live_leg_count("c1", leg) <= 1,
+                "duplicate live {leg:?}"
+            );
+        }
+        assert_capital_matches_orders(&state);
+    }
+
+    #[test]
+    fn capital_identity_through_cancel_pending_partial_and_replace() {
+        let mut cfg = cfg_small();
+        cfg.cancel_delay_secs = 5;
+        cfg.min_clip_usd = dec("1");
+        let now = 5_050_000;
+        let mut state = EngineState::new(dec("10000"));
+        seed_open_order(&mut state, "ord-y", Leg::Yes, dec("0.48"), dec("25"), now);
+        state.orders[0].status = OrderStatus::CancelPending;
+        state.orders[0].cancel_effective_ts = Some(now + 5);
+        state.pending_replaces.push(PendingReplace {
+            condition_id: "c1".into(),
+            leg: Leg::Yes,
+            limit: dec("0.47"),
+            queued_ts: now,
+            target_shares: Some(dec("25")),
+            replaces_order_id: Some("ord-y".into()),
+        });
+        let mut frame = snap(now + 2);
+        frame.trades = vec![sell_at("p", Leg::Yes, dec("0.47"), dec("10"), now + 2)];
+        let mut report = StepReport {
+            regime: Regime::Quiet,
+            new_fills: vec![],
+            new_merges: vec![],
+            placed: vec![],
+            cancelled: vec![],
+            notes: vec![],
+            audits: vec![],
+            audit_seq: 0,
+        };
+        apply_trades(
+            &mut state,
+            &cfg,
+            SimMode::Conservative,
+            now + 2,
+            Regime::Quiet,
+            &[frame],
+            &mut report,
+        );
+        assert_capital_matches_orders(&state);
+        reconcile_engine_state(&mut state);
+        assert_capital_matches_orders(&state);
+        apply_cancels(&mut state, now + 5, &cfg, &mut report, Regime::Quiet);
+        assert_capital_matches_orders(&state);
+        apply_pending_replaces(
+            &mut state,
+            &cfg,
+            QuoteMode::Asymmetric,
+            now + 5,
+            Regime::Quiet,
+            &[snap(now + 5)],
+            &mut report,
+        );
+        assert_capital_matches_orders(&state);
+        reconcile_engine_state(&mut state);
+        assert_capital_matches_orders(&state);
     }
 }

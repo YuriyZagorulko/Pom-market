@@ -60,11 +60,12 @@ GDSM implements a **dual-sided accumulation** strategy on **binary Polymarket ma
 | 5. Worker tick | For each running id | `tick_running` → `collect_snaps` → `store::apply_snaps` |
 | 6. Regime | Quiet / Trending / Event / ReduceOnly / Halted | `detect_regime` in `engine.rs` |
 | 7. Screen | Per-snapshot liquidity, spread, depth, staleness | `screen_market` |
-| 8. Quote | Place resting orders per `QuoteMode` | `quote` → `place_leg` |
+| 8. Quote | Reprice or place resting bids per `QuoteMode` | `quote` → `manage_resting_leg` → `place_leg` |
 | 9. Fills | Match prints to resting orders | `apply_trades` (conservative/optimistic) |
 | 10. Merge | Auto on each step after fills | `merge_ready` → `merge_market` |
 | 11. Persist | Project capital columns + full `engine_state` | `save_locked`; journal rows for fills/merges/steps |
 | 12. Stop | Cancel resting orders | `POST .../stop` → `release_orders` |
+| 12b. Delete | Soft-delete paper strategy (list hides row; journal retained) | `DELETE /api/v1/gdsm/{id}` → `delete_strategy` (paper only; rejects while `capital.invested` or market shares remain; stops + `release_orders` + clears pending repricing; `deleted_at`) |
 | 13. UI | Poll detail | `GET /api/v1/gdsm/{id}` includes `strategy` + `journal` (last 200) |
 
 **Partial fills:** `OrderStatus::Partial` / `Filled`; inventory updated only on accepted fills.
@@ -127,6 +128,12 @@ Defaults are from `gdsm::paper_10k()` in `engine.rs` unless the user passes cust
 | `max_open_orders` | count; `0` = no cap | `40` | `place_leg` |
 | `max_concurrent_markets` | count; `0` = no cap | `20` | `place_leg` |
 | `max_daily_loss_usd` | USD; `0` = off | `500` | `daily_loss_hit` cancels quoting |
+| `min_reprice_ticks` | ticks | `1` | `manage_resting_leg` HOLD vs REPLACE |
+| `reprice_cooldown_secs` | seconds | `30` | same |
+| `max_reprices_per_market` | count / hour | `12` | same |
+| `max_order_age_secs` | seconds | `3600` | stale resting cancel |
+
+**Resting repricing (paper):** each quote step calls `reprice_resting_for_market` before new bids. REPLACE schedules `CancelPending`, queues `pending_replaces` (`target_shares`, `replaces_order_id`), and only places after `apply_cancels`. Per tick: `apply_trades` → `apply_cancels` → `apply_pending_replaces` (fills may land while cancel is pending). `normalize_engine_after_load` runs when `engine_state` is read from DB. Stats `cancelled` increment on `CANCEL_ORDER_EFFECTIVE` only.
 
 **Quote modes** (`QuoteMode`): `simultaneous`, `asymmetric`, `sequential`, `hybrid` (migration `0049` added `sequential`). Asymmetric and sequential share one-leg-then-other logic; hybrid quotes both legs only when simultaneous pair is economic.
 

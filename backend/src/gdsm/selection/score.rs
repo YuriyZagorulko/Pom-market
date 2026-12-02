@@ -417,26 +417,15 @@ mod tests {
     #[test]
     fn tier_boundaries_at_45_65_80() {
         let snap = base_snap(1_000, "0.40", "0.52");
-        assert_eq!(
-            assign_tier(Some(44), false, true, &snap, &paper_10k(), false, TapeQuality::DualConfirmed),
-            Tier::Rejected
-        );
-        assert_eq!(
-            assign_tier(Some(45), false, true, &snap, &paper_10k(), false, TapeQuality::DualConfirmed),
-            Tier::Moderate
-        );
-        assert_eq!(
-            assign_tier(Some(64), false, true, &snap, &paper_10k(), false, TapeQuality::DualConfirmed),
-            Tier::Moderate
-        );
-        assert_eq!(
-            assign_tier(Some(65), false, true, &snap, &paper_10k(), false, TapeQuality::DualConfirmed),
-            Tier::Good
-        );
-        assert_eq!(
-            assign_tier(Some(80), false, true, &snap, &paper_10k(), false, TapeQuality::DualConfirmed),
-            Tier::Good
-        );
+        let cfg = paper_10k();
+        let tape = TapeQuality::DualConfirmed;
+        assert_eq!(assign_tier(Some(44), false, true, &snap, &cfg, false, tape), Tier::Rejected);
+        assert_eq!(assign_tier(Some(45), false, true, &snap, &cfg, false, tape), Tier::Moderate);
+        assert_eq!(assign_tier(Some(64), false, true, &snap, &cfg, false, tape), Tier::Moderate);
+        assert_eq!(assign_tier(Some(65), false, true, &snap, &cfg, false, tape), Tier::Good);
+        assert_eq!(assign_tier(Some(79), false, true, &snap, &cfg, false, tape), Tier::Good);
+        assert_eq!(assign_tier(Some(80), false, true, &snap, &cfg, false, tape), Tier::Excellent);
+        assert_eq!(assign_tier(Some(81), false, true, &snap, &cfg, false, tape), Tier::Excellent);
     }
 
     #[test]

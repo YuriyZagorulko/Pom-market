@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import { FormEvent, useState } from "react";
 import { Desk, useResource } from "@/components/desk";
 import {
@@ -73,9 +73,18 @@ type Detail = {
   journal: Array<{ kind: string; payload: Record<string, unknown>; at: string }>;
 };
 
+type AutoAdmissionPolicy = {
+  minimum_tier: string;
+  requires_tape_quality: string;
+  requires_pair_economics: boolean;
+  excludes_hard_reject: boolean;
+  note?: string;
+};
+
 type SelectionStatus = {
   selection_mode: string;
   surface_label: string;
+  auto_admission?: AutoAdmissionPolicy;
   active_markets: number;
   max_active_markets: number;
   scan_interval_secs: number;
@@ -105,6 +114,7 @@ export default function Page() {
 
 function Detail() {
   const params = useParams<{ id: string }>();
+  const router = useRouter();
   const id = params.id;
   const { data, error, reload } = useResource<Detail>(`/api/v1/gdsm/${id}`, { refreshMs: 8000 });
   const selectionMode = parseSelectionMode(data?.strategy.config);
@@ -115,6 +125,7 @@ function Detail() {
   const { client } = useSession();
   const [message, setMessage] = useState("");
   const [paperBusy, setPaperBusy] = useState<GdsmPaperBusy>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
   const [scan, setScan] = useState<Array<Record<string, unknown>>>([]);
   const [frames, setFrames] = useState("");
   const [comparison, setComparison] = useState<CompareResult | null>(null);
@@ -147,6 +158,28 @@ function Detail() {
       setMessage(err instanceof Error ? err.message : "request failed");
     } finally {
       setPaperBusy(null);
+    }
+  }
+
+  async function deleteStrategy() {
+    if (deleteBusy) return;
+    if (
+      !window.confirm(
+        "Delete this GDSM paper strategy from your list? Resting paper orders are cancelled and reserved cash released. You must have zero inventory and invested capital (merge or unwind first). Journal and selection history stay in the database for audit.",
+      )
+    ) {
+      return;
+    }
+    setMessage("");
+    setDeleteBusy(true);
+    try {
+      await client.request(`/api/v1/gdsm/${id}`, { method: "DELETE" });
+      router.push("/gdsm");
+      router.refresh();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "delete failed");
+    } finally {
+      setDeleteBusy(false);
     }
   }
 
@@ -215,6 +248,9 @@ function Detail() {
         <button type="button" className="danger" disabled={!stopEnabled} onClick={() => void stopPaper()}>
           {stopPaperLabel(s.status, paperBusy)}
         </button>
+        <button type="button" className="danger" disabled={deleteBusy} onClick={() => void deleteStrategy()}>
+          {deleteBusy ? "Deleting…" : "Delete strategy"}
+        </button>
       </div>
       {showManualEmptyHint && <p className="muted">{EMPTY_UNIVERSE_START_HINT}</p>}
       {showAutomaticEmptyHint && <p className="muted">{AUTOMATIC_EMPTY_UNIVERSE_HINT}</p>}
@@ -224,7 +260,7 @@ function Detail() {
       <h2>Market selection mode</h2>
       <div className="panel gdsm-section">
         <p className="muted">
-          Manual: only markets you add are traded. Automatic: the selection engine discovers and admits eligible markets while Paper is running (Excellent/Good tiers).
+          Manual: only markets you add are traded. Automatic: the worker admits markets with tier Good or Excellent, dual_confirmed tape, and passing pair economics — tier alone is not enough.
         </p>
         <form
           className="form-grid"
@@ -294,8 +330,23 @@ function Detail() {
       {selectionStatus && (
         <>
           <h2>Market selection activity</h2>
+          {selectionStatus.auto_admission && (
+            <p className="muted">
+              Auto-admission: tier {selectionStatus.auto_admission.minimum_tier} or better, tape{" "}
+              {selectionStatus.auto_admission.requires_tape_quality}, pair economics required.{" "}
+              {selectionStatus.auto_admission.note}
+            </p>
+          )}
           <div className="grid">
             <div className="card"><b>Selection status</b><div>{selectionStatus.surface_label}</div></div>
+            {selectionStatus.auto_admission && (
+              <div className="card">
+                <b>Auto tier + tape</b>
+                <div>
+                  {selectionStatus.auto_admission.minimum_tier}+ · {selectionStatus.auto_admission.requires_tape_quality}
+                </div>
+              </div>
+            )}
             <div className="card"><b>Active markets</b><div>{selectionStatus.active_markets} / {selectionStatus.max_active_markets || "∞"}</div></div>
             <div className="card"><b>Admitted (all time)</b><div>{selectionStatus.counts.admitted}</div></div>
             <div className="card"><b>Skipped / rejected rows</b><div>{selectionStatus.counts.rejected_or_skipped}</div></div>

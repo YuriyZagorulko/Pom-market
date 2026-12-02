@@ -8,10 +8,10 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::gdsm::{
-    add_market, compare_modes, create_strategy, get_selection_status, get_strategy, list_admin, list_strategies,
-    load_selection_context, normalize_scan_limits, patch_strategy, paper_10k, remove_market, run_strategy_selection_scan,
-    scan_gamma, selection_context_from_persisted, set_status, CreateGdsm, GdsmConfig, ListedMarket, MarketSnap,
-    PatchGdsm, SelectionScanReport,
+    add_market, compare_modes, create_strategy, delete_strategy, get_selection_status, get_strategy, list_admin,
+    list_strategies, load_selection_context, normalize_scan_limits, patch_strategy, paper_10k, remove_market,
+    run_strategy_selection_scan, scan_gamma, selection_context_from_persisted, set_status, CreateGdsm, GdsmConfig,
+    ListedMarket, MarketSnap, PatchGdsm, SelectionScanReport,
 };
 
 use super::{bad, internal, require_user, AppState, ApiError};
@@ -23,7 +23,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/gdsm/profile", get(profile))
         .route("/api/v1/gdsm/scan", post(scan))
         .route("/api/v1/gdsm/compare", post(compare))
-        .route("/api/v1/gdsm/{id}", get(one).patch(patch))
+        .route("/api/v1/gdsm/{id}", get(one).patch(patch).delete(destroy))
         .route("/api/v1/gdsm/{id}/start", post(start))
         .route("/api/v1/gdsm/{id}/stop", post(stop))
         .route("/api/v1/gdsm/{id}/markets", post(add))
@@ -97,6 +97,16 @@ async fn stop(
     let user = require_user(&state, &headers, Some("user"))?;
     let status = set_status(&state.pool, user.id, id, false).await.map_err(bad)?;
     Ok(Json(json!({ "status": status })))
+}
+
+async fn destroy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    delete_strategy(&state.pool, user.id, id).await.map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn add(

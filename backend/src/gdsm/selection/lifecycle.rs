@@ -198,6 +198,24 @@ mod tests {
         let now = 1_700_000_000i64;
         let ev = eval(&rich_snap_no_tape(now), now);
         assert_eq!(ev.tape_quality, "absent");
+        assert!(auto_add_eligible(&ev).is_some());
+        assert!(
+            matches!(
+                auto_add_eligible(&ev),
+                Some("tape_not_dual_confirmed") | Some("tier_not_auto")
+            )
+        );
+    }
+
+    #[test]
+    fn good_tier_still_requires_dual_confirmed_tape() {
+        let now = 1_700_000_000i64;
+        let mut ev = eval(&rich_snap(now), now);
+        use crate::gdsm::selection::score::Tier;
+        ev.tier = Tier::Good;
+        assert_eq!(ev.tape_quality, "dual_confirmed");
+        assert!(auto_add_eligible(&ev).is_none());
+        ev.tape_quality = "partial".into();
         assert_eq!(auto_add_eligible(&ev), Some("tape_not_dual_confirmed"));
     }
 
