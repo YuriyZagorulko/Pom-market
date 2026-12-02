@@ -72,6 +72,8 @@ GDSM implements a **dual-sided accumulation** strategy on **binary Polymarket ma
 
 **DB status values:** `draft`, `running`, `stopped`, `halted` (CHECK in `0048_gdsm.sql`). **Note:** `halted` is in schema; current Rust paths primarily set `draft` / `running` / `stopped` — **no automatic write of `halted` found in `backend/src/gdsm/*`.**
 
+**Paper start/stop guards (`store::set_status`):** start is rejected when `universe` is empty; start/stop are idempotent (already `running` / already `stopped` or `draft` → success, no duplicate `release_orders`). UI busy state uses `Starting…` / `Stopping…` (no `starting`/`stopping` DB statuses).
+
 ---
 
 ## 3. Parameters and settings

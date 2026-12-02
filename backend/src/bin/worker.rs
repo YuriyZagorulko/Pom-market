@@ -120,6 +120,12 @@ async fn main() -> anyhow::Result<()> {
     let gdsm_client = client.clone();
     let gdsm_data_api = cfg.data_api_host.clone();
     let gdsm_every = Duration::from_secs(cfg.worker_poll_seconds.max(1));
+    let gdsm_selection_pool = pool.clone();
+    let gdsm_selection_client = client.clone();
+    let gdsm_selection_gamma = cfg.gamma_host.clone();
+    let gdsm_selection_data = cfg.data_api_host.clone();
+    let gdsm_selection_every =
+        Duration::from_secs(cfg.gdsm_selection_poll_seconds.max(15));
     let replay_pool = pool.clone();
     tokio::spawn(async move {
         loop {
@@ -152,6 +158,25 @@ async fn main() -> anyhow::Result<()> {
                 last_log = Instant::now();
             }
             sleep(gdsm_every).await;
+        }
+    });
+    tokio::spawn(async move {
+        loop {
+            if let Err(err) =
+                pommarket::gdsm::tick_selection(
+                    &gdsm_selection_pool,
+                    &gdsm_selection_client,
+                    &gdsm_selection_gamma,
+                    &gdsm_selection_data,
+                )
+                .await
+            {
+                tracing::warn!(
+                    error = %pommarket::security::redact(&err.to_string()),
+                    "gdsm selection loop tick failed"
+                );
+            }
+            sleep(gdsm_selection_every).await;
         }
     });
     let mut last_watchlist_retention = Instant::now() - Duration::from_secs(3_600);

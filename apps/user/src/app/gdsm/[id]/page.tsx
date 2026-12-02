@@ -4,6 +4,15 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { FormEvent, useState } from "react";
 import { Desk, useResource } from "@/components/desk";
+import {
+  canStartPaper,
+  canStopPaper,
+  EMPTY_UNIVERSE_START_HINT,
+  isPaperRunning,
+  startPaperLabel,
+  stopPaperLabel,
+  type GdsmPaperBusy,
+} from "@/lib/gdsm-paper-controls";
 import { useSession } from "@/lib/session";
 
 type CompareResult = {
@@ -76,6 +85,7 @@ function Detail() {
   const { data, error, reload } = useResource<Detail>(`/api/v1/gdsm/${id}`, { refreshMs: 8000 });
   const { client } = useSession();
   const [message, setMessage] = useState("");
+  const [paperBusy, setPaperBusy] = useState<GdsmPaperBusy>(null);
   const [scan, setScan] = useState<Array<Record<string, unknown>>>([]);
   const [frames, setFrames] = useState("");
   const [comparison, setComparison] = useState<CompareResult | null>(null);
@@ -87,6 +97,40 @@ function Detail() {
       reload();
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "request failed");
+    }
+  }
+
+  async function startPaper() {
+    const status = data?.strategy.status ?? "draft";
+    const universeLen = data?.strategy.engine_state.universe.length ?? 0;
+    if (!canStartPaper(status, universeLen, paperBusy)) return;
+    setMessage("");
+    setPaperBusy("start");
+    try {
+      await client.request(`/api/v1/gdsm/${id}/start`, { method: "POST", body: "{}" });
+      await reload();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "request failed");
+    } finally {
+      setPaperBusy(null);
+    }
+  }
+
+  async function stopPaper() {
+    const status = data?.strategy.status ?? "draft";
+    if (!canStopPaper(status, paperBusy)) return;
+    if (!window.confirm("Stop Paper cancels every resting order on this strategy, on every market, not only the one on screen.")) {
+      return;
+    }
+    setMessage("");
+    setPaperBusy("stop");
+    try {
+      await client.request(`/api/v1/gdsm/${id}/stop`, { method: "POST", body: "{}" });
+      await reload();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "request failed");
+    } finally {
+      setPaperBusy(null);
     }
   }
 
@@ -115,25 +159,26 @@ function Detail() {
   const unpaired = markets.filter(([, m]) => Number(m.yes_shares) !== Number(m.no_shares) && (Number(m.yes_shares) > 0 || Number(m.no_shares) > 0));
   const equity = Number(s.available_cash_usd) + Number(s.reserved_cash_usd) + Number(s.invested_capital_usd);
   const roi = Number(s.bankroll_usd) ? (Number(s.realized_pnl_usd) / Number(s.bankroll_usd)) * 100 : 0;
+  const universeLen = s.engine_state.universe.length;
+  const startEnabled = canStartPaper(s.status, universeLen, paperBusy);
+  const stopEnabled = canStopPaper(s.status, paperBusy);
+  const showEmptyUniverseHint = !isPaperRunning(s.status) && universeLen === 0;
 
   return (
-    <section>
+    <section className="gdsm-detail">
       <p><Link href="/gdsm">← GDSM</Link></p>
       <h1>{s.name}</h1>
-      <p>{s.status} · {s.quote_mode} · {s.sim_mode} · regime {engine.regime}</p>
-      <p>
-        <button type="button" onClick={() => act(`/api/v1/gdsm/${id}/start`)}>Start paper</button>{" "}
-        <button
-          type="button"
-          onClick={() => {
-            if (!window.confirm("Stop cancels every resting order on this strategy, on every market, not only the one on screen.")) return;
-            void act(`/api/v1/gdsm/${id}/stop`);
-          }}
-        >
-          Stop
+      <p className="gdsm-hero-meta">{s.status} · {s.quote_mode} · {s.sim_mode} · regime {engine.regime}</p>
+      <div className="gdsm-actions">
+        <button type="button" disabled={!startEnabled} onClick={() => void startPaper()}>
+          {startPaperLabel(s.status, paperBusy)}
         </button>
-        <p className="muted">Stop and Remove cancel all resting GDSM orders for this strategy. They do not cancel orders of other strategies.</p>
-      </p>
+        <button type="button" className="danger" disabled={!stopEnabled} onClick={() => void stopPaper()}>
+          {stopPaperLabel(s.status, paperBusy)}
+        </button>
+      </div>
+      {showEmptyUniverseHint && <p className="muted">{EMPTY_UNIVERSE_START_HINT}</p>}
+      <p className="muted">Stop Paper and Remove cancel all resting GDSM orders for this strategy. They do not cancel orders of other strategies.</p>
       {message && <p>{message}</p>}
 
       <h2>Portfolio</h2>
@@ -213,54 +258,111 @@ function Detail() {
       </div>
 
       <h2>Merges</h2>
-      {(engine.merges ?? []).slice(-20).reverse().map((m) => (
-        <div key={m.id}>{m.shares} shares · collateral {m.collateral} · pnl {m.pnl}</div>
-      ))}
+      <div className="gdsm-stack">
+        {(engine.merges ?? []).slice(-20).reverse().map((m) => (
+          <div key={m.id}>{m.shares} shares · collateral {m.collateral} · pnl {m.pnl}</div>
+        ))}
+      </div>
 
       <h2>Selected markets</h2>
-      {s.engine_state.universe.map((m) => (
-        <div key={m.condition_id}>
-          {m.title} · {m.event_group} · {m.condition_id.slice(0, 12)}{" "}
-          <button type="button" onClick={() => {
-            if (!window.confirm("Remove cancels every resting order on this strategy, including markets you are keeping.")) return;
-            void client.request(`/api/v1/gdsm/${id}/markets/${m.condition_id}`, { method: "DELETE" }).then(() => reload());
-          }}>Remove</button>
-        </div>
-      ))}
+      <div className="panel gdsm-section">
+        {!s.engine_state.universe.length && <p className="muted">No markets selected.</p>}
+        <ul className="gdsm-list">
+          {s.engine_state.universe.map((m) => (
+            <li key={m.condition_id} className="gdsm-list-row">
+              <span className="gdsm-row-main">
+                {m.title} · {m.event_group} · <code>{m.condition_id.slice(0, 12)}…</code>
+              </span>
+              <button
+                type="button"
+                className="ghost danger"
+                onClick={() => {
+                  if (!window.confirm("Remove cancels every resting order on this strategy, including markets you are keeping.")) return;
+                  void client.request(`/api/v1/gdsm/${id}/markets/${m.condition_id}`, { method: "DELETE" }).then(() => reload());
+                }}
+              >
+                Remove
+              </button>
+            </li>
+          ))}
+        </ul>
+      </div>
 
       <h2>Add market</h2>
-      <form onSubmit={addMarket} className="grid">
-        <label>Condition ID<input name="condition_id" required /></label>
-        <label>Title<input name="title" required /></label>
-        <label>Event group<input name="event_group" defaultValue="manual" /></label>
-        <label>YES token<input name="yes_token" required /></label>
-        <label>NO token<input name="no_token" required /></label>
-        <label>End unix seconds<input name="end_ts" required /></label>
-        <label>Tags<input name="tags" defaultValue="geopolitics" /></label>
-        <button type="submit">Add</button>
+      <form onSubmit={addMarket} className="panel gdsm-section form-grid">
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-condition_id">Condition ID</label>
+          <input id="gdsm-condition_id" name="condition_id" required />
+        </div>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-title">Title</label>
+          <input id="gdsm-title" name="title" required />
+        </div>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-event_group">Event group</label>
+          <input id="gdsm-event_group" name="event_group" defaultValue="manual" />
+        </div>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-yes_token">YES token</label>
+          <input id="gdsm-yes_token" name="yes_token" required />
+        </div>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-no_token">NO token</label>
+          <input id="gdsm-no_token" name="no_token" required />
+        </div>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-end_ts">End unix seconds</label>
+          <input id="gdsm-end_ts" name="end_ts" required />
+        </div>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-tags">Tags</label>
+          <input id="gdsm-tags" name="tags" defaultValue="geopolitics" />
+        </div>
+        <div className="form-grid-actions">
+          <button type="submit">Add</button>
+        </div>
       </form>
 
       <h2>Scanner</h2>
-      <p className="muted">A quote is not an arbitrage signal. Pair cost uses the bid we would rest and, for the second leg, the ask we would have to pay.</p>
-      <button type="button" onClick={async () => {
-        const config = { ...s.config, all_binary: true };
-        const result = await client.request<{ markets: Array<Record<string, unknown>> }>("/api/v1/gdsm/scan", { method: "POST", body: JSON.stringify({ config }) });
-        setScan(result.markets ?? []);
-      }}>Scan binary markets</button>
-      <button type="button" onClick={async () => {
-        const result = await client.request<{ markets: Array<Record<string, unknown>> }>("/api/v1/gdsm/scan", { method: "POST", body: JSON.stringify({ config: s.config }) });
-        setScan(result.markets ?? []);
-      }}>Scan saved categories</button>
-      {scan.slice(0, 20).map((m) => (
-        <div key={String(m.condition_id)}>
-          {String(m.title)}{" "}
-          <button type="button" onClick={() => act(`/api/v1/gdsm/${id}/markets`, m)}>Use</button>
+      <div className="panel gdsm-section">
+        <p className="muted">A quote is not an arbitrage signal. Pair cost uses the bid we would rest and, for the second leg, the ask we would have to pay.</p>
+        <div className="form-grid-actions">
+          <button
+            type="button"
+            onClick={async () => {
+              const config = { ...s.config, all_binary: true };
+              const result = await client.request<{ markets: Array<Record<string, unknown>> }>("/api/v1/gdsm/scan", { method: "POST", body: JSON.stringify({ config }) });
+              setScan(result.markets ?? []);
+            }}
+          >
+            Scan binary markets
+          </button>
+          <button
+            type="button"
+            className="ghost"
+            onClick={async () => {
+              const result = await client.request<{ markets: Array<Record<string, unknown>> }>("/api/v1/gdsm/scan", { method: "POST", body: JSON.stringify({ config: s.config }) });
+              setScan(result.markets ?? []);
+            }}
+          >
+            Scan saved categories
+          </button>
         </div>
-      ))}
+        {!!scan.length && (
+          <ul className="gdsm-list">
+            {scan.slice(0, 20).map((m) => (
+              <li key={String(m.condition_id)} className="gdsm-list-row">
+                <span className="gdsm-row-main">{String(m.title)}</span>
+                <button type="button" className="ghost" onClick={() => act(`/api/v1/gdsm/${id}/markets`, m)}>Use</button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
 
       <h2>Limits</h2>
       <form
-        className="grid"
+        className="panel gdsm-section form-grid"
         onSubmit={(event) => {
           event.preventDefault();
           const form = new FormData(event.currentTarget);
@@ -319,60 +421,102 @@ function Detail() {
             ["max_daily_loss_usd", "Max daily loss"],
           ] as const
         ).map(([key, label]) => (
-          <label key={key}>
-            {label}
-            <input name={key} defaultValue={String(s.config[key] ?? "")} />
-          </label>
+          <div key={key} className="form-field">
+            <label className="simple-field-label" htmlFor={`gdsm-limit-${key}`}>{label}</label>
+            <input id={`gdsm-limit-${key}`} name={key} defaultValue={String(s.config[key] ?? "")} />
+          </div>
         ))}
-        <label>Horizon min days<input name="horizon_min_days" defaultValue={String(s.config.horizon_min_days ?? "")} /></label>
-        <label>Horizon max days<input name="horizon_max_days" defaultValue={String(s.config.horizon_max_days ?? "")} /></label>
-        <label>Fee bps<input name="fee_bps" defaultValue={String(s.config.fee_bps ?? 0)} /></label>
-        <label>Capital cost bps<input name="capital_cost_bps" defaultValue={String(s.config.capital_cost_bps ?? 0)} /></label>
-        <label>Second-leg timeout seconds<input name="second_leg_timeout_secs" defaultValue={String(s.config.second_leg_timeout_secs ?? "")} /></label>
-        <label>
-          <input name="include_elections" type="checkbox" defaultChecked={Boolean(s.config.include_elections)} /> Include elections
-        </label>
-        <label>
-          <input name="all_binary" type="checkbox" defaultChecked={Boolean(s.config.all_binary)} /> Any binary market
-        </label>
-        <label>Max open orders<input name="max_open_orders" defaultValue={String(s.config.max_open_orders ?? 0)} /></label>
-        <label>Max concurrent markets<input name="max_concurrent_markets" defaultValue={String(s.config.max_concurrent_markets ?? 0)} /></label>
-        <button type="submit">Save limits</button>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-horizon_min_days">Horizon min days</label>
+          <input id="gdsm-horizon_min_days" name="horizon_min_days" defaultValue={String(s.config.horizon_min_days ?? "")} />
+        </div>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-horizon_max_days">Horizon max days</label>
+          <input id="gdsm-horizon_max_days" name="horizon_max_days" defaultValue={String(s.config.horizon_max_days ?? "")} />
+        </div>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-fee_bps">Fee bps</label>
+          <input id="gdsm-fee_bps" name="fee_bps" defaultValue={String(s.config.fee_bps ?? 0)} />
+        </div>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-capital_cost_bps">Capital cost bps</label>
+          <input id="gdsm-capital_cost_bps" name="capital_cost_bps" defaultValue={String(s.config.capital_cost_bps ?? 0)} />
+        </div>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-second_leg_timeout_secs">Second-leg timeout seconds</label>
+          <input id="gdsm-second_leg_timeout_secs" name="second_leg_timeout_secs" defaultValue={String(s.config.second_leg_timeout_secs ?? "")} />
+        </div>
+        <div className="form-field">
+          <label className="gdsm-check">
+            <input name="include_elections" type="checkbox" defaultChecked={Boolean(s.config.include_elections)} />
+            <span>Include elections</span>
+          </label>
+        </div>
+        <div className="form-field">
+          <label className="gdsm-check">
+            <input name="all_binary" type="checkbox" defaultChecked={Boolean(s.config.all_binary)} />
+            <span>Any binary market</span>
+          </label>
+        </div>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-max_open_orders">Max open orders</label>
+          <input id="gdsm-max_open_orders" name="max_open_orders" defaultValue={String(s.config.max_open_orders ?? 0)} />
+        </div>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-max_concurrent_markets">Max concurrent markets</label>
+          <input id="gdsm-max_concurrent_markets" name="max_concurrent_markets" defaultValue={String(s.config.max_concurrent_markets ?? 0)} />
+        </div>
+        <div className="form-grid-actions">
+          <button type="submit">Save limits</button>
+        </div>
       </form>
 
       <h2>Mode comparison</h2>
-      <p className="muted">
-        Paste the same snapshot frames for all three modes. The server replays Simultaneous, Sequential, and Hybrid on that tape with the conservative fill model. An empty tape is rejected.
-      </p>
-      <textarea value={frames} onChange={(e) => setFrames(e.target.value)} rows={6} placeholder='[[{"condition_id":"..."}]]' />
-      <button
-        type="button"
-        onClick={async () => {
-          setMessage("");
-          try {
-            const parsed = JSON.parse(frames) as unknown;
-            const result = await client.request<CompareResult>("/api/v1/gdsm/compare", {
-              method: "POST",
-              body: JSON.stringify({ bankroll_usd: s.bankroll_usd, config: s.config, frames: parsed }),
-            });
-            setComparison(result);
-          } catch (err) {
-            setMessage(err instanceof Error ? err.message : "compare failed");
-          }
-        }}
-      >
-        Compare three modes
-      </button>
-      {comparison && (
-        <div>
-          <p>{comparison.note}</p>
-          {comparison.modes.map((row) => (
-            <div key={row.mode}>
-              {row.mode}: realized {row.realized_pnl} · equity {row.equity} · merges {row.merges} · fills {row.fills} · unpaired {row.unpaired} · drawdown {row.max_drawdown}
-            </div>
-          ))}
+      <div className="panel gdsm-section">
+        <p className="muted">
+          Paste the same snapshot frames for all three modes. The server replays Simultaneous, Sequential, and Hybrid on that tape with the conservative fill model. An empty tape is rejected.
+        </p>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-compare-frames">Snapshot frames (JSON)</label>
+          <textarea
+            id="gdsm-compare-frames"
+            value={frames}
+            onChange={(e) => setFrames(e.target.value)}
+            rows={6}
+            placeholder='[[{"condition_id":"..."}]]'
+          />
         </div>
-      )}
+        <div className="form-grid-actions">
+          <button
+            type="button"
+            onClick={async () => {
+              setMessage("");
+              try {
+                const parsed = JSON.parse(frames) as unknown;
+                const result = await client.request<CompareResult>("/api/v1/gdsm/compare", {
+                  method: "POST",
+                  body: JSON.stringify({ bankroll_usd: s.bankroll_usd, config: s.config, frames: parsed }),
+                });
+                setComparison(result);
+              } catch (err) {
+                setMessage(err instanceof Error ? err.message : "compare failed");
+              }
+            }}
+          >
+            Compare three modes
+          </button>
+        </div>
+        {comparison && (
+          <div className="gdsm-stack">
+            <p className="muted">{comparison.note}</p>
+            {comparison.modes.map((row) => (
+              <div key={row.mode}>
+                {row.mode}: realized {row.realized_pnl} · equity {row.equity} · merges {row.merges} · fills {row.fills} · unpaired {row.unpaired} · drawdown {row.max_drawdown}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
 
       <h2>Journal</h2>
       {data.journal.slice(0, 30).map((row, i) => (

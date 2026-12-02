@@ -142,6 +142,32 @@ pub struct GdsmConfig {
     /// 0 disables the daily stop. New quotes stop once today's realized loss reaches this.
     #[serde(default)]
     pub max_daily_loss_usd: Decimal,
+    /// Worker/API selection lifecycle; default `manual` keeps Stage 1 behavior.
+    #[serde(default)]
+    pub selection_mode: SelectionMode,
+    /// Minimum seconds between automatic selection scans for one strategy.
+    #[serde(default = "default_selection_scan_interval")]
+    pub selection_scan_interval_secs: i64,
+    /// Cap automatic adds per scan (Excellent/Good only).
+    #[serde(default = "default_selection_max_adds")]
+    pub selection_auto_max_adds_per_scan: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionMode {
+    #[default]
+    Manual,
+    Assisted,
+    Automatic,
+}
+
+fn default_selection_scan_interval() -> i64 {
+    900
+}
+
+fn default_selection_max_adds() -> u32 {
+    3
 }
 
 pub fn paper_10k() -> GdsmConfig {
@@ -184,6 +210,9 @@ pub fn paper_10k() -> GdsmConfig {
         max_open_orders: 40,
         max_concurrent_markets: 20,
         max_daily_loss_usd: dec("500"),
+        selection_mode: SelectionMode::Manual,
+        selection_scan_interval_secs: default_selection_scan_interval(),
+        selection_auto_max_adds_per_scan: default_selection_max_adds(),
     }
 }
 
@@ -803,14 +832,70 @@ fn fee_on(notional: Decimal, bps: i32) -> Decimal {
     notional * Decimal::from(bps) / Decimal::from(10_000)
 }
 
-fn friction(cfg: &GdsmConfig, yes_px: Decimal, no_px: Decimal) -> Decimal {
+pub fn friction(cfg: &GdsmConfig, yes_px: Decimal, no_px: Decimal) -> Decimal {
     let gross = yes_px + no_px;
     fee_on(gross, cfg.fee_bps) + fee_on(one(), cfg.capital_cost_bps) + cfg.merge_fee_per_share
 }
 
-fn pair_ok(cfg: &GdsmConfig, yes_px: Decimal, no_px: Decimal) -> bool {
+pub fn pair_ok(cfg: &GdsmConfig, yes_px: Decimal, no_px: Decimal) -> bool {
     let all_in = yes_px + no_px + friction(cfg, yes_px, no_px);
     all_in <= cfg.max_pair_cost && (one() - all_in) >= cfg.min_net_edge
+}
+
+/// Resting limit-bid pair economics used by `quote` and Market Selection.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct RestingPairEconomics {
+    pub yes_raw: Option<Decimal>,
+    pub no_raw: Option<Decimal>,
+    pub yes_bid: Option<Decimal>,
+    pub no_bid: Option<Decimal>,
+    pub friction: Decimal,
+    pub all_in_resting: Option<Decimal>,
+    pub net_edge: Option<Decimal>,
+    pub pair_ok: bool,
+}
+
+/// Same bid path as `quote`: flow shade, skew, post-only, tick rounding.
+pub fn resting_pair_economics(
+    snap: &MarketSnap,
+    cfg: &GdsmConfig,
+    state: &EngineState,
+    regime: Regime,
+) -> RestingPairEconomics {
+    let flow = (snap.signed_flow.abs() / dec("1000")).min(dec("0.01"));
+    let yes_raw = post_only_bid(&snap.yes, regime, skew(state, snap, Leg::Yes, cfg), flow);
+    let no_raw = post_only_bid(&snap.no, regime, skew(state, snap, Leg::No, cfg), flow);
+    let yes_bid = yes_raw.and_then(|px| buy_on_tick(&snap.yes, px));
+    let no_bid = no_raw.and_then(|px| buy_on_tick(&snap.no, px));
+    let Some((yes_bid, no_bid)) = yes_bid.zip(no_bid) else {
+        let fr = yes_bid
+            .or(no_bid)
+            .map(|px| friction(cfg, px, zero()))
+            .unwrap_or(zero());
+        return RestingPairEconomics {
+            yes_raw,
+            no_raw,
+            yes_bid,
+            no_bid,
+            friction: fr,
+            all_in_resting: None,
+            net_edge: None,
+            pair_ok: false,
+        };
+    };
+    let fr = friction(cfg, yes_bid, no_bid);
+    let all_in = yes_bid + no_bid + fr;
+    let net_edge = one() - all_in;
+    RestingPairEconomics {
+        yes_raw,
+        no_raw,
+        yes_bid: Some(yes_bid),
+        no_bid: Some(no_bid),
+        friction: fr,
+        all_in_resting: Some(all_in),
+        net_edge: Some(net_edge),
+        pair_ok: pair_ok(cfg, yes_bid, no_bid),
+    }
 }
 
 fn push_audit(
@@ -2272,7 +2357,7 @@ fn skew(state: &EngineState, snap: &MarketSnap, leg: Leg, cfg: &GdsmConfig) -> D
     (excess / cfg.max_unpaired_per_market_usd).min(one())
 }
 
-fn post_only_bid(book: &Book, regime: Regime, skew_penalty: Decimal, flow_shade: Decimal) -> Option<Decimal> {
+pub fn post_only_bid(book: &Book, regime: Regime, skew_penalty: Decimal, flow_shade: Decimal) -> Option<Decimal> {
     let bid = book.best_bid()?.price;
     let ask = book.best_ask()?.price;
     if ask <= bid {

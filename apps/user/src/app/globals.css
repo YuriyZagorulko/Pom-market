@@ -239,3 +239,97 @@ button.danger { background: var(--bad); color: #fff; }
   .form-grid,
   .list-filters { grid-template-columns: 1fr; }
 }
+
+/* GDSM strategy detail — forms and config blocks */
+.gdsm-detail > h2 {
+  margin: 28px 0 12px;
+  font-family: Georgia, serif;
+  font-size: 22px;
+  font-weight: 500;
+}
+.gdsm-detail > h2:first-of-type { margin-top: 8px; }
+.gdsm-detail .gdsm-hero-meta { margin: 0 0 16px; }
+.gdsm-detail .gdsm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin: 0 0 8px;
+}
+.gdsm-detail .gdsm-actions + .muted { margin: 0 0 16px; max-width: 52rem; line-height: 1.5; }
+.gdsm-section {
+  display: grid;
+  gap: 14px;
+  margin-top: 8px;
+}
+.gdsm-section > .muted { margin: 0; line-height: 1.5; max-width: 52rem; }
+.gdsm-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0; }
+.gdsm-list-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+}
+.gdsm-list-row:last-child { border-bottom: 0; padding-bottom: 0; }
+.gdsm-list-row:first-child { padding-top: 0; }
+.gdsm-list-row .gdsm-row-main { flex: 1; min-width: 0; }
+.gdsm-detail .form-field input,
+.gdsm-detail .form-field select {
+  width: 100%;
+  min-width: 0;
+}
+.gdsm-detail .form-field input:disabled,
+.gdsm-detail .form-field select:disabled,
+.gdsm-detail .form-field textarea:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+  background: #f5f0e8;
+}
+.gdsm-detail .form-field input:focus-visible,
+.gdsm-detail .form-field select:focus-visible,
+.gdsm-detail .form-field textarea:focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid rgba(154, 67, 24, 0.25);
+  outline-offset: 1px;
+}
+.gdsm-detail textarea {
+  width: 100%;
+  min-height: 140px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-family: ui-monospace, "Cascadia Code", monospace;
+  font-size: 13px;
+  line-height: 1.45;
+  resize: vertical;
+}
+.gdsm-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  min-height: 40px;
+}
+.gdsm-check input[type="checkbox"] {
+  width: 1.05rem;
+  height: 1.05rem;
+  min-height: 0;
+  margin: 0;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+.gdsm-detail .form-grid-actions button[type="submit"],
+.gdsm-detail .form-grid-actions > button:first-child:not(.ghost):not(.danger) {
+  min-width: 8.5rem;
+}
+.gdsm-detail button.ghost { min-height: 40px; }
+.gdsm-detail button:not(.ghost):not(.danger):hover:not(:disabled) { filter: brightness(0.94); }
+.gdsm-detail button.ghost:hover:not(:disabled) { background: #fff; }
+.gdsm-stack { display: grid; gap: 8px; margin: 8px 0 0; font-size: 14px; }

@@ -1,0 +1,216 @@
+//! Automatic universe planning after a selection scan (pure + store apply).
+
+use serde::Serialize;
+use uuid::Uuid;
+
+use super::super::engine::EngineState;
+use super::super::store::ListedMarket;
+use super::codes;
+use super::evaluate::CandidateEvaluation;
+use super::score::Tier;
+use super::universe::check_universe_remove_safe;
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct PlannedAdd {
+    pub condition_id: String,
+    pub tier: Tier,
+    pub score: Option<u32>,
+    pub skip_reason: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct PlannedRemove {
+    pub condition_id: String,
+    pub reason: &'static str,
+    pub execute: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LifecyclePlan {
+    pub adds: Vec<PlannedAdd>,
+    pub removes: Vec<PlannedRemove>,
+}
+
+/// Stricter than UI `universe_add`: tier, tape, pair economics, caps.
+pub fn auto_add_eligible(ev: &CandidateEvaluation) -> Option<&'static str> {
+    if ev.hard_reject {
+        return Some("hard_reject");
+    }
+    if ev.in_universe {
+        return Some("duplicate");
+    }
+    if !matches!(ev.tier, Tier::Excellent | Tier::Good) {
+        return Some("tier_not_auto");
+    }
+    if !ev.pair_ok {
+        return Some("pair_not_ok");
+    }
+    if ev.tape_quality != "dual_confirmed" {
+        return Some("tape_not_dual_confirmed");
+    }
+    if ev.reason_codes.iter().any(|c| {
+        c == codes::DATA_TAPE_MISSING
+            || c == codes::DATA_TAPE_PARTIAL
+            || c == codes::TIER_CAPPED_DATA
+    }) {
+        return Some("tape_quality_codes");
+    }
+    if !ev.universe_add.can_add {
+        return Some("universe_cap");
+    }
+    None
+}
+
+pub fn plan_lifecycle(
+    candidates: &[CandidateEvaluation],
+    universe: &[ListedMarket],
+    engine: &EngineState,
+    max_adds: u32,
+) -> LifecyclePlan {
+    let mut ranked: Vec<&CandidateEvaluation> = candidates.iter().collect();
+    ranked.sort_by(|a, b| {
+        b.score
+            .unwrap_or(0)
+            .cmp(&a.score.unwrap_or(0))
+            .then_with(|| a.condition_id.cmp(&b.condition_id))
+    });
+
+    let mut adds = Vec::new();
+    let mut adds_left = max_adds;
+    for ev in ranked {
+        if let Some(skip) = auto_add_eligible(ev) {
+            adds.push(PlannedAdd {
+                condition_id: ev.condition_id.clone(),
+                tier: ev.tier,
+                score: ev.score,
+                skip_reason: Some(skip),
+            });
+            continue;
+        }
+        if adds_left > 0 {
+            adds_left -= 1;
+            adds.push(PlannedAdd {
+                condition_id: ev.condition_id.clone(),
+                tier: ev.tier,
+                score: ev.score,
+                skip_reason: None,
+            });
+        } else {
+            adds.push(PlannedAdd {
+                condition_id: ev.condition_id.clone(),
+                tier: ev.tier,
+                score: ev.score,
+                skip_reason: Some("max_adds_per_scan"),
+            });
+        }
+    }
+
+    let mut removes = Vec::new();
+    for market in universe {
+        if !market.closed {
+            continue;
+        }
+        let safe = check_universe_remove_safe(&market.condition_id, engine);
+        if safe.safe_to_remove {
+            removes.push(PlannedRemove {
+                condition_id: market.condition_id.clone(),
+                reason: "market_closed_safe",
+                execute: true,
+            });
+        } else {
+            removes.push(PlannedRemove {
+                condition_id: market.condition_id.clone(),
+                reason: "closed_but_not_safe",
+                execute: false,
+            });
+        }
+    }
+
+    LifecyclePlan { adds, removes }
+}
+
+pub fn decision_idempotency_key(strategy_id: Uuid, run_id: Uuid, action: &str, condition: &str) -> String {
+    format!("gdsm-sel:{strategy_id}:{run_id}:{action}:{condition}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gdsm::selection::evaluate::{evaluate_candidate, EvaluateInput};
+    use crate::gdsm::selection::fixtures::{moderate_snap, rejected_thin_snap, rich_snap, rich_snap_no_tape};
+    use crate::gdsm::{paper_10k, EngineState, ListedMarket};
+
+    fn listed(snap: &crate::gdsm::MarketSnap) -> ListedMarket {
+        ListedMarket {
+            condition_id: snap.condition_id.clone(),
+            event_group: snap.event_group.clone(),
+            title: snap.title.clone(),
+            yes_token: snap.yes_token.clone(),
+            no_token: snap.no_token.clone(),
+            end_ts: snap.end_ts,
+            tags: snap.tags.clone(),
+            neg_risk: snap.neg_risk,
+            closed: snap.closed,
+        }
+    }
+
+    fn eval(snap: &crate::gdsm::MarketSnap, now: i64) -> CandidateEvaluation {
+        let cfg = paper_10k();
+        let state = EngineState::new(rust_decimal::Decimal::from(10_000));
+        evaluate_candidate(EvaluateInput {
+            market: &listed(snap),
+            snap: Some(snap),
+            snap_miss: None,
+            cfg: &cfg,
+            state: &state,
+            universe: &[],
+            now,
+        })
+    }
+
+    #[test]
+    fn excellent_eligible_good_plan() {
+        let now = 1_700_000_000i64;
+        let ex = eval(&rich_snap(now), now);
+        assert_eq!(ex.tape_quality, "dual_confirmed");
+        assert!(auto_add_eligible(&ex).is_none());
+
+        let plan = plan_lifecycle(
+            &[ex],
+            &[],
+            &EngineState::new(rust_decimal::Decimal::from(10_000)),
+            3,
+        );
+        assert!(plan.adds.iter().any(|a| a.skip_reason.is_none()));
+    }
+
+    #[test]
+    fn moderate_and_rejected_not_auto_added() {
+        let now = 1_700_000_000i64;
+        let md = eval(&moderate_snap(now), now);
+        assert_eq!(auto_add_eligible(&md), Some("tier_not_auto"));
+        let rj = eval(&rejected_thin_snap(now), now);
+        assert!(auto_add_eligible(&rj).is_some());
+    }
+
+    #[test]
+    fn empty_tape_not_auto_added() {
+        let now = 1_700_000_000i64;
+        let ev = eval(&rich_snap_no_tape(now), now);
+        assert_eq!(ev.tape_quality, "absent");
+        assert_eq!(auto_add_eligible(&ev), Some("tape_not_dual_confirmed"));
+    }
+
+    #[test]
+    fn remove_only_when_closed_and_safe() {
+        let mut m = listed(&rich_snap(1_700_000_000));
+        m.closed = false;
+        let plan = plan_lifecycle(
+            &[],
+            &[m],
+            &EngineState::new(rust_decimal::Decimal::from(10_000)),
+            1,
+        );
+        assert!(plan.removes.is_empty());
+    }
+}

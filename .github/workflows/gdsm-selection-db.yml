@@ -1,0 +1,52 @@
+name: GDSM selection DB tests
+
+on:
+  push:
+    paths:
+      - 'backend/src/gdsm/**'
+      - 'backend/tests/gdsm_selection*.rs'
+      - 'backend/migrations/*gdsm*'
+      - 'scripts/test-gdsm-selection-db.sh'
+      - 'scripts/ensure-test-databases.sh'
+  pull_request:
+    paths:
+      - 'backend/src/gdsm/**'
+      - 'backend/tests/gdsm_selection*.rs'
+
+jobs:
+  gdsm-selection-db:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: pommarket
+          POSTGRES_PASSWORD: pommarket_ci_password
+          POSTGRES_DB: pommarket
+        ports:
+          - 5440:5432
+        options: >-
+          --health-cmd "pg_isready -U pommarket"
+          --health-interval 5s
+          --health-retries 10
+    env:
+      POSTGRES_PASSWORD: pommarket_ci_password
+      POSTGRES_PORT: "5440"
+      APP_DB_PASSWORD: app_ci_password
+      WORKER_DB_PASSWORD: worker_ci_password
+      JWT_SECRET: ci-jwt-secret-0123456789abcdef
+      ENCRYPTION_MASTER_KEY: ci-master-key-32-chars-minimum
+      ENCRYPTION_KEY_ID: k1
+      CONFIRM_LIVE_TRADING: "false"
+      ENVIRONMENT: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Create pommarket_test
+        run: |
+          PGPASSWORD="$POSTGRES_PASSWORD" psql -h localhost -p 5440 -U pommarket -d postgres -c \
+            "SELECT 1 FROM pg_database WHERE datname='pommarket_test'" | grep -q 1 || \
+          PGPASSWORD="$POSTGRES_PASSWORD" psql -h localhost -p 5440 -U pommarket -d postgres -c \
+            "CREATE DATABASE pommarket_test OWNER pommarket"
+      - name: Run GDSM selection DB tests
+        run: bash scripts/test-gdsm-selection-db.sh

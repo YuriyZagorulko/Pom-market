@@ -8,9 +8,10 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::gdsm::{
-    add_market, compare_modes, create_strategy, get_strategy, list_admin, list_strategies, paper_10k,
-    patch_strategy, remove_market, scan_gamma, set_status, CreateGdsm, GdsmConfig, ListedMarket,
-    MarketSnap, PatchGdsm,
+    add_market, compare_modes, create_strategy, get_strategy, list_admin, list_strategies, load_selection_context,
+    normalize_scan_limits, patch_strategy, paper_10k, remove_market, run_strategy_selection_scan, scan_gamma,
+    selection_context_from_persisted, set_status, CreateGdsm, GdsmConfig, ListedMarket, MarketSnap, PatchGdsm,
+    SelectionScanReport,
 };
 
 use super::{bad, internal, require_user, AppState, ApiError};
@@ -27,6 +28,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/gdsm/{id}/stop", post(stop))
         .route("/api/v1/gdsm/{id}/markets", post(add))
         .route("/api/v1/gdsm/{id}/markets/{condition}", axum::routing::delete(remove))
+        .route("/api/v1/gdsm/{id}/selection/scan", post(selection_scan))
 }
 
 async fn profile() -> Json<GdsmConfig> {
@@ -120,6 +122,34 @@ async fn remove(
 #[derive(Deserialize)]
 struct ScanBody {
     config: Option<GdsmConfig>,
+}
+
+#[derive(Deserialize)]
+struct SelectionScanBody {
+    max_candidates: Option<usize>,
+}
+
+async fn selection_scan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<SelectionScanBody>,
+) -> Result<Json<SelectionScanReport>, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    let (cfg, persisted) = load_selection_context(&state.pool, user.id, id)
+        .await
+        .map_err(bad)?;
+    let ctx = selection_context_from_persisted(cfg, persisted);
+    let limits = normalize_scan_limits(body.max_candidates);
+    let report = run_strategy_selection_scan(
+        &state.cfg.gamma_host,
+        &state.cfg.data_api_host,
+        &state.polymarket,
+        &ctx,
+        limits,
+    )
+    .await;
+    Ok(Json(report))
 }
 
 async fn scan(
