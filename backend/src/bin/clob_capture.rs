@@ -51,6 +51,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let pool = connect(&cfg.worker_database_url).await?;
     let recovery = reconcile_capture(&cache);
+    let mut startup_recovery = Some(recovery.clone());
     if let Ok(mut tx) = begin_as(&pool, None, "worker").await {
         for gap in &recovery.fresh_gaps {
             let detail = format!("{{\"backfill\":\"{}\",\"recoverable\":{},\"path\":{}}}", gap.backfill, gap.recoverable, serde_json::to_string(&gap.path).unwrap_or_else(|_| "\"\"".into()));
@@ -123,6 +124,7 @@ async fn main() -> anyhow::Result<()> {
                 halt: Some(halt_rx),
                 events: Some(event_tx),
                 kind_filters: kind_filters,
+                startup_recovery: startup_recovery.take(),
             },
             token_rx,
         ));
@@ -209,6 +211,7 @@ async fn main() -> anyhow::Result<()> {
             let _ = set_settings(&mut tx, false, current.warn_bytes, current.limit_bytes, current.free_floor_bytes).await;
             tx.commit().await?;
         }
+        startup_recovery = Some(reconcile_capture(&cache));
     }
 }
 
@@ -368,6 +371,7 @@ async fn probe(args: Vec<String>) -> anyhow::Result<()> {
                 halt: None,
                 events: None,
                 kind_filters: std::collections::BTreeMap::new(),
+                startup_recovery: None,
             },
         receiver,
     )
@@ -404,6 +408,9 @@ fn apply_progress(row: &mut Health, progress: &Progress) {
     row.last_heartbeat_at = Some(Utc::now());
     if progress.last_event_us.is_some() {
         row.last_event_at = Some(Utc::now());
+    }
+    if progress.events_persisted > row.events_today.max(0) as u64 {
+        row.events_today = progress.events_persisted as i64;
     }
 }
 

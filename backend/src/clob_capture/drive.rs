@@ -24,7 +24,7 @@ use super::logic::{
     Apply, DesiredToken, DiskDecision, Frame, SyncState, TokenSync,
 };
 use super::parquet::{directory_bytes, free_bytes, PartWriter};
-use super::recovery::{advance_checkpoint, append_lifecycle, reconcile_capture};
+use super::recovery::{advance_checkpoint, append_lifecycle, reconcile_capture, RecoveryReport};
 
 #[derive(Clone, Debug)]
 pub struct DriveOptions {
@@ -47,6 +47,8 @@ pub struct DriveOptions {
     pub events: Option<mpsc::UnboundedSender<DriveEvent>>,
     /// Empty means every supported event is stored. A condition present here stores only those kinds.
     pub kind_filters: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// When set, `run_drive` skips a second on-disk reconcile (supervisor/capture main already ran one).
+    pub startup_recovery: Option<RecoveryReport>,
 }
 
 #[derive(Clone, Debug)]
@@ -152,7 +154,10 @@ impl<S: Write> Write for End<S> {
 
 pub async fn run_drive(options: DriveOptions, mut desired: watch::Receiver<Vec<DesiredToken>>) -> DriveReport {
     let started = Instant::now();
-    let recovery = reconcile_capture(&options.cache_dir);
+    let recovery = options
+        .startup_recovery
+        .clone()
+        .unwrap_or_else(|| reconcile_capture(&options.cache_dir));
     let mut report = DriveReport {
         status: "capturing".into(),
         disk: "ok".into(),
@@ -229,6 +234,9 @@ struct Track {
     resynced: bool,
     gap_open_ms: Option<i64>,
     last_market: Option<Instant>,
+    disk_used: u64,
+    disk_free: u64,
+    disk_checked: Instant,
 }
 
 async fn session(
@@ -266,7 +274,16 @@ async fn session(
     let mut parts: BTreeMap<String, OpenPart> = BTreeMap::new();
     let mut ordinal = 0i64;
     let mut known: BTreeMap<String, String> = tokens.iter().map(|t| (t.token_id.clone(), t.condition_id.clone())).collect();
-    let mut track = Track { seen_books: BTreeMap::new(), staged: BTreeMap::new(), resynced: false, gap_open_ms: None, last_market: None };
+    let mut track = Track {
+        seen_books: BTreeMap::new(),
+        staged: BTreeMap::new(),
+        resynced: false,
+        gap_open_ms: None,
+        last_market: None,
+        disk_used: 0,
+        disk_free: 0,
+        disk_checked: Instant::now() - Duration::from_secs(10),
+    };
     let mut stop = false;
     let mut disconnected = false;
     let mut next_housekeeping = Instant::now();
@@ -324,6 +341,9 @@ async fn session(
                 }
                 if next_housekeeping.elapsed() >= Duration::from_secs(2) {
                     next_housekeeping = Instant::now();
+                    track.disk_used = directory_bytes(&options.cache_dir.join("v1/provider=polymarket_clob"));
+                    track.disk_free = free_bytes(&options.cache_dir);
+                    track.disk_checked = Instant::now();
                     if std::env::var("CLOB_CAPTURE_MOUNT_GUARD").ok().as_deref() == Some("1") && super::mount_guard::resolve_capture_dir(Some(&options.cache_dir)).is_err() {
                         report.status = "storage_unavailable".into();
                         stop = true;
@@ -821,8 +841,16 @@ fn store_frame(
                     }
                 }
             }
-            let used = directory_bytes(&options.cache_dir.join("v1/provider=polymarket_clob"));
-            let free = free_bytes(&options.cache_dir);
+            let (used, free) = if track.disk_checked.elapsed() <= Duration::from_secs(3) {
+                (track.disk_used, track.disk_free)
+            } else {
+                let used = directory_bytes(&options.cache_dir.join("v1/provider=polymarket_clob"));
+                let free = free_bytes(&options.cache_dir);
+                track.disk_used = used;
+                track.disk_free = free;
+                track.disk_checked = Instant::now();
+                (used, free)
+            };
             match super::logic::disk_decision(used, free, options.warn_bytes, options.limit_bytes, options.free_floor_bytes) {
                 DiskDecision::Stop => {
                     report.disk = "insufficient_storage".into();
@@ -883,6 +911,7 @@ mod tests {
             halt: None,
             events: None,
             kind_filters: std::collections::BTreeMap::new(),
+            startup_recovery: None,
         }
     }
 

@@ -275,6 +275,41 @@ export default function ReplayReport() {
             </div>
             <EquityChart points={equityPoints} emptyNote="Equity curve appears when the replay report is saved." />
           </div>
+          {Array.isArray(overview.per_market_inventory) && overview.per_market_inventory.length > 1 ? (
+            <p className="muted small">
+              Markets in session: {String(overview.market_count ?? overview.per_market_inventory.length)}. Session PnL is
+              shared across markets; per-market isolated PnL is not available in one run.
+            </p>
+          ) : null}
+          {Array.isArray(overview.per_market_inventory) && overview.per_market_inventory.length > 0 ? (
+            <>
+              <h2>Markets — end inventory</h2>
+              <table className="data">
+                <thead>
+                  <tr>
+                    <th>Condition</th>
+                    <th>YES</th>
+                    <th>NO</th>
+                    <th>Paired</th>
+                    <th>Residual YES</th>
+                    <th>Residual NO</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(overview.per_market_inventory as Record<string, string>[]).map((row) => (
+                    <tr key={row.condition_id}>
+                      <td>{row.condition_id}</td>
+                      <td>{row.yes_shares}</td>
+                      <td>{row.no_shares}</td>
+                      <td>{row.paired}</td>
+                      <td>{row.residual_yes}</td>
+                      <td>{row.residual_no}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </>
+          ) : null}
         </div>
       )}
 

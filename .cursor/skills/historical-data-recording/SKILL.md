@@ -274,7 +274,38 @@ Use temp dirs for Parquet corruption tests — **never** prod mount paths.
 
 ---
 
-## 14. Known limitations (target vs current)
+## 14. Self-healing and fault tolerance
+
+### Capture Supervisor (`pom-capture-supervisor`)
+
+- **Never exits** on transient PostgreSQL pool timeouts: `resilience::wait_for_supervisor_pool` retries with exponential backoff + jitter (`CAPTURE_SUPERVISOR_DB_RETRY_MAX_SECS`, default 60s cap).
+- **Periodic reconcile** every `CAPTURE_SUPERVISOR_RECONCILE_SECONDS` (default 30): desired state vs Docker + HDD preflight. Serialized via `docker_guard` mutex (no concurrent compose).
+- **Startup reconcile** runs immediately in background on supervisor boot (same path as periodic).
+- **`GET /health`**: supervisor process ok + DB ping + last reconcile stage/error.
+- **`GET /status`**: supervisor DB fields, container state, HDD check, **`clob_capture_health` snapshot** (connection, subscriptions, events, detail JSON).
+- **systemd** `Restart=always` on supervisor; capture container `restart: no` — only supervisor starts capture when HDD ok and `supervisor_desired=running`.
+- **Database URL**: use stable host (`127.0.0.1` published port or host gateway), not a changing Docker container IP. Optional `SUPERVISOR_DATABASE_URL` overrides `WORKER_DATABASE_URL`.
+
+### CLOB capture process (`pom-clob-capture`)
+
+- **Mount guard** (`CLOB_CAPTURE_MOUNT_GUARD=1`): refuse writing off-HDD; `storage_unavailable` stops drive.
+- **Startup `reconcile_capture`** once per process and again after each drive loop iteration; passed into `run_drive` via `startup_recovery` so drive does not reconcile twice per session.
+- **Fast reconcile**: confirmed segments verify manifest SHA256 only; full Parquet decode only when `CLOB_CAPTURE_RECONCILE_DECODE=1`.
+- **WebSocket recovery**: bounded queue backpressure → gap → reconnect with backoff inside `run_drive` (no second supervisor).
+- **Disk metering**: `directory_bytes` cached ~2s (not per frame) to reduce HDD latency on large archives.
+- **Health levels** (DB `clob_capture_health` + gate): process/container (supervisor), connection (`connection_status`, heartbeat), data (`events_persisted`, `parquet_bytes`, segment closes via `remember_closed`).
+
+### Automatic recovery vs backfill
+
+| Mechanism | Scope |
+|-----------|--------|
+| Reconnect + resubscribe + gap rows | Live WS outage; **not** historical L2 backfill |
+| `reconcile_capture` | On-disk integrity; unfinished `.tmp` → gap, never promoted |
+| Supervisor compose up | Container absent while desired running |
+
+---
+
+## 15. Known limitations (target vs current)
 
 | Topic | Current behavior |
 |-------|------------------|
@@ -293,3 +324,4 @@ When implementing new fault-tolerance features, update this table and the Change
 | Date | Change | Reason |
 |------|--------|--------|
 | 2025-12-01 | Initial skill | Agent source of truth for Historical Data Recording architecture and rules |
+| 2025-12-02 | Self-healing supervisor + fast reconcile | PG retry, status health, single drive reconcile, disk cache |

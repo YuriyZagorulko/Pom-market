@@ -6,6 +6,7 @@ mod docker;
 mod gate;
 pub mod hdd;
 pub mod reconcile;
+pub mod resilience;
 mod server;
 
 pub use config::SupervisorConfig;
@@ -13,5 +14,6 @@ pub use crate::clob_capture::SupervisorState;
 pub use gate::{
     admin_recording_status, admin_recording_status_label, process_running, recording_phase, AdminRecordingStatus, RecordingPhase,
 };
+pub use db::load_capture_health;
 pub use reconcile::reconcile_once;
 pub use server::run_server;

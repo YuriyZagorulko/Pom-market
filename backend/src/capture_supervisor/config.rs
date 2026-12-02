@@ -15,6 +15,25 @@ pub struct SupervisorConfig {
     pub host_data_dir: PathBuf,
     pub disk_source: Option<String>,
     pub hdd_script: Option<PathBuf>,
+    /// Max seconds between PostgreSQL reconnect attempts at supervisor startup.
+    pub db_retry_max_interval_secs: u64,
+    /// sqlx pool `acquire_timeout` for supervisor DB access.
+    pub db_acquire_timeout_secs: u64,
+    pub db_max_connections: u32,
+}
+
+impl SupervisorConfig {
+    pub fn db_acquire_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.db_acquire_timeout_secs.max(5))
+    }
+
+    pub fn db_retry_max_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.db_retry_max_interval_secs.clamp(5, 300))
+    }
+
+    pub fn db_retry_initial(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(500)
+    }
 }
 
 impl SupervisorConfig {
@@ -49,6 +68,18 @@ impl SupervisorConfig {
             ),
             disk_source: std::env::var("CLOB_CAPTURE_DISK_SOURCE").ok().filter(|s| !s.is_empty()),
             hdd_script: std::env::var("CAPTURE_HDD_CHECK_SCRIPT").ok().map(PathBuf::from),
+            db_retry_max_interval_secs: std::env::var("CAPTURE_SUPERVISOR_DB_RETRY_MAX_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60),
+            db_acquire_timeout_secs: std::env::var("CAPTURE_SUPERVISOR_DB_ACQUIRE_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30),
+            db_max_connections: std::env::var("CAPTURE_SUPERVISOR_DB_MAX_CONNECTIONS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(5),
         })
     }
 }

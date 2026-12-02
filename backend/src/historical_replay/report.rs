@@ -185,11 +185,29 @@ pub fn build_analytics_report(
     let reconciliation_delta = report.final_capital - report.initial_capital;
     let reconciliation_ok = (reconciliation_delta - report.net_pnl).abs() <= Decimal::new(1, 2);
 
+    let per_market_inventory: Vec<Value> = report
+        .open_inventory
+        .iter()
+        .map(|row| {
+            json!({
+                "condition_id": row.condition_id,
+                "yes_shares": dec_str(row.yes_shares),
+                "no_shares": dec_str(row.no_shares),
+                "paired": dec_str(row.paired),
+                "residual_yes": dec_str(row.residual_yes),
+                "residual_no": dec_str(row.residual_no),
+            })
+        })
+        .collect();
+
     let mut unavailable = vec![
         "per_market_pnl_breakdown".to_string(),
         "measured_historical_slippage".to_string(),
         "queue_position".to_string(),
     ];
+    if per_market_inventory.len() > 1 {
+        unavailable.push("per_market_isolated_pnl".to_string());
+    }
     if fill_notional <= Decimal::ZERO {
         unavailable.push("total_volume_traded".to_string());
     }
@@ -226,6 +244,8 @@ pub fn build_analytics_report(
             "max_drawdown": dec_str(report.max_drawdown),
             "fingerprint": report.fingerprint,
             "strategy_version": report.strategy_version,
+            "market_count": report.open_inventory.len(),
+            "per_market_inventory": per_market_inventory,
         },
         "decision_stats": stats,
         "by_action": by_action,

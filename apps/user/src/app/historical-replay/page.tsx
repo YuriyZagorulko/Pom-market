@@ -2,19 +2,19 @@
 
 import Link from "next/link";
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { HistoricalReplayMarketPicker } from "@/components/historical-replay/market-picker";
 import { SimpleFieldLabel } from "@/components/simple-field-label";
+import {
+  aggregateBatchReports,
+  buildMarketBodies,
+  canReplayMarket,
+  parseRunMarkets,
+  resolveTimeRange,
+  type CapitalMode,
+  type ReplayCatalogMarket,
+  type TimeRangeMode,
+} from "@/lib/historical-replay-catalog";
 import { useSession } from "@/lib/session";
-
-type Dataset = {
-  condition_id: string;
-  events: number;
-  segments: number;
-  gaps: number;
-  min_ts_ms?: number | null;
-  max_ts_ms?: number | null;
-  l2_ready: boolean;
-  manifest_ok: boolean;
-};
 
 type RunRow = {
   id: string;
@@ -56,96 +56,206 @@ type JournalItem = {
   };
 };
 
-function fmtMs(ms?: number | null) {
-  if (!ms) return "—";
-  return new Date(ms).toLocaleString();
-}
+type BatchRow = {
+  id: string;
+  condition_id: string;
+  title?: string;
+  status: string;
+  report?: Record<string, unknown> | null;
+};
+
+const DEFAULT_CAPITAL = "1000";
 
 export default function HistoricalReplayPage() {
   const { client } = useSession();
-  const [datasets, setDatasets] = useState<Dataset[]>([]);
+  const [catalog, setCatalog] = useState<ReplayCatalogMarket[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState("");
   const [runs, setRuns] = useState<RunRow[]>([]);
   const [query, setQuery] = useState("");
-  const [selected, setSelected] = useState<string>("");
-  const [capital, setCapital] = useState("10000");
-  const [fromMs, setFromMs] = useState("");
-  const [toMs, setToMs] = useState("");
-  const [endTs, setEndTs] = useState("");
-  const [activeId, setActiveId] = useState<string>("");
+  const [selected, setSelected] = useState<Record<string, boolean>>({});
+  const [selectionMode, setSelectionMode] = useState<"all" | "pick">("pick");
+  const [capital, setCapital] = useState(DEFAULT_CAPITAL);
+  const [capitalMode, setCapitalMode] = useState<CapitalMode>("shared");
+  const [timeMode, setTimeMode] = useState<TimeRangeMode>("full");
+  const [customFromMs, setCustomFromMs] = useState("");
+  const [customToMs, setCustomToMs] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [activeId, setActiveId] = useState("");
   const [journal, setJournal] = useState<JournalItem[]>([]);
   const [decisions, setDecisions] = useState<DecisionItem[]>([]);
   const [decisionFilter, setDecisionFilter] = useState("");
   const [actionFilter, setActionFilter] = useState("");
-  const [openDecision, setOpenDecision] = useState<string>("");
+  const [openDecision, setOpenDecision] = useState("");
   const [message, setMessage] = useState("");
-  const [yesToken, setYesToken] = useState("");
-  const [noToken, setNoToken] = useState("");
+  const [batchRuns, setBatchRuns] = useState<BatchRow[]>([]);
 
-  const visible = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    return datasets.filter((row) => !needle || row.condition_id.toLowerCase().includes(needle));
-  }, [datasets, query]);
+  const loadCatalog = useCallback(async () => {
+    setCatalogLoading(true);
+    setCatalogError("");
+    try {
+      const body = await client.request<{ items: ReplayCatalogMarket[]; error?: string }>(
+        "/api/v1/historical-data/markets?limit=400",
+      );
+      setCatalog(body.items ?? []);
+      setCatalogError(body.error ?? "");
+    } catch (err) {
+      setCatalogError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCatalogLoading(false);
+    }
+  }, [client]);
 
   const loadData = useCallback(async () => {
-    const catalog = await client.request<{ markets: Dataset[] }>("/api/v1/historical-replay/datasets?limit=300");
-    setDatasets(catalog.markets ?? []);
     const list = await client.request<{ runs: RunRow[] }>("/api/v1/historical-replay");
     setRuns(list.runs ?? []);
   }, [client]);
 
   useEffect(() => {
+    void loadCatalog();
     void loadData();
     const timer = setInterval(() => void loadData(), 4000);
     return () => clearInterval(timer);
-  }, [loadData]);
+  }, [loadCatalog, loadData]);
 
-  async function pickMarket(condition: string) {
-    setSelected(condition);
-    const row = await client.request<{
-      yes_token_id: string;
-      no_token_id?: string | null;
-      first_ms?: number | null;
-      last_ms?: number | null;
-      end_ts_sec?: number | null;
-    }>(`/api/v1/historical-data/markets/${encodeURIComponent(condition)}`);
-    setYesToken(row.yes_token_id || "");
-    setNoToken(row.no_token_id || "");
-    if (row.first_ms) setFromMs(String(row.first_ms));
-    if (row.last_ms) setToMs(String(row.last_ms));
-    if (row.end_ts_sec) setEndTs(String(row.end_ts_sec));
-  }
+  const chosenRows = useMemo(() => {
+    if (selectionMode === "all") return catalog.filter(canReplayMarket);
+    return catalog.filter((row) => selected[row.condition_id] && canReplayMarket(row));
+  }, [catalog, selected, selectionMode]);
 
-  async function createRun(event: FormEvent) {
-    event.preventDefault();
-    setMessage("");
-    if (!selected || !yesToken || !noToken || !endTs) {
-      setMessage("Pick a dataset with YES/NO tokens and end time.");
-      return;
-    }
+  const timeRange = useMemo(
+    () => resolveTimeRange(chosenRows, timeMode, customFromMs, customToMs),
+    [chosenRows, timeMode, customFromMs, customToMs],
+  );
+
+  const summary = useMemo(() => {
+    const invalid = chosenRows.length === 0;
+    const rangeOk = timeRange.from_ms != null && timeRange.to_ms != null;
+    return {
+      markets: chosenRows.length,
+      capital,
+      capitalMode,
+      timeLabel: timeRange.label,
+      rangeOk,
+      canSubmit: !invalid && rangeOk && !submitting,
+      invalid,
+    };
+  }, [chosenRows.length, capital, capitalMode, timeRange, submitting]);
+
+  async function queueRun(markets: ReturnType<typeof buildMarketBodies>, label: string) {
     const body = {
       capital,
-      markets: [
-        {
-          condition_id: selected,
-          yes_token: yesToken,
-          no_token: noToken,
-          end_ts: Number(endTs),
-        },
-      ],
-      from_ms: fromMs ? Number(fromMs) : undefined,
-      to_ms: toMs ? Number(toMs) : undefined,
+      markets,
+      from_ms: timeRange.from_ms,
+      to_ms: timeRange.to_ms,
       playback_speed: "max",
     };
+    const gate = await client.request<{ ready: boolean; reasons: string[] }>("/api/v1/historical-replay/preflight", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    if (!gate.ready) {
+      throw new Error(`${label}: ${gate.reasons.join(" ")}`);
+    }
     const created = await client.request<{ id: string }>("/api/v1/historical-replay", {
       method: "POST",
       body: JSON.stringify(body),
     });
     await client.request(`/api/v1/historical-replay/${created.id}/ready`, { method: "POST", body: "{}" });
     await client.request(`/api/v1/historical-replay/${created.id}/run`, { method: "POST", body: "{}" });
-    setActiveId(created.id);
-    setMessage(`Replay ${created.id} queued. Worker will pick it up.`);
-    await loadData();
+    return created.id;
   }
+
+  async function createRun(event: FormEvent) {
+    event.preventDefault();
+    setMessage("");
+    setBatchRuns([]);
+    if (!summary.canSubmit) {
+      setMessage("Choose at least one replay-ready market and a valid time range.");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      if (capitalMode === "shared") {
+        const markets = buildMarketBodies(chosenRows);
+        const id = await queueRun(markets, "Replay");
+        setActiveId(id);
+        setMessage(`Shared-capital replay queued (${markets.length} market(s)). Run ${id.slice(0, 8)}…`);
+      } else {
+        const batch: BatchRow[] = [];
+        for (const row of chosenRows) {
+          const markets = buildMarketBodies([row]);
+          try {
+            const id = await queueRun(markets, row.condition_id);
+            batch.push({ id, condition_id: row.condition_id, title: row.question ?? undefined, status: "running" });
+          } catch (err) {
+            batch.push({
+              id: "",
+              condition_id: row.condition_id,
+              title: row.question ?? undefined,
+              status: "failed",
+            });
+            setMessage(err instanceof Error ? err.message : String(err));
+          }
+        }
+        setBatchRuns(batch);
+        const first = batch.find((row) => row.id);
+        if (first) setActiveId(first.id);
+        setMessage(
+          `Per-market capital: queued ${batch.filter((b) => b.id).length} isolated replay(s). Each run uses $${capital} virtual capital.`,
+        );
+      }
+      await loadData();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  useEffect(() => {
+    if (capitalMode !== "per_market" || batchRuns.every((row) => !row.id)) return;
+    let cancelled = false;
+    const sync = async () => {
+      const next: BatchRow[] = [];
+      for (const row of batchRuns) {
+        if (!row.id) {
+          next.push(row);
+          continue;
+        }
+        const detail = await client.request<RunRow>(`/api/v1/historical-replay/${row.id}`);
+        if (cancelled) return;
+        next.push({
+          id: row.id,
+          condition_id: row.condition_id,
+          title: row.title,
+          status: detail.status,
+          report: detail.report ?? null,
+        });
+      }
+      if (!cancelled) {
+        setBatchRuns((prev) => {
+          const same =
+            prev.length === next.length &&
+            prev.every((row, idx) => {
+              const other = next[idx];
+              return (
+                row.id === other.id &&
+                row.status === other.status &&
+                JSON.stringify(row.report) === JSON.stringify(other.report)
+              );
+            });
+          return same ? prev : next;
+        });
+      }
+    };
+    void sync();
+    const timer = setInterval(() => void sync(), 4000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [batchRuns, capitalMode, client]);
 
   async function control(id: string, action: "pause" | "resume" | "stop") {
     await client.request(`/api/v1/historical-replay/${id}/${action}`, { method: "POST", body: "{}" });
@@ -168,142 +278,226 @@ export default function HistoricalReplayPage() {
   }
 
   const active = runs.find((row) => row.id === activeId);
+  const activeMarkets = active ? parseRunMarkets(active.config) : [];
+  const batchAgg = batchRuns.length ? aggregateBatchReports(batchRuns) : null;
+
+  const openInventory = useMemo(() => {
+    const inv = active?.report?.open_inventory;
+    return Array.isArray(inv) ? (inv as Record<string, unknown>[]) : [];
+  }, [active?.report]);
 
   return (
     <section className="panel">
       <h1>GDSM Historical Replay</h1>
       <p className="subtitle" style={{ maxWidth: 720 }}>
-        Replay recorded market events through the GDSM engine using virtual capital. Uses captured Parquet and the same{" "}
+        Pick recorded markets from the capture catalog, choose a time window and virtual capital, then replay through the same{" "}
         <code>gdsm::step</code> path as paper — no live CLOB orders.
       </p>
-      {message && <p className="notice">{message}</p>}
+      {message ? <p className="notice">{message}</p> : null}
 
-      <div className="grid two">
-        <div>
-          <h2>Datasets</h2>
-          <input
-            placeholder="Filter condition id…"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            aria-label="Filter markets"
-          />
-          <ul className="list compact">
-            {visible.slice(0, 40).map((market) => (
-              <li key={market.condition_id}>
-                <button type="button" className="linkish" onClick={() => void pickMarket(market.condition_id)}>
-                  {market.condition_id.slice(0, 12)}…
-                </button>
-                <span className="muted">
-                  {market.events} events · {market.l2_ready ? "L2 ready" : "not ready"}
-                  {market.gaps > 0 ? ` · ${market.gaps} gaps` : ""}
-                </span>
-              </li>
-            ))}
-          </ul>
-          <p className="muted">
-            Browse capture details on <Link href="/historical-data">Historical Data</Link>.
-          </p>
-        </div>
+      <div className="grid two" style={{ alignItems: "start" }}>
+        <HistoricalReplayMarketPicker
+          catalog={catalog}
+          loading={catalogLoading}
+          error={catalogError}
+          query={query}
+          onQuery={setQuery}
+          selected={selected}
+          onSelected={setSelected}
+          selectionMode={selectionMode}
+          onSelectionMode={setSelectionMode}
+          onRefresh={() => void loadCatalog()}
+        />
 
-        <form onSubmit={createRun}>
-          <h2>Configure replay</h2>
-          <div>
-            <SimpleFieldLabel htmlFor="hr-condition">Condition</SimpleFieldLabel>
-            <input id="hr-condition" value={selected} onChange={(event) => setSelected(event.target.value)} required />
-          </div>
-          <div>
-            <SimpleFieldLabel htmlFor="hr-yes">YES token</SimpleFieldLabel>
-            <input id="hr-yes" value={yesToken} onChange={(event) => setYesToken(event.target.value)} required />
-          </div>
-          <div>
-            <SimpleFieldLabel htmlFor="hr-no">NO token</SimpleFieldLabel>
-            <input id="hr-no" value={noToken} onChange={(event) => setNoToken(event.target.value)} required />
-          </div>
+        <form onSubmit={createRun} className="panel inset" style={{ display: "grid", gap: 12 }}>
+          <h2 style={{ margin: 0 }}>Replay settings</h2>
+
           <div>
             <SimpleFieldLabel htmlFor="hr-capital">Virtual capital (USD)</SimpleFieldLabel>
-            <input id="hr-capital" value={capital} onChange={(event) => setCapital(event.target.value)} required />
+            <input
+              id="hr-capital"
+              value={capital}
+              onChange={(event) => setCapital(event.target.value)}
+              inputMode="decimal"
+              required
+              title="Starting cash for the GDSM engine during replay. Does not touch live or paper ledgers."
+            />
+            <p className="muted small">Default ${DEFAULT_CAPITAL}. One balance per replay session unless per-market mode is selected.</p>
           </div>
-          <div>
-            <SimpleFieldLabel htmlFor="hr-end">Market end (unix sec)</SimpleFieldLabel>
-            <input id="hr-end" value={endTs} onChange={(event) => setEndTs(event.target.value)} required />
+
+          <fieldset style={{ border: "1px solid var(--line)", borderRadius: 10, padding: 12 }}>
+            <legend>Capital model</legend>
+            <label className="row-actions" style={{ gap: 8, cursor: "pointer" }}>
+              <input
+                type="radio"
+                name="capital-mode"
+                checked={capitalMode === "shared"}
+                onChange={() => setCapitalMode("shared")}
+              />
+              <span>
+                <strong>Shared capital</strong> — one engine, one wallet across all selected markets (native GDSM replay).
+              </span>
+            </label>
+            <label className="row-actions" style={{ gap: 8, cursor: "pointer", marginTop: 8 }}>
+              <input
+                type="radio"
+                name="capital-mode"
+                checked={capitalMode === "per_market"}
+                onChange={() => setCapitalMode("per_market")}
+              />
+              <span>
+                <strong>Per-market capital</strong> — separate replay run per market, each with full virtual capital (honest isolation).
+              </span>
+            </label>
+          </fieldset>
+
+          <fieldset style={{ border: "1px solid var(--line)", borderRadius: 10, padding: 12 }}>
+            <legend>Time range</legend>
+            <div className="row-actions" style={{ flexWrap: "wrap", gap: 8 }}>
+              <button type="button" className={timeMode === "full" ? "" : "ghost"} onClick={() => setTimeMode("full")}>
+                Entire overlap
+              </button>
+              <button type="button" className={timeMode === "last24h" ? "" : "ghost"} onClick={() => setTimeMode("last24h")}>
+                Last 24 hours
+              </button>
+              <button type="button" className={timeMode === "custom" ? "" : "ghost"} onClick={() => setTimeMode("custom")}>
+                Custom
+              </button>
+            </div>
+            {timeMode === "custom" ? (
+              <div style={{ display: "grid", gap: 8, marginTop: 8 }}>
+                <TimeMsInput label="From (ms)" value={customFromMs} onChange={setCustomFromMs} />
+                <TimeMsInput label="To (ms)" value={customToMs} onChange={setCustomToMs} />
+              </div>
+            ) : null}
+            <p className="muted small" style={{ marginBottom: 0 }}>
+              {timeRange.label}
+            </p>
+          </fieldset>
+
+          <div className="panel inset" style={{ background: "var(--bg, #f8fafc)" }}>
+            <h3 style={{ marginTop: 0 }}>Summary</h3>
+            <ul className="list compact">
+              <li>
+                Markets: <strong>{summary.markets}</strong>
+              </li>
+              <li>
+                Capital: <strong>${capital}</strong> ({capitalMode === "shared" ? "shared pool" : "per market"})
+              </li>
+              <li>
+                Period: {summary.rangeOk ? timeRange.label : <span className="warn">invalid range</span>}
+              </li>
+            </ul>
           </div>
-          <div>
-            <SimpleFieldLabel htmlFor="hr-from">From (ms)</SimpleFieldLabel>
-            <input id="hr-from" value={fromMs} onChange={(event) => setFromMs(event.target.value)} />
-            <span className="muted">{fmtMs(fromMs ? Number(fromMs) : null)}</span>
-          </div>
-          <div>
-            <SimpleFieldLabel htmlFor="hr-to">To (ms)</SimpleFieldLabel>
-            <input id="hr-to" value={toMs} onChange={(event) => setToMs(event.target.value)} />
-            <span className="muted">{fmtMs(toMs ? Number(toMs) : null)}</span>
-          </div>
-          <button type="submit">Create &amp; run replay</button>
+
+          <button type="submit" disabled={!summary.canSubmit}>
+            {submitting ? "Starting…" : "Validate & run replay"}
+          </button>
+          <p className="muted small">
+            Token IDs, condition metadata, and market end come from the dataset catalog.{" "}
+            <Link href="/historical-data">Historical Data</Link> for capture health.
+          </p>
         </form>
       </div>
+
+      {batchAgg ? (
+        <BatchResultsPanel agg={batchAgg} batchRuns={batchRuns} onOpen={(id) => void loadJournal(id)} />
+      ) : null}
 
       <h2>Runs</h2>
       <table className="data">
         <thead>
           <tr>
             <th>Status</th>
+            <th>Markets</th>
             <th>Progress</th>
             <th>Created</th>
             <th>Actions</th>
           </tr>
         </thead>
         <tbody>
-          {runs.map((row) => (
-            <tr key={row.id}>
-              <td>
-                <button type="button" className="linkish" onClick={() => void loadJournal(row.id)}>
-                  {row.status}
-                </button>
-                {row.status === "completed" && (
-                  <>
-                    {" · "}
-                    <Link href={`/historical-replay/${row.id}`}>Analytics report</Link>
-                  </>
-                )}
-              </td>
-              <td>
-                {row.progress?.completed_steps ?? 0} / {row.progress?.total_steps ?? "?"}
-              </td>
-              <td>{new Date(row.created_at).toLocaleString()}</td>
-              <td className="row-actions">
-                {row.status === "running" && (
-                  <button type="button" onClick={() => void control(row.id, "pause")}>
-                    Pause
+          {runs.map((row) => {
+            const markets = parseRunMarkets(row.config);
+            return (
+              <tr key={row.id}>
+                <td>
+                  <button type="button" className="linkish" onClick={() => void loadJournal(row.id)}>
+                    {row.status}
                   </button>
-                )}
-                {row.status === "paused" && (
-                  <button type="button" onClick={() => void control(row.id, "resume")}>
-                    Resume
-                  </button>
-                )}
-                {["running", "paused", "ready"].includes(row.status) && (
-                  <button type="button" onClick={() => void control(row.id, "stop")}>
-                    Stop
-                  </button>
-                )}
-              </td>
-            </tr>
-          ))}
+                  {row.status === "completed" && (
+                    <>
+                      {" · "}
+                      <Link href={`/historical-replay/${row.id}`}>Analytics report</Link>
+                    </>
+                  )}
+                </td>
+                <td>{markets.length || "—"}</td>
+                <td>
+                  {row.progress?.completed_steps ?? 0} / {row.progress?.total_steps ?? "?"}
+                </td>
+                <td>{new Date(row.created_at).toLocaleString()}</td>
+                <td className="row-actions">
+                  {row.status === "running" && (
+                    <button type="button" onClick={() => void control(row.id, "pause")}>
+                      Pause
+                    </button>
+                  )}
+                  {row.status === "paused" && (
+                    <button type="button" onClick={() => void control(row.id, "resume")}>
+                      Resume
+                    </button>
+                  )}
+                  {["running", "paused", "ready"].includes(row.status) && (
+                    <button type="button" onClick={() => void control(row.id, "stop")}>
+                      Stop
+                    </button>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
 
       {active?.report && (
         <div className="panel inset">
           <h3>Results — {active.status}</h3>
-          <p>
-            Initial: {String((active.report as { initial_capital?: string }).initial_capital ?? "—")} → Final:{" "}
-            {String((active.report as { final_capital?: string }).final_capital ?? "—")} · PnL:{" "}
-            {String((active.report as { net_pnl?: string }).net_pnl ?? "—")} · ROI:{" "}
-            {String((active.report as { roi?: string }).roi ?? "—")}
-          </p>
-          <p className="muted">
-            Orders {(active.report as { orders?: number }).orders ?? 0} · Fills {(active.report as { fills?: number }).fills ?? 0} ·
-            Merges {(active.report as { merges?: number }).merges ?? 0}
-          </p>
+          <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fit,minmax(140px,1fr))", gap: 8 }}>
+            <Metric label="Net PnL" value={String((active.report as { net_pnl?: string }).net_pnl ?? "—")} />
+            <Metric label="ROI" value={String((active.report as { roi?: string }).roi ?? "—")} />
+            <Metric label="Markets" value={String(activeMarkets.length || 1)} />
+            <Metric label="Orders" value={String((active.report as { orders?: number }).orders ?? 0)} />
+            <Metric label="Fills" value={String((active.report as { fills?: number }).fills ?? 0)} />
+            <Metric label="Merges" value={String((active.report as { merges?: number }).merges ?? 0)} />
+          </div>
+          {openInventory.length > 1 ? (
+            <>
+              <h4>Per-market inventory (end state)</h4>
+              <table className="data">
+                <thead>
+                  <tr>
+                    <th>Market</th>
+                    <th>YES</th>
+                    <th>NO</th>
+                    <th>Paired</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {openInventory.map((row) => (
+                    <tr key={String(row.condition_id)}>
+                      <td>{String(row.condition_id)}</td>
+                      <td>{String(row.yes_shares ?? "—")}</td>
+                      <td>{String(row.no_shares ?? "—")}</td>
+                      <td>{String(row.paired ?? "—")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p className="muted small">
+                Shared-capital runs attribute PnL at session level; per-market economic PnL is not double-counted across markets.
+              </p>
+            </>
+          ) : null}
         </div>
       )}
 
@@ -330,20 +524,6 @@ export default function HistoricalReplayPage() {
             </select>
             <button type="button" onClick={() => void loadJournal(activeId)}>
               Refresh audit
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                void client
-                  .request<{ body?: string; items?: unknown }>(
-                    `/api/v1/historical-replay/${activeId}/decisions/export?format=csv`,
-                  )
-                  .then((body) => {
-                    if (body.body) navigator.clipboard?.writeText(body.body);
-                  })
-              }
-            >
-              Copy CSV export
             </button>
           </div>
           <table className="data">
@@ -431,5 +611,81 @@ export default function HistoricalReplayPage() {
         </>
       )}
     </section>
+  );
+}
+
+function Metric({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="metric-card">
+      <span className="muted">{label}</span>
+      <strong>{value}</strong>
+    </div>
+  );
+}
+
+function TimeMsInput({ label, value, onChange }: { label: string; value: string; onChange: (v: string) => void }) {
+  return (
+    <label>
+      {label}
+      <input value={value} onChange={(event) => onChange(event.target.value)} inputMode="numeric" placeholder="optional — clamped to overlap" />
+    </label>
+  );
+}
+
+function BatchResultsPanel({
+  agg,
+  batchRuns,
+  onOpen,
+}: {
+  agg: ReturnType<typeof aggregateBatchReports>;
+  batchRuns: BatchRow[];
+  onOpen: (id: string) => void;
+}) {
+  return (
+    <div className="panel inset">
+      <h3>Per-market batch — aggregated</h3>
+      <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fit,minmax(140px,1fr))", gap: 8 }}>
+        <Metric label="Total net PnL (sum)" value={agg.net_pnl} />
+        <Metric label="Portfolio ROI (sum of runs)" value={agg.roi} />
+        <Metric label="Markets" value={String(agg.market_count)} />
+        <Metric label="Completed" value={String(agg.completed)} />
+        <Metric label="Failed / stopped" value={String(agg.failed)} />
+        <Metric label="Fills (sum)" value={String(agg.fills)} />
+      </div>
+      <table className="data">
+        <thead>
+          <tr>
+            <th>Market</th>
+            <th>Status</th>
+            <th>Net PnL</th>
+            <th>ROI</th>
+            <th>Detail</th>
+          </tr>
+        </thead>
+        <tbody>
+          {batchRuns.map((row) => (
+            <tr key={row.condition_id + row.id}>
+              <td>{row.title || row.condition_id}</td>
+              <td>{row.status}</td>
+              <td>{row.report?.net_pnl != null ? String(row.report.net_pnl) : "—"}</td>
+              <td>{row.report?.roi != null ? String(row.report.roi) : "—"}</td>
+              <td>
+                {row.id ? (
+                  <>
+                    <button type="button" className="linkish" onClick={() => onOpen(row.id)}>
+                      Audit
+                    </button>
+                    {" · "}
+                    <Link href={`/historical-replay/${row.id}`}>Report</Link>
+                  </>
+                ) : (
+                  "—"
+                )}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }

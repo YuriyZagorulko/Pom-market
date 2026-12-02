@@ -18,12 +18,15 @@ use crate::capture_supervisor::db;
 use crate::capture_supervisor::docker::{self, docker_from, ContainerState};
 use crate::capture_supervisor::hdd;
 use crate::capture_supervisor::reconcile::{reconcile_once, ReconcileReport};
+use crate::capture_supervisor::resilience::{self, ping_database};
 
 #[derive(Clone)]
 struct AppState {
     cfg: SupervisorConfig,
     pool: PgPool,
     docker_guard: Arc<Mutex<()>>,
+    last_reconcile: Arc<Mutex<Option<ReconcileReport>>>,
+    db_transient_streak: Arc<Mutex<u32>>,
 }
 
 #[derive(Serialize)]
@@ -32,6 +35,8 @@ struct StatusBody {
     container: String,
     hdd: Value,
     last_reconcile: Option<String>,
+    database: Value,
+    capture: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -40,18 +45,27 @@ struct VersionBody {
 }
 
 pub async fn run_server(cfg: SupervisorConfig) -> Result<(), String> {
-    let pool = crate::db::connect(&cfg.database_url).await.map_err(|e| e.to_string())?;
+    let pool = resilience::wait_for_supervisor_pool(
+        &cfg.database_url,
+        cfg.db_acquire_timeout(),
+        cfg.db_max_connections,
+        cfg.db_retry_initial(),
+        cfg.db_retry_max_interval(),
+    )
+    .await;
     let state = AppState {
         cfg: cfg.clone(),
         pool: pool.clone(),
         docker_guard: Arc::new(Mutex::new(())),
+        last_reconcile: Arc::new(Mutex::new(None)),
+        db_transient_streak: Arc::new(Mutex::new(0)),
     };
     let authed = Router::new()
         .route("/reconcile", post(reconcile))
         .route("/start", post(start))
         .route("/stop", post(stop))
         .route_layer(from_fn_with_state(state.clone(), require_bearer));
-  let app = Router::new()
+    let app = Router::new()
         .route("/health", get(health))
         .route("/status", get(status))
         .merge(authed)
@@ -63,21 +77,55 @@ pub async fn run_server(cfg: SupervisorConfig) -> Result<(), String> {
     let reconcile_cfg = cfg.clone();
     let reconcile_pool = pool.clone();
     let guard = state.docker_guard.clone();
+    let last = state.last_reconcile.clone();
+    let streak = state.db_transient_streak.clone();
     let initial_cfg = cfg.clone();
     let initial_pool = pool.clone();
     let initial_guard = state.docker_guard.clone();
+    let initial_last = state.last_reconcile.clone();
+    let initial_streak = state.db_transient_streak.clone();
     tokio::spawn(async move {
-        let _ = reconcile_once(&initial_cfg, &initial_pool, &initial_guard).await;
+        let report = run_reconcile_tracked(&initial_cfg, &initial_pool, &*initial_guard, &initial_last, &initial_streak).await;
+        if let Some(stage) = report.stage.as_deref() {
+            tracing::info!(stage, desired = %report.desired, container = %report.container, "startup reconcile");
+        }
     });
     tokio::spawn(async move {
-        let period = std::time::Duration::from_secs(reconcile_cfg.reconcile_seconds);
+        let period = std::time::Duration::from_secs(reconcile_cfg.reconcile_seconds.max(5));
         loop {
             tokio::time::sleep(period).await;
-            let _ = reconcile_once(&reconcile_cfg, &reconcile_pool, &guard).await;
+            let report =
+                run_reconcile_tracked(&reconcile_cfg, &reconcile_pool, &*guard, &last, &streak).await;
+            if report.error.is_some() {
+                tracing::warn!(
+                    stage = report.stage.as_deref().unwrap_or("unknown"),
+                    error = report.error.as_deref().unwrap_or(""),
+                    "periodic reconcile incomplete"
+                );
+            }
         }
     });
     axum::serve(listener, app).await.map_err(|e| e.to_string())?;
     Ok(())
+}
+
+async fn run_reconcile_tracked(
+    cfg: &SupervisorConfig,
+    pool: &PgPool,
+    docker_guard: &Mutex<()>,
+    last_reconcile: &Arc<Mutex<Option<ReconcileReport>>>,
+    streak: &Arc<Mutex<u32>>,
+) -> ReconcileReport {
+    let report = reconcile_once(cfg, pool, docker_guard).await;
+    if report.stage.as_deref() == Some("database") {
+        let mut s = streak.lock().await;
+        *s += 1;
+    } else if report.error.is_none() {
+        let mut s = streak.lock().await;
+        *s = 0;
+    }
+    *last_reconcile.lock().await = Some(report.clone());
+    report
 }
 
 async fn require_bearer(State(state): State<AppState>, request: Request, next: Next) -> Result<Response, ApiError> {
@@ -93,12 +141,35 @@ async fn require_bearer(State(state): State<AppState>, request: Request, next: N
     Ok(next.run(request).await)
 }
 
-async fn health() -> Json<Value> {
-    Json(json!({ "status": "ok" }))
+async fn health(State(state): State<AppState>) -> Json<Value> {
+    let db = match ping_database(&state.pool).await {
+        Ok(()) => "ok",
+        Err(err) => {
+            if resilience::is_transient_db_error(&err) {
+                "degraded"
+            } else {
+                "error"
+            }
+        }
+    };
+    let streak = *state.db_transient_streak.lock().await;
+    let last = state.last_reconcile.lock().await.clone();
+    Json(json!({
+        "status": if db == "ok" { "ok" } else { "degraded" },
+        "database": db,
+        "transient_db_failures": streak,
+        "last_reconcile_stage": last.as_ref().and_then(|r| r.stage.clone()),
+        "last_reconcile_error": last.as_ref().and_then(|r| r.error.clone()),
+    }))
 }
 
-async fn status(State(state): State<AppState>) -> Result<Json<StatusBody>, ApiError> {
-    let sup = db::load_state(&state.pool).await.map_err(ApiError::bad)?;
+async fn status(State(state): State<AppState>) -> Json<StatusBody> {
+    let db_status = if ping_database(&state.pool).await.is_ok() {
+        "ok"
+    } else {
+        "degraded"
+    };
+    let sup = db::load_state(&state.pool).await.ok();
     let docker_cfg = docker_from(&state.cfg);
     let container = match docker::container_state_async(&docker_cfg).await {
         Ok(ContainerState::Running) => "running",
@@ -114,22 +185,48 @@ async fn status(State(state): State<AppState>) -> Result<Json<StatusBody>, ApiEr
         state.cfg.disk_source.as_deref(),
         state.cfg.hdd_script.as_deref(),
     );
-    Ok(Json(StatusBody {
+    let capture = db::load_capture_health(&state.pool).await.ok().map(|row| {
+        json!({
+            "connection_status": row.connection_status,
+            "last_heartbeat_at": row.last_heartbeat_at,
+            "last_event_at": row.last_event_at,
+            "subscribed_markets": row.subscribed_markets,
+            "subscribed_tokens": row.subscribed_tokens,
+            "events_today": row.events_today,
+            "parquet_bytes": row.parquet_bytes,
+            "degraded": row.degraded,
+            "disk_warning": row.disk_warning,
+            "detail": row.detail,
+        })
+    });
+    let last_reconcile = sup.as_ref().and_then(|s| s.supervisor_last_reconcile_at.map(|t| t.to_rfc3339()));
+    Json(StatusBody {
         supervisor: json!({
-            "desired": sup.supervisor_desired,
-            "version": sup.supervisor_version,
-            "operation": sup.supervisor_operation,
-            "last_error": sup.supervisor_last_error,
-            "last_error_stage": sup.supervisor_last_error_stage,
+            "desired": sup.as_ref().map(|s| s.supervisor_desired.clone()).unwrap_or_else(|| "unknown".into()),
+            "version": sup.as_ref().map(|s| s.supervisor_version).unwrap_or(0),
+            "operation": sup.as_ref().map(|s| s.supervisor_operation.clone()).unwrap_or_default(),
+            "last_error": sup.as_ref().and_then(|s| s.supervisor_last_error.clone()),
+            "last_error_stage": sup.as_ref().and_then(|s| s.supervisor_last_error_stage.clone()),
         }),
         container,
         hdd: json!({ "ok": hdd.ok, "error": hdd.error, "stage": hdd.stage }),
-        last_reconcile: sup.supervisor_last_reconcile_at.map(|t| t.to_rfc3339()),
-    }))
+        last_reconcile,
+        database: json!({ "status": db_status }),
+        capture,
+    })
 }
 
-async fn reconcile(State(state): State<AppState>) -> Result<Json<ReconcileReport>, ApiError> {
-    Ok(Json(reconcile_once(&state.cfg, &state.pool, &state.docker_guard).await))
+async fn reconcile(State(state): State<AppState>) -> Json<ReconcileReport> {
+    Json(
+        run_reconcile_tracked(
+            &state.cfg,
+            &state.pool,
+            &*state.docker_guard,
+            &state.last_reconcile,
+            &state.db_transient_streak,
+        )
+        .await,
+    )
 }
 
 async fn start(
@@ -146,7 +243,16 @@ async fn start(
     if sup.supervisor_desired != "running" {
         return Err(ApiError::conflict("supervisor_desired is not running"));
     }
-    Ok(Json(reconcile_once(&state.cfg, &state.pool, &state.docker_guard).await))
+    Ok(Json(
+        run_reconcile_tracked(
+            &state.cfg,
+            &state.pool,
+            &*state.docker_guard,
+            &state.last_reconcile,
+            &state.db_transient_streak,
+        )
+        .await,
+    ))
 }
 
 async fn stop(
@@ -163,7 +269,16 @@ async fn stop(
     if sup.supervisor_desired != "stopped" {
         return Err(ApiError::conflict("supervisor_desired is not stopped"));
     }
-    Ok(Json(reconcile_once(&state.cfg, &state.pool, &state.docker_guard).await))
+    Ok(Json(
+        run_reconcile_tracked(
+            &state.cfg,
+            &state.pool,
+            &*state.docker_guard,
+            &state.last_reconcile,
+            &state.db_transient_streak,
+        )
+        .await,
+    ))
 }
 
 #[derive(Debug)]

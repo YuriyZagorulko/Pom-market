@@ -309,7 +309,7 @@ fn build_config(body: &CreateBody) -> Result<Value, ApiError> {
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
     Ok(json!({
-        "capital": body.capital.clone().unwrap_or_else(|| "10000".into()),
+        "capital": body.capital.clone().unwrap_or_else(|| "1000".into()),
         "fee_bps": body.fee_bps,
         "slippage_bps": body.slippage_bps,
         "latency_ms": body.latency_ms,

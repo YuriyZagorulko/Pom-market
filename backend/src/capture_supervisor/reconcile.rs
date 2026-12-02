@@ -37,6 +37,9 @@ pub async fn reconcile_once(cfg: &SupervisorConfig, pool: &PgPool, docker_guard:
         }
     };
     let docker_cfg = docker::docker_from(cfg);
+    let want_run = state.supervisor_desired == "running";
+    let hdd_script = cfg.hdd_script.as_deref();
+    let _guard = docker_guard.lock().await;
     let container = match docker::container_state_async(&docker_cfg).await {
         Ok(ContainerState::Running) => "running",
         Ok(ContainerState::Stopped) => "stopped",
@@ -53,9 +56,6 @@ pub async fn reconcile_once(cfg: &SupervisorConfig, pool: &PgPool, docker_guard:
             };
         }
     };
-    let want_run = state.supervisor_desired == "running";
-    let hdd_script = cfg.hdd_script.as_deref();
-    let _guard = docker_guard.lock().await;
     if want_run {
         let hdd = hdd::check_host_hdd(
             &cfg.disk_uuid,

@@ -64,6 +64,69 @@ exit 0
         mock
     }
 
+    /// `inspect` / `ps` fail until the failure marker is removed (simulates Docker API blip).
+    pub fn with_transient_inspect_failure(tag: &str) -> Self {
+        let mut mock = Self::new(tag);
+        let fail = mock.root.join("docker-inspect-fail");
+        fs::write(&fail, "1").unwrap();
+        let docker_bin = mock.docker_bin.clone();
+        let root = mock.root.clone();
+        let log = mock.log.clone();
+        let mut script = fs::File::create(&docker_bin).unwrap();
+        writeln!(
+            script,
+            r#"#!/bin/sh
+LOG="{}"
+FAIL="{}"
+echo "$@" >> "$LOG"
+if [ -f "$FAIL" ] && echo "$@" | grep -qE 'inspect| ps '; then
+  echo "cannot connect to docker daemon" >&2
+  exit 1
+fi
+if echo "$@" | grep -q ' ps -q clob-capture'; then
+  if [ -f "{}/container-running" ]; then echo fakeid; fi
+  exit 0
+fi
+if echo "$@" | grep -q 'inspect'; then
+  if [ -f "{}/container-running" ]; then echo true; else echo false; fi
+  exit 0
+fi
+if echo "$@" | grep -q ' up '; then
+  rm -f "$FAIL"
+  touch "{}/container-running"
+  exit 0
+fi
+if echo "$@" | grep -q ' stop '; then
+  rm -f "{}/container-running"
+  exit 0
+fi
+exit 0
+"#,
+            log.display(),
+            fail.display(),
+            root.display(),
+            root.display(),
+            root.display(),
+            root.display()
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            let mut perms = fs::metadata(&docker_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&docker_bin, perms).unwrap();
+        }
+        mock
+    }
+
+    pub fn clear_transient_docker_failure(&self) {
+        let _ = fs::remove_file(self.root.join("docker-inspect-fail"));
+    }
+
+    pub fn count_compose_up(&self) -> usize {
+        self.calls().matches(" up ").count()
+    }
+
     pub fn new(tag: &str) -> Self {
         let root = std::env::temp_dir().join(format!("cap-sup-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);

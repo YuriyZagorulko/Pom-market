@@ -90,6 +90,9 @@ async fn stop_version_wins_no_compose_up() {
         host_data_dir: mock.root.join("data"),
         disk_source: None,
         hdd_script: Some(ok),
+        db_retry_max_interval_secs: 60,
+        db_acquire_timeout_secs: 30,
+        db_max_connections: 5,
     };
     let guard = Arc::new(Mutex::new(()));
     let report = reconcile_once(&cfg, &pool, &guard).await;

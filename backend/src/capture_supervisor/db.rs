@@ -64,6 +64,74 @@ pub async fn insert_recording_event_pool(
     Ok(())
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct CaptureHealthSnapshot {
+    pub connection_status: String,
+    pub last_heartbeat_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_event_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub subscribed_markets: i32,
+    pub subscribed_tokens: i32,
+    pub events_today: i64,
+    pub parquet_bytes: i64,
+    pub degraded: bool,
+    pub disk_warning: bool,
+    pub detail: Option<serde_json::Value>,
+}
+
+pub async fn load_capture_health(pool: &PgPool) -> Result<CaptureHealthSnapshot, String> {
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    sqlx::query("SELECT set_config('app.role', 'worker', true)")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    let row = sqlx::query_as::<_, (
+        String,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        i32,
+        i32,
+        i64,
+        i64,
+        bool,
+        bool,
+        Option<String>,
+    )>(
+        "SELECT connection_status, last_heartbeat_at, last_event_at, subscribed_markets, subscribed_tokens, events_today, parquet_bytes, degraded, disk_warning, detail FROM clob_capture_health WHERE id = 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    let Some((
+        connection_status,
+        last_heartbeat_at,
+        last_event_at,
+        subscribed_markets,
+        subscribed_tokens,
+        events_today,
+        parquet_bytes,
+        degraded,
+        disk_warning,
+        detail_text,
+    )) = row
+    else {
+        return Err("capture health row missing".into());
+    };
+    let detail = detail_text.and_then(|text| serde_json::from_str(&text).ok());
+    Ok(CaptureHealthSnapshot {
+        connection_status,
+        last_heartbeat_at,
+        last_event_at,
+        subscribed_markets,
+        subscribed_tokens,
+        events_today,
+        parquet_bytes,
+        degraded,
+        disk_warning,
+        detail,
+    })
+}
+
 pub async fn insert_recovery_audit(pool: &PgPool, action: &str, detail: Value) -> Result<(), String> {
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     sqlx::query("SELECT set_config('app.role', 'worker', true)")

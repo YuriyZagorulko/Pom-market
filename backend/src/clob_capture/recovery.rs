@@ -215,7 +215,7 @@ fn classify_parquet(path: &Path) -> Result<SegmentManifest, String> {
     if actual != manifest.sha256 {
         return Err("checksum_mismatch".into());
     }
-    if load_part(path).is_err() {
+  if std::env::var("CLOB_CAPTURE_RECONCILE_DECODE").ok().as_deref() == Some("1") && load_part(path).is_err() {
         return Err("corrupt_segment".into());
     }
     Ok(manifest)
