@@ -10,6 +10,7 @@ on:
     paths:
       - "backend/**"
       - "docker/backend.Dockerfile"
+      - "docker/backend-prebuilt.Dockerfile"
       - "docker/backend-image-verify.sh"
       - "scripts/deploy/build-backend-image.sh"
       - "scripts/deploy/ci-build-backend-image.sh"
@@ -22,6 +23,7 @@ on:
     paths:
       - "backend/**"
       - "docker/backend.Dockerfile"
+      - "docker/backend-prebuilt.Dockerfile"
       - "scripts/deploy/**"
       - ".github/workflows/backend-image.yml"
   workflow_dispatch:
@@ -73,14 +75,44 @@ jobs:
           sudo docker image prune --all --force || true
           df -h /
 
+      - name: Resolve build context path
+        id: build_ctx
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ github.event.inputs.git_ref }}" ]]; then
+            echo "path=build-src" >>"$GITHUB_OUTPUT"
+            echo "manifest=build-src/backend/Cargo.toml" >>"$GITHUB_OUTPUT"
+            echo "cache_workspace=build-src/backend" >>"$GITHUB_OUTPUT"
+          else
+            echo "path=." >>"$GITHUB_OUTPUT"
+            echo "manifest=backend/Cargo.toml" >>"$GITHUB_OUTPUT"
+            echo "cache_workspace=backend" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ steps.build_ctx.outputs.cache_workspace }} -> target
+
+      - name: Cargo build (release)
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path "${{ steps.build_ctx.outputs.manifest }}"
+          for b in pom-api pom-worker pom-clob-capture; do
+            test -x "${{ steps.build_ctx.outputs.path }}/backend/target/release/$b"
+          done
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
       - name: Build and verify (CI)
         env:
           POM_USE_GIT_COMMIT_TIME: "1"
+          POM_USE_HOST_CARGO: "1"
           DOCKER_DEFAULT_PLATFORM: linux/amd64
-          POM_BUILD_CONTEXT: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.git_ref != '' && 'build-src' || '.' }}
+          POM_BUILD_CONTEXT: ${{ steps.build_ctx.outputs.path }}
           REGISTRY_IMAGE: ${{ env.REGISTRY_IMAGE }}
           PULL_PLATFORM: ${{ env.PULL_PLATFORM }}
         run: |

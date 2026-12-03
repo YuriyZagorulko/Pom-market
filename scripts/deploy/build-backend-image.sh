@@ -38,9 +38,21 @@ MANIFEST_ENV="${MANIFEST_DIR}/backend-image.env"
 
 mkdir -p "$MANIFEST_DIR"
 
+DOCKERFILE="${BUILD_CONTEXT}/docker/backend.Dockerfile"
+if [[ "${POM_USE_HOST_CARGO:-0}" == "1" ]]; then
+  DOCKERFILE="${BUILD_CONTEXT}/docker/backend-prebuilt.Dockerfile"
+  for bin in pom-api pom-worker pom-clob-capture; do
+    [[ -x "${BUILD_CONTEXT}/backend/target/release/${bin}" ]] \
+      || fail "POM_USE_HOST_CARGO=1 but missing ${BUILD_CONTEXT}/backend/target/release/${bin} — run cargo build --release --locked"
+  done
+  echo "build-backend-image: using prebuilt host binaries + ${DOCKERFILE}"
+else
+  echo "build-backend-image: full in-Dockerfile cargo build"
+fi
+
 echo "build-backend-image: building ${IMAGE_TAG} (full ${GIT_SHA_FULL}) context=${BUILD_CONTEXT}"
 docker build \
-  -f "${BUILD_CONTEXT}/docker/backend.Dockerfile" \
+  -f "$DOCKERFILE" \
   --build-arg GIT_SHA="$GIT_SHA" \
   --build-arg GIT_SHA_FULL="$GIT_SHA_FULL" \
   --build-arg BUILD_TIME="$BUILD_TIME" \
