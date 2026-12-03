@@ -327,3 +327,4 @@ When implementing new fault-tolerance features, update this table and the Change
 |------|--------|--------|
 | 2025-12-01 | Initial skill | Agent source of truth for Historical Data Recording architecture and rules |
 | 2025-12-02 | Self-healing supervisor + fast reconcile | PG retry, status health, single drive reconcile, disk cache |
+| 2025-12-03 | Capture scope vs copy strategies | `desired_tokens()` is watchlist-only; `strategy_market_tokens()` for catalog; `sync_subscriptions` filters out of scope; Historical Markets API `scope=watchlist\|archive\|all` (default watchlist) |

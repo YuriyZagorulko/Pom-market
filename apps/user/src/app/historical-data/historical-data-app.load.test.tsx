@@ -180,6 +180,22 @@ describe("HistoricalDataApp independent status and markets loading", () => {
     expect(marketsCalls(client)).toHaveLength(2);
   });
 
+  it("requests watchlist scope by default and can switch to archive", async () => {
+    const client = mockClient({
+      status: async () => statusOk,
+      markets: async () => ({ ...marketsOk, total_active: 30, total_archive: 82, total_all: 112, scope: "watchlist" }),
+    });
+    render(<HistoricalDataApp mode="admin" client={client} />);
+    expect(await screen.findByText("Will Iran close the Strait?")).toBeInTheDocument();
+    const firstCall = marketsCalls(client)[0]?.[0] as string;
+    expect(firstCall).toContain("scope=watchlist");
+
+    fireEvent.change(screen.getByLabelText("Catalog scope"), { target: { value: "archive" } });
+    await waitFor(() => expect(marketsCalls(client).length).toBeGreaterThanOrEqual(2));
+    const archiveCall = marketsCalls(client).find(([path]) => String(path).includes("scope=archive"));
+    expect(archiveCall).toBeDefined();
+  });
+
   it("does not apply a stale markets response after a newer request", async () => {
     let resolveFirst: (value: unknown) => void = () => undefined;
     const first = new Promise((resolve) => {

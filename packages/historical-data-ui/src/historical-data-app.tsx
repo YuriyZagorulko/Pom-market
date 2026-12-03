@@ -176,6 +176,8 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [q, setQ] = useState("");
   const [recordingFilter, setRecordingFilter] = useState("");
+  const [catalogScope, setCatalogScope] = useState<"watchlist" | "archive" | "all">("watchlist");
+  const [scopeCounts, setScopeCounts] = useState({ active: 0, archive: 0, all: 0 });
   const [backtestReady, setBacktestReady] = useState(false);
   const [offset, setOffset] = useState(0);
   const [message, setMessage] = useState("");
@@ -223,15 +225,33 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
       if (q.trim()) params.set("q", q.trim());
       if (recordingFilter) params.set("recording", recordingFilter);
       if (backtestReady) params.set("backtest_ready", "true");
+      params.set("scope", catalogScope);
       params.set("limit", "50");
       params.set("offset", String(offset));
-      const list = await client.request<{ items: CatalogItem[]; total: number; total_markets?: number }>(
-        `/api/v1/historical-data/markets?${params}`,
-      );
+      const list = await client.request<{
+        items: CatalogItem[];
+        total: number;
+        total_markets?: number;
+        total_active?: number;
+        total_archive?: number;
+        total_all?: number;
+        scope?: string;
+      }>(`/api/v1/historical-data/markets?${params}`);
       if (reqId !== marketsReqId.current) return;
       setCatalog(list.items || []);
       setTotalRows(list.total || 0);
-      setTotalMarkets(list.total_markets ?? list.total ?? 0);
+      const scopeTotal =
+        catalogScope === "archive"
+          ? (list.total_archive ?? list.total_markets ?? list.total ?? 0)
+          : catalogScope === "all"
+            ? (list.total_all ?? list.total_markets ?? list.total ?? 0)
+            : (list.total_active ?? list.total_markets ?? list.total ?? 0);
+      setTotalMarkets(scopeTotal);
+      setScopeCounts({
+        active: list.total_active ?? 0,
+        archive: list.total_archive ?? 0,
+        all: list.total_all ?? 0,
+      });
       setMarketsError("");
     } catch (err) {
       if (reqId !== marketsReqId.current) return;
@@ -242,7 +262,7 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
     } finally {
       if (reqId === marketsReqId.current) setMarketsLoading(false);
     }
-  }, [backtestReady, client, offset, q, recordingFilter]);
+  }, [backtestReady, catalogScope, client, offset, q, recordingFilter]);
 
   const loadStorage = useCallback(async () => {
     if (!isAdmin) return;
@@ -425,8 +445,10 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
 
   const pageLabel = useMemo(() => {
     const end = Math.min(offset + 50, totalRows);
-    return `${offset + 1}–${end} of ${totalRows} (${totalMarkets} markets)`;
-  }, [offset, totalMarkets, totalRows]);
+    const scopeLabel =
+      catalogScope === "archive" ? "archive" : catalogScope === "all" ? "all markets" : "watchlist";
+    return `${offset + 1}–${end} of ${totalRows} (${totalMarkets} ${scopeLabel})`;
+  }, [catalogScope, offset, totalMarkets, totalRows]);
 
   function toggleGroup(id: string) {
     setExpanded((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -833,6 +855,18 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
             </article>
           ) : null}
           <div className="filter-toolbar">
+            <select
+              value={catalogScope}
+              aria-label="Catalog scope"
+              onChange={(e) => {
+                setCatalogScope(e.target.value as "watchlist" | "archive" | "all");
+                setOffset(0);
+              }}
+            >
+              <option value="watchlist">Watchlist ({scopeCounts.active})</option>
+              <option value="archive">Archive ({scopeCounts.archive})</option>
+              <option value="all">All ({scopeCounts.all})</option>
+            </select>
             <input placeholder="Search name, slug, condition, event" value={q} onChange={(e) => { setQ(e.target.value); setOffset(0); }} />
             <select value={recordingFilter} onChange={(e) => { setRecordingFilter(e.target.value); setOffset(0); }}>
               <option value="">Any recording</option>
@@ -848,6 +882,11 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
             </button>
           </div>
           {message ? <p className="warn">{message}</p> : null}
+          {catalogScope === "archive" ? (
+            <p className="muted">
+              Archive markets have historical Parquet data but are not in the current capture watchlist. They are not active recording targets.
+            </p>
+          ) : null}
           {marketsLoading && !marketsError && catalog.length === 0 ? <p className="muted">Loading markets…</p> : null}
           {marketsError ? (
             <div className="hd-markets-error">

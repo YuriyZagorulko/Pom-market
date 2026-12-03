@@ -1,6 +1,6 @@
 //! Capture manifests. Events stay in Parquet. These queries do not write live or paper rows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -786,44 +786,62 @@ pub async fn interrupt_capturing(tx: &mut Tx<'_>) -> Result<u64, String> {
     Ok(result.rows_affected())
 }
 
+/// Persistent CLOB capture scope: watchlist markets with `record_enabled` only.
+/// Copy-strategy market subscriptions are exposed via [`strategy_market_tokens`] for catalog metadata, not capture.
 pub async fn desired_tokens(tx: &mut Tx<'_>) -> Result<Vec<DesiredToken>, String> {
-    let mut parts = Vec::new();
+    Ok(merge_targets(watchlist_desired_tokens(tx).await?))
+}
+
+/// Copy-trading markets used for catalog/strategy metadata. Does not authorize persistent capture.
+pub async fn strategy_market_tokens(tx: &mut Tx<'_>) -> Result<Vec<DesiredToken>, String> {
     let enabled_strategies: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM copy_strategies WHERE enabled")
         .fetch_one(&mut **tx)
         .await
         .map_err(|err| err.to_string())?;
-    if enabled_strategies > 0 {
-        let strategies = sqlx::query_as::<_, StrategyToken>(
-            "SELECT s.id::text AS consumer, s.allowed_markets, e.condition_id, e.token_id, COALESCE(e.outcome, '') AS outcome
-             FROM copy_strategies s
-             JOIN source_traders t ON t.id = s.source_trader_id
-             JOIN source_events e ON lower(e.source_wallet) = lower(t.wallet_address)
-             WHERE s.enabled AND e.condition_id IS NOT NULL AND e.event_ts > now() - interval '7 days'
-             UNION
-             SELECT s.id::text, s.allowed_markets, p.condition_id, p.token_id, COALESCE(p.outcome, '')
-             FROM copy_strategies s
-             JOIN positions p ON p.strategy_id = s.id
-             WHERE s.enabled AND p.condition_id IS NOT NULL AND p.open_shares > 0",
-        )
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(|err| err.to_string())?;
-        for row in strategies {
-            if !market_allowed(&row.allowed_markets, &row.condition_id, &row.token_id) {
-                continue;
-            }
-            let mut consumers = std::collections::BTreeSet::new();
-            consumers.insert(format!("strategy:{}", row.consumer));
-            parts.push(DesiredToken { condition_id: row.condition_id, token_id: row.token_id, outcome: row.outcome, consumers });
-        }
+    if enabled_strategies == 0 {
+        return Ok(Vec::new());
     }
+    let strategies = sqlx::query_as::<_, StrategyToken>(
+        "SELECT s.id::text AS consumer, s.allowed_markets, e.condition_id, e.token_id, COALESCE(e.outcome, '') AS outcome
+         FROM copy_strategies s
+         JOIN source_traders t ON t.id = s.source_trader_id
+         JOIN source_events e ON lower(e.source_wallet) = lower(t.wallet_address)
+         WHERE s.enabled AND e.condition_id IS NOT NULL AND e.event_ts > now() - interval '7 days'
+         UNION
+         SELECT s.id::text, s.allowed_markets, p.condition_id, p.token_id, COALESCE(p.outcome, '')
+         FROM copy_strategies s
+         JOIN positions p ON p.strategy_id = s.id
+         WHERE s.enabled AND p.condition_id IS NOT NULL AND p.open_shares > 0",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    let mut parts = Vec::new();
+    for row in strategies {
+        if !market_allowed(&row.allowed_markets, &row.condition_id, &row.token_id) {
+            continue;
+        }
+        let mut consumers = BTreeSet::new();
+        consumers.insert(format!("strategy:{}", row.consumer));
+        parts.push(DesiredToken {
+            condition_id: row.condition_id,
+            token_id: row.token_id,
+            outcome: row.outcome,
+            consumers,
+        });
+    }
+    Ok(merge_targets(parts))
+}
+
+async fn watchlist_desired_tokens(tx: &mut Tx<'_>) -> Result<Vec<DesiredToken>, String> {
     let watches = watchlist(tx).await?;
     let outcome_map = outcomes_by_watchlist(tx).await.unwrap_or_default();
+    let mut parts = Vec::new();
     for row in watches {
         if !row.record_enabled {
             continue;
         }
-        let mut consumers = std::collections::BTreeSet::new();
+        let mut consumers = BTreeSet::new();
         consumers.insert(format!("watch:{}", row.id));
         if let Some(outcomes) = outcome_map.get(&row.id) {
             for outcome in outcomes {
@@ -851,7 +869,15 @@ pub async fn desired_tokens(tx: &mut Tx<'_>) -> Result<Vec<DesiredToken>, String
             }
         }
     }
-    Ok(merge_targets(parts))
+    Ok(parts)
+}
+
+async fn capture_allowed_token_ids(tx: &mut Tx<'_>) -> Result<BTreeSet<String>, String> {
+    Ok(watchlist_desired_tokens(tx)
+        .await?
+        .into_iter()
+        .map(|row| row.token_id)
+        .collect())
 }
 
 #[derive(sqlx::FromRow)]
@@ -872,13 +898,33 @@ fn market_allowed(allowed: &Value, condition_id: &str, token_id: &str) -> bool {
 }
 
 pub async fn sync_subscriptions(tx: &mut Tx<'_>, desired: &[DesiredToken]) -> Result<(), String> {
-    let wanted: Vec<String> = desired.iter().map(|row| row.token_id.clone()).collect();
+    let allowed = capture_allowed_token_ids(tx).await?;
+    let mut rejected_conditions = BTreeSet::new();
+    let scoped: Vec<&DesiredToken> = desired
+        .iter()
+        .filter(|row| {
+            if allowed.contains(&row.token_id) {
+                true
+            } else {
+                rejected_conditions.insert(row.condition_id.clone());
+                false
+            }
+        })
+        .collect();
+    if !rejected_conditions.is_empty() {
+        tracing::debug!(
+            condition_ids = ?rejected_conditions,
+            reason = "outside_capture_watchlist_scope",
+            "skipping persistent clob capture subscriptions"
+        );
+    }
+    let wanted: Vec<String> = scoped.iter().map(|row| row.token_id.clone()).collect();
     sqlx::query("UPDATE clob_capture_subscriptions SET ended_at = now() WHERE ended_at IS NULL AND NOT (token_id = ANY($1))")
         .bind(&wanted)
         .execute(&mut **tx)
         .await
         .map_err(|err| err.to_string())?;
-    for row in desired {
+    for row in scoped {
         let consumers = json!(row.consumers.iter().collect::<Vec<_>>());
         sqlx::query(
             "INSERT INTO clob_capture_subscriptions (condition_id, token_id, outcome, consumers) VALUES ($1, $2, $3, $4)

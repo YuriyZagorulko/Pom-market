@@ -95,7 +95,7 @@ export default function HistoricalReplayPage() {
     setCatalogError("");
     try {
       const body = await client.request<{ items: ReplayCatalogMarket[]; error?: string }>(
-        "/api/v1/historical-data/markets?limit=400",
+        "/api/v1/historical-data/markets?limit=400&scope=all",
       );
       setCatalog(body.items ?? []);
       setCatalogError(body.error ?? "");

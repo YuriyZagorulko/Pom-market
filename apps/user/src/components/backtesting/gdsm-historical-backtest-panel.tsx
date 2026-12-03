@@ -79,7 +79,7 @@ export function GdsmHistoricalBacktestPanel({ showTitle = true }: { showTitle?: 
 
   async function loadCatalog(refresh: boolean) {
     setMessage("");
-    const params = new URLSearchParams({ limit: "200" });
+    const params = new URLSearchParams({ limit: "200", scope: "all" });
     if (refresh) params.set("refresh", "true");
     const body = await client.request<{
       items: Array<{

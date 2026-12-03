@@ -11,8 +11,8 @@ mod sources;
 pub mod supervisor_client;
 
 pub use compose::{
-    catalog_recording_flags, list_markets, market_detail, quality_overview, recording_flags, storage_overview, status_overview,
-    MarketListQuery, RecordingFlags,
+    catalog_membership, catalog_recording_flags, list_markets, market_detail, quality_overview, recording_flags, storage_overview,
+    status_overview, MarketCatalogScope, MarketListQuery, RecordingFlags,
 };
 pub use sources::{unified_markets, UnifiedMarket};
 pub use import::{

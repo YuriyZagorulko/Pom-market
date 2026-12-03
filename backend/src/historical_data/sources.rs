@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::clob_capture::{desired_tokens, outcomes_by_watchlist, watchlist};
+use crate::clob_capture::{outcomes_by_watchlist, strategy_market_tokens, watchlist};
 use crate::db::Tx;
 use crate::historical_backtest::Catalog;
 
@@ -84,8 +84,8 @@ pub async fn unified_markets(tx: &mut Tx<'_>, catalog: &Catalog) -> Result<BTree
             entry.outcomes = items.iter().map(|o| (o.name.clone(), o.token_id.clone())).collect();
         }
     }
-    let desired = desired_tokens(tx).await?;
-    for token in &desired {
+    let strategies = strategy_market_tokens(tx).await?;
+    for token in &strategies {
         let entry = map.entry(token.condition_id.clone()).or_insert_with(|| UnifiedMarket::new(token.condition_id.clone()));
         for consumer in &token.consumers {
             if let Some(id) = consumer.strip_prefix("strategy:") {

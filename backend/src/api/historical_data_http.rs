@@ -50,6 +50,7 @@ struct ListParams {
     sort: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
+    scope: Option<String>,
     refresh: Option<bool>,
     action: Option<String>,
     condition: Option<String>,
@@ -73,6 +74,7 @@ async fn markets(State(state): State<AppState>, headers: HeaderMap, Query(query)
         sort: query.sort,
         limit: query.limit,
         offset: query.offset,
+        scope: query.scope,
     })
     .await
     .map_err(bad)?;

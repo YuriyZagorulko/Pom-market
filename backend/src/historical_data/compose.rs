@@ -14,6 +14,23 @@ use crate::historical_data::sources::{sources_payload, unified_markets, UnifiedM
 use crate::db::Tx;
 use crate::historical_backtest::{load_catalog, Catalog, MarketEntry};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarketCatalogScope {
+    Watchlist,
+    Archive,
+    All,
+}
+
+impl MarketListQuery {
+    pub fn resolved_scope(&self) -> MarketCatalogScope {
+        match self.scope.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            Some(s) if s == "archive" => MarketCatalogScope::Archive,
+            Some(s) if s == "all" => MarketCatalogScope::All,
+            _ => MarketCatalogScope::Watchlist,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct MarketListQuery {
     pub q: Option<String>,
@@ -23,6 +40,27 @@ pub struct MarketListQuery {
     pub sort: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    /// `watchlist` (default) | `archive` | `all`
+    pub scope: Option<String>,
+}
+
+/// Catalog bucket for a unified market row (watchlist membership is `watch_id`, not `record_enabled` alone).
+pub fn catalog_membership(row: &UnifiedMarket, catalog: &Catalog, has_segment_stats: bool) -> &'static str {
+    if row.watch_id.is_some() {
+        "watchlist"
+    } else if row.sources.contains("archive") || catalog.markets.contains_key(&row.condition_id) || has_segment_stats {
+        "archive"
+    } else {
+        "other"
+    }
+}
+
+fn scope_matches(scope: MarketCatalogScope, membership: &str) -> bool {
+    match scope {
+        MarketCatalogScope::Watchlist => membership == "watchlist",
+        MarketCatalogScope::Archive => membership == "archive",
+        MarketCatalogScope::All => true,
+    }
 }
 
 #[derive(Clone, sqlx::FromRow, Default)]
@@ -168,6 +206,19 @@ pub async fn list_markets(tx: &mut Tx<'_>, catalog: &Catalog, query: &MarketList
     for (condition_id, _) in &stats {
         unified.entry(condition_id.clone()).or_insert_with(|| UnifiedMarket::new(condition_id.clone()));
     }
+    let scope = query.resolved_scope();
+    let mut total_active = 0usize;
+    let mut total_archive = 0usize;
+    let mut total_other = 0usize;
+    for row in unified.values() {
+        let has_stats = stats.contains_key(&row.condition_id);
+        match catalog_membership(row, catalog, has_stats) {
+            "watchlist" => total_active += 1,
+            "archive" => total_archive += 1,
+            _ => total_other += 1,
+        }
+    }
+    let total_all = total_active + total_archive + total_other;
     let subs = subscribed_tokens(tx).await?;
     let sub_conditions = subscribed_conditions(tx).await?;
     let prefs = settings(tx).await?;
@@ -175,6 +226,11 @@ pub async fn list_markets(tx: &mut Tx<'_>, catalog: &Catalog, query: &MarketList
     let needle = query.q.as_deref().unwrap_or("").trim().to_lowercase();
     let mut items: Vec<Value> = Vec::new();
     for row in unified.into_values() {
+        let has_stats = stats.contains_key(&row.condition_id);
+        let membership = catalog_membership(&row, catalog, has_stats);
+        if !scope_matches(scope, membership) {
+            continue;
+        }
         let stat = stats.get(&row.condition_id).cloned().unwrap_or_else(|| ConditionStats {
             condition_id: row.condition_id.clone(),
             ..Default::default()
@@ -200,6 +256,8 @@ pub async fn list_markets(tx: &mut Tx<'_>, catalog: &Catalog, query: &MarketList
         let mut payload = market_json(&row, &stat, catalog_entry, &flags, &recording, &quality, backtest);
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("kind".into(), json!("market"));
+            obj.insert("catalog_scope".into(), json!(membership));
+            obj.insert("in_capture_scope".into(), json!(row.watch_id.is_some()));
         }
         items.push(payload);
     }
@@ -221,9 +279,18 @@ pub async fn list_markets(tx: &mut Tx<'_>, catalog: &Catalog, query: &MarketList
     }
     let total_rows = catalog_rows.len();
     let page = paginate_catalog_rows(catalog_rows, offset, limit as usize);
+    let scope_label = match scope {
+        MarketCatalogScope::Watchlist => "watchlist",
+        MarketCatalogScope::Archive => "archive",
+        MarketCatalogScope::All => "all",
+    };
     Ok(json!({
         "total": total_rows,
         "total_markets": total_markets,
+        "total_active": total_active,
+        "total_archive": total_archive,
+        "total_all": total_all,
+        "scope": scope_label,
         "items": page,
         "catalog_indexed": catalog.indexed,
         "view": "grouped",

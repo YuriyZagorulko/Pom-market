@@ -31,6 +31,7 @@ pub use logic::{
 pub use recovery::{reconcile_capture, unrecoverable_outage, RecoveryGap, RecoveryReport};
 pub use store::{
     add_watch, close_open_gaps, close_session, desired_tokens, finish_supervisor_operation, gaps, health, insert_gap, insert_segment,
+    strategy_market_tokens,
     open_gap_count,
     interrupt_capturing, open_session, outcomes_by_watchlist, record_supervisor_reconcile, remove_watch, replace_watch_outcomes,
     request_recording_start, request_recording_stop, segments, set_settings, set_watch_recording, settings, supervisor_state, sync_subscriptions,
