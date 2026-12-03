@@ -13,7 +13,7 @@ pub use audit::{
     MarketContext, PnlSlice, StateSlice, AUDIT_VERSION,
 };
 pub use engine::{
-    friction, pair_ok, paper_10k, post_only_bid, release_orders, replay, resting_pair_economics, screen_market,
+    friction, max_second_leg_price, pair_ok, paper_10k, post_only_bid, release_orders, replay, resting_pair_economics, screen_market,
     normalize_engine_after_load, reconcile_duplicates_after_load, screen_market_checks, screen_meta, step,
     Aggressor, Book, EngineState, FillQuality, FillRecord, GdsmConfig,
     SelectionMode,

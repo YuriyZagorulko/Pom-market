@@ -130,12 +130,12 @@ Defaults are from `gdsm::paper_10k()` in `engine.rs` unless the user passes cust
 | `max_daily_loss_usd` | USD; `0` = off | `500` | `daily_loss_hit` cancels quoting |
 | `min_reprice_ticks` | ticks | `1` | `manage_resting_leg` HOLD vs REPLACE |
 | `reprice_cooldown_secs` | seconds | `30` | same |
-| `max_reprices_per_market` | count / hour | `12` | same |
+| `max_reprices_per_market` | count / rolling 3600s window | `12` | `manage_resting_leg`; window expires even without a successful replace |
 | `max_order_age_secs` | seconds | `3600` | stale resting cancel |
 
-**Resting repricing (paper):** each quote step calls `reprice_resting_for_market` before new bids. REPLACE schedules `CancelPending`, queues `pending_replaces` (`target_shares`, `replaces_order_id`), and only places after `apply_cancels`. Per tick: `apply_trades` → `apply_cancels` → `apply_pending_replaces` (fills may land while cancel is pending). `normalize_engine_after_load` runs when `engine_state` is read from DB. Stats `cancelled` increment on `CANCEL_ORDER_EFFECTIVE` only.
+**Resting repricing (paper):** each quote step calls `reprice_resting_for_market` before new bids. REPLACE schedules `CancelPending`, queues `pending_replaces` (`target_shares`, `replaces_order_id`), and only places after `apply_cancels`. Per tick: `apply_trades` → `apply_cancels` → `apply_pending_replaces` (fills may land while cancel is pending). `normalize_engine_after_load` runs when `engine_state` is read from DB. Stats `cancelled` increment on `CANCEL_ORDER_EFFECTIVE` only. The reprice window (`REPRICE_WINDOW_SECS` = 3600) is evaluated on every HOLD/REPLACE decision from `window_start_ts`; reaching `max_reprices_per_market` does not hold forever. Cooldown still uses `last_reprice_ts`. Event/halt/daily-loss `cancel_all` clears `pending_replaces` (stale replace prices) but does **not** reset `reprice_trackers`.
 
-**Quote modes** (`QuoteMode`): `simultaneous`, `asymmetric`, `sequential`, `hybrid` (migration `0049` added `sequential`). Asymmetric and sequential share one-leg-then-other logic; hybrid quotes both legs only when simultaneous pair is economic.
+**Quote modes** (`QuoteMode`): `simultaneous`, `asymmetric`, `sequential`, `hybrid` (migration `0049` added `sequential`). Asymmetric and sequential share one-leg-then-other logic; hybrid quotes both legs only when the simultaneous book pair is economic **and inventory is balanced** (no unpaired excess on either leg). With YES-only or NO-only inventory, or **partial imbalance** (e.g. YES 100 / NO 80), Hybrid switches to inventory-aware quoting on the deficit leg only: `max_second_leg_price = max_pair_cost - avg_filled_other - min_net_edge` (tightened for friction), candidate `min(post_only_bid, cap)`, never using a live other-leg bid as a stand-in for fill average. If the capped price is not a valid post-only bid, Hybrid waits. `place_leg_internal` and pending replaces re-check `pair_ok` against inventory average so fill, reprice, event restore, and worker restart cannot bypass the cap. Fill rejection via `pair_price_breaks` stays strict. Selection still uses book `resting_pair_economics` (unchanged thresholds).
 
 **Sim modes** (`SimMode`): `conservative` (ignores ambiguous/limit prints unless rules allow), `optimistic` (queue estimate at limit).
 
@@ -151,6 +151,8 @@ UI editable limits: see form in `apps/user/src/app/gdsm/[id]/page.tsx` (subset o
 | Merge at most current paired shares | `merge_market` uses `inv.paired()` | — |
 | Merge idempotency | Key `merge:{condition}:{next_merged}` in `merge_keys`; test `merge_is_idempotent` | Re-processing same engine state without keys could duplicate (persistence relies on serialized `merge_keys`) |
 | No merge if pair economics fail | `pair_ok(cfg, yes_avg, no_avg)` | Uses **average** costs, not marginal |
+| One-sided Hybrid second-leg cap | `max_second_leg_price` + `adjust_bid_for_inventory` | Live other-leg resting bid is not used as inventory cost |
+| Placement/reprice pair check | `placement_pair_economics_ok` in `place_leg_internal` and `apply_pending_replaces` | First-leg with empty other inventory is not gated on the other ask |
 | Limits before each new order | `place_leg` checks unpaired, group, deploy, cash | — |
 | Partial fills update orders + capital | `apply_trades` | — |
 | Fill idempotency (per tick) | `fill_keys` + per-print `seen` set `{print.id}:{order.id}` | Journal uses `ON CONFLICT DO NOTHING` on `idempotency_key` |
@@ -300,4 +302,5 @@ bash scripts/test-integration.sh
 
 | Date | Change | Reason |
 |------|--------|--------|
+| 2026-12-03 | Hybrid one-sided quoting uses inventory average + `max_second_leg_price`; reprice window expires without a successful replace; event mass-cancel drops pending replaces; unified `pair_ok` on place/reprice/replace | Production Hybrid simultaneous bids ignored filled-leg average (`geopolitical-gdsm-paper-10k`) |
 | 2025-11-30 | Initial skill from codebase survey (`0048`/`0049`, engine, store, runtime, worker, user/admin UI) | Establish agent source of truth for GDSM |
