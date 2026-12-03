@@ -1,7 +1,7 @@
 # Unified production backend image: pom-api, pom-worker, pom-clob-capture (same Git revision).
 # Build: scripts/deploy/build-backend-image.sh (sets GIT_SHA + immutable tag).
 
-FROM rust:1-bookworm AS build
+FROM rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS build
 ENV CARGO_BUILD_JOBS=2
 WORKDIR /src
 COPY backend/Cargo.toml backend/Cargo.lock ./
@@ -13,7 +13,7 @@ RUN cargo build --release --locked \
     && test -x target/release/pom-worker \
     && test -x target/release/pom-clob-capture
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 ARG GIT_SHA=unknown
 ARG GIT_SHA_FULL=unknown
 ARG BUILD_TIME=unknown

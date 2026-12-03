@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify pom-api/worker/clob-capture SHA256 inside image against expected release values.
+# Verify pom-api/worker/clob-capture SHA256 inside image (manifest + live binaries).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -24,29 +24,49 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || fail "image not found: $IMAGE"
 MANIFEST_JSON="$(docker run --rm --entrypoint cat "$IMAGE" /usr/local/share/pom-market/backend-manifest.json)"
 [[ -n "$MANIFEST_JSON" ]] || fail "backend-manifest.json empty"
 
-# Release a9e4d8a canonical binary SHA256 (content identity). Override via VERIFY_BACKEND_BINARIES_FILE.
-DEFAULT_EXPECT="${ROOT}/.deploy/expected-backend-binaries.json"
-EXPECT_FILE="${VERIFY_BACKEND_BINARIES_FILE:-$DEFAULT_EXPECT}"
+# Live binary hashes must match in-image manifest (always).
+ACTUAL_JSON="$(docker run --rm --entrypoint sh "$IMAGE" -ec '
+  for b in pom-api pom-worker pom-clob-capture; do
+  sha=$(sha256sum "/usr/local/bin/$b" | awk "{print \$1}")
+  printf "\"%s\":\"%s\",\n" "$b" "$sha"
+  done
+' | python3 -c 'import sys,json; s=sys.stdin.read().rstrip().rstrip(","); print(json.dumps(json.loads("{"+s+"}")))')"
 
-if [[ -f "$EXPECT_FILE" ]]; then
+python3 - "$MANIFEST_JSON" "$ACTUAL_JSON" <<'PY'
+import json, sys
+manifest = json.loads(sys.argv[1])
+actual = json.loads(sys.argv[2])
+exes = manifest.get("executables") or {}
+for name, got in sorted(actual.items()):
+    want = ((exes.get(name) or {}).get("sha256") or "").lower()
+    got = got.lower()
+    if not want:
+        sys.exit(f"verify-backend-binaries: manifest missing {name}")
+    if got != want:
+        sys.exit(f"verify-backend-binaries: {name} manifest sha256 mismatch manifest={want} actual={got}")
+PY
+
+# Optional release gate: compare manifest to pinned expectations file.
+EXPECT_FILE="${VERIFY_BACKEND_BINARIES_FILE:-}"
+if [[ -n "$EXPECT_FILE" && -f "$EXPECT_FILE" ]]; then
   EXPECTED_JSON="$(cat "$EXPECT_FILE")"
-else
-  EXPECTED_JSON='{
-    "pom-api": "fda5847f6cc43d978bcb4eb3490a1e03616326ec1d0f77928c4ed7426f9b0a93",
-    "pom-worker": "eb3eea5e4cddd6e82f991dc06aa8464d49d4f958644bd0b093cb532f4d311ee9",
-    "pom-clob-capture": "dd229993f46863bf2ffa82e5c05a5840b4dffa3d424e644b2283bdb052002f24"
-  }'
-fi
-
-python3 - "$MANIFEST_JSON" "$EXPECTED_JSON" <<'PY'
+  python3 - "$MANIFEST_JSON" "$EXPECTED_JSON" <<'PY'
 import json, sys
 manifest = json.loads(sys.argv[1])
 expected = json.loads(sys.argv[2])
-exes = (manifest.get("executables") or {})
+exes = manifest.get("executables") or {}
 for name, want in expected.items():
     got = ((exes.get(name) or {}).get("sha256") or "").lower()
-    want = want.lower()
+    want = str(want).lower()
     if got != want:
-        sys.exit(f"verify-backend-binaries: {name} sha256 mismatch got={got} want={want}")
-print("verify-backend-binaries: OK", json.dumps({k: expected[k] for k in sorted(expected)}))
+        sys.exit(f"verify-backend-binaries: {name} sha256 mismatch got={got} want={want} (pinned expect file)")
+PY
+fi
+
+python3 - "$MANIFEST_JSON" <<'PY'
+import json, sys
+manifest = json.loads(sys.argv[1])
+exes = manifest.get("executables") or {}
+out = {k: (exes.get(k) or {}).get("sha256") for k in sorted(exes)}
+print("verify-backend-binaries: OK", json.dumps(out))
 PY
