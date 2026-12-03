@@ -3,6 +3,7 @@
 import { useMemo } from "react";
 import {
   canReplayMarket,
+  conditionIdPreview,
   marketLabel,
   marketSearchHaystack,
   metadataBlockers,
@@ -56,7 +57,9 @@ export function HistoricalReplayMarketPicker({
 
   function selectAllReady() {
     const next: Record<string, boolean> = {};
-    for (const row of visible.filter(canReplayMarket)) next[row.condition_id] = true;
+    for (const row of visible.filter(canReplayMarket)) {
+      if (row.condition_id?.trim()) next[row.condition_id] = true;
+    }
     onSelected(next);
     onSelectionMode("pick");
   }
@@ -116,24 +119,28 @@ export function HistoricalReplayMarketPicker({
             </tr>
           </thead>
           <tbody>
-            {visible.map((row) => {
+            {visible.map((row, index) => {
               const blockers = metadataBlockers(row);
               const ok = canReplayMarket(row);
-              const checked = selectionMode === "all" ? ok : Boolean(selected[row.condition_id]);
+              const id = row.condition_id?.trim() ?? "";
+              const rowKey = id || row.yes_token_id || `row-${index}`;
+              const checked = selectionMode === "all" ? ok : Boolean(id && selected[id]);
               return (
-                <tr key={row.condition_id} style={{ opacity: ok ? 1 : 0.72 }}>
+                <tr key={rowKey} style={{ opacity: ok ? 1 : 0.72 }}>
                   <td>
                     <input
                       type="checkbox"
                       checked={checked}
-                      disabled={!ok || selectionMode === "all"}
+                      disabled={!ok || !id || selectionMode === "all"}
                       aria-label={`Select ${marketLabel(row)}`}
-                      onChange={(event) => toggle(row.condition_id, event.target.checked)}
+                      onChange={(event) => {
+                        if (id) toggle(id, event.target.checked);
+                      }}
                     />
                   </td>
                   <td>
                     <strong style={{ display: "block", fontWeight: 600 }}>{marketLabel(row)}</strong>
-                    <span className="muted small">{row.condition_id.slice(0, 18)}…</span>
+                    <span className="muted small">{conditionIdPreview(row)}</span>
                   </td>
                   <td className="small">
                     {fmtMs(row.first_ms)}

@@ -392,13 +392,15 @@ mod tests {
     }
 
     #[test]
-    fn api_catalog_overlay_is_read_only() {
+    fn api_catalog_mount_in_prod_compose_is_read_only() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-        let overlay = std::fs::read_to_string(format!("{root}/docker-compose.prod-clob-catalog.yml")).unwrap();
-        assert!(overlay.contains("CLOB_CAPTURE_CATALOG_READ_ONLY: \"1\""));
-        assert!(overlay.contains("read_only: true"));
-        assert!(overlay.contains("create_host_path: false"));
-        assert!(!overlay.contains("  clob-capture:"));
+        let prod = std::fs::read_to_string(format!("{root}/docker-compose.prod.yml")).unwrap();
+        assert!(prod.contains("CLOB_CAPTURE_CATALOG_READ_ONLY: \"1\""));
+        assert!(prod.contains("CLOB_CAPTURE_MOUNT_GUARD: \"1\""));
+        assert!(prod.contains("read_only: true"));
+        assert!(prod.contains("create_host_path: false"));
+        assert!(prod.contains("target: /data/market_capture"));
+        assert!(!prod.contains("clob-capture:"));
     }
 
     #[test]

@@ -87,4 +87,8 @@ done
 bash scripts/verify-migration-checksums.sh
 bash scripts/verify-embedded-migrations.sh
 
+if [[ "$COMPOSE_FILE" == "docker-compose.prod.yml" ]]; then
+  ENV_FILE="$ENV_FILE" COMPOSE_FILE="$COMPOSE_FILE" bash scripts/deploy/validate-clob-compose.sh
+fi
+
 echo "validate: OK ($COMPOSE_FILE, $ENV_FILE)"

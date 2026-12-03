@@ -6,7 +6,8 @@ Repository-prepared guide for the **first production deploy**. This document doe
 
 | Artifact | Purpose |
 |----------|---------|
-| `docker-compose.prod.yml` | Core stack (Postgres, migrate, api, worker, admin, user) |
+| `docker-compose.prod.yml` | Core stack + **API read-only CLOB catalog mount** (single Coolify file) |
+| `docs/deployment/CLOB_COOLIFY_STORAGE.md` | HDD binds, env, worker retention decision |
 | `docker-compose.capture.yml` | CLOB capture only (manual start) |
 | `.env.production.example` | Env template (no secrets) |
 | `scripts/deploy/validate.sh` | Pre-flight validation |
@@ -38,9 +39,10 @@ flowchart TB
   A -->|proxy /api/*| API
   APIopt --> API
   W --> PG
+  API -->|read-only catalog| HDD
   API --> PG
   M --> PG
-  CAP --> HDD
+  CAP -->|read-write capture| HDD
   CAP -.->|worker DB desired_tokens| PG
 ```
 
@@ -156,7 +158,7 @@ Flow:
 3. `desired_tokens()` merges watchlist + copy strategies for WebSocket subscription.
 4. **Capture process must be running** for parquet segments on HDD.
 5. Purge/import/quality APIs read catalog + on-disk segments under guarded `CLOB_CAPTURE_DATA_DIR`.
-6. On the capture host, add overlay **`docker-compose.prod-clob-catalog.yml`** so API mounts HDD **read-only** with `CLOB_CAPTURE_CATALOG_READ_ONLY=1` (still fail-closed without mount/marker/UUID; no write probe).
+6. **`docker-compose.prod.yml`** already mounts the HDD into **api** read-only with `CLOB_CAPTURE_CATALOG_READ_ONLY=1` (fail-closed without mount/marker/UUID; no write probe). Coolify uses that file only — see `docs/deployment/CLOB_COOLIFY_STORAGE.md`.
 
 Catalog lives in **PostgreSQL** (survives container recreate). Removing a catalog row does **not** auto-delete parquet on HDD (purge is explicit with `confirm: DELETE`).
 

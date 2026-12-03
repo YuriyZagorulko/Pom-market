@@ -27,15 +27,24 @@ export type ResolvedTimeRange = {
 };
 
 export function marketLabel(row: ReplayCatalogMarket) {
-  return (row.question?.trim() || row.condition_id).slice(0, 120);
+  const text = row.question?.trim() || row.condition_id?.trim() || "";
+  return (text || "Unknown market").slice(0, 120);
 }
 
 export function marketSearchHaystack(row: ReplayCatalogMarket) {
-  return `${row.question ?? ""} ${row.condition_id} ${row.condition_id}`.toLowerCase();
+  const id = row.condition_id ?? "";
+  return `${row.question ?? ""} ${id} ${id}`.toLowerCase();
+}
+
+export function conditionIdPreview(row: ReplayCatalogMarket, max = 18) {
+  const id = row.condition_id?.trim() || "";
+  if (!id) return "—";
+  return id.length <= max ? id : `${id.slice(0, max)}…`;
 }
 
 export function metadataBlockers(row: ReplayCatalogMarket): string[] {
   const blockers: string[] = [];
+  if (!row.condition_id?.trim()) blockers.push("Missing condition id");
   const no = row.no_token_id?.trim() ?? "";
   if (!row.yes_token_id?.trim()) blockers.push("Missing YES token");
   if (!no) blockers.push("Missing NO token");

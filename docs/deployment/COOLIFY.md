@@ -13,9 +13,11 @@
 | `admin` | `docker/admin.Dockerfile` | 4322 | Yes | HTTP `/` |
 | `user` | `docker/user.Dockerfile` | 4323 | Yes | `GET /health` |
 
-Compose file: **`docker-compose.prod.yml`** (repository root).
+Compose file: **`docker-compose.prod.yml`** only (repository root). **Do not** add a second compose file in Coolify for CLOB catalog — API HDD binds are already in this file.
 
 Browser traffic: HTTPS → Coolify proxy → **user** / **admin**. Next.js proxies `/api/*` to `http://api:4321`. Worker and Postgres are internal only.
+
+**CLOB Parquet (API):** read-only bind of `/mnt/pommarket-clob/market_capture`, mount guard on, catalog read-only mode. Capture writers use **`docker-compose.capture.yml`** separately — see [CLOB_COOLIFY_STORAGE.md](CLOB_COOLIFY_STORAGE.md).
 
 **Trading safety:** `CONFIRM_LIVE_TRADING` is forced to `"false"` on api/worker in compose. No auto-enable of strategies on restart.
 
@@ -52,7 +54,10 @@ Pre-deploy on server or CI:
 
 ```bash
 COMPOSE_FILE=docker-compose.prod.yml bash scripts/deploy/validate.sh
+bash scripts/deploy/test-validate-clob-gate.sh
 ```
+
+Optional host overrides (Coolify env UI): `CLOB_CAPTURE_HOST_DATA`, `CLOB_CAPTURE_DISK_UUID` — defaults match production Seagate layout in compose.
 
 ---
 
@@ -141,6 +146,8 @@ docker compose -f docker-compose.prod.yml logs worker --tail=100
 | CORS / login redirect | `USER_ORIGIN` / `ADMIN_ORIGIN` mismatch with browser URL |
 | Worker restarts | API not healthy; check `CONFIRM_LIVE_TRADING` and DB |
 | Live orders | Should be impossible: `CONFIRM_LIVE_TRADING=false` + product gates in code |
+| Historical Data / catalog 5xx | HDD not mounted on host, marker missing, wrong UUID, or bind path — see [CLOB_COOLIFY_STORAGE.md](CLOB_COOLIFY_STORAGE.md) |
+| Compose bind errors on deploy | `CLOB_CAPTURE_HOST_DATA` absent on host (`create_host_path: false`) — mount disk before deploy |
 
 ---
 

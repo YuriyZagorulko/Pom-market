@@ -173,10 +173,10 @@ Never leave **new API + old worker** running during Strategy Lab rollout.
 
 | Artifact | Role |
 |----------|------|
-| `docker-compose.prod.yml` | Postgres, migrate, api, worker, admin, user; `POM_SKIP_STARTUP_MIGRATION=true` on api/worker |
+| `docker-compose.prod.yml` | Coolify single file: Postgres, migrate, api, worker, admin, user; **api** read-only CLOB HDD bind + `CLOB_CAPTURE_*` mount guard (see `docs/deployment/CLOB_COOLIFY_STORAGE.md`); `POM_SKIP_STARTUP_MIGRATION=true` on api/worker |
 | `docker/backend.Dockerfile` | Copies `backend/migrations` + `src`; release build — **no stale host `target`** |
 | `docker/user.Dockerfile` / `admin.Dockerfile` | `pnpm build` inside image; `API_INTERNAL_URL=http://api:4321` |
-| CLOB capture | **Not** in prod compose; separate `docker-compose.capture.yml` |
+| CLOB capture / supervisor | **Not** in prod trading stack; RW HDD via `docker-compose.capture.yml` + operator scripts (separate deploy) |
 
 **Images to rebuild for this release:** `migrate`, `api`, `worker` (same backend image), `user`, `admin` (UI + nav + replay/lab pages).
 
@@ -225,16 +225,19 @@ Secrets **not** listed. See `docs/deployment/ENVIRONMENT.md` and `.env.productio
 | `WORKER_POLL_SECONDS`, `POLYGON_LOGS_ENABLED` | Worker | Tunables |
 | Polymarket host overrides | API, Worker | Defaults to public hosts |
 
-### Historical Replay / Strategy Lab / capture (runtime)
+### Historical Replay / Strategy Lab / CLOB storage (runtime)
 
 | Variable | Required | Used by | Purpose |
 |----------|----------|---------|---------|
-| `CLOB_CAPTURE_DATA_DIR` | When capture mounted | API, Worker, replay | Parquet catalog root (replay worker + lock fingerprint) |
-| `CLOB_CAPTURE_MOUNT_GUARD` | O | capture binary | Production disk guard |
-| `CLOB_CAPTURE_CATALOG_READ_ONLY` | O | API | Read-only catalog mode |
-| `CLOB_CAPTURE_DISK_UUID` / `CLOB_CAPTURE_HOST_DATA` | O | capture compose | HDD bind (documented in `.env.production.example` comments) |
+| `CLOB_CAPTURE_DATA_DIR` | Set in `docker-compose.prod.yml` for **api** (`/data/market_capture`) | API, capture (RW compose), historical replay worker jobs | Parquet catalog root |
+| `CLOB_CAPTURE_MOUNT_GUARD` | `1` in prod compose (**api**) and capture compose | API, capture binary | Fail-closed HDD guard |
+| `CLOB_CAPTURE_CATALOG_READ_ONLY` | `1` in prod compose (**api**) | API | Read-only catalog; no write probe |
+| `CLOB_CAPTURE_DISK_UUID` / `CLOB_CAPTURE_HOST_DATA` | Defaults in prod compose; optional Coolify overrides | **api** bind source on host | Production Seagate paths (`.env.production.example` comments) |
+| `HISTORICAL_WATCHLIST_RETENTION_ENABLED` | Off by default (unset) | Worker only if explicitly enabled | Parquet retention deletes — **worker has no HDD mount** in prod compose; enabling without RW path logs warn-and-skip |
 
-No **new mandatory** env vars solely for Strategy Lab schema; replay/lab need **capture data path** wherever historical tapes are read (same as Historical Replay).
+**Worker:** no capture HDD bind in `docker-compose.prod.yml`. **Capture / supervisor:** RW mount only via separate capture compose.
+
+No **new mandatory** env vars solely for Strategy Lab schema; replay/lab need a resolvable **capture data path** for tape reads (API via prod RO mount; replay worker via env when jobs run).
 
 ### Stale / doc drift
 
@@ -329,7 +332,7 @@ No **new mandatory** env vars solely for Strategy Lab schema; replay/lab need **
 | **Deployment docs head 51 vs code 63** | **High** (operator error) |
 | **Mixed WIP** — capture supervisor + retention in same uncommitted batch | **Medium** (wider blast radius) |
 | **Strategy Lab multi-worker race** | **Low** if single worker |
-| **Parquet/capture path missing in prod** | **High** for replay — replay fails at worker, not at migrate |
+| **HDD / Parquet path missing on host** | **High** — API historical catalog fail-closed; replay worker jobs fail without `resolve_capture_dir`; capture not started from prod compose alone |
 | **P3–P6 not shipped** — product expectations vs UI | **Low** (documented phases) |
 
 ---
@@ -340,7 +343,7 @@ No **new mandatory** env vars solely for Strategy Lab schema; replay/lab need **
 2. Running container images / git SHA on Coolify.
 3. `docker compose ps` — single worker replica?
 4. API + worker logs: `migration_head`, `migration ledger verified`.
-5. `CLOB_CAPTURE_DATA_DIR` / mount present and readable from api container (catalog `index.json`).
+5. Host HDD mounted; API container has prod-compose RO bind + `CLOB_CAPTURE_*` (`bash scripts/clob-capture-hdd-check.sh` on host); smoke historical-data catalog API (not only container env).
 6. HTTPS smoke: user login, `/api/v1/historical-replay` (empty list OK).
 7. Confirm `CONFIRM_LIVE_TRADING=false`.
 8. Disk space for new replay journal/decisions growth.
