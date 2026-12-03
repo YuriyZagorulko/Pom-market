@@ -1,8 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { errorText, formatCatalogLoadError } from "./catalog-load-error";
 import { canStartRecording, startRecordingLabel } from "./recording-controls";
 
 import "./historical-data.css";
@@ -189,9 +190,34 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
   const [importBusy, setImportBusy] = useState(false);
   const [importResult, setImportResult] = useState<string | null>(null);
   const [recordingBusy, setRecordingBusy] = useState<"start" | "stop" | null>(null);
+  const [statusLoading, setStatusLoading] = useState(true);
+  const [marketsLoading, setMarketsLoading] = useState(true);
+  const [statusError, setStatusError] = useState("");
+  const [marketsError, setMarketsError] = useState("");
+  const statusReqId = useRef(0);
+  const marketsReqId = useRef(0);
+  const storageReqId = useRef(0);
+  const auditReqId = useRef(0);
 
-  const load = useCallback(async () => {
-    setMessage("");
+  const loadStatus = useCallback(async () => {
+    const reqId = ++statusReqId.current;
+    setStatusLoading(true);
+    try {
+      const st = await client.request<Status>("/api/v1/historical-data/status");
+      if (reqId !== statusReqId.current) return;
+      setStatus(st);
+      setStatusError("");
+    } catch (err) {
+      if (reqId !== statusReqId.current) return;
+      setStatusError(errorText(err) || "Recording status could not be loaded.");
+    } finally {
+      if (reqId === statusReqId.current) setStatusLoading(false);
+    }
+  }, [client]);
+
+  const loadMarkets = useCallback(async () => {
+    const reqId = ++marketsReqId.current;
+    setMarketsLoading(true);
     try {
       const params = new URLSearchParams();
       if (q.trim()) params.set("q", q.trim());
@@ -199,36 +225,103 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
       if (backtestReady) params.set("backtest_ready", "true");
       params.set("limit", "50");
       params.set("offset", String(offset));
-      const [st, list] = await Promise.all([
-        client.request<Status>("/api/v1/historical-data/status"),
-        client.request<{ items: CatalogItem[]; total: number; total_markets?: number }>(`/api/v1/historical-data/markets?${params}`),
-      ]);
-      setStatus(st);
+      const list = await client.request<{ items: CatalogItem[]; total: number; total_markets?: number }>(
+        `/api/v1/historical-data/markets?${params}`,
+      );
+      if (reqId !== marketsReqId.current) return;
       setCatalog(list.items || []);
       setTotalRows(list.total || 0);
       setTotalMarkets(list.total_markets ?? list.total ?? 0);
-      if (isAdmin && tab === "storage") {
-        setStorage(await client.request<Storage>("/api/v1/historical-data/storage"));
-      }
-      if (tab === "quality") {
-        await client.request("/api/v1/historical-data/quality?refresh=true");
-      }
-      if (isAdmin && tab === "audit") {
-        const [rows, events] = await Promise.all([
-          client.request<{ items: AuditRow[] }>("/api/v1/historical-data/audit?limit=100"),
-          client.request<{ items: RecordingEventRow[] }>("/api/v1/historical-data/recording/events?limit=100"),
-        ]);
-        setAudit(rows.items || []);
-        setRecordingEvents(events.items || []);
-      }
+      setMarketsError("");
     } catch (err) {
-      setMessage(err instanceof Error ? err.message : String(err));
+      if (reqId !== marketsReqId.current) return;
+      setCatalog([]);
+      setTotalRows(0);
+      setTotalMarkets(0);
+      setMarketsError(formatCatalogLoadError(err));
+    } finally {
+      if (reqId === marketsReqId.current) setMarketsLoading(false);
     }
-  }, [backtestReady, client, isAdmin, offset, q, recordingFilter, tab]);
+  }, [backtestReady, client, offset, q, recordingFilter]);
+
+  const loadStorage = useCallback(async () => {
+    if (!isAdmin) return;
+    const reqId = ++storageReqId.current;
+    try {
+      const row = await client.request<Storage>("/api/v1/historical-data/storage");
+      if (reqId !== storageReqId.current) return;
+      setStorage(row);
+    } catch (err) {
+      if (reqId !== storageReqId.current) return;
+      setMessage(errorText(err));
+    }
+  }, [client, isAdmin]);
+
+  const loadQuality = useCallback(async () => {
+    try {
+      await client.request("/api/v1/historical-data/quality?refresh=true");
+    } catch (err) {
+      setMessage(errorText(err));
+    }
+  }, [client]);
+
+  const loadAudit = useCallback(async () => {
+    if (!isAdmin) return;
+    const reqId = ++auditReqId.current;
+    try {
+      const [rows, events] = await Promise.all([
+        client.request<{ items: AuditRow[] }>("/api/v1/historical-data/audit?limit=100"),
+        client.request<{ items: RecordingEventRow[] }>("/api/v1/historical-data/recording/events?limit=100"),
+      ]);
+      if (reqId !== auditReqId.current) return;
+      setAudit(rows.items || []);
+      setRecordingEvents(events.items || []);
+    } catch (err) {
+      if (reqId !== auditReqId.current) return;
+      setMessage(errorText(err));
+    }
+  }, [client, isAdmin]);
+
+  const load = useCallback(async () => {
+    setMessage("");
+    const tasks: Promise<void>[] = [loadStatus(), loadMarkets()];
+    if (isAdmin && tab === "storage") tasks.push(loadStorage());
+    if (tab === "quality") tasks.push(loadQuality());
+    if (isAdmin && tab === "audit") tasks.push(loadAudit());
+    await Promise.all(tasks);
+  }, [isAdmin, loadAudit, loadMarkets, loadQuality, loadStatus, loadStorage, tab]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void loadStatus();
+    return () => {
+      statusReqId.current += 1;
+    };
+  }, [loadStatus]);
+
+  useEffect(() => {
+    void loadMarkets();
+    return () => {
+      marketsReqId.current += 1;
+    };
+  }, [loadMarkets]);
+
+  useEffect(() => {
+    if (isAdmin && tab === "storage") void loadStorage();
+    return () => {
+      storageReqId.current += 1;
+    };
+  }, [isAdmin, loadStorage, tab]);
+
+  useEffect(() => {
+    if (tab === "quality") void loadQuality();
+  }, [loadQuality, tab]);
+
+  useEffect(() => {
+    if (isAdmin && tab === "audit") void loadAudit();
+    return () => {
+      auditReqId.current += 1;
+    };
+  }, [isAdmin, loadAudit, tab]);
 
   async function startRecording() {
     setRecordingBusy("start");
@@ -540,6 +633,8 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
       {status ? (
         <article className="panel">
           <h2>Recording status</h2>
+          {statusLoading ? <p className="muted">Refreshing recording status…</p> : null}
+          {statusError ? <p className="warn">{statusError}</p> : null}
           <ol>
             <li>
               <strong>Desired (supervisor):</strong> {status.supervisor_desired ?? "unknown"}
@@ -661,7 +756,22 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
             </details>
           ) : null}
         </article>
-      ) : null}
+      ) : (
+        <article className="panel">
+          <h2>Recording status</h2>
+          {statusLoading ? <p className="muted">Loading recording status…</p> : null}
+          {statusError ? (
+            <>
+              <p className="warn">{statusError}</p>
+              <div className="hd-section-actions">
+                <button type="button" className="ghost" disabled={statusLoading} onClick={() => void loadStatus()}>
+                  {statusLoading ? "Retrying…" : "Retry status"}
+                </button>
+              </div>
+            </>
+          ) : null}
+        </article>
+      )}
       {tab === "quality" ? (
         <p>
           Open the full <Link href="/historical-data/quality">Data Quality</Link> table.
@@ -738,6 +848,15 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
             </button>
           </div>
           {message ? <p className="warn">{message}</p> : null}
+          {marketsLoading && !marketsError && catalog.length === 0 ? <p className="muted">Loading markets…</p> : null}
+          {marketsError ? (
+            <div className="hd-markets-error">
+              <p className="warn">{marketsError}</p>
+              <button type="button" className="ghost" disabled={marketsLoading} onClick={() => void loadMarkets()}>
+                {marketsLoading ? "Retrying…" : "Retry markets"}
+              </button>
+            </div>
+          ) : null}
           <table className="data-table">
             <thead>
               <tr>

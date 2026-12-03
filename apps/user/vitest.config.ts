@@ -9,12 +9,17 @@ export default defineConfig({
   test: {
     environment: "node",
     environmentMatchGlobs: [["**/*.test.tsx", "jsdom"]],
-    include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
+    include: [
+      "src/**/*.test.ts",
+      "src/**/*.test.tsx",
+      "../../packages/historical-data-ui/src/**/*.test.ts",
+    ],
   },
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
       "@pom/format": path.resolve(__dirname, "../../packages/format/src/numeric-input.ts"),
+      "@pom/historical-data-ui": path.resolve(__dirname, "../../packages/historical-data-ui/src"),
     },
   },
 });
