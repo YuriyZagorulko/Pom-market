@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "pom-market-release-manifest/v1",
+  "type": "object",
+  "required": ["schema", "git", "image", "executables", "deploy_env"],
+  "properties": {
+    "schema": { "const": "pom-market-release-manifest/v1" },
+    "generated_at": { "type": "string" },
+    "git": {
+      "type": "object",
+      "required": ["sha_full", "sha_short"],
+      "properties": {
+        "sha_full": { "type": "string", "minLength": 40, "maxLength": 40 },
+        "sha_short": { "type": "string" }
+      }
+    },
+    "image": {
+      "type": "object",
+      "required": ["reference", "config_digest"],
+      "properties": {
+        "reference": { "type": "string" },
+        "registry_repository": { "type": "string" },
+        "config_digest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+        "platform_manifest_digest": { "type": ["string", "null"] },
+        "pull_platform": { "type": "string" },
+        "built_at_label": { "type": "string" },
+        "build_time_arg": { "type": "string" }
+      }
+    },
+    "executables": { "type": "object" },
+    "deploy_env": { "type": "object" },
+    "notes": { "type": "object" }
+  }
+}

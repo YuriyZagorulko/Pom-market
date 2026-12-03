@@ -2,9 +2,9 @@
 
 **Audience:** human operator or production agent with explicit approval for each external step.
 
-**Prerequisites:** local package verified (`build-backend-image.sh` + `verify-backend-image.sh`); `.deploy/backend-image.env` from **this** build (not an older digest).
+**Prerequisites:** CI artifact or local package verified; `release-manifest.json` from **this** build (not an older digest).
 
-**Reference architecture:** [BACKEND_IMAGE.md](BACKEND_IMAGE.md), [COOLIFY.md](COOLIFY.md).
+**Reference architecture:** [REGISTRY_AND_CI.md](REGISTRY_AND_CI.md), [BACKEND_IMAGE.md](BACKEND_IMAGE.md), [COOLIFY.md](COOLIFY.md).
 
 **Trading / data safety:** `CONFIRM_LIVE_TRADING=false` in compose; no live trading validation in this runbook; **do not** truncate Parquet, reformat HDD, or delete `postgres-data` on routine deploy.
 

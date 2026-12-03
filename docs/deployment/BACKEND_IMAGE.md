@@ -374,6 +374,7 @@ Agents and CI may **build** and **verify** locally only unless explicitly author
 
 ## Related
 
+- [REGISTRY_AND_CI.md](REGISTRY_AND_CI.md) — GHCR, GitHub Actions, release identity
 - [PRODUCTION_AGENT_RUNBOOK.md](PRODUCTION_AGENT_RUNBOOK.md) — operator/production agent phases, STOP criteria, rollback
 - [COOLIFY.md](COOLIFY.md) — domains, secrets, health checks
 - [CAPTURE_SUPERVISOR.md](../CAPTURE_SUPERVISOR.md) — supervisor API, HDD checks

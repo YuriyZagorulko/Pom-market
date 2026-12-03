@@ -70,7 +70,7 @@ Optional host overrides (Coolify env UI): `CLOB_CAPTURE_HOST_DATA`, `CLOB_CAPTUR
 | Setting | Action |
 |---------|--------|
 | Docker Registry | Add your registry (read credentials on VPS). |
-| Env | Set all `POM_*` from verified `.deploy/backend-image.env` (**digest = registry manifest**, not assumed local). |
+| Env | Set all `POM_*` from CI `release-manifest.json` / `.deploy/backend-image.env` (config + manifest digests). |
 | Deploy | Prefer **pull prebuilt image** + **no backend rebuild** — see BACKEND_IMAGE § Coolify integration. |
 | Capture | **Not** in this compose file — update capture host separately with the **same digest**. |
 

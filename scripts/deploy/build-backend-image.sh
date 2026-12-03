@@ -13,28 +13,40 @@ fail() {
 command -v git >/dev/null || fail "git not found"
 command -v docker >/dev/null || fail "docker not found"
 
-if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  fail "not a git repository"
+BUILD_CONTEXT="${POM_BUILD_CONTEXT:-.}"
+if [[ "$BUILD_CONTEXT" != "." ]]; then
+  [[ -d "$ROOT/$BUILD_CONTEXT" ]] || fail "POM_BUILD_CONTEXT not found: $BUILD_CONTEXT"
+  BUILD_CONTEXT="$(cd "$ROOT/$BUILD_CONTEXT" && pwd)"
+else
+  BUILD_CONTEXT="$ROOT"
 fi
 
-GIT_SHA_FULL="$(git rev-parse HEAD)"
-GIT_SHA="$(git rev-parse --short=12 HEAD)"
-BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+if ! git -C "$BUILD_CONTEXT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  fail "build context is not a git directory: $BUILD_CONTEXT"
+fi
+
+GIT_SHA_FULL="$(git -C "$BUILD_CONTEXT" rev-parse HEAD)"
+GIT_SHA="$(git -C "$BUILD_CONTEXT" rev-parse --short=12 HEAD)"
+if [[ "${POM_USE_GIT_COMMIT_TIME:-0}" == "1" ]]; then
+  BUILD_TIME="$(git -C "$BUILD_CONTEXT" show -s --format='%cI' "$GIT_SHA_FULL")"
+else
+  BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+fi
 IMAGE_TAG="pom-market-backend:${GIT_SHA}"
 MANIFEST_DIR="${ROOT}/.deploy"
 MANIFEST_ENV="${MANIFEST_DIR}/backend-image.env"
 
 mkdir -p "$MANIFEST_DIR"
 
-echo "build-backend-image: building ${IMAGE_TAG} (full ${GIT_SHA_FULL})"
+echo "build-backend-image: building ${IMAGE_TAG} (full ${GIT_SHA_FULL}) context=${BUILD_CONTEXT}"
 docker build \
-  -f docker/backend.Dockerfile \
+  -f "${BUILD_CONTEXT}/docker/backend.Dockerfile" \
   --build-arg GIT_SHA="$GIT_SHA" \
   --build-arg GIT_SHA_FULL="$GIT_SHA_FULL" \
   --build-arg BUILD_TIME="$BUILD_TIME" \
   --build-arg REQUIRE_GIT_SHA=1 \
   -t "$IMAGE_TAG" \
-  .
+  "$BUILD_CONTEXT"
 
 # Docker image config digest (OCI image config). Same value as container .Image after run.
 CONFIG_DIGEST="$(docker image inspect "$IMAGE_TAG" --format '{{.Id}}')"

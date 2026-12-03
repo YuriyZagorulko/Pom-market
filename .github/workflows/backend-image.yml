@@ -1,0 +1,138 @@
+# Build and verify unified pom-market-backend image (linux/amd64).
+# Tooling/scripts: workflow commit. Docker build context: git_ref (workflow_dispatch) or github.sha.
+# Registry publish: workflow_dispatch + registry-publish approval; loads verified CI artifact (no rebuild).
+name: Backend image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "docker/backend.Dockerfile"
+      - "docker/backend-image-verify.sh"
+      - "scripts/deploy/build-backend-image.sh"
+      - "scripts/deploy/ci-build-backend-image.sh"
+      - "scripts/deploy/verify-backend-image.sh"
+      - "scripts/deploy/verify-backend-binaries.sh"
+      - "scripts/deploy/push-backend-image.sh"
+      - ".github/workflows/backend-image.yml"
+  pull_request:
+    paths:
+      - "backend/**"
+      - "docker/backend.Dockerfile"
+      - "scripts/deploy/**"
+      - ".github/workflows/backend-image.yml"
+  workflow_dispatch:
+    inputs:
+      git_ref:
+        description: Git ref to build (full SHA or branch)
+        required: true
+        default: a9e4d8afc9c6d4dc4d8ad7801afe5c56fe98cbf6
+      publish_registry:
+        description: Push to GHCR after verify (requires registry-publish environment)
+        type: boolean
+        default: false
+
+env:
+  REGISTRY_IMAGE: ghcr.io/yuriyzagorulko/pom-market-backend
+  PULL_PLATFORM: linux/amd64
+
+jobs:
+  build-verify:
+    name: Build and verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # CI scripts and workflows from the commit that defines this workflow run.
+      - name: Checkout CI tooling
+        uses: actions/checkout@v4
+
+      # Release source tree (e.g. a9e4d8a) — only when dispatching a specific ref.
+      - name: Checkout build source
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.git_ref }}
+          path: build-src
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and verify (CI)
+        env:
+          POM_USE_GIT_COMMIT_TIME: "1"
+          DOCKER_DEFAULT_PLATFORM: linux/amd64
+          POM_BUILD_CONTEXT: ${{ github.event_name == 'workflow_dispatch' && 'build-src' || '.' }}
+          REGISTRY_IMAGE: ${{ env.REGISTRY_IMAGE }}
+          PULL_PLATFORM: ${{ env.PULL_PLATFORM }}
+        run: |
+          bash scripts/deploy/ci-build-backend-image.sh
+          bash scripts/deploy/validate-backend-image-compose.sh
+
+      - name: Upload release handoff
+        uses: actions/upload-artifact@v4
+        with:
+          name: pom-backend-release-${{ github.run_id }}
+          path: |
+            .deploy/backend-image.env
+            .deploy/release-manifest.json
+            .deploy/pom-market-backend-image.tar
+          retention-days: 90
+
+  publish-registry:
+    name: Publish to GHCR
+    needs: build-verify
+    if: >
+      github.event_name == 'workflow_dispatch'
+      && inputs.publish_registry == true
+    runs-on: ubuntu-latest
+    environment: registry-publish
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout CI scripts only
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/deploy
+            .github/workflows
+
+      - name: Download verified image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pom-backend-release-${{ github.run_id }}
+          path: .deploy
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Load verified image and push
+        env:
+          REGISTRY_IMAGE: ${{ env.REGISTRY_IMAGE }}
+          PULL_PLATFORM: ${{ env.PULL_PLATFORM }}
+        run: |
+          set -euo pipefail
+          docker load -i .deploy/pom-market-backend-image.tar
+          # shellcheck disable=SC1090
+          source .deploy/backend-image.env
+          docker image inspect "${POM_BACKEND_IMAGE}" >/dev/null
+          bash scripts/deploy/push-backend-image.sh
+          bash scripts/deploy/generate-release-manifest.sh
+
+      - name: Upload published manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: pom-backend-release-published-${{ github.run_id }}
+          path: |
+            .deploy/backend-image.env
+            .deploy/release-manifest.json
+          retention-days: 365
