@@ -10,8 +10,22 @@
 # See docs/PRODUCTION_DEPLOYMENT.md, docs/deployment/COOLIFY.md, docs/deployment/CLOB_COOLIFY_STORAGE.md
 # CLOB capture (writable): docker-compose.capture.yml + scripts/clob-capture-up.sh — not in this file.
 # API mounts production Parquet read-only for Historical Data catalog (mount guard fail-closed).
+#
+# Backend (api, worker, migrate): one Git SHA → one image tag. Build: scripts/deploy/build-backend-image.sh
+# then `source .deploy/backend-image.env` before compose up. See docs/deployment/BACKEND_IMAGE.md.
 
 name: pom-market
+
+x-pom-backend: &pom_backend
+  image: ${POM_BACKEND_IMAGE:?Set POM_BACKEND_IMAGE to pom-market-backend:<git-sha> — see docs/deployment/BACKEND_IMAGE.md}
+  build:
+    context: .
+    dockerfile: docker/backend.Dockerfile
+    args:
+      GIT_SHA: ${POM_GIT_SHA:-unknown}
+      GIT_SHA_FULL: ${POM_GIT_SHA_FULL:-unknown}
+      BUILD_TIME: ${POM_BUILD_TIME:-unknown}
+      REQUIRE_GIT_SHA: ${POM_REQUIRE_GIT_SHA:-0}
 
 services:
   postgres:
@@ -35,10 +49,7 @@ services:
 
   # Runs once per `compose up` / Coolify deploy (restart: no). API/worker skip duplicate migration when flagged.
   migrate:
-    build:
-      context: .
-      dockerfile: docker/backend.Dockerfile
-    image: pom-market-api:prod
+    <<: *pom_backend
     command: ["pom-api", "--migrate-only"]
     restart: "no"
     env_file:
@@ -54,10 +65,7 @@ services:
       - internal
 
   api:
-    build:
-      context: .
-      dockerfile: docker/backend.Dockerfile
-    image: pom-market-api:prod
+    <<: *pom_backend
     command: ["pom-api"]
     restart: unless-stopped
     stop_grace_period: 30s
@@ -105,10 +113,7 @@ services:
       - internal
 
   worker:
-    build:
-      context: .
-      dockerfile: docker/backend.Dockerfile
-    image: pom-market-worker:prod
+    <<: *pom_backend
     command: ["pom-worker"]
     restart: unless-stopped
     stop_grace_period: 45s

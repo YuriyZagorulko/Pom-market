@@ -18,6 +18,38 @@ pub enum ContainerState {
     Absent,
 }
 
+/// Image ID (sha256:…) of the running clob-capture container, if any.
+pub fn capture_container_image_id(cfg: &DockerConfig) -> Result<Option<String>, String> {
+    let output = compose(cfg, &["ps", "-q", "clob-capture"])?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let ps = Command::new(&cfg.bin)
+        .args(["inspect", "-f", "{{.Image}}", &id])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !ps.status.success() {
+        return Ok(None);
+    }
+    let image = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+    if image.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(image))
+    }
+}
+
+pub async fn capture_container_image_id_async(cfg: &DockerConfig) -> Result<Option<String>, String> {
+    let cfg = cfg.clone();
+    tokio::task::spawn_blocking(move || capture_container_image_id(&cfg))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 pub fn container_state(cfg: &DockerConfig) -> Result<ContainerState, String> {
     let output = compose(cfg, &["ps", "-q", "clob-capture"])?;
     if !output.status.success() {

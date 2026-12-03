@@ -7,9 +7,9 @@
 | Service | Image build | Port | Public HTTP | Health check |
 |---------|-------------|------|-------------|--------------|
 | `postgres` | `postgres:16-alpine` | 5432 | **No** | `pg_isready` |
-| `migrate` | `docker/backend.Dockerfile` | — | No | exits 0 after `pom-api --migrate-only` |
-| `api` | same | 4321 | Optional domain | `GET /health` |
-| `worker` | same | — | **No** | `curl` → `api:4321/health` |
+| `migrate` | unified `pom-market-backend:<git-sha>` ([BACKEND_IMAGE.md](BACKEND_IMAGE.md)) | — | No | exits 0 after `pom-api --migrate-only` |
+| `api` | same image digest | 4321 | Optional domain | `GET /health` |
+| `worker` | same image digest | — | **No** | `curl` → `api:4321/health` |
 | `admin` | `docker/admin.Dockerfile` | 4322 | Yes | HTTP `/` |
 | `user` | `docker/user.Dockerfile` | 4323 | Yes | `GET /health` |
 

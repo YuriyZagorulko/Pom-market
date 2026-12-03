@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Ensure api, worker, migrate (prod) and clob-capture (capture compose) reference the same backend image.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$ROOT"
+
+fail() {
+  echo "validate-backend-image-compose: $*" >&2
+  exit 1
+}
+
+COMPOSE_MAIN="${COMPOSE_FILE:-docker-compose.prod.yml}"
+COMPOSE_CAPTURE="${CAPTURE_COMPOSE_FILE:-docker-compose.capture.yml}"
+ENV_FILE="${ENV_FILE:-.env.production.example}"
+
+[[ -f "$COMPOSE_MAIN" ]] || fail "missing $COMPOSE_MAIN"
+[[ -f "$COMPOSE_CAPTURE" ]] || fail "missing $COMPOSE_CAPTURE"
+[[ -f "$ENV_FILE" ]] || fail "missing $ENV_FILE"
+command -v python3 >/dev/null || fail "python3 required"
+
+POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-validate-compose-check}"
+POM_BACKEND_IMAGE="${POM_BACKEND_IMAGE:-pom-market-backend:validate-placeholder}"
+
+cfg_main="$(docker compose -f "$COMPOSE_MAIN" --env-file "$ENV_FILE" config --format json)"
+cfg_cap="$(docker compose -f "$COMPOSE_CAPTURE" --env-file "$ENV_FILE" config --format json)"
+
+python3 - "$cfg_main" "$cfg_cap" <<'PY'
+import json
+import sys
+
+main = json.loads(sys.argv[1])
+cap = json.loads(sys.argv[2])
+
+def image_of(doc, name):
+    svc = (doc.get("services") or {}).get(name) or {}
+    return svc.get("image")
+
+required = {
+    "prod_migrate": ("main", "migrate"),
+    "prod_api": ("main", "api"),
+    "prod_worker": ("main", "worker"),
+    "capture_clob": ("cap", "clob-capture"),
+}
+
+docs = {"main": main, "cap": cap}
+refs = {}
+for key, (doc_key, svc) in required.items():
+    img = image_of(docs[doc_key], svc)
+    if not img:
+        raise SystemExit(f"validate-backend-image-compose: missing image on {svc} ({doc_key})")
+    refs[key] = img
+
+unique = set(refs.values())
+if len(unique) != 1:
+    raise SystemExit(f"validate-backend-image-compose: image mismatch {refs}")
+
+for img in refs.values():
+    if img in ("pom-market-api:prod", "pom-market-worker:prod") or img.endswith(":prod"):
+        raise SystemExit(
+            f"validate-backend-image-compose: floating prod tag {img!r}; use pom-market-backend:<git-sha>"
+        )
+    if not img.startswith("pom-market-backend:"):
+        raise SystemExit(
+            f"validate-backend-image-compose: expected pom-market-backend:<sha>, got {img!r}"
+        )
+
+print(f"validate-backend-image-compose: OK unified image {refs['prod_api']}")
+PY

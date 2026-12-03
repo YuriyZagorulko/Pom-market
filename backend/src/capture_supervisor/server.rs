@@ -36,6 +36,7 @@ struct StatusBody {
     last_reconcile: Option<String>,
     database: Value,
     capture: Option<Value>,
+    backend_image: Value,
 }
 
 #[derive(Deserialize)]
@@ -194,6 +195,12 @@ async fn status(State(state): State<AppState>) -> Json<StatusBody> {
         })
     });
     let last_reconcile = sup.as_ref().and_then(|s| s.supervisor_last_reconcile_at.map(|t| t.to_rfc3339()));
+    let running_image = docker::capture_container_image_id_async(&docker_cfg).await.ok().flatten();
+    let expected_digest = std::env::var("POM_BACKEND_IMAGE_DIGEST").ok().filter(|s| !s.is_empty());
+    let mismatch = match (expected_digest.as_deref(), running_image.as_deref()) {
+        (Some(expected), Some(running)) => expected != running,
+        _ => false,
+    };
     Json(StatusBody {
         supervisor: json!({
             "desired": sup.as_ref().map(|s| s.supervisor_desired.clone()).unwrap_or_else(|| "unknown".into()),
@@ -207,6 +214,11 @@ async fn status(State(state): State<AppState>) -> Json<StatusBody> {
         last_reconcile,
         database: json!({ "status": db_status, "reconnects": state.db.reconnect_count() }),
         capture,
+        backend_image: json!({
+            "expected_digest": expected_digest,
+            "running_container_image": running_image,
+            "digest_mismatch": mismatch,
+        }),
     })
 }
 

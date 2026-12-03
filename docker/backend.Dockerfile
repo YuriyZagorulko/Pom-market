@@ -1,18 +1,41 @@
+# Unified production backend image: pom-api, pom-worker, pom-clob-capture (same Git revision).
+# Build: scripts/deploy/build-backend-image.sh (sets GIT_SHA + immutable tag).
+
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY backend/Cargo.toml backend/Cargo.lock ./
 COPY backend/src ./src
 COPY backend/migrations ./migrations
 COPY backend/tests ./tests
-RUN cargo build --release --locked
+RUN cargo build --release --locked \
+    && test -x target/release/pom-api \
+    && test -x target/release/pom-worker \
+    && test -x target/release/pom-clob-capture
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim AS runtime
+ARG GIT_SHA=unknown
+ARG GIT_SHA_FULL=unknown
+ARG BUILD_TIME=unknown
+ARG REQUIRE_GIT_SHA=0
+
+LABEL org.opencontainers.image.title="pom-market-backend" \
+      org.opencontainers.image.vendor="pom-market" \
+      org.opencontainers.image.revision="${GIT_SHA_FULL}" \
+      org.opencontainers.image.created="${BUILD_TIME}" \
+      io.pommarket.git.sha="${GIT_SHA}" \
+      io.pommarket.git.sha.full="${GIT_SHA_FULL}"
+
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates curl coreutils \
     && rm -rf /var/lib/apt/lists/*
+
 COPY --from=build /src/target/release/pom-api /usr/local/bin/pom-api
 COPY --from=build /src/target/release/pom-worker /usr/local/bin/pom-worker
 COPY --from=build /src/target/release/pom-clob-capture /usr/local/bin/pom-clob-capture
+COPY docker/backend-image-verify.sh /usr/local/bin/backend-image-verify.sh
+RUN chmod +x /usr/local/bin/backend-image-verify.sh \
+    && /usr/local/bin/backend-image-verify.sh "$GIT_SHA" "$GIT_SHA_FULL" "$BUILD_TIME" "$REQUIRE_GIT_SHA"
+
 USER nobody
 EXPOSE 4321
 CMD ["pom-api"]
