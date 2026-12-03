@@ -1,6 +1,7 @@
 # Build and verify unified pom-market-backend image (linux/amd64).
-# Tooling/scripts: workflow commit. Docker build context: git_ref (workflow_dispatch) or github.sha.
-# Registry publish: workflow_dispatch + registry-publish approval; loads verified CI artifact (no rebuild).
+# Default: build application + tooling at workflow ref (main HEAD on dispatch/push).
+# Optional git_ref override checks out build-src/ for legacy/divergent builds only.
+# Registry publish: workflow_dispatch + registry-publish; loads verified CI artifact (no rebuild).
 name: Backend image
 
 on:
@@ -25,13 +26,21 @@ on:
   workflow_dispatch:
     inputs:
       git_ref:
-        description: Git ref to build (full SHA or branch)
-        required: true
-        default: a9e4d8afc9c6d4dc4d8ad7801afe5c56fe98cbf6
+        description: Optional app source override (empty = workflow ref / main HEAD)
+        required: false
+        default: ""
       publish_registry:
         description: Push to GHCR after verify (requires registry-publish environment)
         type: boolean
         default: false
+      publish_only:
+        description: Skip build; push artifact from prior_run_id (no image rebuild)
+        type: boolean
+        default: false
+      prior_run_id:
+        description: Workflow run id that produced pom-backend-release-* artifact (required when publish_only)
+        required: false
+        default: ""
 
 env:
   REGISTRY_IMAGE: ghcr.io/yuriyzagorulko/pom-market-backend
@@ -40,6 +49,7 @@ env:
 jobs:
   build-verify:
     name: Build and verify
+    if: ${{ !inputs.publish_only }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -48,9 +58,9 @@ jobs:
       - name: Checkout CI tooling
         uses: actions/checkout@v4
 
-      # Release source tree (e.g. a9e4d8a) — only when dispatching a specific ref.
+      # Optional divergent app tree — omit git_ref for standard main HEAD release.
       - name: Checkout build source
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.git_ref != ''
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.git_ref }}
@@ -63,11 +73,15 @@ jobs:
         env:
           POM_USE_GIT_COMMIT_TIME: "1"
           DOCKER_DEFAULT_PLATFORM: linux/amd64
-          POM_BUILD_CONTEXT: ${{ github.event_name == 'workflow_dispatch' && 'build-src' || '.' }}
+          POM_BUILD_CONTEXT: ${{ github.event_name == 'workflow_dispatch' && inputs.git_ref != '' && 'build-src' || '.' }}
           REGISTRY_IMAGE: ${{ env.REGISTRY_IMAGE }}
           PULL_PLATFORM: ${{ env.PULL_PLATFORM }}
         run: |
           bash scripts/deploy/ci-build-backend-image.sh
+          set -a
+          # shellcheck disable=SC1091
+          source .deploy/backend-image.env
+          set +a
           bash scripts/deploy/validate-backend-image-compose.sh
 
       - name: Upload release handoff
@@ -84,8 +98,10 @@ jobs:
     name: Publish to GHCR
     needs: build-verify
     if: >
-      github.event_name == 'workflow_dispatch'
+      always()
+      && github.event_name == 'workflow_dispatch'
       && inputs.publish_registry == true
+      && (needs.build-verify.result == 'success' || inputs.publish_only == true)
     runs-on: ubuntu-latest
     environment: registry-publish
     permissions:
@@ -99,10 +115,23 @@ jobs:
             scripts/deploy
             .github/workflows
 
+      - name: Resolve artifact run id
+        id: artifact_run
+        env:
+          PRIOR_RUN_ID: ${{ inputs.prior_run_id }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ inputs.publish_only }}" == "true" ]]; then
+            [[ -n "$PRIOR_RUN_ID" ]] || { echo "publish_only requires prior_run_id" >&2; exit 1; }
+            echo "run_id=$PRIOR_RUN_ID" >>"$GITHUB_OUTPUT"
+          else
+            echo "run_id=${{ github.run_id }}" >>"$GITHUB_OUTPUT"
+          fi
+
       - name: Download verified image artifact
         uses: actions/download-artifact@v4
         with:
-          name: pom-backend-release-${{ github.run_id }}
+          name: pom-backend-release-${{ steps.artifact_run.outputs.run_id }}
           path: .deploy
 
       - name: Set up Docker Buildx

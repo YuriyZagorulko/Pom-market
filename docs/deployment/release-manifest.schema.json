@@ -11,7 +11,8 @@
       "required": ["sha_full", "sha_short"],
       "properties": {
         "sha_full": { "type": "string", "minLength": 40, "maxLength": 40 },
-        "sha_short": { "type": "string" }
+        "sha_short": { "type": "string" },
+        "tooling_sha_full": { "type": "string", "minLength": 40, "maxLength": 40 }
       }
     },
     "image": {

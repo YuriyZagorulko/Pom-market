@@ -20,7 +20,9 @@ ENV_FILE="${ENV_FILE:-.env.production.example}"
 command -v python3 >/dev/null || fail "python3 required"
 
 POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-validate-compose-check}"
+export POSTGRES_PASSWORD
 POM_BACKEND_IMAGE="${POM_BACKEND_IMAGE:-pom-market-backend:validate-placeholder}"
+export POM_BACKEND_IMAGE
 
 cfg_main="$(docker compose -f "$COMPOSE_MAIN" --env-file "$ENV_FILE" config --format json)"
 cfg_cap="$(docker compose -f "$COMPOSE_CAPTURE" --env-file "$ENV_FILE" config --format json)"

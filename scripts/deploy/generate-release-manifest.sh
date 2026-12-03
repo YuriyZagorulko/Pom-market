@@ -34,13 +34,17 @@ for line in open(env_path):
         env[k] = v
 
 bin_manifest = json.loads(in_image)
+git_block = {
+        "sha_full": env.get("POM_GIT_SHA_FULL", ""),
+        "sha_short": env.get("POM_GIT_SHA", ""),
+    }
+tooling = env.get("POM_TOOLING_GIT_SHA_FULL", "")
+if tooling and tooling != git_block["sha_full"]:
+    git_block["tooling_sha_full"] = tooling
 doc = {
     "schema": "pom-market-release-manifest/v1",
     "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "git": {
-        "sha_full": env.get("POM_GIT_SHA_FULL", ""),
-        "sha_short": env.get("POM_GIT_SHA", ""),
-    },
+    "git": git_block,
     "image": {
         "reference": env.get("POM_BACKEND_IMAGE", ""),
         "registry_repository": env.get("POM_REGISTRY_IMAGE", ""),

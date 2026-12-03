@@ -10,6 +10,16 @@ export DOCKER_DEFAULT_PLATFORM="${DOCKER_DEFAULT_PLATFORM:-linux/amd64}"
 
 bash "${ROOT}/scripts/deploy/build-backend-image.sh"
 bash "${ROOT}/scripts/deploy/verify-backend-binaries.sh"
+
+TOOLING_SHA_FULL="$(git -C "$ROOT" rev-parse HEAD)"
+# shellcheck disable=SC1090
+source "${ROOT}/.deploy/backend-image.env"
+if [[ "$TOOLING_SHA_FULL" != "${POM_GIT_SHA_FULL}" ]]; then
+  if ! grep -q '^POM_TOOLING_GIT_SHA_FULL=' "${ROOT}/.deploy/backend-image.env"; then
+    printf 'POM_TOOLING_GIT_SHA_FULL=%s\n' "$TOOLING_SHA_FULL" >>"${ROOT}/.deploy/backend-image.env"
+  fi
+fi
+
 bash "${ROOT}/scripts/deploy/generate-release-manifest.sh"
 
 # shellcheck disable=SC1090
