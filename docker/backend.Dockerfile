@@ -2,6 +2,7 @@
 # Build: scripts/deploy/build-backend-image.sh (sets GIT_SHA + immutable tag).
 
 FROM rust:1-bookworm AS build
+ENV CARGO_BUILD_JOBS=2
 WORKDIR /src
 COPY backend/Cargo.toml backend/Cargo.lock ./
 COPY backend/src ./src

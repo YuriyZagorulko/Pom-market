@@ -16,6 +16,7 @@ on:
       - "scripts/deploy/verify-backend-image.sh"
       - "scripts/deploy/verify-backend-binaries.sh"
       - "scripts/deploy/push-backend-image.sh"
+      - "scripts/deploy/validate-backend-image-compose.sh"
       - ".github/workflows/backend-image.yml"
   pull_request:
     paths:
@@ -49,7 +50,7 @@ env:
 jobs:
   build-verify:
     name: Build and verify
-    if: ${{ !inputs.publish_only }}
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.publish_only != 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -60,11 +61,17 @@ jobs:
 
       # Optional divergent app tree — omit git_ref for standard main HEAD release.
       - name: Checkout build source
-        if: github.event_name == 'workflow_dispatch' && inputs.git_ref != ''
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.git_ref != ''
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.git_ref }}
+          ref: ${{ github.event.inputs.git_ref }}
           path: build-src
+
+      - name: Free disk space for Docker build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h /
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -73,7 +80,7 @@ jobs:
         env:
           POM_USE_GIT_COMMIT_TIME: "1"
           DOCKER_DEFAULT_PLATFORM: linux/amd64
-          POM_BUILD_CONTEXT: ${{ github.event_name == 'workflow_dispatch' && inputs.git_ref != '' && 'build-src' || '.' }}
+          POM_BUILD_CONTEXT: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.git_ref != '' && 'build-src' || '.' }}
           REGISTRY_IMAGE: ${{ env.REGISTRY_IMAGE }}
           PULL_PLATFORM: ${{ env.PULL_PLATFORM }}
         run: |
@@ -100,8 +107,8 @@ jobs:
     if: >
       always()
       && github.event_name == 'workflow_dispatch'
-      && inputs.publish_registry == true
-      && (needs.build-verify.result == 'success' || inputs.publish_only == true)
+      && github.event.inputs.publish_registry == 'true'
+      && (needs.build-verify.result == 'success' || github.event.inputs.publish_only == 'true')
     runs-on: ubuntu-latest
     environment: registry-publish
     permissions:
@@ -118,10 +125,10 @@ jobs:
       - name: Resolve artifact run id
         id: artifact_run
         env:
-          PRIOR_RUN_ID: ${{ inputs.prior_run_id }}
+          PRIOR_RUN_ID: ${{ github.event.inputs.prior_run_id }}
         run: |
           set -euo pipefail
-          if [[ "${{ inputs.publish_only }}" == "true" ]]; then
+          if [[ "${{ github.event.inputs.publish_only }}" == "true" ]]; then
             [[ -n "$PRIOR_RUN_ID" ]] || { echo "publish_only requires prior_run_id" >&2; exit 1; }
             echo "run_id=$PRIOR_RUN_ID" >>"$GITHUB_OUTPUT"
           else
