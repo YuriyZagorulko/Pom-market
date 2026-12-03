@@ -30,6 +30,7 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || fail "image not found locally: 
 REV="$(docker image inspect "$IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')"
 SHA="$(docker image inspect "$IMAGE" --format '{{index .Config.Labels "io.pommarket.git.sha"}}')"
 BUILT="$(docker image inspect "$IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.created"}}')"
+# Image config digest (OCI config). Not the registry manifest digest.
 DIGEST="$(docker image inspect "$IMAGE" --format '{{.Id}}')"
 
 [[ -n "$REV" && "$REV" != "unknown" ]] || fail "missing org.opencontainers.image.revision label"
@@ -57,4 +58,4 @@ docker run --rm --entrypoint /usr/local/bin/backend-image-verify.sh "$IMAGE" \
   "$SHA" "$REV" "$BUILT" 0 "" verify >/dev/null \
   || fail "backend-image-verify.sh failed in container"
 
-echo "verify-backend-image: OK image=${IMAGE} digest=${DIGEST} revision=${REV}"
+echo "verify-backend-image: OK image=${IMAGE} config_digest=${DIGEST} revision=${REV}"

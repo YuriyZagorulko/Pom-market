@@ -14,6 +14,7 @@ Repository-prepared guide for the **first production deploy**. This document doe
 | `scripts/deploy/migrate.sh` | One-shot migrations |
 | `docs/deployment/MIGRATIONS.md` | Migration details |
 | `docs/deployment/COOLIFY.md` | Coolify UI steps |
+| `docs/deployment/BACKEND_IMAGE.md` | Unified backend build, registry push/pull, fleet digest |
 | `docs/PRODUCTION_READINESS.md` | Checklist with DONE/PARTIAL/BLOCKED |
 
 ## 1. Architecture
@@ -53,9 +54,9 @@ flowchart TB
 | Service | Image / build | Port | Published | Restart | Health |
 |---------|---------------|------|-----------|---------|--------|
 | postgres | `postgres:16-alpine` | 5432 | **No** | unless-stopped | `pg_isready` |
-| migrate | `docker/backend.Dockerfile` | — | No | **no** | exit 0 |
-| api | same | 4321 | Via proxy (optional) | unless-stopped | `GET /health` |
-| worker | same | — | **No** | unless-stopped | curl → api health |
+| migrate | unified `pom-market-backend:<git-sha>` ([BACKEND_IMAGE.md](deployment/BACKEND_IMAGE.md)) | — | No | **no** | exit 0 |
+| api | same digest as migrate | 4321 | Via proxy (optional) | unless-stopped | `GET /health` |
+| worker | same digest as migrate | — | **No** | unless-stopped | curl → api health |
 | admin | `docker/admin.Dockerfile` | 4322 | Yes | unless-stopped | HTTP `/` |
 | user | `docker/user.Dockerfile` | 4323 | Yes | unless-stopped | `GET /health` |
 | clob-capture | backend image, uid 65534 | — | No | **no** | mount guard + DB health |
@@ -173,19 +174,22 @@ Backups: `scripts/deploy/backup.sh` / `restore.sh` (Postgres). HDD: filesystem-l
 
 ## 8. Updates and rollback
 
-**Update app version**
+**Full procedure:** [docs/deployment/BACKEND_IMAGE.md](deployment/BACKEND_IMAGE.md) (registry primary; `docker save`/`load` alternative).
 
-1. Pull new image / rebuild from tag.
-2. `validate.sh` + migration head check.
-3. `docker compose … up -d --build` (migrate runs once).
-4. If migrate fails — **stop**; do not force api/worker.
-5. Restart capture manually if needed (after HDD check).
+**Update app version (summary)**
+
+1. **Pre-deploy:** snapshot running container image digests on VPS and capture (production hosts only).
+2. Build host: `build-backend-image.sh` → verify → `push-backend-image.sh` (registry) → confirm registry digest matches local.
+3. Coolify / VPS: set `POM_*`, pull `repo@sha256:…`, `compose up -d --no-build` (avoid second backend build).
+4. `validate.sh` + migration head check; migrate runs once per deploy.
+5. Capture host: same digest, pre-pull, recreate `clob-capture`; supervisor `POM_BACKEND_IMAGE_DIGEST`; verify `digest_mismatch: false`.
+6. If migrate fails — **stop**; do not force api/worker.
 
 **Rollback**
 
-- Redeploy previous image tag.
+- Pin **previous production digest** via `POM_BACKEND_IMAGE` + `POM_BACKEND_IMAGE_DIGEST` (compose requires both — no silent return to `:prod` tags).
 - If new migration applied successfully, rollback may require DB restore from backup — migrations are not auto-reverted.
-- Capture: stop container; HDD data unchanged.
+- Capture HDD / Parquet unchanged; only container image rolls back.
 
 ## 9. Monitoring (minimal)
 

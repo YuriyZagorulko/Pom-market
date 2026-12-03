@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compare running container image digests against POM_BACKEND_IMAGE_DIGEST from backend-image.env.
+# Compare running container .Image (config digest) to POM_BACKEND_IMAGE_CONFIG_DIGEST in backend-image.env.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -16,8 +16,9 @@ ENV_FILE="${1:-${ROOT}/.deploy/backend-image.env}"
 # shellcheck disable=SC1090
 source "$ENV_FILE"
 
-EXPECTED="${POM_BACKEND_IMAGE_DIGEST:-}"
-[[ -n "$EXPECTED" ]] || fail "POM_BACKEND_IMAGE_DIGEST unset in $ENV_FILE"
+# Running containers expose image config digest (.Image), not registry manifest digest.
+EXPECTED="${POM_BACKEND_IMAGE_CONFIG_DIGEST:-${POM_BACKEND_IMAGE_DIGEST:-}}"
+[[ -n "$EXPECTED" ]] || fail "POM_BACKEND_IMAGE_CONFIG_DIGEST (or POM_BACKEND_IMAGE_DIGEST) unset in $ENV_FILE"
 
 command -v docker >/dev/null || fail "docker not found"
 

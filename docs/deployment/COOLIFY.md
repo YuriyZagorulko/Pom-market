@@ -61,9 +61,28 @@ Optional host overrides (Coolify env UI): `CLOB_CAPTURE_HOST_DATA`, `CLOB_CAPTUR
 
 ---
 
+## Unified backend image (registry deploy)
+
+**Primary runbook:** [BACKEND_IMAGE.md](BACKEND_IMAGE.md) — build once, push by **Git SHA tag**, verify registry via **config digest match after pull**, pin pulls with **`POM_REGISTRY_MANIFEST_DIGEST`**.
+
+**Coolify gate (read before deploy):** `docker-compose.prod.yml` has `build:` on backend **and** frontends. Default Coolify Compose deploy **will build** those services unless you set **Advanced → Custom Start Command** to `up -d --no-build --pull missing` and pre-pull the backend image. See BACKEND_IMAGE.md § *Coolify deployment gate*. A dry-run deploy log must show **no** `docker/backend.Dockerfile` build for migrate/api/worker.
+
+| Setting | Action |
+|---------|--------|
+| Docker Registry | Add your registry (read credentials on VPS). |
+| Env | Set all `POM_*` from verified `.deploy/backend-image.env` (**digest = registry manifest**, not assumed local). |
+| Deploy | Prefer **pull prebuilt image** + **no backend rebuild** — see BACKEND_IMAGE § Coolify integration. |
+| Capture | **Not** in this compose file — update capture host separately with the **same digest**. |
+
+**Failed deploy with `a9e4d8a`:** compose requires `POM_BACKEND_IMAGE`; missing `POM_*` in Coolify fails before containers start.
+
+---
+
 ## Environment variables
 
 Full table: [ENVIRONMENT.md](ENVIRONMENT.md). Template: `.env.production.example`.
+
+**Backend (required for `docker-compose.prod.yml`):** see [BACKEND_IMAGE.md](BACKEND_IMAGE.md) — `POM_BACKEND_IMAGE`, `POM_BACKEND_IMAGE_DIGEST`, and related `POM_GIT_SHA*`.
 
 Minimum for a green deploy:
 
@@ -130,9 +149,12 @@ docker compose -f docker-compose.prod.yml logs worker --tail=100
 
 ## Rollback
 
-1. Coolify → redeploy previous successful build / git SHA.
-2. Do **not** drop `postgres-data` unless restoring from backup.
-3. If a bad migration shipped: restore DB from `scripts/backup.sh` dump (maintenance window).
+Follow **[BACKEND_IMAGE.md](BACKEND_IMAGE.md) § Pre-deploy rollback baseline** first on every release (snapshot **production** container image IDs before deploy).
+
+1. Restore **previous `POM_BACKEND_IMAGE` + `POM_BACKEND_IMAGE_DIGEST`** from the snapshot (not laptop local tags).
+2. Pull/load that digest; `compose up --no-build` on VPS; same digest on capture host.
+3. Do **not** drop `postgres-data` unless restoring from backup.
+4. If a bad migration shipped: restore DB from `scripts/backup.sh` dump (maintenance window).
 
 ---
 
