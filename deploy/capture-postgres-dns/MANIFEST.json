@@ -1,0 +1,32 @@
+{
+  "package": "capture-postgres-dns",
+  "git_sha": "fec3b136a7ebad51b16bb5a368b7240e8b6d0bc2",
+  "git_short": "fec3b13",
+  "build_date_utc": "2026-12-03T00:24:59Z",
+  "rust_version": "1.99.1 (58cf8f9c3 2026-10-13)",
+  "platform": "linux x86_64",
+  "binaries": [
+    {
+      "name": "pom-capture-supervisor",
+      "bytes": 13091984,
+      "sha256": "697707c663e0556868a94a38b90cdf8e8320b5f1721025a7019402a475543d79"
+    },
+    {
+      "name": "pom-clob-capture",
+      "bytes": 27035232,
+      "sha256": "16fc5b82cd6fdc76757d7e09139a88580a5efe9f7843e50224a5b48edc0c33f8"
+    }
+  ],
+  "new_env": [
+    "CLOB_CAPTURE_DB_RETRY_MAX_SECS",
+    "CLOB_CAPTURE_DB_ACQUIRE_TIMEOUT_SECS",
+    "CLOB_CAPTURE_DB_MAX_CONNECTIONS"
+  ],
+  "config_doc": "docs/deployment/CAPTURE_POSTGRES_CONNECTIVITY.md",
+  "features": [
+    "ResilientDbPool with DNS-safe pool replacement",
+    "Supervisor DB watchdog + /status database.reconnects",
+    "Capture worker tx retry via with_worker_pool",
+    "Startup warning on raw IPv4 in database URL"
+  ]
+}
