@@ -247,7 +247,7 @@ Before changing capture/recording/replay:
 5. Preserve timestamps and provenance fields.
 6. Do **not** hide gaps or downgrade interrupted periods to complete segments.
 7. Do **not** present partial tapes as gap-free in UI or reports.
-8. Do **not** change production deploy/HDD/Coolify without explicit user request.
+8. Do **not** change production deploy/HDD/Coolify without explicit user request (see **`.cursor/skills/pom-market/SKILL.md`** for canonical Git/CI/recovery policy).
 9. Do **not** run destructive tests against production HDD or live capture dirs.
 10. Add tests for new recovery or gap behavior (`capture_fault_tolerance`, `clob_capture::recovery` tests, supervisor unit tests).
 11. Document format changes in this skill’s **Change Log** and deployment docs when behavior changes.

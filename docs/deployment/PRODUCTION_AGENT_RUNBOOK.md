@@ -2,6 +2,8 @@
 
 **Audience:** human operator or production agent with explicit approval for each external step.
 
+**Canonical agent policy:** `.cursor/skills/pom-market/SKILL.md` (Git source of truth, CI/CD orchestrator, recovery, verification gates).
+
 **Prerequisites:** CI artifact or local package verified; `release-manifest.json` from **this** build (not an older digest).
 
 **Reference architecture:** [REGISTRY_AND_CI.md](REGISTRY_AND_CI.md), [BACKEND_IMAGE.md](BACKEND_IMAGE.md), [COOLIFY.md](COOLIFY.md).

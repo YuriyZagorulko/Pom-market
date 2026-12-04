@@ -2,6 +2,20 @@
 
 Multi-user Polymarket-oriented platform. **Do not add a Python trading backend.** Do not copy source from `AndreySchurko/garnet-polymarket` (BUSL-1.1; grant does not cover this product).
 
+## Operating policy (canonical)
+
+**Git, CI/CD, production deployment, recovery after reboot, and agent role separation** are defined in:
+
+**`.cursor/skills/pom-market/SKILL.md`**
+
+Read that skill end-to-end before changing `.github/workflows/**`, `scripts/deploy/**`, production compose, Coolify configuration, capture supervisor/systemd, or performing any production operations.
+
+- **`origin/main`** is the only Git source of truth for production code.
+- **GitHub Actions** (`.github/workflows/backend-image.yml`) is the deployment orchestrator for the unified backend release; Coolify must not independently rebuild competing backend images.
+- Local agents: **do not commit, push, or run production deploy/reboot** unless the user explicitly requests it — when they do, follow the skill’s safe Git sync and verification steps.
+
+Domain skills (**GDSM**, **Historical Data Recording**) add trading and capture rules on top of this policy; they do not override it.
+
 ## Architecture
 
 | Component | Location | Port / role |
@@ -58,11 +72,14 @@ Before any change touching `backend/src/clob_capture/`, `capture_supervisor/`, `
 ## Local development vs production
 
 - Local stack: `make dev` or `./scripts/docker-dev.sh` (merges `docker-compose.dev.yml`; hot reload). Plain `docker compose up` uses production images — avoid for daily work. `make dev-status` verifies dev images/mounts.
-- **Do not** deploy, run production migrations, or change production infra/Coolify/capture unless the user explicitly asks.
+- Local dev is **not** production; turning off a developer machine must not stop production trading or capture (see **pom-market** skill § recovery).
 
 ## Git and deploy
 
 - **Do not commit or push** unless the user explicitly requests it.
+- Before any authorized push to `main`: fetch `origin`, integrate safely (no force push / no `reset --hard`), run relevant tests — see **pom-market** skill.
+- Production releases use immutable `POM_*` digests from CI; never `latest` / `prod` tags as truth.
+- **Do not** run production SSH cutover, Coolify production changes, host reboot tests, or capture-HDD operations unless the user explicitly asks; the **target** system still deploys from `main` via GitHub Actions when `PRODUCTION_DEPLOY_ENABLED` is set.
 
 ## Local dev: login 500 / API down
 

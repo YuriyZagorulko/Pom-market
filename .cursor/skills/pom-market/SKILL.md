@@ -1,0 +1,299 @@
+---
+name: pom-market
+description: >-
+  Canonical operating policy for POM Market: GitHub main as production source of truth,
+  Git workflow, GitHub Actions CI/CD, immutable releases, Coolify boundaries,
+  database and capture data safety, automatic recovery after reboot, production
+  verification, and agent role separation. Read before any deploy, recovery, Git sync,
+  CI workflow change, or production operations task.
+---
+
+# POM Market — Canonical Operating Policy
+
+**Status:** Permanent policy for all agents (local coding, production operations, CI).
+
+**Companion docs (detail, not duplicate here):**
+
+| Topic | Doc |
+|-------|-----|
+| Registry, digest types, fleet checks | [docs/deployment/REGISTRY_AND_CI.md](../../../docs/deployment/REGISTRY_AND_CI.md) |
+| Backend image + capture host | [docs/deployment/BACKEND_IMAGE.md](../../../docs/deployment/BACKEND_IMAGE.md) |
+| Operator phases | [docs/deployment/PRODUCTION_AGENT_RUNBOOK.md](../../../docs/deployment/PRODUCTION_AGENT_RUNBOOK.md) |
+| Coolify compose gate | [docs/deployment/COOLIFY.md](../../../docs/deployment/COOLIFY.md) |
+| HDD / capture split | [docs/PRODUCTION_DEPLOYMENT.md](../../../docs/PRODUCTION_DEPLOYMENT.md) |
+| Capture supervisor | [docs/CAPTURE_SUPERVISOR.md](../../../docs/CAPTURE_SUPERVISOR.md) |
+| Domain: GDSM | [../gdsm/SKILL.md](../gdsm/SKILL.md) |
+| Domain: Historical recording | [../historical-data-recording/SKILL.md](../historical-data-recording/SKILL.md) |
+
+**Entry point for all agents:** [AGENTS.md](../../../AGENTS.md) — architecture, boundaries, and links to this skill.
+
+---
+
+## 1. Single source of truth: `origin/main`
+
+- **`origin/main`** is the only canonical source of **production code and deployment configuration** stored in Git.
+- Production must run artifacts **built from and identified with** an approved commit reachable from `origin/main`.
+- The **local working tree** is development only — not a parallel production truth.
+
+**Forbidden**
+
+- Deploy from arbitrary local branches, uncommitted work, or unpushed commits.
+- Edit production source on the server outside `git fetch` + qualified cutover from `main`.
+- Competing **Coolify Git auto-build** for backend services (see §6).
+- Manual production `docker build` / ad-hoc images outside the qualified pipeline.
+- Mutable production tags (`latest`, `prod`, floating Coolify tags) as **source of truth**.
+
+**Required release identity** (every production backend cutover)
+
+- `POM_GIT_SHA_FULL` — full commit SHA.
+- `POM_BACKEND_IMAGE` — immutable tag (typically `ghcr.io/.../pom-market-backend:<short-sha>`).
+- `POM_BACKEND_IMAGE_CONFIG_DIGEST` — OCI **image config** digest (`docker image inspect --format '{{.Id}}'`), fleet + supervisor checks.
+- `POM_REGISTRY_MANIFEST_DIGEST` — registry manifest for `docker pull repo@sha256:…`.
+- `.deploy/release-manifest.json` — handoff between build, publish, deploy.
+
+**Never** treat registry manifest digest and OCI config digest as interchangeable.
+
+---
+
+## 2. Safe Git workflow (before any push)
+
+Applies whenever local and remote may differ or a push is planned.
+
+1. `git fetch origin`
+2. Inspect: `git status`, `git log --oneline --graph main origin/main -20`, `git rev-list --left-right --count main...origin/main`
+3. Preserve uncommitted/untracked work (stash only if needed; prefer backup branch).
+4. **Backup branch** before integration: `git branch backup/main-before-sync-$(date +%Y%m%d) HEAD`
+5. Integrate safely: fast-forward if behind only; **merge** `origin/main` if diverged.
+6. Run relevant tests for the change.
+7. Review diff; commit with meaningful messages.
+8. Push **normally** to `origin/main`.
+
+**Forbidden:** `git push --force`, `git push --force-with-lease`, `git reset --hard`, discarding either side’s commits without explicit owner approval.
+
+**Definition of done (production-affecting work):** not “compiles locally” — pushed commit → CI **qualified** → **deployed** (if deploy enabled) → **production verified** (§9). Do not push broken or untested changes to trigger CI.
+
+**Agent default:** do not `commit` / `push` unless the user explicitly requests it (see AGENTS.md). When requested, follow this section first.
+
+---
+
+## 3. Mandatory development lifecycle
+
+```text
+Local changes → tests → commit → push to main → GitHub Actions → production deploy (if enabled) → verification
+```
+
+Agents must:
+
+1. Inspect branch/state before editing.
+2. Run appropriate checks (`cargo test`, targeted integration, scripts named in §9).
+3. Synchronize with `origin/main` before push.
+4. Monitor the GitHub Actions run for the pushed SHA.
+5. If deploy ran, confirm production state (digests, health) — not only green CI.
+
+---
+
+## 4. CI/CD orchestrator: GitHub Actions
+
+**GitHub Actions** is the **authoritative production deployment orchestrator** for the unified backend release pipeline.
+
+**Workflow:** `.github/workflows/backend-image.yml`
+
+**Target pipeline states**
+
+| State | Meaning |
+|-------|---------|
+| BUILDING | Docker/backend build in progress |
+| QUALIFIED | `verify-backend-image`, manifest, compose validate passed |
+| PUBLISHING | GHCR push |
+| DEPLOYING | `ci-ssh-production-deploy.sh` → `production-remote-cutover.sh` |
+| VERIFYING | `post-deploy-verify.sh`, fleet digest |
+| SUCCESS | All required jobs + verification passed |
+| FAILED | Stop; keep last good release |
+| BLOCKED | Missing secrets, `PRODUCTION_DEPLOY_ENABLED`, or manual gate |
+
+Never report SUCCESS if `deploy-production` was skipped while a backend release was required for the change.
+
+**Jobs (conceptual)**
+
+1. `qualified-build` — `docker/backend.Dockerfile`, binary manifest, artifacts.
+2. `publish-registry` — GHCR (`environment: registry-publish`).
+3. `deploy-production` — SSH cutover when `vars.PRODUCTION_DEPLOY_ENABLED == 'true'` (`environment: production-deploy`).
+
+**Trigger policy**
+
+- **Every push to `main`** must run the backend release pipeline (workflow runs on all `main` pushes — path filters must not skip production-relevant backend/deploy changes).
+- PRs may use narrower path filters to save CI cost.
+- `workflow_dispatch` remains for `publish_only`, `git_ref` override, and manual publish.
+
+**Rebuild policy**
+
+| Artifact | Source | Notes |
+|----------|--------|--------|
+| Unified backend image | `docker/backend.Dockerfile` | **One image** for migrate, api, worker, `pom-clob-capture` |
+| Capture supervisor | Host binary or future image pin | Today often **host** `pom-capture-supervisor`; must match fleet digest policy on cutover |
+| Admin / User UI | `docker/admin.Dockerfile`, `docker/user.Dockerfile` | Compose still has `build:` + floating `pom-market-*:prod` tags — **must not** be the backend digest source; extend pipeline or Coolify gate so frontends rebuild from the **same commit** when their paths change |
+
+Backend roles on a given release share **`POM_BACKEND_IMAGE_CONFIG_DIGEST`**.
+
+**Scripts (authoritative)**
+
+- `scripts/deploy/ci-build-backend-image.sh`
+- `scripts/deploy/push-backend-image.sh`
+- `scripts/deploy/production-remote-cutover.sh`
+- `scripts/deploy/ci-ssh-production-deploy.sh`
+- `scripts/deploy/post-deploy-verify.sh`
+- `scripts/deploy/verify-backend-fleet-digest.sh`
+- `scripts/deploy/verify-release-manifest.sh`
+
+---
+
+## 5. One deployment mechanism — Coolify boundaries
+
+Coolify may host Docker, networks, volumes, and routing.
+
+**Coolify must not**
+
+- Independently rebuild **migrate / api / worker** from Git when GHCR already published the qualified image.
+- Deploy a different commit than the GitHub Actions release for backend.
+
+**Required Coolify behavior for backend**
+
+- Pre-pulled `POM_BACKEND_IMAGE` + pinned digests in env.
+- Compose start equivalent to: `up -d --no-build --pull never` for backend services.
+- See [docs/deployment/COOLIFY.md](../../../docs/deployment/COOLIFY.md) § deployment gate.
+
+**`COOLIFY_DEPLOY_WEBHOOK_URL`** (if set in deploy job) must **not** trigger a competing backend rebuild from Git. Use only for approved follow-up (e.g. frontend) aligned with the same release commit.
+
+**Capture** is **outside** `docker-compose.prod.yml`. Supervisor on the host runs compose for `docker-compose.capture.yml` only, with HDD preflight and `--no-build --pull never` on production files.
+
+---
+
+## 6. Database and persistent data
+
+**Never destroy** on routine deploy:
+
+- `postgres-data` volume, user accounts, strategies, orders, executions, wallets, capture Parquet, HDD archive.
+
+**Migrations**
+
+- **Only** linear SQL in `backend/migrations/00NN_*.sql` — never edit applied files.
+- **One shot:** `migrate` service / `pom-api --migrate-only` before api/worker.
+- API/worker set `POM_SKIP_STARTUP_MIGRATION=true` in prod compose.
+- Cutover runs `scripts/deploy/backup.sh` before migrate unless `SKIP_BACKUP=1` (emergency only).
+
+**Forbidden:** `docker volume prune` on production hosts, downgrading schema without approved restore, racing migrations from api and worker.
+
+---
+
+## 7. Automatic recovery after server reboot
+
+Production must **not** depend on a developer laptop.
+
+**After VPS reboot**
+
+| Component | Mechanism |
+|-----------|-----------|
+| Docker | OS service enabled |
+| PostgreSQL | `restart: unless-stopped`, `postgres-data` volume |
+| migrate → api → worker | compose depends_on health; `restart: unless-stopped` |
+| admin / user | `restart: unless-stopped` |
+| Capture container | `restart: "no"` — **supervisor** reconciles desired state |
+| Capture supervisor | `deploy/pom-capture-supervisor.service` `Restart=always` |
+| HDD mount | fstab + `CAPTURE_HDD_CHECK_SCRIPT` / findmnt; fail-closed |
+
+**PostgreSQL resilience:** API and Worker use `ResilientDbPool` (transient reconnect). Capture uses the same pattern. Supervisor retries DB at startup.
+
+**Capture recovery**
+
+- `supervisor_desired = running` → reconcile starts container when HDD OK.
+- Production compose up: `--no-build --pull never`; `POM_BACKEND_IMAGE` from repo `.env`.
+- Stale supervisor PID lock reclaimed via `flock` (see historical-data-recording skill).
+
+**Trading safety on recovery**
+
+- Rely on existing idempotency: ingest keys, DB constraints, execution records, `CONFIRM_LIVE_TRADING` gates.
+- **Do not** synthesize L2 history for outage intervals (honest gaps — historical-data-recording skill).
+- **Do not** flip PAPER ↔ LIVE on restart.
+- Recovery continues state from PostgreSQL; it is not a new trading session.
+
+**Reboot test** (required before claiming production recovery is proven)
+
+Record **PASS / FAIL / BLOCKED** with evidence:
+
+- [ ] Docker and compose services up without SSH manual `docker start`
+- [ ] Postgres same volume; spot-check data
+- [ ] API `/health` ok; Worker processing
+- [ ] Capture supervisor healthy; container running; new events after WS reconnect
+- [ ] HDD mount + marker; no writes to wrong disk
+- [ ] Fleet digest matches release manifest
+- [ ] No duplicate order burst / duplicate copy decisions (logs + DB spot check)
+- [ ] GDSM paper tick resumes (worker logs)
+
+Until a real controlled reboot test passes, state **BLOCKED** for “verified recovery” — policy still applies as the target.
+
+---
+
+## 8. Post-deploy verification (required)
+
+A green Docker build or Actions job is **not** deployment success.
+
+Minimum checks (automated + spot):
+
+- `scripts/deploy/post-deploy-verify.sh`
+- `scripts/deploy/verify-backend-fleet-digest.sh`
+- API health body `"status":"ok"`
+- Migration head matches binary (`verify_migration_ledger` / logs)
+- Capture supervisor `/status` — no `digest_mismatch`
+- Optional: capture ingest spot check, strategy heartbeat
+
+Inspect `scripts/deploy/` for additional gates when changing deploy logic.
+
+---
+
+## 9. Failure handling
+
+| Failure | Action |
+|---------|--------|
+| Build / qualify fails | Do not publish or deploy |
+| Publish fails | Do not deploy |
+| Deploy fails | Mark FAILED; investigate; keep previous image running where possible |
+| Verify fails | FAILED/BLOCKED; rollback using prior **qualified** manifest (see BACKEND_IMAGE.md rollback) |
+| DB migrate succeeded but app rollback | **Do not** auto-downgrade DB — restore from backup if needed |
+
+---
+
+## 10. Agent roles
+
+| Role | May | Must not |
+|------|-----|----------|
+| **Local coding agent** | Edit repo, tests, workflows, skills; commit/push when user asks | Production SSH, reboot prod, change secrets in chat |
+| **Production ops agent** | Diagnose prod, authorized cutover/reboot tests | Edit app repo; bypass GHA; manual backend build |
+| **GitHub Actions** | Build, publish, deploy, verify per workflow | — |
+
+Own the task end-to-end: fix → test → push (when authorized) → monitor CI → verify prod → repeat until blocked on missing credentials.
+
+---
+
+## 11. Local development vs production
+
+- Daily dev: `make dev` / `docker-compose.dev.yml` — **not** production truth.
+- Local machines **must not** become a second LIVE trading or production capture instance.
+- Turning off a dev laptop must **not** stop production.
+
+---
+
+## 12. Reconciled rules (obsolete vs new)
+
+| Old shorthand | Reconciled policy |
+|---------------|-------------------|
+| “Do not deploy unless user asks” (AGENTS.md) | **Local agents** do not run production cutover/reboot/webhook without explicit user request. **System design** still requires GHA-driven deploy from `main` when enable flags and secrets are set. |
+| Coolify “git push deploy” | Allowed only if it does **not** rebuild backend independently; backend from GHCR digest. |
+| Capture supervisor only on server | Still true — supervisor binary may need separate install on capture host; image digest must match fleet. |
+
+---
+
+## Change log
+
+| Date | Change |
+|------|--------|
+| 2026-12-04 | Initial canonical operating policy (Git, CI/CD, recovery, agent roles). |

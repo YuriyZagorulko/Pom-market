@@ -143,6 +143,7 @@ Alias: `POM_BACKEND_REGISTRY_MANIFEST_DIGEST` in runbooks = **`POM_REGISTRY_MANI
 
 ## Related
 
+- [.cursor/skills/pom-market/SKILL.md](../../.cursor/skills/pom-market/SKILL.md) — canonical agent operating policy (Git, CI/CD, recovery)  
 - [BACKEND_IMAGE.md](BACKEND_IMAGE.md) — digest semantics  
 - [PRODUCTION_AGENT_RUNBOOK.md](PRODUCTION_AGENT_RUNBOOK.md) — deploy phases  
 - [registry.defaults.env.example](../../scripts/deploy/registry.defaults.env.example)  
