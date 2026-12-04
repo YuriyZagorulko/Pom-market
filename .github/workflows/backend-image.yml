@@ -24,6 +24,7 @@ on:
       - "scripts/deploy/post-deploy-verify.sh"
       - "scripts/deploy/production-remote-cutover.sh"
       - "scripts/deploy/ci-ssh-production-deploy.sh"
+      - "scripts/deploy/diagnose-ci-ssh-inputs.sh"
       - ".github/workflows/backend-image.yml"
   pull_request:
     paths:
@@ -72,6 +73,9 @@ jobs:
     steps:
       - name: Checkout CI tooling
         uses: actions/checkout@v4
+
+      - name: SSH deploy port gate
+        run: bash scripts/deploy/test-ci-ssh-port-gate.sh
 
       - name: Checkout build source
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.git_ref != ''
@@ -263,6 +267,8 @@ jobs:
         )
       )
     runs-on: ubuntu-latest
+    # SSH secrets must be Environment secrets on production-deploy.
+    # Empty environment secrets override repository secrets and fail diagnose-ci-ssh-inputs.
     environment: production-deploy
     permissions:
       contents: read
@@ -283,13 +289,23 @@ jobs:
       - name: Verify manifest before deploy
         run: bash scripts/deploy/verify-release-manifest.sh
 
+      - name: Diagnose SSH deploy inputs
+        env:
+          PRODUCTION_SSH_HOST: ${{ secrets.PRODUCTION_SSH_HOST || vars.PRODUCTION_SSH_HOST }}
+          PRODUCTION_SSH_USER: ${{ secrets.PRODUCTION_SSH_USER || vars.PRODUCTION_SSH_USER }}
+          PRODUCTION_SSH_PRIVATE_KEY: ${{ secrets.PRODUCTION_SSH_PRIVATE_KEY }}
+          PRODUCTION_SSH_PORT: ${{ secrets.PRODUCTION_SSH_PORT || vars.PRODUCTION_SSH_PORT }}
+          PRODUCTION_DEPLOY_ROOT: ${{ secrets.PRODUCTION_DEPLOY_ROOT || vars.PRODUCTION_DEPLOY_ROOT }}
+          COOLIFY_DEPLOY_WEBHOOK_URL: ${{ secrets.COOLIFY_DEPLOY_WEBHOOK_URL }}
+        run: bash scripts/deploy/diagnose-ci-ssh-inputs.sh
+
       - name: Deploy over SSH
         env:
-          PRODUCTION_SSH_HOST: ${{ secrets.PRODUCTION_SSH_HOST }}
-          PRODUCTION_SSH_USER: ${{ secrets.PRODUCTION_SSH_USER }}
+          PRODUCTION_SSH_HOST: ${{ secrets.PRODUCTION_SSH_HOST || vars.PRODUCTION_SSH_HOST }}
+          PRODUCTION_SSH_USER: ${{ secrets.PRODUCTION_SSH_USER || vars.PRODUCTION_SSH_USER }}
           PRODUCTION_SSH_PRIVATE_KEY: ${{ secrets.PRODUCTION_SSH_PRIVATE_KEY }}
-          PRODUCTION_SSH_PORT: ${{ secrets.PRODUCTION_SSH_PORT }}
-          PRODUCTION_DEPLOY_ROOT: ${{ secrets.PRODUCTION_DEPLOY_ROOT }}
+          PRODUCTION_SSH_PORT: ${{ secrets.PRODUCTION_SSH_PORT || vars.PRODUCTION_SSH_PORT }}
+          PRODUCTION_DEPLOY_ROOT: ${{ secrets.PRODUCTION_DEPLOY_ROOT || vars.PRODUCTION_DEPLOY_ROOT }}
           COOLIFY_DEPLOY_WEBHOOK_URL: ${{ secrets.COOLIFY_DEPLOY_WEBHOOK_URL }}
           RECREATE_CAPTURE: ${{ vars.PRODUCTION_RECREATE_CAPTURE || '1' }}
         run: bash scripts/deploy/ci-ssh-production-deploy.sh

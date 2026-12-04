@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Compare running container .Image (config digest) to POM_BACKEND_IMAGE_CONFIG_DIGEST in backend-image.env.
+# Compare running backend containers' OCI config digest to POM_BACKEND_IMAGE_CONFIG_DIGEST.
+#
+# On containerd image store, docker inspect .Image is the registry manifest digest.
+# Always resolve the OCI config digest via resolve-image-config-digest.sh.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -16,11 +19,17 @@ ENV_FILE="${1:-${ROOT}/.deploy/backend-image.env}"
 # shellcheck disable=SC1090
 source "$ENV_FILE"
 
-# Running containers expose image config digest (.Image), not registry manifest digest.
 EXPECTED="${POM_BACKEND_IMAGE_CONFIG_DIGEST:-${POM_BACKEND_IMAGE_DIGEST:-}}"
 [[ -n "$EXPECTED" ]] || fail "POM_BACKEND_IMAGE_CONFIG_DIGEST (or POM_BACKEND_IMAGE_DIGEST) unset in $ENV_FILE"
 
 command -v docker >/dev/null || fail "docker not found"
+RESOLVE="${ROOT}/scripts/deploy/resolve-image-config-digest.sh"
+[[ -x "$RESOLVE" || -f "$RESOLVE" ]] || fail "missing $RESOLVE"
+
+config_digest_of() {
+  local ref="$1"
+  bash "$RESOLVE" "$ref"
+}
 
 check_container() {
   local name="$1"
@@ -28,19 +37,51 @@ check_container() {
     echo "verify-backend-fleet-digest: skip $name (not present)"
     return 0
   fi
-  local got
-  got="$(docker inspect "$name" --format '{{.Image}}')"
+  local image_id got
+  image_id="$(docker inspect "$name" --format '{{.Image}}')"
+  got="$(config_digest_of "$image_id")"
   if [[ "$got" != "$EXPECTED" ]]; then
-    fail "container $name image $got != expected $EXPECTED"
+    fail "container $name config digest $got (image id $image_id) != expected $EXPECTED"
   fi
-  echo "verify-backend-fleet-digest: OK $name"
+  echo "verify-backend-fleet-digest: OK $name $got"
 }
 
-# Default Compose project names (override with CONTAINER_PREFIX).
-PREFIX="${CONTAINER_PREFIX:-pom-market}"
-check_container "${PREFIX}-api-1"
-check_container "${PREFIX}-worker-1"
-check_container "${PREFIX}-migrate-1"
-check_container "pom-market-capture-clob-capture-1"
+discover_service() {
+  local project="$1" service="$2"
+  docker ps -a --filter "label=com.docker.compose.project=${project}" \
+    --filter "label=com.docker.compose.service=${service}" \
+    --format '{{.Names}}' | head -n 1
+}
 
-echo "verify-backend-fleet-digest: fleet digest matches ${EXPECTED}"
+NAMES=()
+if [[ -n "${FLEET_CONTAINERS:-}" ]]; then
+  IFS=',' read -r -a NAMES <<<"$FLEET_CONTAINERS"
+else
+  PROJECT="${POM_COMPOSE_PROJECT:-${COMPOSE_PROJECT_NAME:-}}"
+  PREFIX="${CONTAINER_PREFIX:-pom-market}"
+  if [[ -n "$PROJECT" ]]; then
+    for svc in api worker migrate; do
+      n="$(discover_service "$PROJECT" "$svc" || true)"
+      [[ -n "$n" ]] && NAMES+=("$n")
+    done
+  else
+    NAMES+=("${PREFIX}-api-1" "${PREFIX}-worker-1" "${PREFIX}-migrate-1")
+  fi
+  cap="$(discover_service "${CAPTURE_PROJECT:-pom-market-capture}" "clob-capture" || true)"
+  if [[ -z "$cap" ]]; then
+    cap="pom-market-capture-clob-capture-1"
+  fi
+  NAMES+=("$cap")
+fi
+
+found=0
+for name in "${NAMES[@]}"; do
+  name="${name#"${name%%[![:space:]]*}"}"
+  name="${name%"${name##*[![:space:]]}"}"
+  [[ -n "$name" ]] || continue
+  check_container "$name"
+  found=$((found + 1))
+done
+
+[[ "$found" -ge 3 ]] || fail "expected at least api/worker/capture containers, found $found"
+echo "verify-backend-fleet-digest: fleet config digest matches ${EXPECTED}"
