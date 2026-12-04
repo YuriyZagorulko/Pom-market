@@ -36,7 +36,9 @@ pub struct WorkerClaim {
 }
 
 pub async fn create_run(pool: &PgPool, user_id: Uuid, config: &Value) -> Result<Uuid, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|err| err.to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|err| err.to_string())?;
     let id = sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO gdsm_replay_runs (user_id, status, config)
          VALUES ($1, 'draft', $2)
@@ -51,8 +53,14 @@ pub async fn create_run(pool: &PgPool, user_id: Uuid, config: &Value) -> Result<
     Ok(id)
 }
 
-pub async fn get_run(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<Option<ReplayRunRow>, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|err| err.to_string())?;
+pub async fn get_run(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<Option<ReplayRunRow>, String> {
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|err| err.to_string())?;
     let row = sqlx::query_as::<_, ReplayRunRow>(
         "SELECT id, user_id, status, fingerprint, config, progress, resume, report, error,
                 worker_id, locked_at, created_at, started_at, finished_at, audit_summary, analytics_report
@@ -68,7 +76,9 @@ pub async fn get_run(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<Option<Re
 }
 
 pub async fn get_run_worker(pool: &PgPool, id: Uuid) -> Result<Option<ReplayRunRow>, String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
     let row = sqlx::query_as::<_, ReplayRunRow>(
         "SELECT id, user_id, status, fingerprint, config, progress, resume, report, error,
                 worker_id, locked_at, created_at, started_at, finished_at, audit_summary, analytics_report
@@ -83,7 +93,9 @@ pub async fn get_run_worker(pool: &PgPool, id: Uuid) -> Result<Option<ReplayRunR
 }
 
 pub async fn list_runs(pool: &PgPool, user_id: Uuid) -> Result<Vec<ReplayRunRow>, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|err| err.to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|err| err.to_string())?;
     let rows = sqlx::query_as::<_, ReplayRunRow>(
         "SELECT id, user_id, status, fingerprint, config, progress, resume, report, error,
                 worker_id, locked_at, created_at, started_at, finished_at, audit_summary, analytics_report
@@ -105,7 +117,9 @@ pub async fn patch_run(
     config: Option<&Value>,
     fingerprint: Option<&str>,
 ) -> Result<bool, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|err| err.to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|err| err.to_string())?;
     let updated = sqlx::query(
         "UPDATE gdsm_replay_runs SET
             status = COALESCE($3, status),
@@ -125,8 +139,16 @@ pub async fn patch_run(
     Ok(updated.rows_affected() > 0)
 }
 
-pub async fn set_user_status(pool: &PgPool, user_id: Uuid, id: Uuid, from: &[&str], to: &str) -> Result<bool, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|err| err.to_string())?;
+pub async fn set_user_status(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+    from: &[&str],
+    to: &str,
+) -> Result<bool, String> {
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|err| err.to_string())?;
     let from_list: Vec<String> = from.iter().map(|s| (*s).to_string()).collect();
     let updated = sqlx::query(
         "UPDATE gdsm_replay_runs SET status = $4, worker_id = NULL, locked_at = NULL
@@ -143,8 +165,14 @@ pub async fn set_user_status(pool: &PgPool, user_id: Uuid, id: Uuid, from: &[&st
     Ok(updated.rows_affected() > 0)
 }
 
-pub async fn claim_run(pool: &PgPool, worker_id: &str, stale_secs: i64) -> Result<Option<WorkerClaim>, String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+pub async fn claim_run(
+    pool: &PgPool,
+    worker_id: &str,
+    stale_secs: i64,
+) -> Result<Option<WorkerClaim>, String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
     let row = sqlx::query_as::<_, (Uuid, Uuid, Value, Option<Value>, Value)>(
         "UPDATE gdsm_replay_runs SET worker_id = $1, locked_at = now(),
             status = 'running',
@@ -165,25 +193,27 @@ pub async fn claim_run(pool: &PgPool, worker_id: &str, stale_secs: i64) -> Resul
     .await
     .map_err(|err| err.to_string())?;
     tx.commit().await.map_err(|err| err.to_string())?;
-    Ok(row.map(|(id, user_id, config, resume, progress)| WorkerClaim {
-        id,
-        user_id,
-        config,
-        resume,
-        progress,
-    }))
+    Ok(
+        row.map(|(id, user_id, config, resume, progress)| WorkerClaim {
+            id,
+            user_id,
+            config,
+            resume,
+            progress,
+        }),
+    )
 }
 
 pub async fn touch_lock(pool: &PgPool, id: Uuid, worker_id: &str) -> Result<(), String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
-    sqlx::query(
-        "UPDATE gdsm_replay_runs SET locked_at = now() WHERE id = $1 AND worker_id = $2",
-    )
-    .bind(id)
-    .bind(worker_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|err| err.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
+    sqlx::query("UPDATE gdsm_replay_runs SET locked_at = now() WHERE id = $1 AND worker_id = $2")
+        .bind(id)
+        .bind(worker_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| err.to_string())?;
     tx.commit().await.map_err(|err| err.to_string())?;
     Ok(())
 }
@@ -196,7 +226,9 @@ pub async fn save_checkpoint(
     resume: &Value,
     status: &str,
 ) -> Result<(), String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
     sqlx::query(
         "UPDATE gdsm_replay_runs SET progress = $3, resume = $4, status = $5,
             worker_id = NULL, locked_at = NULL
@@ -224,7 +256,9 @@ pub async fn finish_run(
     error: Option<&str>,
     fingerprint: Option<&str>,
 ) -> Result<(), String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
     sqlx::query(
         "UPDATE gdsm_replay_runs SET status = $3, progress = $4, report = $5, error = $6,
             fingerprint = COALESCE($7, fingerprint), finished_at = now(),
@@ -253,7 +287,9 @@ pub async fn append_decisions(
     if rows.is_empty() {
         return Ok(());
     }
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
     for (decision_id, step_index, historical_ts, condition_id, action, payload) in rows {
         sqlx::query(
             "INSERT INTO gdsm_replay_decisions (run_id, decision_id, step_index, historical_ts, condition_id, action, payload)
@@ -276,7 +312,9 @@ pub async fn append_decisions(
 }
 
 pub async fn count_decisions(pool: &PgPool, user_id: Uuid, run_id: Uuid) -> Result<i64, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|err| err.to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|err| err.to_string())?;
     let count = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM gdsm_replay_decisions d
          JOIN gdsm_replay_runs r ON r.id = d.run_id
@@ -301,7 +339,9 @@ pub async fn list_decisions(
     after: i64,
     limit: i64,
 ) -> Result<Vec<(String, String, i64, i64, Value)>, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|err| err.to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|err| err.to_string())?;
     let like = q.map(|text| format!("%{text}%"));
     let prefix = action_prefix.map(|p| format!("{p}%"));
     let rows = if let Some(action) = action {
@@ -410,7 +450,9 @@ pub async fn list_all_decisions_worker(
     pool: &PgPool,
     run_id: Uuid,
 ) -> Result<Vec<(String, String, i64, Value)>, String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
     let rows = sqlx::query_as::<_, (String, String, i64, Value)>(
         "SELECT decision_id, action, historical_ts, payload FROM gdsm_replay_decisions
          WHERE run_id = $1 ORDER BY step_index, decision_id",
@@ -423,8 +465,14 @@ pub async fn list_all_decisions_worker(
     Ok(rows)
 }
 
-pub async fn set_analytics_report(pool: &PgPool, run_id: Uuid, report: &Value) -> Result<(), String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+pub async fn set_analytics_report(
+    pool: &PgPool,
+    run_id: Uuid,
+    report: &Value,
+) -> Result<(), String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
     sqlx::query("UPDATE gdsm_replay_runs SET analytics_report = $2 WHERE id = $1")
         .bind(run_id)
         .bind(report)
@@ -436,7 +484,9 @@ pub async fn set_analytics_report(pool: &PgPool, run_id: Uuid, report: &Value) -
 }
 
 pub async fn set_audit_summary(pool: &PgPool, run_id: Uuid, summary: &Value) -> Result<(), String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
     sqlx::query("UPDATE gdsm_replay_runs SET audit_summary = $2 WHERE id = $1")
         .bind(run_id)
         .bind(summary)
@@ -447,11 +497,18 @@ pub async fn set_audit_summary(pool: &PgPool, run_id: Uuid, summary: &Value) -> 
     Ok(())
 }
 
-pub async fn append_journal(pool: &PgPool, run_id: Uuid, _start_index: i64, rows: &[(i64, i64, Value)]) -> Result<(), String> {
+pub async fn append_journal(
+    pool: &PgPool,
+    run_id: Uuid,
+    _start_index: i64,
+    rows: &[(i64, i64, Value)],
+) -> Result<(), String> {
     if rows.is_empty() {
         return Ok(());
     }
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
     for (step_index, event_ts, payload) in rows {
         sqlx::query(
             "INSERT INTO gdsm_replay_journal (run_id, step_index, event_ts, payload)
@@ -470,8 +527,16 @@ pub async fn append_journal(pool: &PgPool, run_id: Uuid, _start_index: i64, rows
     Ok(())
 }
 
-pub async fn list_journal(pool: &PgPool, user_id: Uuid, run_id: Uuid, after: i64, limit: i64) -> Result<Vec<(i64, i64, Value)>, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|err| err.to_string())?;
+pub async fn list_journal(
+    pool: &PgPool,
+    user_id: Uuid,
+    run_id: Uuid,
+    after: i64,
+    limit: i64,
+) -> Result<Vec<(i64, i64, Value)>, String> {
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|err| err.to_string())?;
     let rows = sqlx::query_as::<_, (i64, i64, Value)>(
         "SELECT j.step_index, j.event_ts, j.payload
          FROM gdsm_replay_journal j

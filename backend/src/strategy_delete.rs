@@ -13,9 +13,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::db::{begin_as, Tx};
-use crate::pipeline::{
-    cancel_open_buy_orders_for_strategy, cancel_open_sell_orders_for_strategy,
-};
+use crate::pipeline::{cancel_open_buy_orders_for_strategy, cancel_open_sell_orders_for_strategy};
 use crate::strategy_accounting::{
     lock_strategy_capital, lock_strategy_capital_scoped, sync_invested_from_positions,
     try_lock_strategy_capital, withdraw_from_strategy,
@@ -38,10 +36,18 @@ pub enum DeleteStrategyReject {
     NotFound,
     InProgress,
     Enabled,
-    TradingControlBlocked { state: String },
-    OpenPositions { count: i64 },
-    ActiveOrders { count: i64 },
-    HardCloseInProgress { count: i64 },
+    TradingControlBlocked {
+        state: String,
+    },
+    OpenPositions {
+        count: i64,
+    },
+    ActiveOrders {
+        count: i64,
+    },
+    HardCloseInProgress {
+        count: i64,
+    },
     CapitalStillLocked {
         reserved_cash_usd: Decimal,
         invested_capital_usd: Decimal,
@@ -138,8 +144,7 @@ pub async fn delete_preview_for_user(
         return Err(DeleteStrategyReject::NotFound);
     };
     let paper = row.operating_mode == "paper_trading";
-    let (blockers, warnings) =
-        classify_delete_blockers(&mut tx, &row, strategy_id, paper).await?;
+    let (blockers, warnings) = classify_delete_blockers(&mut tx, &row, strategy_id, paper).await?;
     tx.commit().await.ok();
     Ok(StrategyDeletePreview {
         can_delete: blockers.is_empty(),
@@ -245,7 +250,10 @@ async fn classify_delete_blockers(
         } else {
             blockers.push(msg);
         }
-    } else if matches!(control, STATE_HARD_CLOSE_PARTIAL | STATE_HARD_CLOSE_COMPLETED) && !paper_trading
+    } else if matches!(
+        control,
+        STATE_HARD_CLOSE_PARTIAL | STATE_HARD_CLOSE_COMPLETED
+    ) && !paper_trading
     {
         blockers.push(
             DeleteStrategyReject::TradingControlBlocked {
@@ -293,13 +301,17 @@ async fn classify_delete_blockers(
     .await
     .map_err(|_| DeleteStrategyReject::NotFound)?;
 
-    let (reserved, invested) = if let Ok(Some(cap)) = try_lock_strategy_capital(tx, strategy_id).await {
-        (cap.reserved_cash_usd, cap.invested_capital_usd)
-    } else {
-        (Decimal::ZERO, Decimal::ZERO)
-    };
+    let (reserved, invested) =
+        if let Ok(Some(cap)) = try_lock_strategy_capital(tx, strategy_id).await {
+            (cap.reserved_cash_usd, cap.invested_capital_usd)
+        } else {
+            (Decimal::ZERO, Decimal::ZERO)
+        };
 
-    let market_state_msgs = |open_positions: i64, active_orders: i64, reserved: Decimal, invested: Decimal| {
+    let market_state_msgs = |open_positions: i64,
+                             active_orders: i64,
+                             reserved: Decimal,
+                             invested: Decimal| {
         let mut msgs = Vec::new();
         if open_positions > 0 {
             msgs.push(if paper_trading {
@@ -312,11 +324,12 @@ async fn classify_delete_blockers(
         }
         if active_orders > 0 {
             msgs.push(if paper_trading {
-                format!(
-                    "{active_orders} active paper order(s) will be cancelled automatically."
-                )
+                format!("{active_orders} active paper order(s) will be cancelled automatically.")
             } else {
-                DeleteStrategyReject::ActiveOrders { count: active_orders }.user_message()
+                DeleteStrategyReject::ActiveOrders {
+                    count: active_orders,
+                }
+                .user_message()
             });
         }
         msgs
@@ -556,10 +569,7 @@ async fn return_capital_to_account(
     Ok(())
 }
 
-async fn purge_strategy_scoped_rows(
-    tx: &mut Tx<'_>,
-    strategy_id: Uuid,
-) -> Result<(), sqlx::Error> {
+async fn purge_strategy_scoped_rows(tx: &mut Tx<'_>, strategy_id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM capital_ledger_entries WHERE strategy_id = $1")
         .bind(strategy_id)
         .execute(&mut **tx)

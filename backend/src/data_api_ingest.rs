@@ -104,11 +104,10 @@ const CHECKPOINT_KEY: &str = "data_api_ingest_checkpoints";
 
 pub async fn load_checkpoint_store(pool: &PgPool) -> anyhow::Result<IngestCheckpointStore> {
     let mut tx = begin_as(pool, None, "worker").await?;
-    let raw: Option<Value> =
-        sqlx::query_scalar("SELECT value FROM system_settings WHERE key = $1")
-            .bind(CHECKPOINT_KEY)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let raw: Option<Value> = sqlx::query_scalar("SELECT value FROM system_settings WHERE key = $1")
+        .bind(CHECKPOINT_KEY)
+        .fetch_optional(&mut *tx)
+        .await?;
     tx.commit().await?;
     let store = match raw {
         Some(v) => serde_json::from_value(v).unwrap_or_default(),
@@ -117,7 +116,10 @@ pub async fn load_checkpoint_store(pool: &PgPool) -> anyhow::Result<IngestCheckp
     Ok(store)
 }
 
-pub async fn save_checkpoint_store(pool: &PgPool, store: &IngestCheckpointStore) -> anyhow::Result<()> {
+pub async fn save_checkpoint_store(
+    pool: &PgPool,
+    store: &IngestCheckpointStore,
+) -> anyhow::Result<()> {
     let mut tx = begin_as(pool, None, "worker").await?;
     let payload = serde_json::to_value(store)?;
     sqlx::query(
@@ -148,7 +150,11 @@ pub fn stream_checkpoint_mut<'a>(
     }
 }
 
-pub fn finish_stream_checkpoint(cp: &mut StreamCheckpoint, reason: PaginationStopReason, next_cursor: Option<String>) {
+pub fn finish_stream_checkpoint(
+    cp: &mut StreamCheckpoint,
+    reason: PaginationStopReason,
+    next_cursor: Option<String>,
+) {
     let now = Utc::now();
     cp.last_success_at = Some(now);
     cp.last_stop_reason = Some(format!("{reason:?}"));
@@ -234,7 +240,10 @@ impl IngestPollDiagnostics {
 }
 
 /// Merge ingest diagnostics into `collector_status` without clobbering unrelated fields.
-pub async fn persist_ingest_diagnostics(pool: &PgPool, diag: &IngestPollDiagnostics) -> anyhow::Result<()> {
+pub async fn persist_ingest_diagnostics(
+    pool: &PgPool,
+    diag: &IngestPollDiagnostics,
+) -> anyhow::Result<()> {
     let mut tx = begin_as(pool, None, "worker").await?;
     let existing: Option<Value> =
         sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'collector_status'")
@@ -254,7 +263,7 @@ pub async fn persist_ingest_diagnostics(pool: &PgPool, diag: &IngestPollDiagnost
             }
         }
     }
-  let payload = json!(merged);
+    let payload = json!(merged);
     sqlx::query(
         "UPDATE system_settings
          SET value = value || jsonb_build_object('ingest_diagnostics', $1::jsonb),
@@ -299,10 +308,7 @@ mod tests {
 
     #[test]
     fn continue_when_full_page_has_new_rows() {
-        assert_eq!(
-            decide_pagination_stop(100, 100, 0, 50, false, true),
-            None
-        );
+        assert_eq!(decide_pagination_stop(100, 100, 0, 50, false, true), None);
     }
 
     #[test]
@@ -322,7 +328,11 @@ mod tests {
             Some("cursor-2".into()),
         );
         assert_eq!(cp.resume_cursor.as_deref(), Some("cursor-2"));
-        finish_stream_checkpoint(&mut cp, PaginationStopReason::Overlap, Some("cursor-3".into()));
+        finish_stream_checkpoint(
+            &mut cp,
+            PaginationStopReason::Overlap,
+            Some("cursor-3".into()),
+        );
         assert!(cp.resume_cursor.is_none());
     }
 
@@ -330,11 +340,7 @@ mod tests {
     fn equity_sum_matches_snapshot_formula() {
         use rust_decimal::Decimal;
         assert_eq!(
-            independent_equity_metric(
-                Decimal::from(100),
-                Decimal::from(25),
-                Decimal::from(400),
-            ),
+            independent_equity_metric(Decimal::from(100), Decimal::from(25), Decimal::from(400),),
             Decimal::from(525)
         );
     }
@@ -349,8 +355,12 @@ mod tests {
         for page_index in 0..6 {
             let all_dup = false;
             let has_next = true;
-            let stop = decide_pagination_stop(100, page_size, page_index, max_pages, all_dup, has_next);
-            assert!(stop.is_none(), "page {page_index} should continue through BUY pages");
+            let stop =
+                decide_pagination_stop(100, page_size, page_index, max_pages, all_dup, has_next);
+            assert!(
+                stop.is_none(),
+                "page {page_index} should continue through BUY pages"
+            );
         }
         // Page 6 (index 5) still has the SELL row — continue until overlap on the next page.
         assert_eq!(

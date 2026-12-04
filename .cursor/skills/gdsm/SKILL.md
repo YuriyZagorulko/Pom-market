@@ -78,6 +78,10 @@ GDSM implements a **dual-sided accumulation** strategy on **binary Polymarket ma
 
 **Selection mode** (`GdsmConfig.selection_mode`): `manual` (default), `assisted` (metadata only today), `automatic` (worker scans on interval + admission). Status API: `GET /api/v1/gdsm/{id}/selection`. Surface labels include `Running — Discovering markets` when automatic, running, and universe empty.
 
+**Pre-CLOB shortlist** (`selection/rank.rs`, called from `run_strategy_selection_scan`): listings are ranked with Gamma fields already on the scan payload (`liquidity` / `liquidityNum`, `volume24hr` with fallbacks, optional `spread`, `acceptingOrders` / `enableOrderBook`, horizon fit inside the configured window). `condition_id` is only a tie-break. Markets already in the universe do not take a new-admission slot while undiscovered listings still fill `max_candidates` (default 25, hard cap 50). Spare slots re-check admitted markets. `tick_running` still re-evaluates the full universe on every paper tick. About three fifths of the batch is a stable quality head; about two fifths rotates every `CANDIDATE_COVERAGE_WINDOW_SECS` (900s, the default scan interval). The same window repeats the same batch. CLOB volume stays at `max_candidates` markets (two books and one tape each). Admission is unchanged: Good or Excellent, `dual_confirmed` tape, `pair_ok`, and the existing universe risk checks.
+
+**Gamma discovery limits** (`runtime::scan_gamma_detail`): no pagination. Tag scans call `GET /events?closed=false&limit=40&tag_slug={geopolitics|politics|elections}` (elections only when `include_elections`). Nested `markets` arrays are flattened; duplicates dedupe by `condition_id`. When `all_binary` is true, an extra `GET /markets?closed=false&active=true&limit=100` runs. Markets outside those pages, other tags, closed-only listings, failed HTTP pages, and rows failing `listed_from_gamma` / `screen_meta` never enter `GammaScan.listed`. This is **not** the full Polymarket catalog; it is a bounded geopolitics-oriented feed. **Selection verdict:** pre-CLOB ranking fix **PASS**; catalog coverage **PARTIAL** until pagination or broader discovery is product-approved.
+
 ---
 
 ## 3. Parameters and settings
@@ -118,7 +122,9 @@ Defaults are from `gdsm::paper_10k()` in `engine.rs` unless the user passes cust
 | `max_volatility` | price | `0.08` | `screen_market`, regime |
 | `include_elections` | bool | `false` | `screen_meta` tag filter |
 | `allowlist` / `blocklist` | condition ids | `[]` | `screen_meta` |
-| `second_leg_timeout_secs` | seconds | `172800` (48h) | `detect_regime` → ReduceOnly |
+| `second_leg_timeout_secs` | seconds | `172800` (48h) | Per-market `InventoryPhase` (`ManualResidual` or `UnwindRequired`); **not** portfolio `ReduceOnly` |
+| `unwind_enabled` | bool | `false` | Paper unwind asks only when true **and** `unwind_max_loss_usd > 0` |
+| `unwind_max_loss_usd` | USD | `0` | Max loss budget per unwind; owner must set explicitly — no default loss-taking |
 | `book_stale_secs` | seconds | `15` | `screen_market` |
 | `cancel_delay_secs` | seconds | `2` | `cancel_all` / `apply_cancels` |
 | `event_jump` | price | `0.08` | `detect_regime` Event |
@@ -152,7 +158,11 @@ UI editable limits: see form in `apps/user/src/app/gdsm/[id]/page.tsx` (subset o
 | Merge idempotency | Key `merge:{condition}:{next_merged}` in `merge_keys`; test `merge_is_idempotent` | Re-processing same engine state without keys could duplicate (persistence relies on serialized `merge_keys`) |
 | No merge if pair economics fail | `pair_ok(cfg, yes_avg, no_avg)` | Uses **average** costs, not marginal |
 | One-sided Hybrid second-leg cap | `max_second_leg_price` + `adjust_bid_for_inventory` | Live other-leg resting bid is not used as inventory cost |
-| Placement/reprice pair check | `placement_pair_economics_ok` in `place_leg_internal` and `apply_pending_replaces` | First-leg with empty other inventory is not gated on the other ask |
+| Placement/reprice pair check | `placement_pair_economics_ok` in `place_leg_internal` and `apply_pending_replaces` | — |
+| First-leg second-leg feasibility | `feasibility::assess_second_leg_completion` / `assess_simultaneous_entry` in `place_leg_internal` and simultaneous quote | Post-only + `max_second_leg_price` + opposite depth; no fill-probability model |
+| Per-market inventory phase | `InventoryPhase` on `Inventory`; `inventory_lifecycle::sync_inventory_phases` | Survives in `engine_state` JSON (no new migration) |
+| Paper sell / unwind | `apply_sell_print`; `quote_unwind` | Buy-aggressor through resting ask; **no** LIVE sells |
+| Stale second-leg churn | `hold_stale_unfillable_second_leg` in `manage_resting_leg` | Skips `REPRICE_STALE` when ask is above cap and bid is already capped |
 | Limits before each new order | `place_leg` checks unpaired, group, deploy, cash | — |
 | Partial fills update orders + capital | `apply_trades` | — |
 | Fill idempotency (per tick) | `fill_keys` + per-print `seen` set `{print.id}:{order.id}` | Journal uses `ON CONFLICT DO NOTHING` on `idempotency_key` |
@@ -294,6 +304,7 @@ bash scripts/test-integration.sh
 | `status = halted` | In DB CHECK; rarely/never set by current Rust |
 | Limits form HTTP method | UI POST vs API PATCH (likely broken save) |
 | Scanner | Metadata filter; books rechecked each tick |
+| Pre-CLOB shortlist | Quality head plus a 900s rotating slice, still capped at `max_candidates` (default 25). Markets outside that batch are not CLOB-analyzed on that scan. Gamma liquidity is a proxy, not book depth. Full-universe book refresh stays on the paper tick. |
 | Historical backtest | Separate table/runner; shares `gdsm::step` only |
 
 ---
@@ -302,5 +313,7 @@ bash scripts/test-integration.sh
 
 | Date | Change | Reason |
 |------|--------|--------|
+| 2026-12-04 | Per-market inventory lifecycle, paper sell simulation, first-leg feasibility gate, timeout → `ManualResidual`/`UnwindRequired` (not portfolio `ReduceOnly`), stale unfillable second-leg hold; `unwind_*` gated off by default | One-sided traps and hourly cap churn on strategy `68a1681a` pattern |
+| 2026-12-04 | Pre-CLOB shortlist ranks Gamma metadata and rotates coverage; admitted markets no longer fill the new-admission batch | Lexicographic `condition_id` + `take(25)` analyzed only the lowest ids (~25 of ~766) |
 | 2026-12-03 | Hybrid one-sided quoting uses inventory average + `max_second_leg_price`; reprice window expires without a successful replace; event mass-cancel drops pending replaces; unified `pair_ok` on place/reprice/replace | Production Hybrid simultaneous bids ignored filled-leg average (`geopolitical-gdsm-paper-10k`) |
 | 2025-11-30 | Initial skill from codebase survey (`0048`/`0049`, engine, store, runtime, worker, user/admin UI) | Establish agent source of truth for GDSM |

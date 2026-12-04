@@ -64,7 +64,10 @@ pub fn validate_variant_overrides(overrides: &Value) -> Result<GdsmConfig, Strin
     Ok(base)
 }
 
-pub fn merge_baseline_with_overrides(baseline: &GdsmConfig, overrides: &Value) -> Result<GdsmConfig, String> {
+pub fn merge_baseline_with_overrides(
+    baseline: &GdsmConfig,
+    overrides: &Value,
+) -> Result<GdsmConfig, String> {
     let map = overrides
         .as_object()
         .ok_or_else(|| "gdsm_overrides must be a JSON object".to_string())?;
@@ -82,7 +85,9 @@ pub fn merge_baseline_with_overrides(baseline: &GdsmConfig, overrides: &Value) -
 
 fn merge_gdsm_json(baseline: &GdsmConfig, overrides: &Map<String, Value>) -> Result<Value, String> {
     let mut base: Value = serde_json::to_value(baseline).map_err(|e| e.to_string())?;
-    let obj = base.as_object_mut().ok_or_else(|| "baseline not object".to_string())?;
+    let obj = base
+        .as_object_mut()
+        .ok_or_else(|| "baseline not object".to_string())?;
     for (key, value) in overrides {
         obj.insert(key.clone(), value.clone());
     }
@@ -104,7 +109,11 @@ mod tests {
 
     #[test]
     fn merges_max_pair_cost() {
-        let cfg = merge_baseline_with_overrides(&crate::gdsm::paper_10k(), &json!({ "max_pair_cost": "0.97" })).unwrap();
+        let cfg = merge_baseline_with_overrides(
+            &crate::gdsm::paper_10k(),
+            &json!({ "max_pair_cost": "0.97" }),
+        )
+        .unwrap();
         assert_eq!(cfg.max_pair_cost, Decimal::from_str("0.97").unwrap());
     }
 }

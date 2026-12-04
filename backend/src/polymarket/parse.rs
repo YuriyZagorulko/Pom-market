@@ -182,9 +182,7 @@ fn cashflow_from_value(row: &Value, origin: &str) -> Option<RawCashflow> {
         &["transaction_hash", "transactionHash", "tx_hash", "txHash"],
     )
     .filter(|s| !s.is_empty());
-    let payout_field = row
-        .get("usdc_size")
-        .or_else(|| row.get("usdcSize"));
+    let payout_field = row.get("usdc_size").or_else(|| row.get("usdcSize"));
     let payout_usd = payout_field.and_then(value_decimal);
     let resolution_class = if payout_field.is_none() {
         "unresolved".to_string()

@@ -1,7 +1,7 @@
+mod dedup_policy;
 mod links;
 mod parse;
 mod polygon;
-mod dedup_policy;
 mod source_trade;
 
 pub mod credentials;

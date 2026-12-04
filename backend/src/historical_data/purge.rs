@@ -64,7 +64,7 @@ pub async fn execute_archive_purge(
         fs::copy(&index, &backup).map_err(|err| err.to_string())?;
     }
     let mut deleted = 0_u64;
-  let mut bytes = 0_u64;
+    let mut bytes = 0_u64;
     let mut removed: Vec<String> = Vec::new();
     for relative in &paths {
         let parquet = root.join(relative);
@@ -74,7 +74,8 @@ pub async fn execute_archive_purge(
                 continue;
             }
             let size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-            fs::remove_file(&path).map_err(|err| format!("failed to remove {}: {err}", path.display()))?;
+            fs::remove_file(&path)
+                .map_err(|err| format!("failed to remove {}: {err}", path.display()))?;
             bytes = bytes.saturating_add(size);
             deleted += 1;
         }
@@ -114,7 +115,13 @@ pub async fn execute_archive_purge(
     Ok(plan)
 }
 
-fn build_plan(root: &Path, catalog: &Catalog, condition_id: &str, from_ms: Option<i64>, to_ms: Option<i64>) -> Result<Value, String> {
+fn build_plan(
+    root: &Path,
+    catalog: &Catalog,
+    condition_id: &str,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+) -> Result<Value, String> {
     let mut blocked = Vec::new();
     let mut files = Vec::new();
     let mut segment_count = 0_u64;
@@ -168,7 +175,10 @@ fn build_plan(root: &Path, catalog: &Catalog, condition_id: &str, from_ms: Optio
 }
 
 fn manifest_for(parquet: &Path) -> PathBuf {
-    let name = parquet.file_name().and_then(|v| v.to_str()).unwrap_or("part.parquet");
+    let name = parquet
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or("part.parquet");
     let stem = name.trim_end_matches(".parquet");
     parquet.with_file_name(format!("{stem}.manifest.json"))
 }
@@ -176,11 +186,22 @@ fn manifest_for(parquet: &Path) -> PathBuf {
 fn sanitize_condition(value: &str) -> String {
     value
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
-fn range_overlaps(start: Option<i64>, end: Option<i64>, from_ms: Option<i64>, to_ms: Option<i64>) -> bool {
+fn range_overlaps(
+    start: Option<i64>,
+    end: Option<i64>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+) -> bool {
     if from_ms.is_none() && to_ms.is_none() {
         return true;
     }
@@ -202,13 +223,22 @@ impl SegmentPurge for SegmentEntry {
         if self.path.contains(path_needle) {
             return true;
         }
-        self.contributions.iter().any(|row| row.condition_id == condition_id)
+        self.contributions
+            .iter()
+            .any(|row| row.condition_id == condition_id)
     }
 
     fn exclusive_condition(&self, condition_id: &str) -> bool {
-        let ids: BTreeSet<String> = self.contributions.iter().map(|row| row.condition_id.clone()).filter(|id| !id.is_empty()).collect();
+        let ids: BTreeSet<String> = self
+            .contributions
+            .iter()
+            .map(|row| row.condition_id.clone())
+            .filter(|id| !id.is_empty())
+            .collect();
         if ids.is_empty() {
-            return self.path.contains(&format!("condition={}", sanitize_condition(condition_id)));
+            return self
+                .path
+                .contains(&format!("condition={}", sanitize_condition(condition_id)));
         }
         ids.len() == 1 && ids.contains(condition_id)
     }

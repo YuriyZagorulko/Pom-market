@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
+use async_trait::async_trait;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
@@ -142,7 +142,12 @@ pub struct DataApiTrades {
 }
 
 impl DataApiTrades {
-    pub fn open(base: impl Into<String>, wallet: impl Into<String>, start_s: i64, end_s: i64) -> Self {
+    pub fn open(
+        base: impl Into<String>,
+        wallet: impl Into<String>,
+        start_s: i64,
+        end_s: i64,
+    ) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .build()
@@ -180,7 +185,9 @@ impl TradePages for DataApiTrades {
                 request = request.query(&[("cursor", cursor)]);
             }
             match request.send().await {
-                Ok(response) if response.status().as_u16() == 429 || response.status().as_u16() == 503 => {
+                Ok(response)
+                    if response.status().as_u16() == 429 || response.status().as_u16() == 503 =>
+                {
                     let wait = retry_after(response.headers()).min(Duration::from_secs(120));
                     last = format!("HTTP {}", response.status());
                     tokio::time::sleep(wait).await;
@@ -188,7 +195,10 @@ impl TradePages for DataApiTrades {
                     continue;
                 }
                 Ok(response) if matches!(response.status().as_u16(), 400 | 404 | 410) => {
-                    return Err(FetchFail::Unavailable(format!("HTTP {}", response.status())));
+                    return Err(FetchFail::Unavailable(format!(
+                        "HTTP {}",
+                        response.status()
+                    )));
                 }
                 Ok(response) if !response.status().is_success() => {
                     last = format!("HTTP {}", response.status());
@@ -196,22 +206,40 @@ impl TradePages for DataApiTrades {
                     continue;
                 }
                 Ok(response) => {
-                    let bytes = response.bytes().await.map_err(|err| FetchFail::Incomplete(err.to_string()))?;
-                    let body: Value = serde_json::from_slice(&bytes).map_err(|err| FetchFail::Incomplete(err.to_string()))?;
-                    let rows = body.get("data").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    let bytes = response
+                        .bytes()
+                        .await
+                        .map_err(|err| FetchFail::Incomplete(err.to_string()))?;
+                    let body: Value = serde_json::from_slice(&bytes)
+                        .map_err(|err| FetchFail::Incomplete(err.to_string()))?;
+                    let rows = body
+                        .get("data")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
                     let next = body
                         .pointer("/pagination/next_cursor")
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
-                    let has_more = body.pointer("/pagination/has_more").and_then(|v| v.as_bool()).unwrap_or(next.is_some());
+                    let has_more = body
+                        .pointer("/pagination/has_more")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(next.is_some());
                     if has_more && next.is_none() {
                         return Err(FetchFail::Incomplete("has_more without cursor".into()));
                     }
-                    return Ok(TradePage { rows, next_cursor: if has_more { next } else { None } });
+                    return Ok(TradePage {
+                        rows,
+                        next_cursor: if has_more { next } else { None },
+                    });
                 }
                 Err(err) => {
-                    last = if err.is_timeout() { "timeout".into() } else { "connection failed".into() };
+                    last = if err.is_timeout() {
+                        "timeout".into()
+                    } else {
+                        "connection failed".into()
+                    };
                     tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;
                 }
             }
@@ -266,7 +294,13 @@ pub async fn archive_leader_trades<S: TradePages>(
     if !is_wallet(&wallet) || request.end_s < request.start_s {
         return outcome_status("unavailable", Some("wallet or window is not usable"), None);
     }
-    let root = dataset_dir(&request.cache_dir, &wallet, request.start_s, request.end_s, request.detection_lag_ms);
+    let root = dataset_dir(
+        &request.cache_dir,
+        &wallet,
+        request.start_s,
+        request.end_s,
+        request.detection_lag_ms,
+    );
     if let Ok(existing) = fs::read(root.join("manifest.json")) {
         if let Ok(manifest) = serde_json::from_slice::<DiskManifest>(&existing) {
             if manifest.status == "complete" && parts_present(&root) {
@@ -325,7 +359,9 @@ pub async fn archive_leader_trades<S: TradePages>(
                 manifest.pages += 1;
                 manifest.fetched += page.rows.len() as u64;
                 if !page.rows.is_empty() {
-                    let path = root.join("staging").join(format!("page-{:05}.parquet", manifest.pages));
+                    let path = root
+                        .join("staging")
+                        .join(format!("page-{:05}.parquet", manifest.pages));
                     if let Err(err) = write_raw_page(&path, &page.rows) {
                         manifest.status = "incomplete".into();
                         manifest.error = Some(err);
@@ -372,17 +408,28 @@ pub fn sample_transactions(dir: &Path, limit: usize) -> Result<Vec<(String, Vec<
         if row.candidate.transaction_hash.is_empty() {
             continue;
         }
-        grouped.entry(row.candidate.transaction_hash.clone()).or_default().push(json!({
-            "proxy_wallet": row.candidate.wallet,
-            "token_id": row.candidate.token_id,
-            "side": row.candidate.side,
-            "price_raw": row.candidate.price_raw,
-            "size_raw": row.candidate.size_raw,
-            "transaction_hash": row.candidate.transaction_hash,
-        }));
+        grouped
+            .entry(row.candidate.transaction_hash.clone())
+            .or_default()
+            .push(json!({
+                "proxy_wallet": row.candidate.wallet,
+                "token_id": row.candidate.token_id,
+                "side": row.candidate.side,
+                "price_raw": row.candidate.price_raw,
+                "size_raw": row.candidate.size_raw,
+                "transaction_hash": row.candidate.transaction_hash,
+            }));
     }
-    let mut multi: Vec<_> = grouped.iter().filter(|(_, rows)| rows.len() > 1).map(|(tx, rows)| (tx.clone(), rows.clone())).collect();
-    let mut single: Vec<_> = grouped.iter().filter(|(_, rows)| rows.len() == 1).map(|(tx, rows)| (tx.clone(), rows.clone())).collect();
+    let mut multi: Vec<_> = grouped
+        .iter()
+        .filter(|(_, rows)| rows.len() > 1)
+        .map(|(tx, rows)| (tx.clone(), rows.clone()))
+        .collect();
+    let mut single: Vec<_> = grouped
+        .iter()
+        .filter(|(_, rows)| rows.len() == 1)
+        .map(|(tx, rows)| (tx.clone(), rows.clone()))
+        .collect();
     multi.append(&mut single);
     multi.truncate(limit);
     Ok(multi)
@@ -453,10 +500,18 @@ pub fn verify_fills_against_receipt(rows: &[Value], receipt: &Value) -> Vec<Role
                     log_index: Some(fill.log_index),
                     note: "matched OrderFilled".into(),
                 };
-                let score = u8::from(check.side_matches) + u8::from(check.size_matches) + u8::from(check.price_matches);
-                let replace = best.as_ref().map(|b| {
-                    u8::from(b.side_matches) + u8::from(b.size_matches) + u8::from(b.price_matches) < score
-                }).unwrap_or(true);
+                let score = u8::from(check.side_matches)
+                    + u8::from(check.size_matches)
+                    + u8::from(check.price_matches);
+                let replace = best
+                    .as_ref()
+                    .map(|b| {
+                        u8::from(b.side_matches)
+                            + u8::from(b.size_matches)
+                            + u8::from(b.price_matches)
+                            < score
+                    })
+                    .unwrap_or(true);
                 if replace {
                     best = Some(check);
                 }
@@ -475,49 +530,63 @@ pub fn verify_fills_against_receipt(rows: &[Value], receipt: &Value) -> Vec<Role
 }
 
 fn decode_order_filled(receipt: &Value) -> Vec<ChainFill> {
-    let logs = receipt.get("logs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    logs.iter().enumerate().filter_map(|(index, log)| {
-        let topics = log.get("topics")?.as_array()?;
-        let topic0 = topics.first()?.as_str()?.to_ascii_lowercase();
-        if topic0 != ORDER_FILLED_TOPIC {
-            return None;
-        }
-        let maker = topic_address(topics.get(2)?.as_str()?)?;
-        let taker = topic_address(topics.get(3)?.as_str()?)?;
-        let data = log.get("data")?.as_str()?.trim_start_matches("0x");
-        if data.len() < 64 * 5 {
-            return None;
-        }
-        let side = u64::from_str_radix(&data[0..64], 16).ok()?;
-        let token_id = hex_word_to_dec(&data[64..128]);
-        let maker_amt: Decimal = hex_word_to_dec(&data[128..192]).parse().ok()?;
-        let taker_amt: Decimal = hex_word_to_dec(&data[192..256]).parse().ok()?;
-        let scale = Decimal::from(1_000_000);
-        let (shares, paid) = if side == 0 {
-            (taker_amt / scale, maker_amt / scale)
-        } else {
-            (maker_amt / scale, taker_amt / scale)
-        };
-        if shares <= Decimal::ZERO {
-            return None;
-        }
-        Some(ChainFill {
-            log_index: log.get("logIndex").and_then(|v| v.as_u64()).unwrap_or(index as u64),
-            maker,
-            taker,
-            side_buy: side == 0,
-            token_id,
-            shares,
-            price: paid / shares,
+    let logs = receipt
+        .get("logs")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    logs.iter()
+        .enumerate()
+        .filter_map(|(index, log)| {
+            let topics = log.get("topics")?.as_array()?;
+            let topic0 = topics.first()?.as_str()?.to_ascii_lowercase();
+            if topic0 != ORDER_FILLED_TOPIC {
+                return None;
+            }
+            let maker = topic_address(topics.get(2)?.as_str()?)?;
+            let taker = topic_address(topics.get(3)?.as_str()?)?;
+            let data = log.get("data")?.as_str()?.trim_start_matches("0x");
+            if data.len() < 64 * 5 {
+                return None;
+            }
+            let side = u64::from_str_radix(&data[0..64], 16).ok()?;
+            let token_id = hex_word_to_dec(&data[64..128]);
+            let maker_amt: Decimal = hex_word_to_dec(&data[128..192]).parse().ok()?;
+            let taker_amt: Decimal = hex_word_to_dec(&data[192..256]).parse().ok()?;
+            let scale = Decimal::from(1_000_000);
+            let (shares, paid) = if side == 0 {
+                (taker_amt / scale, maker_amt / scale)
+            } else {
+                (maker_amt / scale, taker_amt / scale)
+            };
+            if shares <= Decimal::ZERO {
+                return None;
+            }
+            Some(ChainFill {
+                log_index: log
+                    .get("logIndex")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(index as u64),
+                maker,
+                taker,
+                side_buy: side == 0,
+                token_id,
+                shares,
+                price: paid / shares,
+            })
         })
-    }).collect()
+        .collect()
 }
 
 fn compact(root: &Path, lag_ms: i64) -> Result<ArchiveOutcome, String> {
     let mut raw_rows = Vec::new();
     let staging = root.join("staging");
     if staging.exists() {
-        let mut paths: Vec<_> = fs::read_dir(&staging).map_err(|err| err.to_string())?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        let mut paths: Vec<_> = fs::read_dir(&staging)
+            .map_err(|err| err.to_string())?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
         paths.sort();
         for path in paths {
             raw_rows.extend(read_raw_page(&path)?);
@@ -540,12 +609,16 @@ fn compact(root: &Path, lag_ms: i64) -> Result<ArchiveOutcome, String> {
         let ordinal = counts.entry(candidate.fingerprint.clone()).or_insert(0);
         let dedup_key = format!("{}:{ordinal}", sha256_hex(candidate.fingerprint.as_bytes()));
         *ordinal += 1;
-        stored.push(StoredTrade { candidate, dedup_key });
+        stored.push(StoredTrade {
+            candidate,
+            dedup_key,
+        });
     }
     stored.sort_by(|a, b| a.dedup_key.cmp(&b.dedup_key));
     let mut by_date: BTreeMap<String, Vec<StoredTrade>> = BTreeMap::new();
     for row in stored {
-        let date = date_of(&row.candidate.timestamp_raw, &row.candidate.timestamp_unit).unwrap_or_else(|| "undated".into());
+        let date = date_of(&row.candidate.timestamp_raw, &row.candidate.timestamp_unit)
+            .unwrap_or_else(|| "undated".into());
         by_date.entry(date).or_default().push(row);
     }
     let date_root = root.join("date");
@@ -570,8 +643,16 @@ fn compact(root: &Path, lag_ms: i64) -> Result<ArchiveOutcome, String> {
         "complete"
     };
     let content = content_sha(&files_rows(root)?);
-    let markets = files_rows(root)?.iter().map(|r| r.candidate.condition_id.clone()).collect::<BTreeSet<_>>().len() as u64;
-    let txs = files_rows(root)?.iter().map(|r| r.candidate.transaction_hash.clone()).collect::<BTreeSet<_>>().len() as u64;
+    let markets = files_rows(root)?
+        .iter()
+        .map(|r| r.candidate.condition_id.clone())
+        .collect::<BTreeSet<_>>()
+        .len() as u64;
+    let txs = files_rows(root)?
+        .iter()
+        .map(|r| r.candidate.transaction_hash.clone())
+        .collect::<BTreeSet<_>>()
+        .len() as u64;
     Ok(ArchiveOutcome {
         status: status.into(),
         rows: fetched,
@@ -581,9 +662,17 @@ fn compact(root: &Path, lag_ms: i64) -> Result<ArchiveOutcome, String> {
         bytes: files.iter().map(|f| f.bytes).sum(),
         content_sha256: Some(content),
         next_cursor: None,
-        timestamp_unit: if units.len() == 1 { units.iter().next().cloned() } else { None },
+        timestamp_unit: if units.len() == 1 {
+            units.iter().next().cloned()
+        } else {
+            None
+        },
         trade_id_field,
-        error: if status == "partial" { Some("timestamp units are mixed or a timestamp could not be dated".into()) } else { None },
+        error: if status == "partial" {
+            Some("timestamp units are mixed or a timestamp could not be dated".into())
+        } else {
+            None
+        },
         files,
     })
 }
@@ -603,8 +692,12 @@ fn candidate_from_row(row: &Value, lag_ms: i64, trade_id_field: &mut String) -> 
     let visible_at_ms = visible_at(&timestamp_raw, &timestamp_unit, lag_ms)?;
     let price_raw = raw_number(row, "price")?;
     let size_raw = raw_number(row, "size")?;
-    let transaction_hash = raw_str(row, "transaction_hash").unwrap_or_default().to_ascii_lowercase();
-    let trade_id = raw_str(row, "id").or_else(|| raw_str(row, "trade_id")).or_else(|| raw_str(row, "tradeId"));
+    let transaction_hash = raw_str(row, "transaction_hash")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let trade_id = raw_str(row, "id")
+        .or_else(|| raw_str(row, "trade_id"))
+        .or_else(|| raw_str(row, "tradeId"));
     if trade_id.is_some() {
         *trade_id_field = "present".to_string();
     }
@@ -721,7 +814,8 @@ fn write_manifest(root: &Path, manifest: &DiskManifest) {
 
 fn read_manifest(root: &Path) -> Result<DiskManifest, std::io::Error> {
     let bytes = fs::read(root.join("manifest.json"))?;
-    serde_json::from_slice(&bytes).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    serde_json::from_slice(&bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
 fn finish_incomplete(root: &Path, manifest: &DiskManifest) -> ArchiveOutcome {
@@ -788,7 +882,10 @@ fn file_part(path: &Path) -> Result<FilePart, String> {
 }
 
 fn content_sha(rows: &[StoredTrade]) -> String {
-    let mut lines: Vec<String> = rows.iter().map(|r| format!("{}|{}", r.dedup_key, r.candidate.fingerprint)).collect();
+    let mut lines: Vec<String> = rows
+        .iter()
+        .map(|r| format!("{}|{}", r.dedup_key, r.candidate.fingerprint))
+        .collect();
     lines.sort();
     sha256_hex(lines.join("\n").as_bytes())
 }
@@ -798,37 +895,48 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn schema() -> Arc<Schema> {
-    let fields = COLUMNS.iter().map(|name| {
-        let ty = if *name == "visible_at_ms" { DataType::Int64 } else { DataType::Utf8 };
-        Field::new(*name, ty, *name == "trade_id")
-    }).collect::<Vec<_>>();
+    let fields = COLUMNS
+        .iter()
+        .map(|name| {
+            let ty = if *name == "visible_at_ms" {
+                DataType::Int64
+            } else {
+                DataType::Utf8
+            };
+            Field::new(*name, ty, *name == "trade_id")
+        })
+        .collect::<Vec<_>>();
     Arc::new(Schema::new(fields))
 }
 
 fn write_raw_page(path: &Path, rows: &[Value]) -> Result<(), String> {
-    let stored: Vec<StoredTrade> = rows.iter().enumerate().map(|(i, row)| {
-        let raw = serde_json::to_string(row).unwrap_or_else(|_| "{}".into());
-        StoredTrade {
-            candidate: Candidate {
-                wallet: String::new(),
-                condition_id: String::new(),
-                token_id: String::new(),
-                outcome: String::new(),
-                outcome_index: String::new(),
-                side: String::new(),
-                price_raw: String::new(),
-                size_raw: String::new(),
-                timestamp_raw: String::new(),
-                timestamp_unit: String::new(),
-                visible_at_ms: 0,
-                trade_id: None,
-                transaction_hash: String::new(),
-                fingerprint: String::new(),
-                raw_json: raw,
-            },
-            dedup_key: format!("page-{i}"),
-        }
-    }).collect();
+    let stored: Vec<StoredTrade> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let raw = serde_json::to_string(row).unwrap_or_else(|_| "{}".into());
+            StoredTrade {
+                candidate: Candidate {
+                    wallet: String::new(),
+                    condition_id: String::new(),
+                    token_id: String::new(),
+                    outcome: String::new(),
+                    outcome_index: String::new(),
+                    side: String::new(),
+                    price_raw: String::new(),
+                    size_raw: String::new(),
+                    timestamp_raw: String::new(),
+                    timestamp_unit: String::new(),
+                    visible_at_ms: 0,
+                    trade_id: None,
+                    transaction_hash: String::new(),
+                    fingerprint: String::new(),
+                    raw_json: raw,
+                },
+                dedup_key: format!("page-{i}"),
+            }
+        })
+        .collect();
     write_stored(path, &stored)
 }
 
@@ -843,7 +951,8 @@ fn write_stored(path: &Path, rows: &[StoredTrade]) -> Result<(), String> {
         .set_compression(Compression::SNAPPY)
         .set_created_by("pom-leader-archive-1".into())
         .build();
-    let mut writer = ArrowWriter::try_new(file, schema(), Some(props)).map_err(|err| err.to_string())?;
+    let mut writer =
+        ArrowWriter::try_new(file, schema(), Some(props)).map_err(|err| err.to_string())?;
     if !rows.is_empty() {
         writer.write(&batch).map_err(|err| err.to_string())?;
     }
@@ -853,7 +962,10 @@ fn write_stored(path: &Path, rows: &[StoredTrade]) -> Result<(), String> {
 }
 
 fn batch_of(rows: &[StoredTrade]) -> Result<RecordBatch, String> {
-    let col = |f: fn(&StoredTrade) -> String| Arc::new(StringArray::from(rows.iter().map(f).collect::<Vec<_>>())) as Arc<dyn arrow_array::Array>;
+    let col = |f: fn(&StoredTrade) -> String| {
+        Arc::new(StringArray::from(rows.iter().map(f).collect::<Vec<_>>()))
+            as Arc<dyn arrow_array::Array>
+    };
     let columns: Vec<Arc<dyn arrow_array::Array>> = vec![
         col(|r| r.candidate.wallet.clone()),
         col(|r| r.candidate.condition_id.clone()),
@@ -865,8 +977,16 @@ fn batch_of(rows: &[StoredTrade]) -> Result<RecordBatch, String> {
         col(|r| r.candidate.size_raw.clone()),
         col(|r| r.candidate.timestamp_raw.clone()),
         col(|r| r.candidate.timestamp_unit.clone()),
-        Arc::new(Int64Array::from(rows.iter().map(|r| r.candidate.visible_at_ms).collect::<Vec<_>>())),
-        Arc::new(StringArray::from(rows.iter().map(|r| r.candidate.trade_id.clone()).collect::<Vec<_>>())),
+        Arc::new(Int64Array::from(
+            rows.iter()
+                .map(|r| r.candidate.visible_at_ms)
+                .collect::<Vec<_>>(),
+        )),
+        Arc::new(StringArray::from(
+            rows.iter()
+                .map(|r| r.candidate.trade_id.clone())
+                .collect::<Vec<_>>(),
+        )),
         col(|r| r.candidate.transaction_hash.clone()),
         col(|r| r.dedup_key.clone()),
         col(|r| r.candidate.raw_json.clone()),
@@ -876,7 +996,9 @@ fn batch_of(rows: &[StoredTrade]) -> Result<RecordBatch, String> {
 
 fn read_raw_page(path: &Path) -> Result<Vec<Value>, String> {
     let rows = read_stored(path)?;
-    rows.into_iter().map(|row| serde_json::from_str(&row.candidate.raw_json).map_err(|err| err.to_string())).collect()
+    rows.into_iter()
+        .map(|row| serde_json::from_str(&row.candidate.raw_json).map_err(|err| err.to_string()))
+        .collect()
 }
 
 fn read_tree(dir: &Path) -> Result<Vec<StoredTrade>, String> {
@@ -968,7 +1090,15 @@ fn string_col(batch: &RecordBatch, name: &str) -> Result<Vec<Option<String>>, St
         .column_by_name(name)
         .and_then(|c| c.as_any().downcast_ref::<StringArray>().cloned())
         .ok_or_else(|| format!("{name} missing"))?;
-    Ok((0..array.len()).map(|i| if array.is_null(i) { None } else { Some(array.value(i).to_string()) }).collect())
+    Ok((0..array.len())
+        .map(|i| {
+            if array.is_null(i) {
+                None
+            } else {
+                Some(array.value(i).to_string())
+            }
+        })
+        .collect())
 }
 
 fn quality_of(status: &str, rows: &[StoredTrade], content: Option<String>) -> QualityReport {
@@ -994,7 +1124,8 @@ fn quality_of(status: &str, rows: &[StoredTrade], content: Option<String>) -> Qu
         if row.candidate.transaction_hash.is_empty() {
             missing_tx += 1;
         } else {
-            *txs.entry(row.candidate.transaction_hash.clone()).or_insert(0) += 1;
+            *txs.entry(row.candidate.transaction_hash.clone())
+                .or_insert(0) += 1;
         }
         if row.candidate.trade_id.is_none() {
             missing_id += 1;
@@ -1050,7 +1181,10 @@ fn hex_word_to_dec(hex: &str) -> String {
     if dec.iter().all(|d| *d == 0) {
         return "0".into();
     }
-    dec.into_iter().rev().map(|d| char::from(b'0' + d)).collect()
+    dec.into_iter()
+        .rev()
+        .map(|d| char::from(b'0' + d))
+        .collect()
 }
 
 fn close(left: Decimal, right: Decimal) -> bool {
@@ -1090,13 +1224,20 @@ mod tests {
     }
 
     fn page(rows: Vec<Value>, next: Option<&str>) -> TradePage {
-        TradePage { rows, next_cursor: next.map(str::to_string) }
+        TradePage {
+            rows,
+            next_cursor: next.map(str::to_string),
+        }
     }
 
     #[tokio::test]
     async fn unavailable_window_is_not_a_successful_archive() {
         let dir = std::env::temp_dir().join(format!("leader-unavail-{}", uuid::Uuid::new_v4()));
-        let mut source = ScriptedPages { steps: vec![], calls: 0, unavailable: true };
+        let mut source = ScriptedPages {
+            steps: vec![],
+            calls: 0,
+            unavailable: true,
+        };
         let outcome = archive_leader_trades(&mut source, &req(&dir)).await;
         assert_eq!(outcome.status, "unavailable");
         assert_ne!(outcome.status, "complete");
@@ -1114,7 +1255,14 @@ mod tests {
             .with_priority(2)
             .mount(&server)
             .await;
-        let body = row_json("0.40", "2", 1_795_830_000, "11", "0xabc", "0x770aa4475a0a99a630ea38b147fac051deda1151");
+        let body = row_json(
+            "0.40",
+            "2",
+            1_795_830_000,
+            "11",
+            "0xabc",
+            "0x770aa4475a0a99a630ea38b147fac051deda1151",
+        );
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "data": [body],
@@ -1124,7 +1272,12 @@ mod tests {
             .mount(&server)
             .await;
         let dir = std::env::temp_dir().join(format!("leader-429-{}", uuid::Uuid::new_v4()));
-        let mut source = DataApiTrades::open(server.uri(), "0x770aa4475a0a99a630ea38b147fac051deda1151", 1_795_000_000, 1_795_900_000);
+        let mut source = DataApiTrades::open(
+            server.uri(),
+            "0x770aa4475a0a99a630ea38b147fac051deda1151",
+            1_795_000_000,
+            1_795_900_000,
+        );
         let outcome = archive_leader_trades(&mut source, &req(&dir)).await;
         assert_eq!(outcome.status, "complete");
         assert_eq!(outcome.rows, 1);
@@ -1134,7 +1287,11 @@ mod tests {
     #[tokio::test]
     async fn empty_success_is_complete_and_reload_does_not_fetch_again() {
         let dir = std::env::temp_dir().join(format!("leader-empty-{}", uuid::Uuid::new_v4()));
-        let mut source = ScriptedPages { steps: vec![Ok(page(vec![], None))], calls: 0, unavailable: false };
+        let mut source = ScriptedPages {
+            steps: vec![Ok(page(vec![], None))],
+            calls: 0,
+            unavailable: false,
+        };
         let first = archive_leader_trades(&mut source, &req(&dir)).await;
         assert_eq!(first.status, "complete");
         assert_eq!(first.rows, 0);
@@ -1148,12 +1305,29 @@ mod tests {
     #[tokio::test]
     async fn interrupted_pagination_stays_incomplete_and_resumes() {
         let dir = std::env::temp_dir().join(format!("leader-resume-{}", uuid::Uuid::new_v4()));
-        let row = row_json("0.37", "5", 1_795_830_833, "44", "0xabc", "0x770aa4475a0a99a630ea38b147fac051deda1151");
+        let row = row_json(
+            "0.37",
+            "5",
+            1_795_830_833,
+            "44",
+            "0xabc",
+            "0x770aa4475a0a99a630ea38b147fac051deda1151",
+        );
         let mut source = ScriptedPages {
             steps: vec![
                 Ok(page(vec![row.clone()], Some("cursor-1"))),
                 Err("connection failed".into()),
-                Ok(page(vec![row_json("0.63", "15", 1_796_030_833, "29", "0xdef", "0x770aa4475a0a99a630ea38b147fac051deda1151")], None)),
+                Ok(page(
+                    vec![row_json(
+                        "0.63",
+                        "15",
+                        1_796_030_833,
+                        "29",
+                        "0xdef",
+                        "0x770aa4475a0a99a630ea38b147fac051deda1151",
+                    )],
+                    None,
+                )),
             ],
             calls: 0,
             unavailable: false,
@@ -1164,7 +1338,14 @@ mod tests {
         let done = archive_leader_trades(&mut source, &req(&dir)).await;
         assert_eq!(done.status, "complete");
         assert_eq!(done.rows, 2);
-        let report = inspect_archive(&dataset_dir(&dir, &req(&dir).wallet, req(&dir).start_s, req(&dir).end_s, 1_500)).unwrap();
+        let report = inspect_archive(&dataset_dir(
+            &dir,
+            &req(&dir).wallet,
+            req(&dir).start_s,
+            req(&dir).end_s,
+            1_500,
+        ))
+        .unwrap();
         assert_eq!(report.rows, 2);
         assert!(report.days.len() >= 2);
         let _ = fs::remove_dir_all(dir);
@@ -1172,19 +1353,51 @@ mod tests {
 
     #[tokio::test]
     async fn identical_fills_are_kept_and_reload_hash_matches() {
-        let row = row_json("0.50", "1", 1_795_830_000, "7", "0xaaa", "0x770aa4475a0a99a630ea38b147fac051deda1151");
+        let row = row_json(
+            "0.50",
+            "1",
+            1_795_830_000,
+            "7",
+            "0xaaa",
+            "0x770aa4475a0a99a630ea38b147fac051deda1151",
+        );
         let dir_a = std::env::temp_dir().join(format!("leader-a-{}", uuid::Uuid::new_v4()));
         let dir_b = std::env::temp_dir().join(format!("leader-b-{}", uuid::Uuid::new_v4()));
-        let mut a = ScriptedPages { steps: vec![Ok(page(vec![row.clone(), row.clone()], None))], calls: 0, unavailable: false };
-        let mut b = ScriptedPages { steps: vec![Ok(page(vec![row.clone(), row], None))], calls: 0, unavailable: false };
+        let mut a = ScriptedPages {
+            steps: vec![Ok(page(vec![row.clone(), row.clone()], None))],
+            calls: 0,
+            unavailable: false,
+        };
+        let mut b = ScriptedPages {
+            steps: vec![Ok(page(vec![row.clone(), row], None))],
+            calls: 0,
+            unavailable: false,
+        };
         let left = archive_leader_trades(&mut a, &req(&dir_a)).await;
         let right = archive_leader_trades(&mut b, &req(&dir_b)).await;
         assert_eq!(left.rows, 2);
         assert_eq!(left.content_sha256, right.content_sha256);
-        let report = inspect_archive(&dataset_dir(&dir_a, &req(&dir_a).wallet, 1_795_000_000, 1_795_900_000, 1_500)).unwrap();
+        let report = inspect_archive(&dataset_dir(
+            &dir_a,
+            &req(&dir_a).wallet,
+            1_795_000_000,
+            1_795_900_000,
+            1_500,
+        ))
+        .unwrap();
         assert_eq!(report.unique_dedup, 2);
         assert_eq!(report.timestamp_units, vec!["seconds".to_string()]);
-        let stored = read_tree(&dataset_dir(&dir_a, &req(&dir_a).wallet, 1_795_000_000, 1_795_900_000, 1_500).join("date")).unwrap();
+        let stored = read_tree(
+            &dataset_dir(
+                &dir_a,
+                &req(&dir_a).wallet,
+                1_795_000_000,
+                1_795_900_000,
+                1_500,
+            )
+            .join("date"),
+        )
+        .unwrap();
         assert_eq!(stored[0].candidate.timestamp_raw, "1795830000");
         assert_eq!(stored[0].candidate.visible_at_ms, 1_795_830_000_000 + 1_500);
         assert!(stored[0].candidate.trade_id.is_none());
@@ -1194,7 +1407,10 @@ mod tests {
 
     #[test]
     fn fractional_timestamp_is_not_promoted_to_microseconds() {
-        assert_eq!(timestamp_unit("1795830833.5").as_deref(), Some("fractional_seconds"));
+        assert_eq!(
+            timestamp_unit("1795830833.5").as_deref(),
+            Some("fractional_seconds")
+        );
         assert!(visible_at("1795830833.5", "fractional_seconds", 0).is_none());
         assert_eq!(timestamp_unit("1795830833").as_deref(), Some("seconds"));
     }

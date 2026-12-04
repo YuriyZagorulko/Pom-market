@@ -10,13 +10,13 @@ use serde_json::{json, Value};
 use std::str::FromStr;
 
 use crate::gdsm::{paper_10k, QuoteMode, SimMode};
+use crate::historical_backtest::HistoricalReport;
 use crate::historical_backtest::{
     idempotency_key, load_events, preflight, refresh_catalog, Coverage, EventFilter, MarketSpec,
 };
-use crate::historical_backtest::HistoricalReport;
 use crate::historical_replay::{
-    build_analytics_report, count_decisions, create_run, get_run, list_decisions, list_journal, list_runs, patch_run,
-    set_user_status,
+    build_analytics_report, count_decisions, create_run, get_run, list_decisions, list_journal,
+    list_runs, patch_run, set_user_status,
 };
 
 use super::{bad, require_user, ApiError, AppState};
@@ -34,15 +34,21 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/historical-replay/{id}/stop", post(stop))
         .route("/api/v1/historical-replay/{id}/journal", get(journal))
         .route("/api/v1/historical-replay/{id}/decisions", get(decisions))
-        .route("/api/v1/historical-replay/{id}/decisions/export", get(export_decisions))
+        .route(
+            "/api/v1/historical-replay/{id}/decisions/export",
+            get(export_decisions),
+        )
         .route("/api/v1/historical-replay/{id}/analytics", get(analytics))
-        .route("/api/v1/historical-replay/{id}/analytics/timeline", get(analytics_timeline))
+        .route(
+            "/api/v1/historical-replay/{id}/analytics/timeline",
+            get(analytics_timeline),
+        )
 }
 
 #[derive(Deserialize)]
 struct DatasetQuery {
-  refresh: Option<bool>,
-  limit: Option<usize>,
+    refresh: Option<bool>,
+    limit: Option<usize>,
 }
 
 async fn datasets(
@@ -53,7 +59,11 @@ async fn datasets(
     let _user = require_user(&state, &headers, Some("user"))?;
     let dir = match capture_dir() {
         Ok(dir) => dir,
-        Err(err) => return Ok(Json(json!({ "indexed": false, "markets": [], "error": err }))),
+        Err(err) => {
+            return Ok(Json(
+                json!({ "indexed": false, "markets": [], "error": err }),
+            ))
+        }
     };
     if query.refresh.unwrap_or(false) || !dir.join("catalog/index.json").is_file() {
         refresh_catalog(&dir).map_err(bad)?;
@@ -79,7 +89,9 @@ async fn datasets(
             })
         })
         .collect();
-    Ok(Json(json!({ "indexed": catalog.indexed, "markets": markets })))
+    Ok(Json(
+        json!({ "indexed": catalog.indexed, "markets": markets }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -111,8 +123,16 @@ async fn check(
     let dir = capture_dir().map_err(bad)?;
     let catalog = crate::historical_backtest::load_catalog(&dir);
     let markets = specs(&body.markets)?;
-    let coverage = Coverage { from_ms: body.from_ms, to_ms: body.to_ms };
-    Ok(Json(json!(preflight(&catalog, &markets, &body.sources, &coverage))))
+    let coverage = Coverage {
+        from_ms: body.from_ms,
+        to_ms: body.to_ms,
+    };
+    Ok(Json(json!(preflight(
+        &catalog,
+        &markets,
+        &body.sources,
+        &coverage
+    ))))
 }
 
 #[derive(Deserialize)]
@@ -151,8 +171,10 @@ async fn create(
     Json(body): Json<CreateBody>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-  let config = build_config(&body)?;
-  let id = create_run(&state.pool.get(), user.id, &config).await.map_err(bad)?;
+    let config = build_config(&body)?;
+    let id = create_run(&state.pool.get(), user.id, &config)
+        .await
+        .map_err(bad)?;
     Ok(Json(json!({ "id": id, "status": "draft" })))
 }
 
@@ -201,10 +223,19 @@ async fn ready(
         .ok_or(ApiError(StatusCode::NOT_FOUND, "replay not found".into()))?;
     preflight_run(&row.config)?;
     let fingerprint = fingerprint_for_config(&row.config)?;
-    patch_run(&state.pool.get(), user.id, id, Some("ready"), None, Some(&fingerprint))
-        .await
-        .map_err(bad)?;
-    Ok(Json(json!({ "status": "ready", "fingerprint": fingerprint })))
+    patch_run(
+        &state.pool.get(),
+        user.id,
+        id,
+        Some("ready"),
+        None,
+        Some(&fingerprint),
+    )
+    .await
+    .map_err(bad)?;
+    Ok(Json(
+        json!({ "status": "ready", "fingerprint": fingerprint }),
+    ))
 }
 
 async fn run(
@@ -213,7 +244,15 @@ async fn run(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let ok = set_user_status(&state.pool.get(), user.id, id, &["draft", "ready", "paused"], "ready").await.map_err(bad)?;
+    let ok = set_user_status(
+        &state.pool.get(),
+        user.id,
+        id,
+        &["draft", "ready", "paused"],
+        "ready",
+    )
+    .await
+    .map_err(bad)?;
     if !ok {
         return Err(bad("run is not in a startable state"));
     }
@@ -226,7 +265,9 @@ async fn pause(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let ok = set_user_status(&state.pool.get(), user.id, id, &["running"], "paused").await.map_err(bad)?;
+    let ok = set_user_status(&state.pool.get(), user.id, id, &["running"], "paused")
+        .await
+        .map_err(bad)?;
     if !ok {
         return Err(bad("only a running replay can pause"));
     }
@@ -239,7 +280,9 @@ async fn resume(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let ok = set_user_status(&state.pool.get(), user.id, id, &["paused"], "ready").await.map_err(bad)?;
+    let ok = set_user_status(&state.pool.get(), user.id, id, &["paused"], "ready")
+        .await
+        .map_err(bad)?;
     if !ok {
         return Err(bad("only a paused replay can resume"));
     }
@@ -291,7 +334,9 @@ async fn journal(
     )
     .await
     .map_err(bad)?;
-    Ok(Json(json!({ "items": rows.iter().map(|(step, ts, payload)| json!({"step_index": step, "event_ts": ts, "payload": payload})).collect::<Vec<_>>() })))
+    Ok(Json(
+        json!({ "items": rows.iter().map(|(step, ts, payload)| json!({"step_index": step, "event_ts": ts, "payload": payload})).collect::<Vec<_>>() }),
+    ))
 }
 
 fn build_config(body: &CreateBody) -> Result<Value, ApiError> {
@@ -332,9 +377,13 @@ fn build_config(body: &CreateBody) -> Result<Value, ApiError> {
 fn preflight_run(config: &Value) -> Result<(), ApiError> {
     let dir = capture_dir().map_err(bad)?;
     let catalog = crate::historical_backtest::load_catalog(&dir);
-    let body: CreateBody = serde_json::from_value(config.clone()).map_err(|err| bad(err.to_string()))?;
+    let body: CreateBody =
+        serde_json::from_value(config.clone()).map_err(|err| bad(err.to_string()))?;
     let markets = specs(&body.markets)?;
-    let coverage = Coverage { from_ms: body.from_ms, to_ms: body.to_ms };
+    let coverage = Coverage {
+        from_ms: body.from_ms,
+        to_ms: body.to_ms,
+    };
     let gate = preflight(&catalog, &markets, &body.sources, &coverage);
     if !gate.ready {
         return Err(bad(gate.reasons.join("; ")));
@@ -343,12 +392,16 @@ fn preflight_run(config: &Value) -> Result<(), ApiError> {
 }
 
 fn fingerprint_for_config(config: &Value) -> Result<String, ApiError> {
-    let body: CreateBody = serde_json::from_value(config.clone()).map_err(|err| bad(err.to_string()))?;
+    let body: CreateBody =
+        serde_json::from_value(config.clone()).map_err(|err| bad(err.to_string()))?;
     let markets = specs(&body.markets)?;
     let mut filter = EventFilter::default();
     filter.from_ms = body.from_ms;
     filter.to_ms = body.to_ms;
-    filter.conditions = markets.iter().map(|market| market.condition_id.clone()).collect();
+    filter.conditions = markets
+        .iter()
+        .map(|market| market.condition_id.clone())
+        .collect();
     let dir = capture_dir().map_err(bad)?;
     let events = load_events(&dir, &filter).map_err(bad)?;
     let spec = run_spec_from_body(&body, markets)?;
@@ -361,9 +414,14 @@ fn fingerprint_for_config(config: &Value) -> Result<String, ApiError> {
     Ok(idempotency_key(&spec, &shas))
 }
 
-fn run_spec_from_body(body: &CreateBody, markets: Vec<MarketSpec>) -> Result<crate::historical_backtest::RunSpec, ApiError> {
-    let capital = Decimal::from_str(body.capital.as_deref().unwrap_or("10000")).map_err(|_| bad("capital must be a decimal"))?;
-    let config = crate::historical_replay::apply_replay_gdsm_defaults(paper_10k(), false, body.fee_bps);
+fn run_spec_from_body(
+    body: &CreateBody,
+    markets: Vec<MarketSpec>,
+) -> Result<crate::historical_backtest::RunSpec, ApiError> {
+    let capital = Decimal::from_str(body.capital.as_deref().unwrap_or("10000"))
+        .map_err(|_| bad("capital must be a decimal"))?;
+    let config =
+        crate::historical_replay::apply_replay_gdsm_defaults(paper_10k(), false, body.fee_bps);
     let sim_mode = match body.sim_mode.as_deref() {
         Some("optimistic") => SimMode::Optimistic,
         _ => SimMode::Conservative,
@@ -383,7 +441,9 @@ fn run_spec_from_body(body: &CreateBody, markets: Vec<MarketSpec>) -> Result<cra
         slippage_bps: body.slippage_bps.unwrap_or(0),
         latency_ms: body.latency_ms.unwrap_or(0),
         max_steps: None,
-        integrity_mode: crate::historical_backtest::ReplayIntegrityMode::parse(body.replay_integrity_mode.as_deref()),
+        integrity_mode: crate::historical_backtest::ReplayIntegrityMode::parse(
+            body.replay_integrity_mode.as_deref(),
+        ),
     })
 }
 
@@ -391,15 +451,26 @@ fn specs(markets: &[MarketBody]) -> Result<Vec<MarketSpec>, ApiError> {
     markets
         .iter()
         .map(|market| {
-            let end_ts = market.end_ts.ok_or_else(|| bad(format!("{} needs an explicit end_ts", market.condition_id)))?;
-            if market.yes_token.is_empty() || market.no_token.is_empty() || market.yes_token == market.no_token {
-                return Err(bad(format!("{} needs two different YES and NO token ids", market.condition_id)));
+            let end_ts = market
+                .end_ts
+                .ok_or_else(|| bad(format!("{} needs an explicit end_ts", market.condition_id)))?;
+            if market.yes_token.is_empty()
+                || market.no_token.is_empty()
+                || market.yes_token == market.no_token
+            {
+                return Err(bad(format!(
+                    "{} needs two different YES and NO token ids",
+                    market.condition_id
+                )));
             }
             Ok(MarketSpec {
                 condition_id: market.condition_id.clone(),
                 yes_token: market.yes_token.clone(),
                 no_token: market.no_token.clone(),
-                title: market.title.clone().unwrap_or_else(|| market.condition_id.clone()),
+                title: market
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| market.condition_id.clone()),
                 event_group: market.condition_id.clone(),
                 end_ts,
                 tags: vec![],
@@ -444,7 +515,9 @@ async fn decisions(
     )
     .await
     .map_err(bad)?;
-    let total = count_decisions(&state.pool.get(), user.id, id).await.map_err(bad)?;
+    let total = count_decisions(&state.pool.get(), user.id, id)
+        .await
+        .map_err(bad)?;
     Ok(Json(json!({
         "items": rows.iter().map(|(decision_id, action, step_index, historical_ts, payload)| json!({
             "decision_id": decision_id,
@@ -465,7 +538,10 @@ async fn analytics(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let row = get_run(&state.pool.get(), user.id, id).await.map_err(bad)?.ok_or_else(|| bad("replay not found"))?;
+    let row = get_run(&state.pool.get(), user.id, id)
+        .await
+        .map_err(bad)?
+        .ok_or_else(|| bad("replay not found"))?;
     if let Some(snapshot) = row.analytics_report {
         return Ok(Json(snapshot));
     }
@@ -521,20 +597,22 @@ async fn analytics_timeline(
         .iter()
         .filter(|(_, action, _, _, _)| timeline_filter(action, filter))
         .take(limit as usize)
-        .map(|(decision_id, action, step_index, historical_ts, payload)| {
-            json!({
-                "decision_id": decision_id,
-                "step_index": step_index,
-                "historical_ts": historical_ts,
-                "action": action,
-                "reason": payload.get("decision_reason"),
-                "condition_id": payload.get("condition_id"),
-                "pnl_delta": payload.get("pnl_delta"),
-                "triggers": payload.get("triggers"),
-                "order_id": payload.get("related_order_id")
-                    .or_else(|| payload.get("execution").and_then(|e| e.get("order_id"))),
-            })
-        })
+        .map(
+            |(decision_id, action, step_index, historical_ts, payload)| {
+                json!({
+                    "decision_id": decision_id,
+                    "step_index": step_index,
+                    "historical_ts": historical_ts,
+                    "action": action,
+                    "reason": payload.get("decision_reason"),
+                    "condition_id": payload.get("condition_id"),
+                    "pnl_delta": payload.get("pnl_delta"),
+                    "triggers": payload.get("triggers"),
+                    "order_id": payload.get("related_order_id")
+                        .or_else(|| payload.get("execution").and_then(|e| e.get("order_id"))),
+                })
+            },
+        )
         .collect();
     Ok(Json(json!({
         "items": items,
@@ -568,8 +646,14 @@ async fn export_decisions(
             "decision_id,action,step_index,historical_ts,condition_id,order_id,reason,pnl_realized,trigger_kinds".to_string(),
         ];
         for (decision_id, action, step_index, historical_ts, payload) in rows {
-            let condition = payload.get("condition_id").and_then(|v| v.as_str()).unwrap_or("");
-            let reason = payload.get("decision_reason").and_then(|v| v.as_str()).unwrap_or("");
+            let condition = payload
+                .get("condition_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let reason = payload
+                .get("decision_reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let order_id = payload
                 .get("related_order_id")
                 .or_else(|| payload.get("execution").and_then(|e| e.get("order_id")))

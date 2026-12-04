@@ -378,10 +378,7 @@ mod tests {
     #[test]
     fn position_value_accepts_unavailable_with_mtm() {
         let s = snap(Some(Decimal::from(4000)), EquityStatus::Unavailable, false);
-        assert_eq!(
-            position_value_for_sizing(&s).unwrap(),
-            Decimal::from(4000)
-        );
+        assert_eq!(position_value_for_sizing(&s).unwrap(), Decimal::from(4000));
     }
 
     #[test]

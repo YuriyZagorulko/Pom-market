@@ -4,7 +4,9 @@ mod common;
 mod test_support;
 
 use common::TestApi;
-use pommarket::trading_account::{ACCOUNT_TYPE_PAPER, ACCOUNT_TYPE_WALLET, PAPER_ACCOUNT_NO_LIVE_CODE};
+use pommarket::trading_account::{
+    ACCOUNT_TYPE_PAPER, ACCOUNT_TYPE_WALLET, PAPER_ACCOUNT_NO_LIVE_CODE,
+};
 use reqwest::StatusCode;
 use rust_decimal::Decimal;
 use serde_json::json;
@@ -98,7 +100,9 @@ async fn paper_account_rejects_wallet_fields_on_create() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body.to_string().contains("cannot include wallet credentials"));
+    assert!(body
+        .to_string()
+        .contains("cannot include wallet credentials"));
 }
 
 #[tokio::test]

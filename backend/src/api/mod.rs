@@ -47,18 +47,18 @@ use crate::strategy_budget::utilization_report_for_user;
 
 mod account_control;
 mod backtest_http;
-mod historical_backtest_http;
-mod historical_replay_http;
-mod strategy_lab_http;
-mod gdsm_http;
 mod clob_capture_http;
+mod gdsm_http;
+mod historical_backtest_http;
 mod historical_data_http;
-mod market_data_http;
-mod strategy_control;
+mod historical_replay_http;
 mod json_num;
+mod market_data_http;
 mod page;
-mod strategy_analytics;
 mod source_trader_analytics;
+mod strategy_analytics;
+mod strategy_control;
+mod strategy_lab_http;
 use page::{ListQuery, Paged};
 type PageQuery = ListQuery;
 
@@ -96,7 +96,14 @@ pub fn new_app_state(
     activity: broadcast::Sender<String>,
     mail: Email,
 ) -> AppState {
-    new_app_state_with_pool(LivePool::fixed(pool), cfg, vault, polymarket, activity, mail)
+    new_app_state_with_pool(
+        LivePool::fixed(pool),
+        cfg,
+        vault,
+        polymarket,
+        activity,
+        mail,
+    )
 }
 
 pub fn new_app_state_with_pool(
@@ -150,9 +157,7 @@ fn strategy_capital_api_error(err: crate::strategy_accounting::StrategyCapitalEr
         StrategyCapitalError::StrategyNotFound | StrategyCapitalError::CapitalAccountMissing => {
             ApiError(StatusCode::NOT_FOUND, err.user_message())
         }
-        StrategyCapitalError::StrategyBusy => {
-            ApiError(StatusCode::CONFLICT, err.user_message())
-        }
+        StrategyCapitalError::StrategyBusy => ApiError(StatusCode::CONFLICT, err.user_message()),
         StrategyCapitalError::Business(msg) => bad(msg),
         StrategyCapitalError::Db(e) => internal(e),
     }
@@ -814,9 +819,10 @@ async fn reset_password(
     if body.token.trim().is_empty() {
         return Err(bad("reset token is required"));
     }
-    let email = auth::consume_password_reset(&state.pool.get(), body.token.trim(), &body.new_password)
-        .await
-        .map_err(reset_password_error)?;
+    let email =
+        auth::consume_password_reset(&state.pool.get(), body.token.trim(), &body.new_password)
+            .await
+            .map_err(reset_password_error)?;
     dispatch_password_changed_email(state.mail.clone(), email.clone(), email);
     Ok(Json(json!({"ok": true})))
 }
@@ -1155,14 +1161,13 @@ async fn admin_update_user(
         return Err(ApiError(StatusCode::NOT_FOUND, "user not found".into()));
     }
     if let Some(ref email) = email {
-        let taken: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM users WHERE lower(email) = lower($1) AND id <> $2",
-        )
-        .bind(email)
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(internal)?;
+        let taken: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = lower($1) AND id <> $2")
+                .bind(email)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(internal)?;
         if taken.is_some() {
             return Err(ApiError(
                 StatusCode::CONFLICT,
@@ -1210,24 +1215,21 @@ async fn admin_set_user_password(
     let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
         .await
         .map_err(internal)?;
-    let updated = sqlx::query(
-        "UPDATE users SET password_hash = $2, updated_at = now() WHERE id = $1",
-    )
-    .bind(id)
-    .bind(new_hash)
-    .execute(&mut *tx)
-    .await
-    .map_err(internal)?;
+    let updated =
+        sqlx::query("UPDATE users SET password_hash = $2, updated_at = now() WHERE id = $1")
+            .bind(id)
+            .bind(new_hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
     if updated.rows_affected() == 0 {
         return Err(ApiError(StatusCode::NOT_FOUND, "user not found".into()));
     }
-    sqlx::query(
-        "UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
-    )
-    .bind(id)
-    .execute(&mut *tx)
-    .await
-    .map_err(internal)?;
+    sqlx::query("UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
     audit(
         &mut tx,
         Some(admin.id),
@@ -1565,7 +1567,8 @@ async fn create_account(
             return Err(bad("funder address is invalid"));
         }
         if let Some(key) = optional_private_key(&body.private_key) {
-            let derived = crate::polymarket::credentials::derived_signer_address(key).map_err(bad)?;
+            let derived =
+                crate::polymarket::credentials::derived_signer_address(key).map_err(bad)?;
             crate::polymarket::credentials::verify_key_signer_configuration(
                 signature_type,
                 &derived,
@@ -1587,7 +1590,8 @@ async fn create_account(
         .await
         .map_err(internal)?;
         if let Some(key) = optional_private_key(&body.private_key) {
-            let key = crate::polymarket::credentials::validate_private_key_format(key).map_err(bad)?;
+            let key =
+                crate::polymarket::credentials::validate_private_key_format(key).map_err(bad)?;
             store_key(&state.vault, &mut tx, user.id, id, &key)
                 .await
                 .map_err(internal)?;
@@ -1724,18 +1728,9 @@ async fn test_account(
             "error": Value::Null
         })));
     }
-    let signer = account
-        .signer_address
-        .as_deref()
-        .unwrap_or_default();
-    let funder = account
-        .funder_address
-        .as_deref()
-        .unwrap_or(signer);
-    let signature_type = account
-        .signature_type
-        .as_deref()
-        .unwrap_or("eoa");
+    let signer = account.signer_address.as_deref().unwrap_or_default();
+    let funder = account.funder_address.as_deref().unwrap_or(signer);
+    let signature_type = account.signature_type.as_deref().unwrap_or("eoa");
     let mut report = json!({
         "address_valid": is_eth_address(signer),
         "signature_type": signature_type,
@@ -1748,18 +1743,11 @@ async fn test_account(
             .get("private_key")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let probed = probe_account(
-            &state.cfg.clob_host,
-            key,
-            signature_type,
-            Some(funder),
-        )
-        .await;
+        let probed = probe_account(&state.cfg.clob_host, key, signature_type, Some(funder)).await;
         report["balance_usd"] = serde_json::to_value(probed.balance_usd).unwrap_or(Value::Null);
         report["api_credentials_created"] = json!(probed.api_credentials_created);
-        report["signer_matches"] = json!(
-            normalize_address(&probed.signer_address) == normalize_address(signer)
-        );
+        report["signer_matches"] =
+            json!(normalize_address(&probed.signer_address) == normalize_address(signer));
         if let Some(error) = &probed.error {
             report["error"] = json!(error);
         }
@@ -1869,9 +1857,7 @@ async fn set_mode(
     if body.mode == "live_trading"
         && crate::trading_account::is_paper_account(&account.account_type)
     {
-        return Err(bad(
-            crate::trading_account::PAPER_ACCOUNT_NO_LIVE_CODE,
-        ));
+        return Err(bad(crate::trading_account::PAPER_ACCOUNT_NO_LIVE_CODE));
     }
     if body.mode == "live_trading" {
         if body.confirm_live != Some(true)
@@ -2050,7 +2036,12 @@ async fn rotate_credentials(
         .funder_address
         .as_ref()
         .map(|v| normalize_address(v))
-        .or_else(|| account.funder_address.clone().map(|v| normalize_address(&v)))
+        .or_else(|| {
+            account
+                .funder_address
+                .clone()
+                .map(|v| normalize_address(&v))
+        })
         .ok_or_else(|| bad("funder address is required"))?;
     crate::polymarket::credentials::verify_key_signer_configuration(
         signature_type,
@@ -2063,7 +2054,9 @@ async fn rotate_credentials(
     store_key(&state.vault, &mut tx, user.id, id, &key)
         .await
         .map_err(internal)?;
-    if body.signer_address.is_some() || body.funder_address.is_some() || body.signature_type.is_some()
+    if body.signer_address.is_some()
+        || body.funder_address.is_some()
+        || body.signature_type.is_some()
     {
         sqlx::query("UPDATE trading_accounts SET signer_address = COALESCE($3, signer_address), funder_address = COALESCE($4, funder_address), signature_type = COALESCE($5, signature_type), updated_at = now() WHERE id = $1 AND user_id = $2")
             .bind(id)
@@ -2289,8 +2282,7 @@ async fn create_strategy(
     let mode = body
         .sizing_mode
         .unwrap_or_else(|| "position_value_ratio".into());
-    let pvr_multiplier =
-        crate::copy_sizing::parse_pvr_multiplier(body.multiplier).map_err(bad)?;
+    let pvr_multiplier = crate::copy_sizing::parse_pvr_multiplier(body.multiplier).map_err(bad)?;
     if pvr_multiplier.is_some() && mode != "position_value_ratio" {
         return Err(bad(
             "multiplier applies only to position_value_ratio strategies",
@@ -2526,8 +2518,7 @@ async fn patch_strategy(
             return Err(bad("unknown sizing mode"));
         }
     }
-    let pvr_multiplier =
-        crate::copy_sizing::parse_pvr_multiplier(body.multiplier).map_err(bad)?;
+    let pvr_multiplier = crate::copy_sizing::parse_pvr_multiplier(body.multiplier).map_err(bad)?;
     if pvr_multiplier.is_some() {
         let current_sizing: String = sqlx::query_scalar(
             "SELECT sizing_mode FROM copy_strategies WHERE id = $1 AND user_id = $2",
@@ -2537,7 +2528,10 @@ async fn patch_strategy(
         .fetch_one(&mut *tx)
         .await
         .map_err(internal)?;
-        let effective_mode = body.sizing_mode.as_deref().unwrap_or(current_sizing.as_str());
+        let effective_mode = body
+            .sizing_mode
+            .as_deref()
+            .unwrap_or(current_sizing.as_str());
         if effective_mode != "position_value_ratio" {
             return Err(bad(
                 "multiplier applies only to position_value_ratio strategies",
@@ -2694,15 +2688,16 @@ async fn strategy_readiness(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let body = crate::strategy_readiness::readiness_for_user(&state.pool.get(), user.id, id, &state.cfg)
-        .await
-        .map_err(|e| {
-            if e.to_string().contains("not found") {
-                ApiError(StatusCode::NOT_FOUND, "strategy not found".into())
-            } else {
-                internal(e)
-            }
-        })?;
+    let body =
+        crate::strategy_readiness::readiness_for_user(&state.pool.get(), user.id, id, &state.cfg)
+            .await
+            .map_err(|e| {
+                if e.to_string().contains("not found") {
+                    ApiError(StatusCode::NOT_FOUND, "strategy not found".into())
+                } else {
+                    internal(e)
+                }
+            })?;
     Ok(Json(serde_json::to_value(body).unwrap_or(json!({}))))
 }
 
@@ -2917,9 +2912,7 @@ async fn copy_preview(
         body.sizing_mode.as_str(),
         "portfolio_ratio" | "position_value_ratio"
     );
-    let refresh = body
-        .refresh_source_equity
-        .unwrap_or(refresh_default);
+    let refresh = body.refresh_source_equity.unwrap_or(refresh_default);
     if refresh {
         let stale_portfolio = body.sizing_mode == "portfolio_ratio"
             && equity_snap
@@ -2944,8 +2937,7 @@ async fn copy_preview(
         .as_ref()
         .map(|s| (s.total_equity_usd, Some(s.status)))
         .unwrap_or((None, None));
-    let source_open_positions_value_usd =
-        equity_snap.as_ref().and_then(|s| s.positions_value_usd);
+    let source_open_positions_value_usd = equity_snap.as_ref().and_then(|s| s.positions_value_usd);
     let scaling = source_equity_usd.and_then(|eq| scaling_ratio(effective_cap, eq));
 
     let allowed = body.allowed_markets.unwrap_or_else(|| json!([]));
@@ -2963,7 +2955,9 @@ async fn copy_preview(
         account_max_exposure: risk.max_exposure_usd,
         max_order_usd: risk.max_order_usd,
         min_order_usd: if paper_trading {
-            body.min_order_usd.unwrap_or(Decimal::ZERO).max(Decimal::ZERO)
+            body.min_order_usd
+                .unwrap_or(Decimal::ZERO)
+                .max(Decimal::ZERO)
         } else {
             body.min_order_usd.unwrap_or(Decimal::ONE).max(Decimal::ONE)
         },
@@ -2974,9 +2968,7 @@ async fn copy_preview(
         source_open_positions_value_usd,
         scaling_ratio_percent: scaling,
         paper_trading,
-        allow_subminimum_paper_trades: body
-            .allow_subminimum_paper_trades
-            .unwrap_or(false),
+        allow_subminimum_paper_trades: body.allow_subminimum_paper_trades.unwrap_or(false),
         copy_small_buys_1to1: body.copy_small_buys_1to1.unwrap_or(false),
         small_buy_threshold_usd: body.small_buy_threshold_usd,
     };
@@ -3106,7 +3098,9 @@ async fn capital_reconciliation(
         .map_err(internal)?;
     let _ = load_account(&mut tx, user.id, id).await?;
     tx.commit().await.map_err(internal)?;
-    let report = reconcile_account(&state.pool.get(), id).await.map_err(internal)?;
+    let report = reconcile_account(&state.pool.get(), id)
+        .await
+        .map_err(internal)?;
     Ok(Json(serde_json::to_value(report).unwrap_or(json!({}))))
 }
 
@@ -3441,7 +3435,8 @@ async fn enable_strategy(
             }
             _ => {}
         }
-        if row.strategy_operating_mode == "paper_trading" && row.paper_cash_usd < row.min_order_usd {
+        if row.strategy_operating_mode == "paper_trading" && row.paper_cash_usd < row.min_order_usd
+        {
             return Err(bad("increase paper cash on the trading account"));
         }
     }
@@ -3477,17 +3472,18 @@ async fn capital_sync_configured(
     let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
-    let enabled: bool = sqlx::query_scalar(
-        "SELECT enabled FROM copy_strategies WHERE id = $1 AND user_id = $2",
-    )
-    .bind(id)
-    .bind(user.id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal)?
-    .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "strategy not found".into()))?;
+    let enabled: bool =
+        sqlx::query_scalar("SELECT enabled FROM copy_strategies WHERE id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(user.id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "strategy not found".into()))?;
     if !enabled {
-        return Err(bad("enable the strategy before syncing capital to the configured allocation"));
+        return Err(bad(
+            "enable the strategy before syncing capital to the configured allocation",
+        ));
     }
     let stamp = chrono::Utc::now().timestamp_millis();
     let outcome = sync_strategy_capital_to_configured_cap(
@@ -3776,7 +3772,12 @@ async fn resolve_unknown_order(
         body.exchange_order_id.as_deref(),
     )
     .await
-    .map_err(|err| ApiError(StatusCode::CONFLICT, crate::security::redact(&err.to_string())))?;
+    .map_err(|err| {
+        ApiError(
+            StatusCode::CONFLICT,
+            crate::security::redact(&err.to_string()),
+        )
+    })?;
     Ok(Json(json!({
         "order_id": id,
         "accounting_state": state_name,

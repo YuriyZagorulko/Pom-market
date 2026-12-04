@@ -1,7 +1,7 @@
 //! Apply-time revalidation against wiremock CLOB/Data API (no live Polymarket).
 
 use pommarket::gdsm::fixtures::rich_snap;
-use pommarket::gdsm::{revalidate_auto_add, ListedMarket, EngineState, paper_10k};
+use pommarket::gdsm::{paper_10k, revalidate_auto_add, EngineState, ListedMarket};
 use rust_decimal::Decimal;
 use serde_json::json;
 use wiremock::matchers::{method, path, query_param};
@@ -87,7 +87,10 @@ async fn revalidate_rejects_partial_tape_on_wiremock() {
     let state = EngineState::new(Decimal::from(10_000));
     let out = revalidate_auto_add(&client, &uri, &market, &cfg, &state, now).await;
     assert!(!out.passed);
-    assert_eq!(out.reason_code, Some(pommarket::gdsm::codes::APPLY_REVALIDATE_TAPE));
+    assert_eq!(
+        out.reason_code,
+        Some(pommarket::gdsm::codes::APPLY_REVALIDATE_TAPE)
+    );
 }
 
 #[tokio::test]

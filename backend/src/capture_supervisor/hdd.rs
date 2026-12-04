@@ -51,9 +51,17 @@ pub fn check_host_hdd(
     check_findmnt(disk_uuid, host_mount, host_data, disk_source)
 }
 
-fn check_findmnt(disk_uuid: &str, host_mount: &Path, host_data: &Path, disk_source: Option<&str>) -> HddStatus {
+fn check_findmnt(
+    disk_uuid: &str,
+    host_mount: &Path,
+    host_data: &Path,
+    disk_source: Option<&str>,
+) -> HddStatus {
     let mount = host_mount.to_string_lossy();
-    let out = Command::new("findmnt").args(["-n", "-o", "UUID,FSTYPE,SOURCE,TARGET", "--target"]).arg(&*mount).output();
+    let out = Command::new("findmnt")
+        .args(["-n", "-o", "UUID,FSTYPE,SOURCE,TARGET", "--target"])
+        .arg(&*mount)
+        .output();
     let Ok(output) = out else {
         return fail("hdd_preflight", "findmnt is unavailable");
     };
@@ -67,25 +75,43 @@ fn check_findmnt(disk_uuid: &str, host_mount: &Path, host_data: &Path, disk_sour
     let source = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
     if !seen_uuid.eq_ignore_ascii_case(disk_uuid) {
-        return fail("hdd_preflight", &format!("uuid is {seen_uuid}, expected {disk_uuid}"));
+        return fail(
+            "hdd_preflight",
+            &format!("uuid is {seen_uuid}, expected {disk_uuid}"),
+        );
     }
     if fstype != "ext4" {
-        return fail("hdd_preflight", &format!("filesystem is {fstype}, expected ext4"));
+        return fail(
+            "hdd_preflight",
+            &format!("filesystem is {fstype}, expected ext4"),
+        );
     }
     if let Some(expected) = disk_source {
         if source != expected {
-            return fail("hdd_preflight", &format!("source is {source}, expected {expected}"));
+            return fail(
+                "hdd_preflight",
+                &format!("source is {source}, expected {expected}"),
+            );
         }
     }
     if target != mount {
-        return fail("hdd_preflight", &format!("target is {target}, expected {mount}"));
+        return fail(
+            "hdd_preflight",
+            &format!("target is {target}, expected {mount}"),
+        );
     }
     if !host_data.is_dir() {
-        return fail("hdd_preflight", &format!("capture directory missing: {}", host_data.display()));
+        return fail(
+            "hdd_preflight",
+            &format!("capture directory missing: {}", host_data.display()),
+        );
     }
     let marker = host_data.join(MARKER_NAME);
     if !marker.is_file() {
-        return fail("hdd_preflight", &format!("marker missing: {}", marker.display()));
+        return fail(
+            "hdd_preflight",
+            &format!("marker missing: {}", marker.display()),
+        );
     }
     let data = host_data.to_string_lossy();
     let data_out = Command::new("findmnt")

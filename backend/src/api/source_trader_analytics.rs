@@ -8,7 +8,9 @@ use super::{bad, internal, require_user, ApiError, AppState};
 use crate::source_trader_analytics::{
     build_dashboard, list_trades, request_refresh, TradesListQuery,
 };
-use crate::source_trader_copy_calculate::{fetch_calculate_cache_meta, run_calculate, CalculateRequest};
+use crate::source_trader_copy_calculate::{
+    fetch_calculate_cache_meta, run_calculate, CalculateRequest,
+};
 
 #[derive(Deserialize)]
 pub struct PeriodQuery {
@@ -40,7 +42,9 @@ pub async fn dashboard(
             bad(&e.to_string())
         }
     })?;
-    Ok(Json(serde_json::to_value(body).unwrap_or(serde_json::json!({}))))
+    Ok(Json(
+        serde_json::to_value(body).unwrap_or(serde_json::json!({})),
+    ))
 }
 
 pub async fn trades(

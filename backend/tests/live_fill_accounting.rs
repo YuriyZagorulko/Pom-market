@@ -254,30 +254,34 @@ async fn confirmed_fills_are_atomic_and_idempotent_on_postgres() {
     .execute(&pool)
     .await
     .unwrap();
-    assert!(!book_confirmed_fill(&pool, order4, &buy("trade-legacy", "1")).await.unwrap());
-    let kept: Decimal = sqlx::query_scalar(
-        "SELECT open_shares FROM positions WHERE strategy_id = $1",
-    )
-    .bind(legacy_strategy)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    assert!(
+        !book_confirmed_fill(&pool, order4, &buy("trade-legacy", "1"))
+            .await
+            .unwrap()
+    );
+    let kept: Decimal =
+        sqlx::query_scalar("SELECT open_shares FROM positions WHERE strategy_id = $1")
+            .bind(legacy_strategy)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(kept, Decimal::new(1234, 2));
-    let realized: Decimal = sqlx::query_scalar(
-        "SELECT realized_pnl_usd FROM positions WHERE strategy_id = $1",
-    )
-    .bind(legacy_strategy)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let realized: Decimal =
+        sqlx::query_scalar("SELECT realized_pnl_usd FROM positions WHERE strategy_id = $1")
+            .bind(legacy_strategy)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(realized, Decimal::new(125, 2));
 
     let (_seed5, order5) = seed_live_order(&pool, "10", "live_trading").await;
-    sqlx::query("UPDATE orders SET operating_mode = 'live_trading', status = 'submitting' WHERE id = $1")
-        .bind(order5)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE orders SET operating_mode = 'live_trading', status = 'submitting' WHERE id = $1",
+    )
+    .bind(order5)
+    .execute(&pool)
+    .await
+    .unwrap();
     assert!(claim_live_post(&pool, order5).await.unwrap());
     assert!(!claim_live_post(&pool, order5).await.unwrap());
     let unknown: String = sqlx::query_scalar("SELECT accounting_state FROM orders WHERE id = $1")
@@ -286,8 +290,13 @@ async fn confirmed_fills_are_atomic_and_idempotent_on_postgres() {
         .await
         .unwrap();
     assert_eq!(unknown, "unknown");
-    let resolved = resolve_unknown_live_post(&pool, 
-        sqlx::query_scalar("SELECT user_id FROM orders WHERE id = $1").bind(order5).fetch_one(&pool).await.unwrap(),
+    let resolved = resolve_unknown_live_post(
+        &pool,
+        sqlx::query_scalar("SELECT user_id FROM orders WHERE id = $1")
+            .bind(order5)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
         order5,
         "deemed_not_sent",
         None,
@@ -327,7 +336,10 @@ async fn migration_backfill_keeps_historical_shares() {
     let scratch_url = url.replace("/pommarket_test", &format!("/{scratch}"));
     let scratch_pool = connect(&scratch_url).await.unwrap();
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations");
-    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
     files.sort();
     for path in &files {
         let name = path.file_name().unwrap().to_string_lossy();
@@ -431,18 +443,20 @@ async fn migration_backfill_keeps_historical_shares() {
     .await
     .unwrap();
 
-    for name in ["0040_live_fill_accounting.sql", "0041_live_accounting_state.sql"] {
+    for name in [
+        "0040_live_fill_accounting.sql",
+        "0041_live_accounting_state.sql",
+    ] {
         let sql = std::fs::read_to_string(dir.join(name)).unwrap();
         sqlx::raw_sql(&sql).execute(&scratch_pool).await.unwrap();
     }
 
-    let (shares, price, basis): (Decimal, Decimal, String) = sqlx::query_as(
-        "SELECT shares, price, ledger_basis FROM fills WHERE order_id = $1",
-    )
-    .bind(order_id)
-    .fetch_one(&scratch_pool)
-    .await
-    .unwrap();
+    let (shares, price, basis): (Decimal, Decimal, String) =
+        sqlx::query_as("SELECT shares, price, ledger_basis FROM fills WHERE order_id = $1")
+            .bind(order_id)
+            .fetch_one(&scratch_pool)
+            .await
+            .unwrap();
     assert_eq!(shares, Decimal::new(1234, 2));
     assert_eq!(price, Decimal::new(42, 2));
     assert_eq!(basis, "legacy_walk_book");
@@ -456,11 +470,12 @@ async fn migration_backfill_keeps_historical_shares() {
     assert_eq!(open, Decimal::new(1234, 2));
     assert_eq!(realized, Decimal::new(125, 2));
     assert_eq!(reliability, "legacy_walk_book");
-    let accounting: String = sqlx::query_scalar("SELECT accounting_state FROM orders WHERE id = $1")
-        .bind(order_id)
-        .fetch_one(&scratch_pool)
-        .await
-        .unwrap();
+    let accounting: String =
+        sqlx::query_scalar("SELECT accounting_state FROM orders WHERE id = $1")
+            .bind(order_id)
+            .fetch_one(&scratch_pool)
+            .await
+            .unwrap();
     assert_eq!(accounting, "awaiting_confirmation");
     drop(scratch_pool);
 

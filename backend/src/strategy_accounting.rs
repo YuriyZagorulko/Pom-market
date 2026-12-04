@@ -58,9 +58,7 @@ impl StrategyCapitalError {
     pub fn user_message(&self) -> String {
         match self {
             Self::StrategyNotFound => "strategy not found".into(),
-            Self::StrategyBusy => {
-                "strategy is being deleted or updated; try again shortly".into()
-            }
+            Self::StrategyBusy => "strategy is being deleted or updated; try again shortly".into(),
             Self::CapitalAccountMissing => "strategy not found".into(),
             Self::Business(msg) => msg.clone(),
             Self::Db(_) => "request failed".into(),

@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use chrono::Utc;
 use pommarket::clob_capture::{
-    close_open_gaps, close_session, desired_tokens, health, insert_gap, insert_segment, interrupt_capturing, open_session, reconcile_capture, run_drive,
-    set_settings, settings, sync_subscriptions, update_segment, write_health, DriveEvent, DriveOptions, DriveReport, Health,
-    PartRecord, Progress, SegmentWrite, SCHEMA_VERSION,
+    close_open_gaps, close_session, desired_tokens, health, insert_gap, insert_segment,
+    interrupt_capturing, open_session, reconcile_capture, run_drive, set_settings, settings,
+    sync_subscriptions, update_segment, write_health, DriveEvent, DriveOptions, DriveReport,
+    Health, PartRecord, Progress, SegmentWrite, SCHEMA_VERSION,
 };
 use pommarket::db::{begin_as, connect, migrate};
 use pommarket::db_resilience::{is_transient_anyhow, PoolConnectOptions, ResilientDbPool};
@@ -52,13 +53,18 @@ async fn main() -> anyhow::Result<()> {
         Some("retain") | Some("rollup") => {
             let command = std::env::args().nth(1).unwrap_or_default();
             let apply = std::env::args().any(|arg| arg == "--apply");
-            let cache = pommarket::clob_capture::resolve_capture_dir(None).map_err(anyhow::Error::msg)?;
+            let cache =
+                pommarket::clob_capture::resolve_capture_dir(None).map_err(anyhow::Error::msg)?;
             let cfg = pommarket::config::Config::from_env()?;
             let pool = connect(&cfg.worker_database_url).await?;
             let report = if command == "retain" {
-                pommarket::clob_capture::market_data_store::run_retention(&pool, &cache, !apply).await.map_err(anyhow::Error::msg)?
+                pommarket::clob_capture::market_data_store::run_retention(&pool, &cache, !apply)
+                    .await
+                    .map_err(anyhow::Error::msg)?
             } else {
-                pommarket::clob_capture::market_data_store::run_rollup(&pool, &cache, !apply).await.map_err(anyhow::Error::msg)?
+                pommarket::clob_capture::market_data_store::run_rollup(&pool, &cache, !apply)
+                    .await
+                    .map_err(anyhow::Error::msg)?
             };
             println!("{command} {}. The market socket was not opened.", report);
             return Ok(());
@@ -72,7 +78,11 @@ async fn main() -> anyhow::Result<()> {
         migrate(&cfg.migration_database_url).await?;
     }
     let db = Arc::new(
-        ResilientDbPool::bootstrap(cfg.worker_database_url.clone(), PoolConnectOptions::capture_from_env()).await,
+        ResilientDbPool::bootstrap(
+            cfg.worker_database_url.clone(),
+            PoolConnectOptions::capture_from_env(),
+        )
+        .await,
     );
     db.clone().spawn_watchdog();
     let recovery = reconcile_capture(&cache);
@@ -81,31 +91,33 @@ async fn main() -> anyhow::Result<()> {
     let _ = with_worker_pool(&db, |pool| {
         let gaps = gaps.clone();
         async move {
-        let mut tx = begin_as(&pool, None, "worker").await?;
-        for gap in &gaps {
-            let detail = format!(
-                "{{\"backfill\":\"{}\",\"recoverable\":{},\"path\":{}}}",
-                gap.backfill,
-                gap.recoverable,
-                serde_json::to_string(&gap.path).unwrap_or_else(|_| "\"\"".into())
-            );
-            let _ = insert_gap(&mut tx, None, None, None, &gap.reason, Some(&detail)).await;
-        }
-        tx.commit().await?;
-        Ok(())
+            let mut tx = begin_as(&pool, None, "worker").await?;
+            for gap in &gaps {
+                let detail = format!(
+                    "{{\"backfill\":\"{}\",\"recoverable\":{},\"path\":{}}}",
+                    gap.backfill,
+                    gap.recoverable,
+                    serde_json::to_string(&gap.path).unwrap_or_else(|_| "\"\"".into())
+                );
+                let _ = insert_gap(&mut tx, None, None, None, &gap.reason, Some(&detail)).await;
+            }
+            tx.commit().await?;
+            Ok(())
         }
     })
     .await;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
-        let mut terminate = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(signal) => signal,
-            Err(_) => return,
-        };
-        let mut interrupt = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
-            Ok(signal) => signal,
-            Err(_) => return,
-        };
+        let mut terminate =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(signal) => signal,
+                Err(_) => return,
+            };
+        let mut interrupt =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
+                Ok(signal) => signal,
+                Err(_) => return,
+            };
         tokio::select! {
             _ = terminate.recv() => {}
             _ = interrupt.recv() => {}
@@ -119,14 +131,14 @@ async fn main() -> anyhow::Result<()> {
         let (prefs, tokens, kind_filters) = with_worker_pool(&db, |pool| async move {
             let mut tx = begin_as(&pool, None, "worker").await?;
             let prefs = settings(&mut tx).await.map_err(anyhow::Error::msg)?;
-            let (tokens, kind_filters) = match pommarket::clob_capture::market_data_store::capture_targets(&mut tx).await
-            {
-                Ok(pair) => pair,
-                Err(_) => (
-                    desired_tokens(&mut tx).await.unwrap_or_default(),
-                    std::collections::BTreeMap::new(),
-                ),
-            };
+            let (tokens, kind_filters) =
+                match pommarket::clob_capture::market_data_store::capture_targets(&mut tx).await {
+                    Ok(pair) => pair,
+                    Err(_) => (
+                        desired_tokens(&mut tx).await.unwrap_or_default(),
+                        std::collections::BTreeMap::new(),
+                    ),
+                };
             tx.commit().await?;
             Ok((prefs, tokens, kind_filters))
         })
@@ -137,14 +149,18 @@ async fn main() -> anyhow::Result<()> {
             with_worker_pool(&db, |pool| {
                 let enabled = enabled;
                 async move {
-                let mut tx = begin_as(&pool, None, "worker").await?;
-                let mut row = health(&mut tx).await.unwrap_or_else(|_| idle_health());
-                row.connection_status = "stopped".into();
-                row.subscribed_tokens = token_count;
-                row.detail = Some(if enabled { "no tokens".into() } else { "disabled".into() });
-                let _ = write_health(&mut tx, &row).await;
-                tx.commit().await?;
-                Ok(())
+                    let mut tx = begin_as(&pool, None, "worker").await?;
+                    let mut row = health(&mut tx).await.unwrap_or_else(|_| idle_health());
+                    row.connection_status = "stopped".into();
+                    row.subscribed_tokens = token_count;
+                    row.detail = Some(if enabled {
+                        "no tokens".into()
+                    } else {
+                        "disabled".into()
+                    });
+                    let _ = write_health(&mut tx, &row).await;
+                    tx.commit().await?;
+                    Ok(())
                 }
             })
             .await?;
@@ -155,11 +171,11 @@ async fn main() -> anyhow::Result<()> {
         with_worker_pool(&db, |pool| {
             let tokens_for_sync = tokens_for_sync.clone();
             async move {
-            let mut tx = begin_as(&pool, None, "worker").await?;
-            let _ = interrupt_capturing(&mut tx).await;
-            let _ = sync_subscriptions(&mut tx, &tokens_for_sync).await;
-            tx.commit().await?;
-            Ok(())
+                let mut tx = begin_as(&pool, None, "worker").await?;
+                let _ = interrupt_capturing(&mut tx).await;
+                let _ = sync_subscriptions(&mut tx, &tokens_for_sync).await;
+                tx.commit().await?;
+                Ok(())
             }
         })
         .await?;
@@ -181,8 +197,16 @@ async fn main() -> anyhow::Result<()> {
                 limit_bytes: prefs.limit_bytes.max(0) as u64,
                 free_floor_bytes: prefs.free_floor_bytes.max(0) as u64,
                 pace: Duration::ZERO,
-                segment_max_rows: std::env::var("CLOB_CAPTURE_SEGMENT_ROWS").ok().and_then(|value| value.parse().ok()).unwrap_or(5_000),
-                segment_max_age: Duration::from_secs(std::env::var("CLOB_CAPTURE_SEGMENT_SECS").ok().and_then(|value| value.parse().ok()).unwrap_or(60)),
+                segment_max_rows: std::env::var("CLOB_CAPTURE_SEGMENT_ROWS")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(5_000),
+                segment_max_age: Duration::from_secs(
+                    std::env::var("CLOB_CAPTURE_SEGMENT_SECS")
+                        .ok()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(60),
+                ),
                 halt: Some(halt_rx),
                 events: Some(event_tx),
                 kind_filters: kind_filters,
@@ -289,30 +313,38 @@ async fn main() -> anyhow::Result<()> {
             let report_json_work = report_json_work.clone();
             let token_sync_work = token_sync_work.clone();
             async move {
-            let mut tx = begin_as(&pool, None, "worker").await?;
-            let mut row = health(&mut tx).await.unwrap_or_else(|_| idle_health());
-            row.connection_status = if report_status == "insufficient_storage" {
-                "insufficient_storage".into()
-            } else if report_status == "storage_unavailable" {
-                "storage_unavailable".into()
-            } else if shutdown_now {
-                "stopped".into()
-            } else if report_gaps > 0 {
-                "degraded".into()
-            } else {
-                "stopped".into()
-            };
-            row.last_heartbeat_at = if report_pings > 0 { Some(Utc::now()) } else { row.last_heartbeat_at };
-            row.last_event_at = if report_last_event { Some(Utc::now()) } else { row.last_event_at };
-            row.degraded = report_gaps > 0;
-            row.disk_warning = report_disk == "warn" || report_status == "insufficient_storage";
-            row.subscribed_markets = subscribed_markets;
-            row.subscribed_tokens = subscribed_tokens;
-            row.token_sync = token_sync_work;
-            row.detail = Some(report_json_work);
-            let _ = write_health(&mut tx, &row).await;
-            tx.commit().await?;
-            Ok(())
+                let mut tx = begin_as(&pool, None, "worker").await?;
+                let mut row = health(&mut tx).await.unwrap_or_else(|_| idle_health());
+                row.connection_status = if report_status == "insufficient_storage" {
+                    "insufficient_storage".into()
+                } else if report_status == "storage_unavailable" {
+                    "storage_unavailable".into()
+                } else if shutdown_now {
+                    "stopped".into()
+                } else if report_gaps > 0 {
+                    "degraded".into()
+                } else {
+                    "stopped".into()
+                };
+                row.last_heartbeat_at = if report_pings > 0 {
+                    Some(Utc::now())
+                } else {
+                    row.last_heartbeat_at
+                };
+                row.last_event_at = if report_last_event {
+                    Some(Utc::now())
+                } else {
+                    row.last_event_at
+                };
+                row.degraded = report_gaps > 0;
+                row.disk_warning = report_disk == "warn" || report_status == "insufficient_storage";
+                row.subscribed_markets = subscribed_markets;
+                row.subscribed_tokens = subscribed_tokens;
+                row.token_sync = token_sync_work;
+                row.detail = Some(report_json_work);
+                let _ = write_health(&mut tx, &row).await;
+                tx.commit().await?;
+                Ok(())
             }
         })
         .await?;
@@ -346,15 +378,26 @@ async fn main() -> anyhow::Result<()> {
 async fn apply_event(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, event: DriveEvent) {
     match event {
         DriveEvent::SessionOpen { id } => {
-            let Ok(sid) = Uuid::parse_str(&id) else { return };
+            let Ok(sid) = Uuid::parse_str(&id) else {
+                return;
+            };
             let _ = open_session(tx, sid).await;
             if let Ok(mut row) = health(tx).await {
                 row.connection_status = "awaiting_snapshot".into();
                 let _ = write_health(tx, &row).await;
             }
         }
-        DriveEvent::SegmentOpen { session_id, segment_id, condition_id, token_id, path } => {
-            let (Ok(sid), Ok(id)) = (Uuid::parse_str(&session_id), Uuid::parse_str(&segment_id)) else { return };
+        DriveEvent::SegmentOpen {
+            session_id,
+            segment_id,
+            condition_id,
+            token_id,
+            path,
+        } => {
+            let (Ok(sid), Ok(id)) = (Uuid::parse_str(&session_id), Uuid::parse_str(&segment_id))
+            else {
+                return;
+            };
             let _ = insert_segment(
                 tx,
                 &SegmentWrite {
@@ -383,7 +426,11 @@ async fn apply_event(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, event: Driv
         DriveEvent::SegmentClosed(part) => {
             let _ = remember_closed(tx, &part).await;
         }
-        DriveEvent::Gap { session_id, reason, detail } => {
+        DriveEvent::Gap {
+            session_id,
+            reason,
+            detail,
+        } => {
             let sid = Uuid::parse_str(&session_id).ok();
             let _ = insert_gap(tx, sid, None, None, &reason, Some(&detail)).await;
             if let Ok(mut row) = health(tx).await {
@@ -414,13 +461,18 @@ async fn apply_event(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, event: Driv
             }
         }
         DriveEvent::SessionClosed { id, status } => {
-            let Ok(sid) = Uuid::parse_str(&id) else { return };
+            let Ok(sid) = Uuid::parse_str(&id) else {
+                return;
+            };
             let _ = close_session(tx, sid, &status).await;
         }
     }
 }
 
-async fn remember_closed(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, part: &PartRecord) -> Result<(), String> {
+async fn remember_closed(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    part: &PartRecord,
+) -> Result<(), String> {
     let sid = Uuid::parse_str(&part.session_id).map_err(|err| err.to_string())?;
     let id = Uuid::parse_str(&part.segment_id).map_err(|err| err.to_string())?;
     let row = SegmentWrite {
@@ -485,7 +537,8 @@ async fn probe(args: Vec<String>) -> anyhow::Result<()> {
     let report = run_drive(
         DriveOptions {
             url: "wss://ws-subscriptions-clob.polymarket.com/ws/market".into(),
-            cache_dir: pommarket::clob_capture::resolve_capture_dir(cache.as_deref()).map_err(anyhow::Error::msg)?,
+            cache_dir: pommarket::clob_capture::resolve_capture_dir(cache.as_deref())
+                .map_err(anyhow::Error::msg)?,
             heartbeat: Duration::from_secs(10),
             capacity: 1024,
             max_run: Some(Duration::from_secs(seconds)),
@@ -496,35 +549,38 @@ async fn probe(args: Vec<String>) -> anyhow::Result<()> {
             pace: Duration::ZERO,
             segment_max_rows: 5_000,
             segment_max_age: Duration::from_secs(60),
-                halt: None,
-                events: None,
-                kind_filters: std::collections::BTreeMap::new(),
-                startup_recovery: None,
-            },
+            halt: None,
+            events: None,
+            kind_filters: std::collections::BTreeMap::new(),
+            startup_recovery: None,
+        },
         receiver,
     )
     .await;
     drop(sender);
-    println!("{}", serde_json::to_string_pretty(&json!({
-        "sessions": report.sessions,
-        "rows": report.rows,
-        "gaps": report.gaps,
-        "snapshots": report.snapshots,
-        "deltas": report.deltas,
-        "trades": report.trades,
-        "bytes": report.bytes,
-        "status": report.status,
-        "sha256": report.sha256,
-        "synced_tokens": report.synced_tokens,
-        "disk": report.disk,
-        "pings": report.pings,
-        "pings_sent": report.pings_sent,
-        "gap_reasons": report.gap_reasons,
-        "parts": report.parts.len(),
-        "rotations": report.rotations,
-        "queue_high_water": report.queue_high_water,
-        "token_states": report.token_states,
-    }))?);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "sessions": report.sessions,
+            "rows": report.rows,
+            "gaps": report.gaps,
+            "snapshots": report.snapshots,
+            "deltas": report.deltas,
+            "trades": report.trades,
+            "bytes": report.bytes,
+            "status": report.status,
+            "sha256": report.sha256,
+            "synced_tokens": report.synced_tokens,
+            "disk": report.disk,
+            "pings": report.pings,
+            "pings_sent": report.pings_sent,
+            "gap_reasons": report.gap_reasons,
+            "parts": report.parts.len(),
+            "rotations": report.rotations,
+            "queue_high_water": report.queue_high_water,
+            "token_states": report.token_states,
+        }))?
+    );
     Ok(())
 }
 
@@ -565,14 +621,16 @@ async fn run_archive_command(command: &str) -> anyhow::Result<()> {
     let cache = pommarket::clob_capture::resolve_capture_dir(None).map_err(anyhow::Error::msg)?;
     let (halt_tx, halt) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
-        let mut terminate = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(signal) => signal,
-            Err(_) => return,
-        };
-        let mut interrupt = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
-            Ok(signal) => signal,
-            Err(_) => return,
-        };
+        let mut terminate =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(signal) => signal,
+                Err(_) => return,
+            };
+        let mut interrupt =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
+                Ok(signal) => signal,
+                Err(_) => return,
+            };
         tokio::select! {
             _ = terminate.recv() => {}
             _ = interrupt.recv() => {}
@@ -583,7 +641,9 @@ async fn run_archive_command(command: &str) -> anyhow::Result<()> {
         "rtds" => {
             let cfg = pommarket::config::Config::from_env()?;
             pommarket::init_tracing(&cfg.log_format);
-            pommarket::clob_capture::run_rtds_archive(cache, cfg.rtds_url, halt).await.map_err(anyhow::Error::msg)
+            pommarket::clob_capture::run_rtds_archive(cache, cfg.rtds_url, halt)
+                .await
+                .map_err(anyhow::Error::msg)
         }
         "data-api" => {
             let wallets = pommarket::clob_capture::archive_wallets();
@@ -605,8 +665,14 @@ async fn run_archive_command(command: &str) -> anyhow::Result<()> {
                 .clone()
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("POLYGON_RPC_URL is required"))?;
-            let depth = std::env::var("CAPTURE_POLYGON_CONFIRMATIONS").ok().and_then(|value| value.parse().ok()).unwrap_or(pommarket::clob_capture::DEFAULT_CONFIRMATIONS);
-            let span = std::env::var("CAPTURE_POLYGON_BLOCK_SPAN").ok().and_then(|value| value.parse().ok()).unwrap_or(pommarket::clob_capture::DEFAULT_BLOCK_SPAN);
+            let depth = std::env::var("CAPTURE_POLYGON_CONFIRMATIONS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(pommarket::clob_capture::DEFAULT_CONFIRMATIONS);
+            let span = std::env::var("CAPTURE_POLYGON_BLOCK_SPAN")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(pommarket::clob_capture::DEFAULT_BLOCK_SPAN);
             pommarket::clob_capture::run_polygon_archive(pommarket::clob_capture::PolygonJob {
                 cache,
                 rpc,

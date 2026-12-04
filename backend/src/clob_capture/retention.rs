@@ -14,26 +14,51 @@ pub enum FileAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileEffect {
-    Skipped { reason: &'static str },
-    Deleted { bytes: u64, resumed: bool },
-    Repacked { bytes: u64, rows: u64, start_ms: Option<i64>, end_ms: Option<i64>, sha256: String, resumed: bool },
+    Skipped {
+        reason: &'static str,
+    },
+    Deleted {
+        bytes: u64,
+        resumed: bool,
+    },
+    Repacked {
+        bytes: u64,
+        rows: u64,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        sha256: String,
+        resumed: bool,
+    },
 }
 
-pub fn execute(path: &Path, status: &str, action: FileAction, free_bytes: u64, free_floor: u64) -> Result<FileEffect, String> {
+pub fn execute(
+    path: &Path,
+    status: &str,
+    action: FileAction,
+    free_bytes: u64,
+    free_floor: u64,
+) -> Result<FileEffect, String> {
     if status == "capturing" {
-        return Ok(FileEffect::Skipped { reason: "segment is still capturing" });
+        return Ok(FileEffect::Skipped {
+            reason: "segment is still capturing",
+        });
     }
     if let Some(effect) = resume(path)? {
         return Ok(effect);
     }
     if !path.exists() {
-        return Ok(FileEffect::Deleted { bytes: 0, resumed: true });
+        return Ok(FileEffect::Deleted {
+            bytes: 0,
+            resumed: true,
+        });
     }
     match action {
         FileAction::Delete => delete_file(path),
         FileAction::Repack { cutoff_ms } => {
             if free_bytes < free_floor {
-                return Ok(FileEffect::Skipped { reason: "free space is below the floor, repack needs a second file" });
+                return Ok(FileEffect::Skipped {
+                    reason: "free space is below the floor, repack needs a second file",
+                });
             }
             repack_file(path, cutoff_ms)
         }
@@ -47,12 +72,23 @@ fn delete_file(path: &Path) -> Result<FileEffect, String> {
     durable_rename(path, &retiring)?;
     durable_remove(&retiring)?;
     let _ = durable_remove(&journal(path));
-    Ok(FileEffect::Deleted { bytes, resumed: false })
+    Ok(FileEffect::Deleted {
+        bytes,
+        resumed: false,
+    })
 }
 
 fn repack_file(path: &Path, cutoff_ms: i64) -> Result<FileEffect, String> {
     let rows = load_part(path)?;
-    let kept: Vec<PartRow> = rows.into_iter().filter(|row| row.row.exchange_ts_ms.map(|ts| ts >= cutoff_ms).unwrap_or(true)).collect();
+    let kept: Vec<PartRow> = rows
+        .into_iter()
+        .filter(|row| {
+            row.row
+                .exchange_ts_ms
+                .map(|ts| ts >= cutoff_ms)
+                .unwrap_or(true)
+        })
+        .collect();
     if kept.is_empty() {
         return delete_file(path);
     }
@@ -62,22 +98,37 @@ fn repack_file(path: &Path, cutoff_ms: i64) -> Result<FileEffect, String> {
     swap_in(path)?;
     let start_ms = kept.iter().find_map(|row| row.row.exchange_ts_ms);
     let end_ms = kept.iter().rev().find_map(|row| row.row.exchange_ts_ms);
-    Ok(FileEffect::Repacked { bytes, rows: kept.len() as u64, start_ms, end_ms, sha256: sha, resumed: false })
+    Ok(FileEffect::Repacked {
+        bytes,
+        rows: kept.len() as u64,
+        start_ms,
+        end_ms,
+        sha256: sha,
+        resumed: false,
+    })
 }
 
 fn resume(path: &Path) -> Result<Option<FileEffect>, String> {
     let retiring = retiring_path(path);
     if retiring.exists() {
-        let bytes = fs::metadata(&retiring).map_err(|err| err.to_string())?.len();
+        let bytes = fs::metadata(&retiring)
+            .map_err(|err| err.to_string())?
+            .len();
         durable_remove(&retiring)?;
         let _ = durable_remove(&journal(path));
-        return Ok(Some(FileEffect::Deleted { bytes, resumed: true }));
+        return Ok(Some(FileEffect::Deleted {
+            bytes,
+            resumed: true,
+        }));
     }
     let stage = fs::read_to_string(journal(path)).unwrap_or_default();
     if let Some(bytes) = deleting_bytes(&stage) {
         if !path.exists() {
             let _ = durable_remove(&journal(path));
-            return Ok(Some(FileEffect::Deleted { bytes, resumed: true }));
+            return Ok(Some(FileEffect::Deleted {
+                bytes,
+                resumed: true,
+            }));
         }
     }
     if stage.trim() == "repack-written" || stage.trim() == "repack-swapped" {
@@ -104,7 +155,9 @@ fn swap_in(path: &Path) -> Result<(), String> {
 fn write_journal(path: &Path, text: &str) -> Result<(), String> {
     let journal = journal(path);
     fs::write(&journal, text).map_err(|err| err.to_string())?;
-    fs::File::open(&journal).and_then(|file| file.sync_all()).map_err(|err| err.to_string())?;
+    fs::File::open(&journal)
+        .and_then(|file| file.sync_all())
+        .map_err(|err| err.to_string())?;
     crate::clob_capture::parquet::sync_parent(&journal)
 }
 
@@ -127,7 +180,12 @@ fn deleting_bytes(stage: &str) -> Option<u64> {
     if parts.next() != Some("deleting") {
         return None;
     }
-    Some(parts.next().and_then(|value| value.parse().ok()).unwrap_or(0))
+    Some(
+        parts
+            .next()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0),
+    )
 }
 
 fn journal(path: &Path) -> PathBuf {
@@ -176,7 +234,11 @@ mod tests {
 
     fn sample(dir: &Path) -> PathBuf {
         let path = dir.join("part.parquet");
-        store_part(&path, &[row(1_000, "yes"), row(50_000, "yes"), row(90_000, "yes")]).unwrap();
+        store_part(
+            &path,
+            &[row(1_000, "yes"), row(50_000, "yes"), row(90_000, "yes")],
+        )
+        .unwrap();
         path
     }
 
@@ -188,7 +250,14 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
         let skipped = execute(&path, "capturing", FileAction::Delete, 0, 0).unwrap();
         assert!(matches!(skipped, FileEffect::Skipped { .. }));
-        let held = execute(&path, "complete", FileAction::Repack { cutoff_ms: 10_000 }, 10, 100).unwrap();
+        let held = execute(
+            &path,
+            "complete",
+            FileAction::Repack { cutoff_ms: 10_000 },
+            10,
+            100,
+        )
+        .unwrap();
         assert!(matches!(held, FileEffect::Skipped { reason } if reason.contains("floor")));
         assert_eq!(std::fs::read(&path).unwrap(), before);
         let _ = std::fs::remove_dir_all(dir);
@@ -199,39 +268,75 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("retain-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = sample(&dir);
-        let effect = execute(&path, "complete", FileAction::Repack { cutoff_ms: 50_000 }, 10_000, 100).unwrap();
-        let FileEffect::Repacked { rows, start_ms, .. } = effect else { panic!("repack") };
+        let effect = execute(
+            &path,
+            "complete",
+            FileAction::Repack { cutoff_ms: 50_000 },
+            10_000,
+            100,
+        )
+        .unwrap();
+        let FileEffect::Repacked { rows, start_ms, .. } = effect else {
+            panic!("repack")
+        };
         assert_eq!(rows, 2);
         assert_eq!(start_ms, Some(50_000));
         let loaded = load_part(&path).unwrap();
-        assert!(loaded.iter().all(|row| row.row.exchange_ts_ms.unwrap() >= 50_000));
+        assert!(loaded
+            .iter()
+            .all(|row| row.row.exchange_ts_ms.unwrap() >= 50_000));
         let size = std::fs::metadata(&path).unwrap().len();
         std::fs::rename(&path, retiring_path(&path)).unwrap();
         std::fs::write(journal(&path), "deleting").unwrap();
         let resumed = execute(&path, "complete", FileAction::Delete, 10_000, 100).unwrap();
-        assert_eq!(resumed, FileEffect::Deleted { bytes: size, resumed: true });
+        assert_eq!(
+            resumed,
+            FileEffect::Deleted {
+                bytes: size,
+                resumed: true
+            }
+        );
         let again = execute(&path, "complete", FileAction::Delete, 10_000, 100).unwrap();
-        assert_eq!(again, FileEffect::Deleted { bytes: 0, resumed: true });
+        assert_eq!(
+            again,
+            FileEffect::Deleted {
+                bytes: 0,
+                resumed: true
+            }
+        );
         assert!(!path.exists());
         assert!(!retiring_path(&path).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
     fn kept_times(path: &Path) -> Vec<i64> {
-        load_part(path).unwrap().iter().filter_map(|row| row.row.exchange_ts_ms).collect()
+        load_part(path)
+            .unwrap()
+            .iter()
+            .filter_map(|row| row.row.exchange_ts_ms)
+            .collect()
     }
 
     #[test]
     fn repack_crash_stages_keep_a_readable_file_and_do_not_drop_the_boundary() {
-        let stages = ["before-journal", "written-both", "swapped-journal", "renamed-before-journal"];
+        let stages = [
+            "before-journal",
+            "written-both",
+            "swapped-journal",
+            "renamed-before-journal",
+        ];
         for stage in stages {
-            let dir = std::env::temp_dir().join(format!("retain-crash-{stage}-{}", uuid::Uuid::new_v4()));
+            let dir =
+                std::env::temp_dir().join(format!("retain-crash-{stage}-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             let path = sample(&dir);
             let original = std::fs::read(&path).unwrap();
             let filtered = {
                 let rows = load_part(&path).unwrap();
-                let kept: Vec<_> = rows.into_iter().filter(|row| row.row.exchange_ts_ms.unwrap() >= 50_000).collect();
+                let kept: Vec<_> = rows
+                    .into_iter()
+                    .filter(|row| row.row.exchange_ts_ms.unwrap() >= 50_000)
+                    .collect();
                 let next = next_path(&path);
                 store_part(&next, &kept).unwrap();
                 next
@@ -253,12 +358,22 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            let effect = execute(&path, "complete", FileAction::Repack { cutoff_ms: 50_000 }, 10_000, 100).unwrap();
+            let effect = execute(
+                &path,
+                "complete",
+                FileAction::Repack { cutoff_ms: 50_000 },
+                10_000,
+                100,
+            )
+            .unwrap();
             assert!(path.exists(), "{stage}");
             let times = kept_times(&path);
             assert!(times.iter().all(|ts| *ts >= 50_000), "{stage} {times:?}");
             assert!(times.contains(&50_000), "{stage}");
-            assert!(!next_path(&path).exists() && !old_path(&path).exists() && !journal(&path).exists(), "{stage}");
+            assert!(
+                !next_path(&path).exists() && !old_path(&path).exists() && !journal(&path).exists(),
+                "{stage}"
+            );
             if stage == "before-journal" {
                 assert_ne!(std::fs::read(&path).unwrap(), original);
             }
@@ -274,14 +389,33 @@ mod tests {
         let path = sample(&dir);
         let reader = std::fs::File::open(&path).unwrap();
         std::thread::scope(|scope| {
-            let left = scope.spawn(|| execute(&path, "complete", FileAction::Repack { cutoff_ms: 50_000 }, 10_000, 100));
-            let right = scope.spawn(|| execute(&path, "complete", FileAction::Repack { cutoff_ms: 50_000 }, 10_000, 100));
+            let left = scope.spawn(|| {
+                execute(
+                    &path,
+                    "complete",
+                    FileAction::Repack { cutoff_ms: 50_000 },
+                    10_000,
+                    100,
+                )
+            });
+            let right = scope.spawn(|| {
+                execute(
+                    &path,
+                    "complete",
+                    FileAction::Repack { cutoff_ms: 50_000 },
+                    10_000,
+                    100,
+                )
+            });
             let _ = left.join().unwrap();
             let _ = right.join().unwrap();
         });
         assert!(path.exists());
         let times = kept_times(&path);
-        assert!(times.iter().all(|ts| *ts >= 50_000) && times.contains(&50_000), "{times:?}");
+        assert!(
+            times.iter().all(|ts| *ts >= 50_000) && times.contains(&50_000),
+            "{times:?}"
+        );
         let _ = reader;
         std::thread::scope(|scope| {
             let left = scope.spawn(|| execute(&path, "complete", FileAction::Delete, 10_000, 100));

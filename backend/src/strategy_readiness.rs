@@ -229,7 +229,10 @@ pub async fn readiness_for_user(
         }
         "position_value_ratio" => {
             let snap = source_equity::load_snapshot(pool, row.source_trader_id, cfg).await?;
-            let st = snap.as_ref().map(|s| s.status.as_str()).unwrap_or("missing");
+            let st = snap
+                .as_ref()
+                .map(|s| s.status.as_str())
+                .unwrap_or("missing");
             match snap.as_ref() {
                 Some(s) => match source_equity::position_value_for_sizing(s) {
                     Ok(_pv) => {}

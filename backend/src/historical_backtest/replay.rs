@@ -94,7 +94,11 @@ pub fn load_events(root: &Path, filter: &EventFilter) -> Result<Vec<ReplayEvent>
     Ok(events)
 }
 
-pub fn visible_book(events: &[ReplayEvent], token: &str, at_ms: i64) -> (Vec<(Decimal, Decimal)>, Vec<(Decimal, Decimal)>) {
+pub fn visible_book(
+    events: &[ReplayEvent],
+    token: &str,
+    at_ms: i64,
+) -> (Vec<(Decimal, Decimal)>, Vec<(Decimal, Decimal)>) {
     let mut bids = BTreeMap::new();
     let mut asks = BTreeMap::new();
     for event in events {
@@ -106,9 +110,17 @@ pub fn visible_book(events: &[ReplayEvent], token: &str, at_ms: i64) -> (Vec<(De
     (map_levels(&bids, true), map_levels(&asks, false))
 }
 
-pub(crate) fn apply_book(bids: &mut BTreeMap<Decimal, Decimal>, asks: &mut BTreeMap<Decimal, Decimal>, kind: &ReplayKind) {
+pub(crate) fn apply_book(
+    bids: &mut BTreeMap<Decimal, Decimal>,
+    asks: &mut BTreeMap<Decimal, Decimal>,
+    kind: &ReplayKind,
+) {
     match kind {
-        ReplayKind::Book { bids: next_bids, asks: next_asks, .. } => {
+        ReplayKind::Book {
+            bids: next_bids,
+            asks: next_asks,
+            ..
+        } => {
             bids.clear();
             asks.clear();
             for (price, size) in next_bids {
@@ -149,10 +161,14 @@ fn map_levels(side: &BTreeMap<Decimal, Decimal>, bids: bool) -> Vec<(Decimal, De
 }
 
 fn keep(event: &ReplayEvent, filter: &EventFilter) -> bool {
-    if filter.from_ms.is_some_and(|from| event.ts_ms < from) || filter.to_ms.is_some_and(|to| event.ts_ms > to) {
+    if filter.from_ms.is_some_and(|from| event.ts_ms < from)
+        || filter.to_ms.is_some_and(|to| event.ts_ms > to)
+    {
         return false;
     }
-    if !filter.conditions.is_empty() && !filter.conditions.iter().any(|id| id == &event.condition_id) {
+    if !filter.conditions.is_empty()
+        && !filter.conditions.iter().any(|id| id == &event.condition_id)
+    {
         return false;
     }
     if !filter.providers.is_empty() && !filter.providers.iter().any(|id| id == &event.provider) {
@@ -166,13 +182,21 @@ fn read_parquet(path: &Path, sha: &str) -> Result<Vec<ReplayEvent>, String> {
         return Ok(rows
             .into_iter()
             .enumerate()
-            .filter_map(|(index, row)| clob_event(sha, index as u32, row.ordinal, row.received_at_us, row.row))
+            .filter_map(|(index, row)| {
+                clob_event(sha, index as u32, row.ordinal, row.received_at_us, row.row)
+            })
             .collect());
     }
     read_archive(path, sha)
 }
 
-fn clob_event(sha: &str, index: u32, ordinal: i64, received_at_us: i64, row: crate::clob_capture::CapturedRow) -> Option<ReplayEvent> {
+fn clob_event(
+    sha: &str,
+    index: u32,
+    ordinal: i64,
+    received_at_us: i64,
+    row: crate::clob_capture::CapturedRow,
+) -> Option<ReplayEvent> {
     let ts_ms = row.exchange_ts_ms.unwrap_or(received_at_us / 1000);
     let condition_id = row.condition_id.unwrap_or_default();
     let token_id = row.token_id.unwrap_or_default();
@@ -180,20 +204,30 @@ fn clob_event(sha: &str, index: u32, ordinal: i64, received_at_us: i64, row: cra
         "book" => ReplayKind::Book {
             bids: levels(row.bids_json.as_deref().unwrap_or("[]")),
             asks: levels(row.asks_json.as_deref().unwrap_or("[]")),
-            tick: decimal(row.tick_size_raw.as_deref().unwrap_or("0.01")).unwrap_or(Decimal::new(1, 2)),
+            tick: decimal(row.tick_size_raw.as_deref().unwrap_or("0.01"))
+                .unwrap_or(Decimal::new(1, 2)),
         },
         "price_change" => {
             let price = decimal(row.price_raw.as_deref()?)?;
             let size = decimal(row.size_raw.as_deref()?).unwrap_or(Decimal::ZERO);
-            ReplayKind::Level { bid: is_bid(row.side.as_deref().unwrap_or("")), price, size }
+            ReplayKind::Level {
+                bid: is_bid(row.side.as_deref().unwrap_or("")),
+                price,
+                size,
+            }
         }
         "last_trade_price" => ReplayKind::Trade {
-            id: row.source_hash.clone().unwrap_or_else(|| format!("{sha}:{index}")),
+            id: row
+                .source_hash
+                .clone()
+                .unwrap_or_else(|| format!("{sha}:{index}")),
             price: decimal(row.price_raw.as_deref()?)?,
             size: decimal(row.size_raw.as_deref()?)?,
             aggressor_sell: is_sell(row.side.as_deref().unwrap_or("")),
         },
-        "gap" => ReplayKind::Gap { reason: row.detail_raw.unwrap_or_else(|| "gap".into()) },
+        "gap" => ReplayKind::Gap {
+            reason: row.detail_raw.unwrap_or_else(|| "gap".into()),
+        },
         _ => return None,
     };
     Some(ReplayEvent {
@@ -211,7 +245,10 @@ fn clob_event(sha: &str, index: u32, ordinal: i64, received_at_us: i64, row: cra
 
 fn read_archive(path: &Path, sha: &str) -> Result<Vec<ReplayEvent>, String> {
     let file = File::open(path).map_err(|err| err.to_string())?;
-    let reader = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|err| err.to_string())?.build().map_err(|err| err.to_string())?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(|err| err.to_string())?
+        .build()
+        .map_err(|err| err.to_string())?;
     let mut events = Vec::new();
     let mut index = 0u32;
     for batch in reader {
@@ -233,14 +270,26 @@ fn read_archive(path: &Path, sha: &str) -> Result<Vec<ReplayEvent>, String> {
         let dedup = text_col(&batch, "dedup_key");
         let normalized = text_col(&batch, "normalized_json");
         for row in 0..batch.num_rows() {
-            let ts_ms = cell_i64(&source_ts, row).or_else(|| cell_i64(&received, row).map(|us| us / 1000)).unwrap_or(0);
-            let body: Value = serde_json::from_str(cell(&normalized, row).unwrap_or("{}")).unwrap_or(Value::Null);
+            let ts_ms = cell_i64(&source_ts, row)
+                .or_else(|| cell_i64(&received, row).map(|us| us / 1000))
+                .unwrap_or(0);
+            let body: Value =
+                serde_json::from_str(cell(&normalized, row).unwrap_or("{}")).unwrap_or(Value::Null);
             let event_kind = cell(&kind, row).unwrap_or("");
             let parsed = if event_kind == "gap" {
-                Some(ReplayKind::Gap { reason: text_of(&body, &["reason"]).unwrap_or_else(|| "gap".into()) })
-            } else if let (Some(price), Some(size)) = (decimal_of(body.get("price")), decimal_of(body.get("size")).or_else(|| decimal_of(body.get("size_shares")))) {
+                Some(ReplayKind::Gap {
+                    reason: text_of(&body, &["reason"]).unwrap_or_else(|| "gap".into()),
+                })
+            } else if let (Some(price), Some(size)) = (
+                decimal_of(body.get("price")),
+                decimal_of(body.get("size")).or_else(|| decimal_of(body.get("size_shares"))),
+            ) {
                 Some(ReplayKind::Trade {
-                    id: cell(&trade_id, row).filter(|id| !id.is_empty()).map(str::to_string).or_else(|| cell(&dedup, row).map(str::to_string)).unwrap_or_else(|| format!("{sha}:{index}")),
+                    id: cell(&trade_id, row)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| cell(&dedup, row).map(str::to_string))
+                        .unwrap_or_else(|| format!("{sha}:{index}")),
                     price,
                     size,
                     aggressor_sell: is_sell(&text_of(&body, &["side"]).unwrap_or_default()),
@@ -294,7 +343,14 @@ fn decimal_of(value: Option<&Value>) -> Option<Decimal> {
 }
 
 fn text_of(value: &Value, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|key| value.get(*key).and_then(|item| item.as_str()).map(str::to_string)).filter(|item| !item.is_empty())
+    keys.iter()
+        .find_map(|key| {
+            value
+                .get(*key)
+                .and_then(|item| item.as_str())
+                .map(str::to_string)
+        })
+        .filter(|item| !item.is_empty())
 }
 
 fn is_bid(side: &str) -> bool {
@@ -306,7 +362,10 @@ fn is_sell(side: &str) -> bool {
 }
 
 fn cell(values: &[Option<String>], row: usize) -> Option<&str> {
-    values.get(row).and_then(|value| value.as_deref()).filter(|value| !value.is_empty())
+    values
+        .get(row)
+        .and_then(|value| value.as_deref())
+        .filter(|value| !value.is_empty())
 }
 
 fn cell_i64(values: &[Option<i64>], row: usize) -> Option<i64> {
@@ -320,7 +379,15 @@ fn text_col(batch: &arrow_array::RecordBatch, name: &str) -> Vec<Option<String>>
     let Some(array) = column.as_any().downcast_ref::<StringArray>() else {
         return vec![None; batch.num_rows()];
     };
-    (0..array.len()).map(|index| if array.is_null(index) { None } else { Some(array.value(index).to_string()) }).collect()
+    (0..array.len())
+        .map(|index| {
+            if array.is_null(index) {
+                None
+            } else {
+                Some(array.value(index).to_string())
+            }
+        })
+        .collect()
 }
 
 fn i64_col(batch: &arrow_array::RecordBatch, name: &str) -> Vec<Option<i64>> {
@@ -330,11 +397,21 @@ fn i64_col(batch: &arrow_array::RecordBatch, name: &str) -> Vec<Option<i64>> {
     let Some(array) = column.as_any().downcast_ref::<Int64Array>() else {
         return vec![None; batch.num_rows()];
     };
-    (0..array.len()).map(|index| if array.is_null(index) { None } else { Some(array.value(index)) }).collect()
+    (0..array.len())
+        .map(|index| {
+            if array.is_null(index) {
+                None
+            } else {
+                Some(array.value(index))
+            }
+        })
+        .collect()
 }
 
 fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
@@ -362,13 +439,21 @@ mod tests {
             token_id: token.into(),
             provider: "polymarket_clob".into(),
             dataset: "l2_capture".into(),
-            kind: ReplayKind::Level { bid: true, price: Decimal::from_str(price).unwrap(), size: Decimal::ONE },
+            kind: ReplayKind::Level {
+                bid: true,
+                price: Decimal::from_str(price).unwrap(),
+                size: Decimal::ONE,
+            },
         }
     }
 
     #[test]
     fn equal_timestamps_follow_ordinal_and_the_future_stays_hidden() {
-        let mut events = vec![event(1_000, 2, "yes", "0.42"), event(1_000, 1, "yes", "0.40"), event(2_000, 0, "yes", "0.90")];
+        let mut events = vec![
+            event(1_000, 2, "yes", "0.42"),
+            event(1_000, 1, "yes", "0.40"),
+            event(2_000, 0, "yes", "0.90"),
+        ];
         sort_events(&mut events);
         assert_eq!(events[0].ordinal, 1);
         let (bids, _) = visible_book(&events, "yes", 1_000);
@@ -376,6 +461,8 @@ mod tests {
         let (earlier, _) = visible_book(&events, "yes", 999);
         assert!(earlier.is_empty());
         let (later_hidden, _) = visible_book(&events, "yes", 1_000);
-        assert!(later_hidden.iter().all(|level| level.0 != Decimal::from_str("0.90").unwrap()));
+        assert!(later_hidden
+            .iter()
+            .all(|level| level.0 != Decimal::from_str("0.90").unwrap()));
     }
 }

@@ -36,7 +36,12 @@ async fn load_strategy_account(
     .fetch_optional(&mut **tx)
     .await
     .map_err(internal)?;
-    row.ok_or_else(|| ApiError(axum::http::StatusCode::NOT_FOUND, "strategy not found".into()))
+    row.ok_or_else(|| {
+        ApiError(
+            axum::http::StatusCode::NOT_FOUND,
+            "strategy not found".into(),
+        )
+    })
 }
 
 pub async fn get_trading_control(
@@ -56,22 +61,25 @@ pub async fn get_trading_control(
     .fetch_optional(&mut *tx)
     .await
     .map_err(internal)?
-    .ok_or_else(|| ApiError(axum::http::StatusCode::NOT_FOUND, "strategy not found".into()))?;
+    .ok_or_else(|| {
+        ApiError(
+            axum::http::StatusCode::NOT_FOUND,
+            "strategy not found".into(),
+        )
+    })?;
     let (account_id, operating_mode) = load_strategy_account(&mut tx, user.id, id).await?;
-    let account_state: String = sqlx::query_scalar(
-        "SELECT trading_control_state FROM trading_accounts WHERE id = $1",
-    )
-    .bind(account_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(internal)?;
+    let account_state: String =
+        sqlx::query_scalar("SELECT trading_control_state FROM trading_accounts WHERE id = $1")
+            .bind(account_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     let parsed = TradingControlState::parse(&control_state).unwrap_or(TradingControlState::Normal);
     let account_parsed =
         TradingControlState::parse(&account_state).unwrap_or(TradingControlState::Normal);
     let blocks_buy = account_parsed.blocks_buy() || parsed.blocks_buy();
-    let blocks_all =
-        account_parsed.blocks_all_trading() || parsed.blocks_all_trading();
+    let blocks_all = account_parsed.blocks_all_trading() || parsed.blocks_all_trading();
     let allows_copy_sell = !account_parsed.blocks_all_trading()
         && account_parsed.allows_copy_sell()
         && parsed.allows_copy_sell();
@@ -109,7 +117,9 @@ async fn set_strategy_state(
     .ok_or_else(|| ApiError(axum::http::StatusCode::NOT_FOUND, "strategy not found".into()))?;
     let (account_id, operating_mode) = load_strategy_account(&mut tx, user_id, strategy_id).await?;
     if operating_mode != "paper_trading" {
-        return Err(bad("strategy trading control is only supported for paper trading accounts"));
+        return Err(bad(
+            "strategy trading control is only supported for paper trading accounts",
+        ));
     }
     if cancel_buys {
         cancel_open_buy_orders_for_strategy(&mut tx, strategy_id, "paper_trading")
@@ -255,7 +265,12 @@ pub async fn resume_trading(
     .fetch_optional(&mut *tx)
     .await
     .map_err(internal)?
-    .ok_or_else(|| ApiError(axum::http::StatusCode::NOT_FOUND, "strategy not found".into()))?;
+    .ok_or_else(|| {
+        ApiError(
+            axum::http::StatusCode::NOT_FOUND,
+            "strategy not found".into(),
+        )
+    })?;
     let parsed = TradingControlState::parse(&current).unwrap_or(TradingControlState::Normal);
     if !crate::trading_control::resume_requires_confirmation(parsed) {
         return Err(bad("strategy is already in normal trading mode"));
@@ -287,9 +302,15 @@ pub async fn hard_close_preview(
         .map_err(internal)?;
     let (account_id, _) = load_strategy_account(&mut tx, user.id, id).await?;
     tx.commit().await.map_err(internal)?;
-    let preview = preview_hard_close(&state.pool.get(), user.id, account_id, Some(id), &state.polymarket)
-        .await
-        .map_err(|e| bad(e.to_string()))?;
+    let preview = preview_hard_close(
+        &state.pool.get(),
+        user.id,
+        account_id,
+        Some(id),
+        &state.polymarket,
+    )
+    .await
+    .map_err(|e| bad(e.to_string()))?;
     Ok(Json(preview))
 }
 
@@ -317,9 +338,15 @@ pub async fn start_hard_close_route(
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let op_id = start_hard_close(&state.pool.get(), user.id, account_id, Some(id), idempotency)
-        .await
-        .map_err(|e| bad(e.to_string()))?;
+    let op_id = start_hard_close(
+        &state.pool.get(),
+        user.id,
+        account_id,
+        Some(id),
+        idempotency,
+    )
+    .await
+    .map_err(|e| bad(e.to_string()))?;
     let _ = process_pending_operations(
         &state.pool.get(),
         &super::account_control::BooksAdapter(&state.polymarket),

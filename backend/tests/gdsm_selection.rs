@@ -1,11 +1,11 @@
 //! Integration tests for GDSM Market Selection (pure evaluation; no Gamma/CLOB network).
 
-use pommarket::gdsm::{
-    evaluate_candidate, friction, pair_ok, paper_10k, resting_pair_economics, EngineState, EvaluateInput, Regime,
-    Tier,
-};
 use pommarket::gdsm::fixtures::{moderate_snap, rejected_thin_snap, rich_snap};
 use pommarket::gdsm::ListedMarket;
+use pommarket::gdsm::{
+    evaluate_candidate, friction, pair_ok, paper_10k, resting_pair_economics, EngineState,
+    EvaluateInput, Regime, Tier,
+};
 use rust_decimal::Decimal;
 
 fn listed(snap: &pommarket::gdsm::MarketSnap) -> ListedMarket {

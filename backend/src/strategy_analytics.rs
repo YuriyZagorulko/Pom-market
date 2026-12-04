@@ -51,7 +51,10 @@ pub enum CapitalFundingStatus {
 }
 
 /// Ledger `funded_capital_usd` vs configured allocation cap — never treat configured cap as funded.
-pub fn capital_funding_status(configured_cap_usd: Decimal, ledger_funded_usd: Decimal) -> CapitalFundingStatus {
+pub fn capital_funding_status(
+    configured_cap_usd: Decimal,
+    ledger_funded_usd: Decimal,
+) -> CapitalFundingStatus {
     if ledger_funded_usd <= Decimal::ZERO {
         CapitalFundingStatus::NotFunded
     } else if configured_cap_usd > Decimal::ZERO && ledger_funded_usd < configured_cap_usd {
@@ -460,12 +463,11 @@ pub async fn compute_metrics(
     .bind(strategy_id)
     .fetch_one(&mut *tx)
     .await?;
-    let operating_mode: String = sqlx::query_scalar(
-        "SELECT operating_mode FROM copy_strategies WHERE id = $1",
-    )
-    .bind(strategy_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let operating_mode: String =
+        sqlx::query_scalar("SELECT operating_mode FROM copy_strategies WHERE id = $1")
+            .bind(strategy_id)
+            .fetch_one(&mut *tx)
+            .await?;
 
     let clob_fill_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM fills f
@@ -1006,7 +1008,6 @@ fn execution_status(
     }
 }
 
-
 pub struct ActivityListParams<'a> {
     pub activity_type: Option<&'a str>,
     pub side: Option<&'a str>,
@@ -1298,9 +1299,8 @@ pub async fn list_activity(
         anyhow::bail!("strategy not found");
     }
 
-    let count_sql = format!(
-        "WITH filtered AS ({ACTIVITY_FEED_SQL}) SELECT COUNT(*)::bigint FROM filtered"
-    );
+    let count_sql =
+        format!("WITH filtered AS ({ACTIVITY_FEED_SQL}) SELECT COUNT(*)::bigint FROM filtered");
     let total: i64 = sqlx::query_scalar(&count_sql)
         .bind(strategy_id)
         .bind(params.from)
@@ -1361,7 +1361,8 @@ pub async fn list_activity(
                 .filter(|d| *d > Decimal::ZERO);
             let pvr_trade_multiplier = sizing_audit_pvr_multiplier(&checks);
             let sizing_mode = sizing_audit_mode(&checks);
-            let raw_target_notional_usd = audit.and_then(|a| sizing_audit_decimal(a, "raw_target_notional_usd"));
+            let raw_target_notional_usd =
+                audit.and_then(|a| sizing_audit_decimal(a, "raw_target_notional_usd"));
             let capped_target_notional_usd =
                 audit.and_then(|a| sizing_audit_decimal(a, "capped_target_notional_usd"));
             let sizing_explanation = audit.and_then(crate::copy_sizing::explain_sizing_audit);
@@ -1879,8 +1880,8 @@ mod tests {
 
     #[test]
     fn capital_funding_status_from_ledger_only() {
-        use rust_decimal::Decimal;
         use super::{capital_funding_status, CapitalFundingStatus};
+        use rust_decimal::Decimal;
         assert_eq!(
             capital_funding_status(Decimal::from(2000), Decimal::ZERO),
             CapitalFundingStatus::NotFunded

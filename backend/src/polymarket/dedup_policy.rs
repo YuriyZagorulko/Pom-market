@@ -112,7 +112,11 @@ mod tests {
             }),
             "data_api",
         )[0];
-        let expected = describe_fragment_key(&t.dedup_key, &t.price.to_string(), &t.size_shares.to_string());
+        let expected = describe_fragment_key(
+            &t.dedup_key,
+            &t.price.to_string(),
+            &t.size_shares.to_string(),
+        );
         assert_eq!(t.fragment_key, expected);
     }
 }

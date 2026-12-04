@@ -87,7 +87,9 @@ async fn dual_close_triggers_one_closed_row_per_cycle() {
         .await
         .unwrap();
 
-    let mut tx = pommarket::db::begin_as(&pool, None, "worker").await.unwrap();
+    let mut tx = pommarket::db::begin_as(&pool, None, "worker")
+        .await
+        .unwrap();
     let meta = CloseSnapshotMeta {
         user_id: user,
         trading_account_id: account,
@@ -104,21 +106,24 @@ async fn dual_close_triggers_one_closed_row_per_cycle() {
         fallback_cost_basis: Decimal::from(5),
         fallback_avg_entry: Decimal::new(5, 1),
     };
-  let r1 = record_close_if_full_exit(&mut tx, meta.clone(), None).await.unwrap();
+    let r1 = record_close_if_full_exit(&mut tx, meta.clone(), None)
+        .await
+        .unwrap();
     assert_eq!(r1, RecordCloseResult::Inserted);
     let mut meta2 = meta;
     meta2.reason = CloseReason::HardClose;
-    let r2 = record_close_if_full_exit(&mut tx, meta2, None).await.unwrap();
+    let r2 = record_close_if_full_exit(&mut tx, meta2, None)
+        .await
+        .unwrap();
     assert_eq!(r2, RecordCloseResult::AlreadyRecorded);
     tx.commit().await.unwrap();
 
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM position_close_events WHERE position_id = $1",
-    )
-    .bind(position_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM position_close_events WHERE position_id = $1")
+            .bind(position_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(count, 1);
     assert_eq!(
         idempotency_key(position_id, 0),
@@ -201,10 +206,8 @@ async fn historical_partial_sell_remaining_not_current_position() {
     .await
     .unwrap();
     assert_eq!(rows.len(), 2);
-    let mut remainders: Vec<Option<Decimal>> = rows
-        .iter()
-        .map(|r| r.position_open_shares)
-        .collect();
+    let mut remainders: Vec<Option<Decimal>> =
+        rows.iter().map(|r| r.position_open_shares).collect();
     remainders.sort_by_key(|v| v.map(|d| d.to_string()));
     assert_eq!(remainders[0], Some(Decimal::ZERO));
     assert_eq!(remainders[1], Some(Decimal::from(40)));
@@ -225,7 +228,9 @@ async fn reopen_position_allows_new_closed_on_next_cycle() {
         .await
         .unwrap();
 
-    let mut tx = pommarket::db::begin_as(&pool, None, "worker").await.unwrap();
+    let mut tx = pommarket::db::begin_as(&pool, None, "worker")
+        .await
+        .unwrap();
     let base = CloseSnapshotMeta {
         user_id: user,
         trading_account_id: account,
@@ -242,16 +247,17 @@ async fn reopen_position_allows_new_closed_on_next_cycle() {
         fallback_cost_basis: Decimal::from(2),
         fallback_avg_entry: Decimal::new(4, 1),
     };
-    record_close_if_full_exit(&mut tx, base, None).await.unwrap();
+    record_close_if_full_exit(&mut tx, base, None)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
 
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM position_close_events WHERE position_id = $1",
-    )
-    .bind(position_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM position_close_events WHERE position_id = $1")
+            .bind(position_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(count, 1);
 }
 
@@ -277,7 +283,9 @@ async fn activity_capital_filter_and_pagination_with_closed() {
     .await
     .unwrap();
 
-    let mut tx = pommarket::db::begin_as(&pool, None, "worker").await.unwrap();
+    let mut tx = pommarket::db::begin_as(&pool, None, "worker")
+        .await
+        .unwrap();
     let snap = CloseSnapshot {
         user_id: user,
         trading_account_id: account,
@@ -386,8 +394,13 @@ async fn repeat_idempotent_record_close_same_cycle() {
         total_fees_usd: Decimal::ZERO,
         realized_pnl_usd: Decimal::ZERO,
     };
-    let mut tx = pommarket::db::begin_as(&pool, None, "worker").await.unwrap();
-    assert_eq!(record_close(&mut tx, &snap).await.unwrap(), RecordCloseResult::Inserted);
+    let mut tx = pommarket::db::begin_as(&pool, None, "worker")
+        .await
+        .unwrap();
+    assert_eq!(
+        record_close(&mut tx, &snap).await.unwrap(),
+        RecordCloseResult::Inserted
+    );
     assert_eq!(
         record_close(&mut tx, &snap).await.unwrap(),
         RecordCloseResult::AlreadyRecorded

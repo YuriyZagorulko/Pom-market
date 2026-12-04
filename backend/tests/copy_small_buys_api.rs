@@ -120,12 +120,10 @@ async fn copy_small_buys_strategy_api() {
         )
         .await;
     assert_eq!(got["copy_small_buys_1to1"], true);
-    assert!(
-        got["small_buy_threshold_usd"]
-            .as_str()
-            .unwrap()
-            .starts_with("5")
-    );
+    assert!(got["small_buy_threshold_usd"]
+        .as_str()
+        .unwrap()
+        .starts_with("5"));
 
     let listed = api
         .send("GET", "/api/v1/strategies", &user, json!({}))
@@ -154,18 +152,14 @@ async fn copy_small_buys_strategy_api() {
         )
         .await;
     assert_eq!(after_omit["copy_small_buys_1to1"], true);
-    assert!(
-        after_omit["small_buy_threshold_usd"]
-            .as_str()
-            .unwrap()
-            .starts_with("5")
-    );
-    assert!(
-        after_omit["max_position_usd"]
-            .as_str()
-            .unwrap()
-            .starts_with("80")
-    );
+    assert!(after_omit["small_buy_threshold_usd"]
+        .as_str()
+        .unwrap()
+        .starts_with("5"));
+    assert!(after_omit["max_position_usd"]
+        .as_str()
+        .unwrap()
+        .starts_with("80"));
 
     api.send(
         "PATCH",
@@ -212,12 +206,10 @@ async fn copy_small_buys_strategy_api() {
         )
         .await;
     assert_eq!(reenabled["copy_small_buys_1to1"], true);
-    assert!(
-        reenabled["small_buy_threshold_usd"]
-            .as_str()
-            .unwrap()
-            .starts_with("7.5")
-    );
+    assert!(reenabled["small_buy_threshold_usd"]
+        .as_str()
+        .unwrap()
+        .starts_with("7.5"));
 
     let _ = patch_expect_status(
         &api,

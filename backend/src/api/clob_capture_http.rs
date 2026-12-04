@@ -13,17 +13,25 @@ use crate::clob_capture::{
 };
 use crate::db::begin_as;
 
-use super::{bad, internal, require_user, AppState, ApiError};
+use super::{bad, internal, require_user, ApiError, AppState};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/admin/clob-capture", get(status).post(update))
-        .route("/api/v1/admin/clob-capture/watchlist", post(add).delete(remove))
+        .route(
+            "/api/v1/admin/clob-capture/watchlist",
+            post(add).delete(remove),
+        )
 }
 
-async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<serde_json::Value>, ApiError> {
+async fn status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
+        .await
+        .map_err(internal)?;
     let prefs = settings(&mut tx).await.map_err(internal)?;
     let live = health(&mut tx).await.map_err(internal)?;
     let watches = watchlist(&mut tx).await.map_err(internal)?;
@@ -60,9 +68,15 @@ struct UpdateBody {
     free_floor_bytes: Option<i64>,
 }
 
-async fn update(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<UpdateBody>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<UpdateBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
+        .await
+        .map_err(internal)?;
     let current = settings(&mut tx).await.map_err(internal)?;
     set_settings(
         &mut tx,
@@ -86,9 +100,15 @@ struct WatchBody {
     id: Option<Uuid>,
 }
 
-async fn add(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<WatchBody>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn add(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<WatchBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
+        .await
+        .map_err(internal)?;
     let id = add_watch(
         &mut tx,
         &body.condition_id,
@@ -100,16 +120,22 @@ async fn add(State(state): State<AppState>, headers: HeaderMap, Json(body): Json
         None,
         None,
     )
-        .await
-        .map_err(|err| bad(err))?;
+    .await
+    .map_err(|err| bad(err))?;
     tx.commit().await.map_err(internal)?;
     Ok(Json(json!({ "id": id })))
 }
 
-async fn remove(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<WatchBody>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn remove(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<WatchBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
     let id = body.id.ok_or_else(|| bad("id".to_string()))?;
-    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
+        .await
+        .map_err(internal)?;
     remove_watch(&mut tx, id).await.map_err(|err| bad(err))?;
     tx.commit().await.map_err(internal)?;
     Ok(Json(json!({ "removed": id })))

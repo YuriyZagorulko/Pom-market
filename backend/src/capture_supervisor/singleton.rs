@@ -32,7 +32,11 @@ pub fn acquire_singleton_lock(path: &Path) -> Result<SingletonLock, String> {
         return Err(busy_message(path, pid));
     }
     if let Some(pid) = read_pid(&file) {
-        if pid != 0 && pid != std::process::id() && pid_alive(pid) && process_looks_like_supervisor(pid) {
+        if pid != 0
+            && pid != std::process::id()
+            && pid_alive(pid)
+            && process_looks_like_supervisor(pid)
+        {
             let _ = flock(&file, libc::LOCK_UN);
             return Err(format!(
                 "another capture supervisor instance is running (pid {pid}, lock {})",
@@ -103,7 +107,8 @@ fn read_pid(file: &File) -> Option<u32> {
 
 fn write_pid(file: &File, pid: u32) -> Result<(), String> {
     let mut file = file.try_clone().map_err(|err| err.to_string())?;
-    file.seek(SeekFrom::Start(0)).map_err(|err| err.to_string())?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|err| err.to_string())?;
     file.set_len(0).map_err(|err| err.to_string())?;
     writeln!(file, "{pid}").map_err(|err| err.to_string())?;
     let _ = file.sync_all();
@@ -120,14 +125,20 @@ mod tests {
     #[test]
     fn cmdline_marker_detects_supervisor_binary() {
         assert!(cmdline_is_supervisor("pom-capture-supervisor"));
-        assert!(cmdline_is_supervisor("/usr/local/bin/pom-capture-supervisor\0"));
+        assert!(cmdline_is_supervisor(
+            "/usr/local/bin/pom-capture-supervisor\0"
+        ));
         assert!(!cmdline_is_supervisor("/bin/sleep"));
         assert!(!cmdline_is_supervisor(""));
     }
 
     #[test]
     fn dead_pid_lock_is_replaced() {
-        let path = std::env::temp_dir().join(format!("pom-sup-stale-{}-{}.lock", std::process::id(), line!()));
+        let path = std::env::temp_dir().join(format!(
+            "pom-sup-stale-{}-{}.lock",
+            std::process::id(),
+            line!()
+        ));
         let _ = std::fs::remove_file(&path);
         std::fs::write(&path, "999999\n").unwrap();
         let lock = acquire_singleton_lock(&path).expect("stale pid must be reclaimable");
@@ -139,7 +150,11 @@ mod tests {
 
     #[test]
     fn corrupt_lock_file_is_replaced() {
-        let path = std::env::temp_dir().join(format!("pom-sup-bad-{}-{}.lock", std::process::id(), line!()));
+        let path = std::env::temp_dir().join(format!(
+            "pom-sup-bad-{}-{}.lock",
+            std::process::id(),
+            line!()
+        ));
         let _ = std::fs::remove_file(&path);
         std::fs::write(&path, "not-a-pid\n").unwrap();
         let lock = acquire_singleton_lock(&path).expect("corrupt lock must be reclaimable");
@@ -149,7 +164,11 @@ mod tests {
 
     #[test]
     fn unrelated_live_pid_does_not_block_restart() {
-        let path = std::env::temp_dir().join(format!("pom-sup-reuse-{}-{}.lock", std::process::id(), line!()));
+        let path = std::env::temp_dir().join(format!(
+            "pom-sup-reuse-{}-{}.lock",
+            std::process::id(),
+            line!()
+        ));
         let _ = std::fs::remove_file(&path);
         let mut sleep = Command::new("sleep")
             .arg("30")
@@ -159,7 +178,8 @@ mod tests {
             .spawn()
             .expect("sleep");
         std::fs::write(&path, format!("{}\n", sleep.id())).unwrap();
-        let lock = acquire_singleton_lock(&path).expect("pid reuse of a non-supervisor must not block startup");
+        let lock = acquire_singleton_lock(&path)
+            .expect("pid reuse of a non-supervisor must not block startup");
         drop(lock);
         let _ = sleep.kill();
         let _ = sleep.wait();
@@ -203,11 +223,13 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let err = acquire_singleton_lock(&path).expect_err("live holder must block a second supervisor");
+        let err =
+            acquire_singleton_lock(&path).expect_err("live holder must block a second supervisor");
         assert!(err.contains("another capture supervisor"), "{err}");
         child.kill().expect("kill holder");
         let _ = child.wait();
-        let lock = acquire_singleton_lock(&path).expect("dead holder leaves a stale pid that must be reclaimed");
+        let lock = acquire_singleton_lock(&path)
+            .expect("dead holder leaves a stale pid that must be reclaimed");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains(&std::process::id().to_string()), "{text}");
         drop(lock);

@@ -20,8 +20,9 @@ use tokio_tungstenite::tungstenite::{
 use uuid::Uuid;
 
 use super::logic::{
-    apply_row, backoff_with_jitter, dynamic_subscribe, dynamic_unsubscribe, fact_key, gap_all, initial_subscribe, parse_frame, subscription_diff,
-    Apply, DesiredToken, DiskDecision, Frame, SyncState, TokenSync,
+    apply_row, backoff_with_jitter, dynamic_subscribe, dynamic_unsubscribe, fact_key, gap_all,
+    initial_subscribe, parse_frame, subscription_diff, Apply, DesiredToken, DiskDecision, Frame,
+    SyncState, TokenSync,
 };
 use super::parquet::{directory_bytes, free_bytes, PartWriter};
 use super::recovery::{advance_checkpoint, append_lifecycle, reconcile_capture, RecoveryReport};
@@ -53,13 +54,32 @@ pub struct DriveOptions {
 
 #[derive(Clone, Debug)]
 pub enum DriveEvent {
-    SessionOpen { id: String },
-    SegmentOpen { session_id: String, segment_id: String, condition_id: String, token_id: String, path: String },
+    SessionOpen {
+        id: String,
+    },
+    SegmentOpen {
+        session_id: String,
+        segment_id: String,
+        condition_id: String,
+        token_id: String,
+        path: String,
+    },
     SegmentClosed(PartRecord),
-    Gap { session_id: String, reason: String, detail: String },
-    Lifecycle { session_id: String, phase: String, detail: String },
+    Gap {
+        session_id: String,
+        reason: String,
+        detail: String,
+    },
+    Lifecycle {
+        session_id: String,
+        phase: String,
+        detail: String,
+    },
     Progress(Progress),
-    SessionClosed { id: String, status: String },
+    SessionClosed {
+        id: String,
+        status: String,
+    },
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -136,7 +156,10 @@ struct End<S>(S);
 impl<S: Read> Read for End<S> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self.0.read(buf) {
-            Ok(0) => Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "closed")),
+            Ok(0) => Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "closed",
+            )),
             other => other,
         }
     }
@@ -152,7 +175,10 @@ impl<S: Write> Write for End<S> {
     }
 }
 
-pub async fn run_drive(options: DriveOptions, mut desired: watch::Receiver<Vec<DesiredToken>>) -> DriveReport {
+pub async fn run_drive(
+    options: DriveOptions,
+    mut desired: watch::Receiver<Vec<DesiredToken>>,
+) -> DriveReport {
     let started = Instant::now();
     let recovery = options
         .startup_recovery
@@ -163,25 +189,47 @@ pub async fn run_drive(options: DriveOptions, mut desired: watch::Receiver<Vec<D
         disk: "ok".into(),
         backfill: "unavailable".into(),
         manifest_ok: recovery.manifest_ok,
-        checkpoint: recovery.checkpoint.as_ref().map(|row| row.segment_id.clone()),
+        checkpoint: recovery
+            .checkpoint
+            .as_ref()
+            .map(|row| row.segment_id.clone()),
         ..DriveReport::default()
     };
     for gap in &recovery.fresh_gaps {
         report.gaps += 1;
-        report.gap_reasons.push(format!("{}:{}", gap.reason, gap.path));
+        report
+            .gap_reasons
+            .push(format!("{}:{}", gap.reason, gap.path));
     }
     let mut seen_facts = recovery.fact_keys;
     let mut attempt = 0u64;
     loop {
-        if options.halt.as_ref().is_some_and(|halt| *halt.borrow()) || options.max_run.is_some_and(|limit| started.elapsed() >= limit) {
+        if options.halt.as_ref().is_some_and(|halt| *halt.borrow())
+            || options
+                .max_run
+                .is_some_and(|limit| started.elapsed() >= limit)
+        {
             report.status = finish_status(&report);
             return report;
         }
         let tokens = desired.borrow().clone();
         report.sessions += 1;
         let rows_before = report.rows;
-        let stop = session(&options, &tokens, &mut desired, &mut report, &mut seen_facts, started).await;
-        if stop || options.halt.as_ref().is_some_and(|halt| *halt.borrow()) || options.max_run.is_some_and(|limit| started.elapsed() >= limit) {
+        let stop = session(
+            &options,
+            &tokens,
+            &mut desired,
+            &mut report,
+            &mut seen_facts,
+            started,
+        )
+        .await;
+        if stop
+            || options.halt.as_ref().is_some_and(|halt| *halt.borrow())
+            || options
+                .max_run
+                .is_some_and(|limit| started.elapsed() >= limit)
+        {
             if report.status != "insufficient_storage" && report.status != "storage_unavailable" {
                 report.status = finish_status(&report);
             }
@@ -197,8 +245,19 @@ pub async fn run_drive(options: DriveOptions, mut desired: watch::Receiver<Vec<D
         } else {
             backoff_with_jitter(attempt.saturating_sub(1)).max(options.reconnect_delay)
         };
-        let _ = append_lifecycle(&options.cache_dir, "reconnecting", &format!("attempt={attempt} wait_ms={}", wait.as_millis()));
-        emit(&options, DriveEvent::Lifecycle { session_id: String::new(), phase: "reconnecting".into(), detail: format!("attempt={attempt}") });
+        let _ = append_lifecycle(
+            &options.cache_dir,
+            "reconnecting",
+            &format!("attempt={attempt} wait_ms={}", wait.as_millis()),
+        );
+        emit(
+            &options,
+            DriveEvent::Lifecycle {
+                session_id: String::new(),
+                phase: "reconnecting".into(),
+                detail: format!("attempt={attempt}"),
+            },
+        );
         tokio::time::sleep(wait).await;
     }
 }
@@ -215,11 +274,24 @@ fn finish_status(report: &DriveReport) -> String {
     }
 }
 
-fn note_gap(options: &DriveOptions, report: &mut DriveReport, reason: &str, session_id: &str, detail: &str) {
+fn note_gap(
+    options: &DriveOptions,
+    report: &mut DriveReport,
+    reason: &str,
+    session_id: &str,
+    detail: &str,
+) {
     report.gaps += 1;
     report.gap_reasons.push(reason.to_string());
     let _ = append_lifecycle(&options.cache_dir, "gap", &format!("{reason} {detail}"));
-    emit(options, DriveEvent::Gap { session_id: session_id.to_string(), reason: reason.to_string(), detail: detail.to_string() });
+    emit(
+        options,
+        DriveEvent::Gap {
+            session_id: session_id.to_string(),
+            reason: reason.to_string(),
+            detail: detail.to_string(),
+        },
+    );
 }
 
 struct OpenPart {
@@ -263,17 +335,47 @@ async fn session(
     let stop_reader = stop_flag.clone();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        pump(url, initial, subs, tx, overflow_tx, pings_reader, queue_reader, stop_reader, heartbeat, max_run, started);
+        pump(
+            url,
+            initial,
+            subs,
+            tx,
+            overflow_tx,
+            pings_reader,
+            queue_reader,
+            stop_reader,
+            heartbeat,
+            max_run,
+            started,
+        );
         let _ = done_tx.send(());
     });
     let session_id = Uuid::new_v4().to_string();
     let _ = append_lifecycle(&options.cache_dir, "connected", &session_id);
-    emit(options, DriveEvent::SessionOpen { id: session_id.clone() });
-    emit(options, DriveEvent::Lifecycle { session_id: session_id.clone(), phase: "connected".into(), detail: format!("tokens={}", tokens.len()) });
-    let mut active: BTreeMap<String, TokenSync> = tokens.iter().map(|t| (t.token_id.clone(), TokenSync::default())).collect();
+    emit(
+        options,
+        DriveEvent::SessionOpen {
+            id: session_id.clone(),
+        },
+    );
+    emit(
+        options,
+        DriveEvent::Lifecycle {
+            session_id: session_id.clone(),
+            phase: "connected".into(),
+            detail: format!("tokens={}", tokens.len()),
+        },
+    );
+    let mut active: BTreeMap<String, TokenSync> = tokens
+        .iter()
+        .map(|t| (t.token_id.clone(), TokenSync::default()))
+        .collect();
     let mut parts: BTreeMap<String, OpenPart> = BTreeMap::new();
     let mut ordinal = 0i64;
-    let mut known: BTreeMap<String, String> = tokens.iter().map(|t| (t.token_id.clone(), t.condition_id.clone())).collect();
+    let mut known: BTreeMap<String, String> = tokens
+        .iter()
+        .map(|t| (t.token_id.clone(), t.condition_id.clone()))
+        .collect();
     let mut track = Track {
         seen_books: BTreeMap::new(),
         staged: BTreeMap::new(),
@@ -367,8 +469,21 @@ async fn session(
     }
     stop_flag.store(true, Ordering::SeqCst);
     if disconnected {
-        let reason = if report.rows == rows_at_start { "connect" } else { "disconnect" };
-        degrade(options, &mut active, &mut parts, &mut track, &mut ordinal, report, reason, &session_id);
+        let reason = if report.rows == rows_at_start {
+            "connect"
+        } else {
+            "disconnect"
+        };
+        degrade(
+            options,
+            &mut active,
+            &mut parts,
+            &mut track,
+            &mut ordinal,
+            report,
+            reason,
+            &session_id,
+        );
     }
     let requested = if report.status == "insufficient_storage" {
         "insufficient_storage"
@@ -381,10 +496,26 @@ async fn session(
     };
     let leftover: Vec<(String, OpenPart)> = parts.into_iter().collect();
     for (token, part) in leftover {
-        let condition = known.get(&token).cloned().unwrap_or_else(|| "unknown".into());
-        finish_part(options, part, &session_id, &condition, &token, requested, seen_facts, &mut track, report);
+        let condition = known
+            .get(&token)
+            .cloned()
+            .unwrap_or_else(|| "unknown".into());
+        finish_part(
+            options,
+            part,
+            &session_id,
+            &condition,
+            &token,
+            requested,
+            seen_facts,
+            &mut track,
+            report,
+        );
     }
-    report.synced_tokens = active.values().filter(|t| t.state == SyncState::Synced).count() as u64;
+    report.synced_tokens = active
+        .values()
+        .filter(|t| t.state == SyncState::Synced)
+        .count() as u64;
     report.token_states = active
         .iter()
         .map(|(id, sync)| {
@@ -398,9 +529,21 @@ async fn session(
         .collect();
     let _ = done_rx.recv_timeout(Duration::from_millis(300));
     report.pings_sent += pings_sent.load(Ordering::SeqCst);
-    report.queue_high_water = report.queue_high_water.max(queue_high.load(Ordering::SeqCst));
-    let session_status = if disconnected { "interrupted" } else { "closed" };
-    emit(options, DriveEvent::SessionClosed { id: session_id, status: session_status.to_string() });
+    report.queue_high_water = report
+        .queue_high_water
+        .max(queue_high.load(Ordering::SeqCst));
+    let session_status = if disconnected {
+        "interrupted"
+    } else {
+        "closed"
+    };
+    emit(
+        options,
+        DriveEvent::SessionClosed {
+            id: session_id,
+            status: session_status.to_string(),
+        },
+    );
     stop || report.status == "insufficient_storage" || report.status == "storage_unavailable"
 }
 
@@ -421,7 +564,10 @@ fn pump(
         Ok(socket) => socket,
         Err(_) => return,
     };
-    if socket.send(WsMessage::Text(initial_subscribe(&initial).into())).is_err() {
+    if socket
+        .send(WsMessage::Text(initial_subscribe(&initial).into()))
+        .is_err()
+    {
         drop(tx);
         close_tcp(&mut socket);
         return;
@@ -443,12 +589,20 @@ fn pump(
         if subs.has_changed().unwrap_or(false) {
             let next: BTreeSet<String> = subs.borrow().iter().map(|t| t.token_id.clone()).collect();
             let (add, remove) = subscription_diff(&current, &next);
-            if !add.is_empty() && socket.send(WsMessage::Text(dynamic_subscribe(&add).into())).is_err() {
+            if !add.is_empty()
+                && socket
+                    .send(WsMessage::Text(dynamic_subscribe(&add).into()))
+                    .is_err()
+            {
                 drop(tx);
                 close_tcp(&mut socket);
                 return;
             }
-            if !remove.is_empty() && socket.send(WsMessage::Text(dynamic_unsubscribe(&remove).into())).is_err() {
+            if !remove.is_empty()
+                && socket
+                    .send(WsMessage::Text(dynamic_unsubscribe(&remove).into()))
+                    .is_err()
+            {
                 drop(tx);
                 close_tcp(&mut socket);
                 return;
@@ -486,7 +640,10 @@ fn pump(
                 return;
             }
             Ok(WsMessage::Pong(_)) => last_inbound = Instant::now(),
-            Err(WsError::Io(err)) if err.kind() == std::io::ErrorKind::TimedOut || err.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(WsError::Io(err))
+                if err.kind() == std::io::ErrorKind::TimedOut
+                    || err.kind() == std::io::ErrorKind::WouldBlock =>
+            {
                 if last_inbound.elapsed() >= stall {
                     drop(tx);
                     close_tcp(&mut socket);
@@ -522,9 +679,18 @@ fn dial(url: &str) -> Result<WebSocket<End<MaybeTlsStream<TcpStream>>>, String> 
         Mode::Plain => 80,
         Mode::Tls => 443,
     });
-    let mut tcp = TcpStream::connect_timeout(&((host, port).to_socket_addrs().map_err(|err| err.to_string())?.next().ok_or_else(|| "unresolved host".to_string())?), Duration::from_secs(2)).map_err(|err| err.to_string())?;
+    let mut tcp = TcpStream::connect_timeout(
+        &((host, port)
+            .to_socket_addrs()
+            .map_err(|err| err.to_string())?
+            .next()
+            .ok_or_else(|| "unresolved host".to_string())?),
+        Duration::from_secs(2),
+    )
+    .map_err(|err| err.to_string())?;
     tcp.set_nodelay(true).map_err(|err| err.to_string())?;
-    tcp.set_read_timeout(Some(Duration::from_secs(2))).map_err(|err| err.to_string())?;
+    tcp.set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|err| err.to_string())?;
     let stream = match mode {
         Mode::Plain => MaybeTlsStream::Plain(tcp),
         Mode::Tls => MaybeTlsStream::Rustls(tls_stream(tcp, host)?),
@@ -543,23 +709,35 @@ fn close_tcp(socket: &mut WebSocket<End<MaybeTlsStream<TcpStream>>>) {
     let _ = tcp.shutdown(std::net::Shutdown::Both);
 }
 
-fn tls_stream(tcp: TcpStream, host: &str) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
+fn tls_stream(
+    tcp: TcpStream,
+    host: &str,
+) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
-    let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| "invalid host".to_string())?;
-    let conn = rustls::ClientConnection::new(Arc::new(config), name).map_err(|err| err.to_string())?;
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|_| "invalid host".to_string())?;
+    let conn =
+        rustls::ClientConnection::new(Arc::new(config), name).map_err(|err| err.to_string())?;
     Ok(rustls::StreamOwned::new(conn, tcp))
 }
 
-fn set_read_timeout(stream: &mut End<MaybeTlsStream<TcpStream>>, timeout: Duration) -> Result<(), String> {
+fn set_read_timeout(
+    stream: &mut End<MaybeTlsStream<TcpStream>>,
+    timeout: Duration,
+) -> Result<(), String> {
     let tcp = match &mut stream.0 {
         MaybeTlsStream::Plain(tcp) => tcp,
         MaybeTlsStream::Rustls(tls) => &mut tls.sock,
         _ => return Ok(()),
     };
-    tcp.set_read_timeout(Some(timeout)).map_err(|err| err.to_string())?;
-    tcp.set_write_timeout(Some(timeout)).map_err(|err| err.to_string())
+    tcp.set_read_timeout(Some(timeout))
+        .map_err(|err| err.to_string())?;
+    tcp.set_write_timeout(Some(timeout))
+        .map_err(|err| err.to_string())
 }
 
 fn degrade(
@@ -577,16 +755,23 @@ fn degrade(
     track.resynced = false;
     let started = received_at_us() / 1000;
     track.gap_open_ms = Some(started);
-    let detail = format!("{{\"started_ms\":{started},\"backfill\":\"unavailable\",\"recoverable\":false}}");
+    let detail =
+        format!("{{\"started_ms\":{started},\"backfill\":\"unavailable\",\"recoverable\":false}}");
     note_gap(options, report, reason, session_id, &detail);
     let received = started.saturating_mul(1000);
     for part in parts.values_mut() {
-        part.writer.mark_gap(*ordinal, received, session_id, reason, started);
+        part.writer
+            .mark_gap(*ordinal, received, session_id, reason, started);
         *ordinal += 1;
     }
 }
 
-fn emit_progress(options: &DriveOptions, report: &DriveReport, parts: &BTreeMap<String, OpenPart>, track: &Track) {
+fn emit_progress(
+    options: &DriveOptions,
+    report: &DriveReport,
+    parts: &BTreeMap<String, OpenPart>,
+    track: &Track,
+) {
     let now = received_at_us() / 1000;
     let phase = if report.status == "insufficient_storage" {
         "insufficient_storage"
@@ -594,7 +779,11 @@ fn emit_progress(options: &DriveOptions, report: &DriveReport, parts: &BTreeMap<
         "storage_unavailable"
     } else if track.gap_open_ms.is_some() {
         "reconnecting"
-    } else if track.last_market.map(|instant| instant.elapsed() >= Duration::from_secs(60)).unwrap_or(false) {
+    } else if track
+        .last_market
+        .map(|instant| instant.elapsed() >= Duration::from_secs(60))
+        .unwrap_or(false)
+    {
         "quiet"
     } else if track.last_market.is_none() {
         "awaiting_snapshot"
@@ -614,7 +803,11 @@ fn emit_progress(options: &DriveOptions, report: &DriveReport, parts: &BTreeMap<
             disk_free_bytes: free_bytes(&options.cache_dir),
             active_segment: parts.values().next().map(|part| part.segment_id.clone()),
             manifest_ok: report.manifest_ok,
-            backfill: if report.backfill.is_empty() { "unavailable".into() } else { report.backfill.clone() },
+            backfill: if report.backfill.is_empty() {
+                "unavailable".into()
+            } else {
+                report.backfill.clone()
+            },
             gap_open_ms: track.gap_open_ms.map(|started| now.saturating_sub(started)),
             checkpoint: report.checkpoint.clone(),
         }),
@@ -628,7 +821,11 @@ fn emit(options: &DriveOptions, event: DriveEvent) {
 }
 
 fn wanted_tokens(desired: &watch::Receiver<Vec<DesiredToken>>) -> BTreeSet<String> {
-    desired.borrow().iter().map(|token| token.token_id.clone()).collect()
+    desired
+        .borrow()
+        .iter()
+        .map(|token| token.token_id.clone())
+        .collect()
 }
 
 fn release_unwanted(
@@ -643,11 +840,21 @@ fn release_unwanted(
     report: &mut DriveReport,
 ) {
     let wanted = wanted_tokens(desired);
-    let stale: Vec<String> = parts.keys().filter(|id| !wanted.contains(*id)).cloned().collect();
+    let stale: Vec<String> = parts
+        .keys()
+        .filter(|id| !wanted.contains(*id))
+        .cloned()
+        .collect();
     for token in stale {
         if let Some(part) = parts.remove(&token) {
-            let condition = known.get(&token).cloned().unwrap_or_else(|| "unknown".into());
-            finish_part(options, part, session_id, &condition, &token, "complete", seen_facts, track, report);
+            let condition = known
+                .get(&token)
+                .cloned()
+                .unwrap_or_else(|| "unknown".into());
+            finish_part(
+                options, part, session_id, &condition, &token, "complete", seen_facts, track,
+                report,
+            );
         }
         active.remove(&token);
     }
@@ -667,14 +874,22 @@ fn rotate_aged(
     }
     let due: Vec<String> = parts
         .iter()
-        .filter(|(_, part)| part.writer.len() > 0 && part.opened.elapsed() >= options.segment_max_age)
+        .filter(|(_, part)| {
+            part.writer.len() > 0 && part.opened.elapsed() >= options.segment_max_age
+        })
         .map(|(token, _)| token.clone())
         .collect();
     for token in due {
         if let Some(part) = parts.remove(&token) {
             report.rotations += 1;
-            let condition = known.get(&token).cloned().unwrap_or_else(|| "unknown".into());
-            finish_part(options, part, session_id, &condition, &token, "complete", seen_facts, track, report);
+            let condition = known
+                .get(&token)
+                .cloned()
+                .unwrap_or_else(|| "unknown".into());
+            finish_part(
+                options, part, session_id, &condition, &token, "complete", seen_facts, track,
+                report,
+            );
         }
     }
 }
@@ -695,7 +910,13 @@ fn finish_part(
         Ok(closed) => closed,
         Err(_) => {
             track.staged.remove(token);
-            note_gap(options, report, "segment_flush_failed", session_id, "{\"backfill\":\"unavailable\",\"recoverable\":false}");
+            note_gap(
+                options,
+                report,
+                "segment_flush_failed",
+                session_id,
+                "{\"backfill\":\"unavailable\",\"recoverable\":false}",
+            );
             return;
         }
     };
@@ -708,7 +929,13 @@ fn finish_part(
     }
     match advance_checkpoint(&options.cache_dir, &closed.path) {
         Ok(checkpoint) => report.checkpoint = Some(checkpoint.segment_id),
-        Err(_) => note_gap(options, report, "checkpoint_failed", session_id, "{\"backfill\":\"unavailable\",\"recoverable\":false}"),
+        Err(_) => note_gap(
+            options,
+            report,
+            "checkpoint_failed",
+            session_id,
+            "{\"backfill\":\"unavailable\",\"recoverable\":false}",
+        ),
     }
     let record = PartRecord {
         session_id: session_id.to_string(),
@@ -732,7 +959,10 @@ fn finish_part(
     report.trades += closed.trades;
     report.bytes += closed.bytes;
     report.sha256 = Some(closed.sha256);
-    if !matches!(report.status.as_str(), "insufficient_storage" | "storage_unavailable") {
+    if !matches!(
+        report.status.as_str(),
+        "insufficient_storage" | "storage_unavailable"
+    ) {
         report.status = closed.status;
     }
     emit(options, DriveEvent::SegmentClosed(record.clone()));
@@ -758,16 +988,30 @@ fn store_frame(
     match parse_frame(text) {
         Err(_) => {
             report.parse_errors += 1;
-            note_gap(options, report, "invalid_payload", session_id, "{\"backfill\":\"unavailable\",\"recoverable\":false}");
+            note_gap(
+                options,
+                report,
+                "invalid_payload",
+                session_id,
+                "{\"backfill\":\"unavailable\",\"recoverable\":false}",
+            );
             for part in parts.values_mut() {
-                part.writer.mark_gap(*ordinal, received, session_id, "invalid_payload", received / 1000);
+                part.writer.mark_gap(
+                    *ordinal,
+                    received,
+                    session_id,
+                    "invalid_payload",
+                    received / 1000,
+                );
                 *ordinal += 1;
             }
         }
         Ok(Frame::Heartbeat) => report.pings += 1,
         Ok(Frame::Events(rows)) => {
             for row in rows {
-                let Some(token) = row.token_id.clone() else { continue };
+                let Some(token) = row.token_id.clone() else {
+                    continue;
+                };
                 if !wanted.is_empty() && !wanted.contains(&token) {
                     continue;
                 }
@@ -775,11 +1019,21 @@ fn store_frame(
                     report.duplicates += 1;
                     continue;
                 }
-                let condition = row.condition_id.clone().or_else(|| known.get(&token).cloned()).unwrap_or_else(|| "unknown".into());
-                if !crate::clob_capture::market_data::kind_allowed(&options.kind_filters, &condition, &row.event_kind) {
+                let condition = row
+                    .condition_id
+                    .clone()
+                    .or_else(|| known.get(&token).cloned())
+                    .unwrap_or_else(|| "unknown".into());
+                if !crate::clob_capture::market_data::kind_allowed(
+                    &options.kind_filters,
+                    &condition,
+                    &row.event_kind,
+                ) {
                     continue;
                 }
-                known.entry(token.clone()).or_insert_with(|| condition.clone());
+                known
+                    .entry(token.clone())
+                    .or_insert_with(|| condition.clone());
                 active.entry(token.clone()).or_default();
                 let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
                 let mut rotate = false;
@@ -787,7 +1041,13 @@ fn store_frame(
                     let part = match parts.entry(token.clone()) {
                         std::collections::btree_map::Entry::Vacant(slot) => {
                             let segment_id = Uuid::new_v4().to_string();
-                            match PartWriter::create(&options.cache_dir, &condition, &token, &date, &segment_id) {
+                            match PartWriter::create(
+                                &options.cache_dir,
+                                &condition,
+                                &token,
+                                &date,
+                                &segment_id,
+                            ) {
                                 Ok(writer) => {
                                     emit(
                                         options,
@@ -799,10 +1059,20 @@ fn store_frame(
                                             path: writer.final_path().display().to_string(),
                                         },
                                     );
-                                    slot.insert(OpenPart { writer, segment_id, opened: Instant::now() })
+                                    slot.insert(OpenPart {
+                                        writer,
+                                        segment_id,
+                                        opened: Instant::now(),
+                                    })
                                 }
                                 Err(_) => {
-                                    note_gap(options, report, "parquet_create", session_id, "{\"backfill\":\"unavailable\",\"recoverable\":false}");
+                                    note_gap(
+                                        options,
+                                        report,
+                                        "parquet_create",
+                                        session_id,
+                                        "{\"backfill\":\"unavailable\",\"recoverable\":false}",
+                                    );
                                     continue;
                                 }
                             }
@@ -816,7 +1086,14 @@ fn store_frame(
                             let started = track.gap_open_ms.take();
                             let detail = format!("snapshot started_ms={}", started.unwrap_or(0));
                             let _ = append_lifecycle(&options.cache_dir, "resubscribed", &detail);
-                            emit(options, DriveEvent::Lifecycle { session_id: session_id.to_string(), phase: "resubscribed".into(), detail });
+                            emit(
+                                options,
+                                DriveEvent::Lifecycle {
+                                    session_id: session_id.to_string(),
+                                    phase: "resubscribed".into(),
+                                    detail,
+                                },
+                            );
                         }
                     }
                     if let Some(key) = fact_key(&row) {
@@ -832,12 +1109,16 @@ fn store_frame(
                     part.writer.push(*ordinal, received, session_id, row);
                     *ordinal += 1;
                     report.rows += 1;
-                    rotate = options.segment_max_rows > 0 && part.writer.len() >= options.segment_max_rows;
+                    rotate = options.segment_max_rows > 0
+                        && part.writer.len() >= options.segment_max_rows;
                 }
                 if rotate {
                     report.rotations += 1;
                     if let Some(done) = parts.remove(&token) {
-                        finish_part(options, done, session_id, &condition, &token, "complete", seen_facts, track, report);
+                        finish_part(
+                            options, done, session_id, &condition, &token, "complete", seen_facts,
+                            track, report,
+                        );
                     }
                 }
             }
@@ -851,7 +1132,13 @@ fn store_frame(
                 track.disk_checked = Instant::now();
                 (used, free)
             };
-            match super::logic::disk_decision(used, free, options.warn_bytes, options.limit_bytes, options.free_floor_bytes) {
+            match super::logic::disk_decision(
+                used,
+                free,
+                options.warn_bytes,
+                options.limit_bytes,
+                options.free_floor_bytes,
+            ) {
                 DiskDecision::Stop => {
                     report.disk = "insufficient_storage".into();
                     report.status = "insufficient_storage".into();
@@ -863,8 +1150,18 @@ fn store_frame(
     }
 }
 
-fn duplicate_row(token: &str, row: &super::logic::CapturedRow, active: &BTreeMap<String, TokenSync>, seen_facts: &BTreeSet<String>, track: &Track) -> bool {
-    if row.event_kind == "book" && active.get(token).is_some_and(|sync| sync.state == SyncState::Synced) {
+fn duplicate_row(
+    token: &str,
+    row: &super::logic::CapturedRow,
+    active: &BTreeMap<String, TokenSync>,
+    seen_facts: &BTreeSet<String>,
+    track: &Track,
+) -> bool {
+    if row.event_kind == "book"
+        && active
+            .get(token)
+            .is_some_and(|sync| sync.state == SyncState::Synced)
+    {
         if let Some(hash) = row.source_hash.as_deref() {
             if track.seen_books.get(token).map(String::as_str) == Some(hash) {
                 return true;
@@ -872,13 +1169,22 @@ fn duplicate_row(token: &str, row: &super::logic::CapturedRow, active: &BTreeMap
         }
     }
     match fact_key(row) {
-        Some(key) => seen_facts.contains(&key) || track.staged.get(token).is_some_and(|keys| keys.contains(&key)),
+        Some(key) => {
+            seen_facts.contains(&key)
+                || track
+                    .staged
+                    .get(token)
+                    .is_some_and(|keys| keys.contains(&key))
+        }
         None => false,
     }
 }
 
 fn received_at_us() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as i64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -891,7 +1197,12 @@ mod tests {
     use tokio_tungstenite::{accept_async, tungstenite::Message};
 
     fn token(id: &str) -> DesiredToken {
-        DesiredToken { condition_id: "0xabc".into(), token_id: id.into(), outcome: "yes".into(), consumers: Default::default() }
+        DesiredToken {
+            condition_id: "0xabc".into(),
+            token_id: id.into(),
+            outcome: "yes".into(),
+            consumers: Default::default(),
+        }
     }
 
     fn options(addr: std::net::SocketAddr, dir: PathBuf, max_run: Duration) -> DriveOptions {
@@ -938,7 +1249,10 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(first_ok && second_err, "first_ok={first_ok} second_err={second_err} elapsed={elapsed:?}");
+        assert!(
+            first_ok && second_err,
+            "first_ok={first_ok} second_err={second_err} elapsed={elapsed:?}"
+        );
         assert!(elapsed < Duration::from_millis(800), "elapsed={elapsed:?}");
     }
 
@@ -948,9 +1262,15 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             for round in 0..2 {
-                let Ok(accepted) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await else { break };
+                let Ok(accepted) =
+                    tokio::time::timeout(Duration::from_secs(2), listener.accept()).await
+                else {
+                    break;
+                };
                 let (stream, _) = accepted.unwrap();
-                let Ok(mut socket) = accept_async(stream).await else { continue };
+                let Ok(mut socket) = accept_async(stream).await else {
+                    continue;
+                };
                 let _ = tokio::time::timeout(Duration::from_secs(1), socket.next()).await;
                 let book = r#"{"event_type":"book","asset_id":"yes-token","market":"0xabc","timestamp":"1780697557998","hash":"h","bids":[{"price":"0.42","size":"10"}],"asks":[{"price":"0.44","size":"8"}]}"#;
                 if socket.send(Message::Text(book.into())).await.is_err() {
@@ -969,10 +1289,19 @@ mod tests {
         });
         let (_tx, rx) = watch::channel(vec![token("yes-token")]);
         let dir = std::env::temp_dir().join(format!("clob-cap-{}", Uuid::new_v4()));
-        let report = tokio::time::timeout(Duration::from_secs(5), run_drive(options(addr, dir.clone(), Duration::from_millis(2500)), rx))
-            .await
-            .expect("reconnect drive");
-        assert!(report.sessions >= 2, "sessions {} gaps {} status {:?}", report.sessions, report.gaps, report.status);
+        let report = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_drive(options(addr, dir.clone(), Duration::from_millis(2500)), rx),
+        )
+        .await
+        .expect("reconnect drive");
+        assert!(
+            report.sessions >= 2,
+            "sessions {} gaps {} status {:?}",
+            report.sessions,
+            report.gaps,
+            report.status
+        );
         assert!(report.snapshots >= 2, "snapshots {}", report.snapshots);
         assert!(report.gaps >= 1, "gaps {}", report.gaps);
         assert_ne!(report.status, "complete");
@@ -1022,10 +1351,25 @@ mod tests {
         let mut no = token("no-token");
         no.outcome = "no".into();
         tx.send(vec![token("yes-token"), no.clone()]).unwrap();
-        assert_eq!(tokio::time::timeout(Duration::from_secs(1), step_rx.recv()).await.ok().flatten(), Some(1));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), step_rx.recv())
+                .await
+                .ok()
+                .flatten(),
+            Some(1)
+        );
         tx.send(vec![no]).unwrap();
-        assert_eq!(tokio::time::timeout(Duration::from_secs(1), step_rx.recv()).await.ok().flatten(), Some(2));
-        let report = tokio::time::timeout(Duration::from_secs(2), drive).await.expect("heartbeat drive").unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), step_rx.recv())
+                .await
+                .ok()
+                .flatten(),
+            Some(2)
+        );
+        let report = tokio::time::timeout(Duration::from_secs(2), drive)
+            .await
+            .expect("heartbeat drive")
+            .unwrap();
         let (ping, sub, unsub) = *saw_rx.borrow();
         assert!(ping, "heartbeat missing");
         assert!(sub, "dynamic subscribe missing");
@@ -1059,8 +1403,14 @@ mod tests {
         let mut opts = options(addr, dir.clone(), Duration::from_millis(500));
         opts.capacity = 1;
         opts.pace = Duration::from_millis(30);
-        let report = tokio::time::timeout(Duration::from_secs(3), run_drive(opts, rx)).await.expect("backpressure drive");
-        assert!(report.gap_reasons.iter().any(|r| r == "backpressure"), "{:?}", report.gap_reasons);
+        let report = tokio::time::timeout(Duration::from_secs(3), run_drive(opts, rx))
+            .await
+            .expect("backpressure drive");
+        assert!(
+            report.gap_reasons.iter().any(|r| r == "backpressure"),
+            "{:?}",
+            report.gap_reasons
+        );
         assert_ne!(report.status, "complete");
         assert!(report.rows > 0);
         let _ = std::fs::remove_dir_all(dir);
@@ -1091,18 +1441,33 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("clob-cap-{}", Uuid::new_v4()));
         let mut opts = options(addr, dir.clone(), Duration::from_millis(700));
         opts.segment_max_rows = 2;
-        let report = tokio::time::timeout(Duration::from_secs(3), run_drive(opts, rx)).await.expect("rotation drive");
-        assert_eq!(accepts.load(Ordering::SeqCst), 1, "rotation reconnected the socket");
+        let report = tokio::time::timeout(Duration::from_secs(3), run_drive(opts, rx))
+            .await
+            .expect("rotation drive");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "rotation reconnected the socket"
+        );
         assert_eq!(report.sessions, 1, "sessions {}", report.sessions);
         assert_eq!(report.gaps, 0, "gaps {:?}", report.gap_reasons);
         assert!(report.rotations >= 1, "rotations {}", report.rotations);
         assert!(report.parts.len() >= 2, "parts {}", report.parts.len());
-        assert_eq!(report.parts.iter().map(|part| part.rows).sum::<u64>(), report.rows);
+        assert_eq!(
+            report.parts.iter().map(|part| part.rows).sum::<u64>(),
+            report.rows
+        );
         assert_eq!(report.rows, 6, "rows {}", report.rows);
-        assert!(report.token_states.iter().any(|(id, state)| id == "yes-token" && state == "synced"));
+        assert!(report
+            .token_states
+            .iter()
+            .any(|(id, state)| id == "yes-token" && state == "synced"));
         let session = report.parts[0].session_id.clone();
         assert!(report.parts.iter().all(|part| part.session_id == session));
-        assert!(report.parts.iter().all(|part| part.gaps == 0 && part.status == "complete"));
+        assert!(report
+            .parts
+            .iter()
+            .all(|part| part.gaps == 0 && part.status == "complete"));
         let mut ordinals = Vec::new();
         for part in &report.parts {
             let bytes = std::fs::read(&part.path).unwrap();
@@ -1149,20 +1514,57 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("clob-cap-{}", Uuid::new_v4()));
         let opts = options(addr, dir.clone(), Duration::from_millis(1500));
         let drive = tokio::spawn(run_drive(opts, rx));
-        assert_eq!(tokio::time::timeout(Duration::from_secs(1), step_rx.recv()).await.ok().flatten(), Some("yes-book"));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), step_rx.recv())
+                .await
+                .ok()
+                .flatten(),
+            Some("yes-book")
+        );
         let mut no = token("no-token");
         no.outcome = "no".into();
         tx.send(vec![token("yes-token"), no.clone()]).unwrap();
-        assert_eq!(tokio::time::timeout(Duration::from_secs(1), step_rx.recv()).await.ok().flatten(), Some("no-book"));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), step_rx.recv())
+                .await
+                .ok()
+                .flatten(),
+            Some("no-book")
+        );
         tx.send(vec![no]).unwrap();
-        assert_eq!(tokio::time::timeout(Duration::from_secs(1), step_rx.recv()).await.ok().flatten(), Some("unsub"));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), step_rx.recv())
+                .await
+                .ok()
+                .flatten(),
+            Some("unsub")
+        );
         tokio::time::sleep(Duration::from_millis(120)).await;
-        let report = tokio::time::timeout(Duration::from_secs(3), drive).await.expect("subscription drive").unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(3), drive)
+            .await
+            .expect("subscription drive")
+            .unwrap();
         assert_eq!(report.sessions, 1);
         assert_eq!(report.gaps, 0, "{:?}", report.gap_reasons);
-        assert!(report.token_states.iter().any(|(id, state)| id == "no-token" && state == "synced"), "{:?}", report.token_states);
-        assert!(report.token_states.iter().all(|(id, _)| id != "yes-token"), "removed token stayed active: {:?}", report.token_states);
-        let yes_rows: u64 = report.parts.iter().filter(|part| part.token_id == "yes-token").map(|part| part.rows).sum();
+        assert!(
+            report
+                .token_states
+                .iter()
+                .any(|(id, state)| id == "no-token" && state == "synced"),
+            "{:?}",
+            report.token_states
+        );
+        assert!(
+            report.token_states.iter().all(|(id, _)| id != "yes-token"),
+            "removed token stayed active: {:?}",
+            report.token_states
+        );
+        let yes_rows: u64 = report
+            .parts
+            .iter()
+            .filter(|part| part.token_id == "yes-token")
+            .map(|part| part.rows)
+            .sum();
         assert_eq!(yes_rows, 1, "late book was stored");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1171,12 +1573,25 @@ mod tests {
         use arrow_array::{Array, Int64Array};
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
         let file = std::fs::File::open(path).unwrap();
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap().build().unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap();
         let mut ordinals = Vec::new();
         for batch in reader {
             let batch = batch.unwrap();
-            let values = batch.column_by_name("receive_ordinal").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
-            let raw = batch.column_by_name("raw_payload").unwrap().as_any().downcast_ref::<arrow_array::StringArray>().unwrap();
+            let values = batch
+                .column_by_name("receive_ordinal")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let raw = batch
+                .column_by_name("raw_payload")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap();
             for i in 0..batch.num_rows() {
                 assert!(!raw.value(i).is_empty());
                 ordinals.push(values.value(i));
@@ -1205,12 +1620,19 @@ mod tests {
         let drive = tokio::spawn(run_drive(opts, rx));
         tokio::time::sleep(Duration::from_millis(200)).await;
         halt_tx.send(true).unwrap();
-        let report = tokio::time::timeout(Duration::from_secs(3), drive).await.expect("halt").unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(3), drive)
+            .await
+            .expect("halt")
+            .unwrap();
         assert!(report.rows >= 1, "rows {}", report.rows);
         assert!(report.checkpoint.is_some(), "checkpoint missing");
-        assert!(report.parts.iter().all(|part| part.status == "complete" && std::path::Path::new(&part.path).is_file()));
+        assert!(report
+            .parts
+            .iter()
+            .all(|part| part.status == "complete" && std::path::Path::new(&part.path).is_file()));
         assert!(report.parts.iter().all(|part| {
-            let manifest = crate::clob_capture::recovery::manifest_path(std::path::Path::new(&part.path));
+            let manifest =
+                crate::clob_capture::recovery::manifest_path(std::path::Path::new(&part.path));
             manifest.is_file()
         }));
         let _ = std::fs::remove_dir_all(dir);
@@ -1234,10 +1656,22 @@ mod tests {
         });
         let (_tx, rx) = watch::channel(vec![token("yes-token")]);
         let dir = std::env::temp_dir().join(format!("clob-dedup-{}", Uuid::new_v4()));
-        let report = tokio::time::timeout(Duration::from_secs(3), run_drive(options(addr, dir.clone(), Duration::from_millis(800)), rx)).await.expect("dedup");
+        let report = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_drive(options(addr, dir.clone(), Duration::from_millis(800)), rx),
+        )
+        .await
+        .expect("dedup");
         assert_eq!(report.duplicates, 1, "duplicates {}", report.duplicates);
         assert!(report.parse_errors >= 1, "parse {}", report.parse_errors);
-        assert!(report.gap_reasons.iter().any(|reason| reason == "invalid_payload"), "{:?}", report.gap_reasons);
+        assert!(
+            report
+                .gap_reasons
+                .iter()
+                .any(|reason| reason == "invalid_payload"),
+            "{:?}",
+            report.gap_reasons
+        );
         assert_eq!(report.trades, 1, "trades {}", report.trades);
         assert_ne!(report.status, "complete");
         let _ = std::fs::remove_dir_all(dir);
@@ -1262,18 +1696,38 @@ mod tests {
                 while socket.next().await.is_some() {}
             });
             let (_tx, rx) = watch::channel(vec![token("yes-token")]);
-            let report = tokio::time::timeout(Duration::from_secs(3), run_drive(options(addr, dir.clone(), Duration::from_millis(700)), rx)).await.expect("restart");
+            let report = tokio::time::timeout(
+                Duration::from_secs(3),
+                run_drive(options(addr, dir.clone(), Duration::from_millis(700)), rx),
+            )
+            .await
+            .expect("restart");
             if round == 0 {
                 assert_eq!(report.trades, 1, "first trades {}", report.trades);
                 assert!(report.checkpoint.is_some());
             } else {
-                assert_eq!(report.duplicates, 1, "second duplicates {} reasons {:?}", report.duplicates, report.gap_reasons);
+                assert_eq!(
+                    report.duplicates, 1,
+                    "second duplicates {} reasons {:?}",
+                    report.duplicates, report.gap_reasons
+                );
                 assert_eq!(report.trades, 0, "second run stored the trade again");
             }
         }
         let recovered = crate::clob_capture::reconcile_capture(&dir);
-        assert_eq!(recovered.fact_keys.iter().filter(|key| key.contains("trade-restart")).count(), 1);
-        assert!(recovered.confirmed_segments >= 1, "segments {}", recovered.confirmed_segments);
+        assert_eq!(
+            recovered
+                .fact_keys
+                .iter()
+                .filter(|key| key.contains("trade-restart"))
+                .count(),
+            1
+        );
+        assert!(
+            recovered.confirmed_segments >= 1,
+            "segments {}",
+            recovered.confirmed_segments
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1293,10 +1747,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("clob-full-{}", Uuid::new_v4()));
         let mut opts = options(addr, dir.clone(), Duration::from_millis(800));
         opts.free_floor_bytes = u64::MAX;
-        let report = tokio::time::timeout(Duration::from_secs(3), run_drive(opts, rx)).await.expect("disk");
+        let report = tokio::time::timeout(Duration::from_secs(3), run_drive(opts, rx))
+            .await
+            .expect("disk");
         assert_eq!(report.status, "insufficient_storage");
         assert!(report.rows >= 1);
-        assert!(report.parts.iter().any(|part| part.status == "insufficient_storage" && std::path::Path::new(&part.path).is_file()));
+        assert!(report
+            .parts
+            .iter()
+            .any(|part| part.status == "insufficient_storage"
+                && std::path::Path::new(&part.path).is_file()));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

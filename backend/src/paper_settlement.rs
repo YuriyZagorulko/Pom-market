@@ -5,7 +5,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::db::begin_as;
-use crate::polymarket::http::{MarketResolutionKind, PublicClient, resolution_for_token};
+use crate::polymarket::http::{resolution_for_token, MarketResolutionKind, PublicClient};
 use crate::strategy_accounting;
 
 #[derive(Clone, Debug)]
@@ -111,10 +111,7 @@ pub async fn try_settle_position(
             "resolved_loss",
             Decimal::ZERO,
             "resolution_loss",
-            format!(
-                "losing outcome; winner {:?}",
-                resolution.winning_outcome
-            ),
+            format!("losing outcome; winner {:?}", resolution.winning_outcome),
         ),
         MarketResolutionKind::RefundHalf => (
             "resolved_refund",
@@ -173,7 +170,8 @@ pub async fn try_settle_position(
             fallback_cost_basis: cost_released,
             fallback_avg_entry: row.12,
         };
-        let _ = crate::position_close::record_close_if_full_exit(&mut tx, meta, Some(payout)).await?;
+        let _ =
+            crate::position_close::record_close_if_full_exit(&mut tx, meta, Some(payout)).await?;
         strategy_accounting::apply_paper_resolution_settlement(
             &mut tx,
             row.1,

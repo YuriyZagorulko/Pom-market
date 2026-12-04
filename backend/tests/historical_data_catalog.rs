@@ -13,7 +13,10 @@ use uuid::Uuid;
 
 fn assert_local(url: &str) {
     assert_test_database_url(url);
-    assert!(url.contains("@127.0.0.1:5440/") || url.contains("@localhost:5440/"), "refusing non-local database url");
+    assert!(
+        url.contains("@127.0.0.1:5440/") || url.contains("@localhost:5440/"),
+        "refusing non-local database url"
+    );
 }
 
 #[tokio::test]
@@ -28,9 +31,19 @@ async fn unified_catalog_merges_watchlist_and_archive_without_duplicates() {
     let other = format!("0xarchive{}", &stamp.to_string()[..8]);
     {
         let mut tx = begin_as(&pool, None, "worker").await.unwrap();
-        add_watch(&mut tx, &condition, "yes-a", Some("no-a"), Some("Listed"), None, None, None, None)
-            .await
-            .unwrap();
+        add_watch(
+            &mut tx,
+            &condition,
+            "yes-a",
+            Some("no-a"),
+            Some("Listed"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
     }
     let catalog = Catalog {
@@ -77,11 +90,12 @@ async fn list_markets_default_scope_is_watchlist_only() {
     let watch = format!("0xscopewatch{short}");
     let archive = format!("0xscopearch{short}");
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
-    let active_before: u64 = list_markets(&mut tx, &Catalog::default(), &MarketListQuery::default())
-        .await
-        .unwrap()["total_active"]
-        .as_u64()
-        .unwrap_or(0);
+    let active_before: u64 =
+        list_markets(&mut tx, &Catalog::default(), &MarketListQuery::default())
+            .await
+            .unwrap()["total_active"]
+            .as_u64()
+            .unwrap_or(0);
     let archive_before: u64 = list_markets(
         &mut tx,
         &Catalog::default(),
@@ -93,14 +107,24 @@ async fn list_markets_default_scope_is_watchlist_only() {
     )
     .await
     .unwrap()["total_archive"]
-    .as_u64()
-    .unwrap_or(0);
+        .as_u64()
+        .unwrap_or(0);
     tx.rollback().await.unwrap();
     {
         let mut tx = begin_as(&pool, None, "worker").await.unwrap();
-        add_watch(&mut tx, &watch, "wa-yes", Some("wa-no"), Some("Listed"), None, None, None, None)
-            .await
-            .unwrap();
+        add_watch(
+            &mut tx,
+            &watch,
+            "wa-yes",
+            Some("wa-no"),
+            Some("Listed"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
     }
     let catalog = Catalog {
@@ -118,7 +142,9 @@ async fn list_markets_default_scope_is_watchlist_only() {
         .collect(),
     };
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
-    let default_body = list_markets(&mut tx, &catalog, &MarketListQuery::default()).await.unwrap();
+    let default_body = list_markets(&mut tx, &catalog, &MarketListQuery::default())
+        .await
+        .unwrap();
     let archive_body = list_markets(
         &mut tx,
         &catalog,
@@ -173,11 +199,25 @@ async fn list_markets_default_scope_is_watchlist_only() {
         "watchlist scope should grow by one configured market"
     );
     assert!(default_body["total_archive"].as_u64().unwrap() >= archive_before + 1);
-    assert_eq!(default_body["total_markets"].as_u64(), Some(active_before + 1));
-    assert_eq!(watch_only["total"].as_u64(), Some(1), "unique watch query should return one catalog row");
-    assert_eq!(archive_search["total"].as_u64(), Some(1), "unique archive query should return one catalog row");
+    assert_eq!(
+        default_body["total_markets"].as_u64(),
+        Some(active_before + 1)
+    );
+    assert_eq!(
+        watch_only["total"].as_u64(),
+        Some(1),
+        "unique watch query should return one catalog row"
+    );
+    assert_eq!(
+        archive_search["total"].as_u64(),
+        Some(1),
+        "unique archive query should return one catalog row"
+    );
     assert_eq!(archive_body["scope"], "archive");
-    assert_eq!(archive_body["total_archive"].as_u64().unwrap(), archive_search["total_archive"].as_u64().unwrap());
+    assert_eq!(
+        archive_body["total_archive"].as_u64().unwrap(),
+        archive_search["total_archive"].as_u64().unwrap()
+    );
     assert_eq!(all_body["scope"], "all");
     assert!(all_body["total_all"].as_u64().unwrap() >= 2);
 }

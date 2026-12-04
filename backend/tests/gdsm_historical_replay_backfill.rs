@@ -31,10 +31,11 @@ async fn backfill_rebuilds_analytics_from_report_and_decisions() {
         snap.get("version").and_then(|v| v.as_str()),
         Some(pommarket::historical_replay::ANALYTICS_VERSION)
     );
-    let again: serde_json::Value = sqlx::query_scalar("SELECT analytics_report FROM gdsm_replay_runs WHERE id = $1")
-        .bind(run_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let again: serde_json::Value =
+        sqlx::query_scalar("SELECT analytics_report FROM gdsm_replay_runs WHERE id = $1")
+            .bind(run_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert!(again.get("execution").is_some());
 }

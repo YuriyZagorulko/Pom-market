@@ -6,6 +6,7 @@ pub mod fixtures;
 mod evaluate;
 mod lifecycle;
 mod metadata;
+mod rank;
 mod revalidate;
 mod score;
 mod status;
@@ -13,16 +14,17 @@ mod tick;
 mod universe;
 
 pub use status::{
-    estimate_next_scan_at, selection_surface_label, selection_surface_status, SelectionSurfaceStatus,
+    estimate_next_scan_at, selection_surface_label, selection_surface_status,
+    SelectionSurfaceStatus,
 };
 
 pub use evaluate::{evaluate_candidate, CandidateEvaluation, EvaluateInput};
-pub use score::{
-    assign_tier, cap_tier_for_tape, classify_tape, tier_from_score, TapeQuality, Tier,
-};
 pub use lifecycle::{auto_add_eligible, plan_lifecycle, LifecyclePlan};
 pub use metadata::merge_listing_metadata;
 pub use revalidate::{revalidate_auto_add, revalidate_snap, ApplyRevalidation};
+pub use score::{
+    assign_tier, cap_tier_for_tape, classify_tape, tier_from_score, TapeQuality, Tier,
+};
 pub use tick::{tick_selection, SELECTION_SCAN_STALE_SECS};
 pub use universe::{check_universe_add, check_universe_add_listed, check_universe_remove_safe};
 
@@ -30,10 +32,11 @@ use chrono::Utc;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-use super::engine::{GdsmConfig, EngineState};
+use super::engine::{EngineState, GdsmConfig};
 use super::runtime::{collect_snaps, scan_gamma_detail, CollectedSnaps, GammaScan};
 use super::store::{ListedMarket, Persisted};
 use crate::polymarket::http::PublicClient;
+use rank::select_analysis_batch;
 
 #[derive(Clone, Debug)]
 pub struct SelectionContext {
@@ -138,20 +141,18 @@ pub async fn run_strategy_selection_scan(
 
     let listed_count = gamma.listed.len();
     let catalog_listings = gamma.listed.clone();
-    let mut listed = gamma.listed;
-    listed.sort_by(|a, b| a.condition_id.cmp(&b.condition_id));
-    let truncated = listed.len() > limits.max_candidates;
-    let batch: Vec<ListedMarket> = listed.into_iter().take(limits.max_candidates).collect();
+    let truncated = listed_count > limits.max_candidates;
+    let batch = select_analysis_batch(
+        &gamma.listed,
+        &gamma.rank_meta,
+        &ctx.universe,
+        &ctx.config,
+        limits.max_candidates,
+        now,
+    );
 
     let collected = if gamma_error.is_none() && !batch.is_empty() {
-        collect_snaps(
-            client,
-            data_api,
-            &batch,
-            now,
-            &ctx.engine.last_yes_mid,
-        )
-        .await
+        collect_snaps(client, data_api, &batch, now, &ctx.engine.last_yes_mid).await
     } else {
         CollectedSnaps {
             snaps: vec![],
@@ -225,7 +226,9 @@ pub async fn run_strategy_selection_scan(
         stats.average_score = Some(score_sum as f64 / score_count as f64);
     }
     if edge_count > 0 {
-        stats.average_net_edge = Some(super::audit::dec_str(edge_sum / rust_decimal::Decimal::from(edge_count)));
+        stats.average_net_edge = Some(super::audit::dec_str(
+            edge_sum / rust_decimal::Decimal::from(edge_count),
+        ));
     }
 
     candidates.sort_by(|a, b| {
@@ -269,7 +272,10 @@ pub async fn run_strategy_selection_scan(
     }
 }
 
-pub fn selection_context_from_persisted(config: GdsmConfig, persisted: Persisted) -> SelectionContext {
+pub fn selection_context_from_persisted(
+    config: GdsmConfig,
+    persisted: Persisted,
+) -> SelectionContext {
     SelectionContext {
         config,
         engine: persisted.engine,
@@ -280,9 +286,7 @@ pub fn selection_context_from_persisted(config: GdsmConfig, persisted: Persisted
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gdsm::{
-        friction, pair_ok, paper_10k, resting_pair_economics, EngineState, Regime,
-    };
+    use crate::gdsm::{friction, pair_ok, paper_10k, resting_pair_economics, EngineState, Regime};
     use fixtures::rich_snap;
     use rust_decimal::Decimal;
 
@@ -303,8 +307,14 @@ mod tests {
 
     #[test]
     fn scan_limits_cap() {
-        assert_eq!(normalize_scan_limits(Some(100)).max_candidates, MAX_CANDIDATES_CAP);
-        assert_eq!(normalize_scan_limits(None).max_candidates, DEFAULT_MAX_CANDIDATES);
+        assert_eq!(
+            normalize_scan_limits(Some(100)).max_candidates,
+            MAX_CANDIDATES_CAP
+        );
+        assert_eq!(
+            normalize_scan_limits(None).max_candidates,
+            DEFAULT_MAX_CANDIDATES
+        );
     }
 
     #[test]

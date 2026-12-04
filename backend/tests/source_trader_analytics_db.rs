@@ -81,7 +81,10 @@ async fn period_metrics_buy_sell_and_dedup() {
         .await
         .unwrap();
     let m = &dash.metrics;
-    assert_eq!(m.total_trades, 2, "duplicate dedup_key must not double-count");
+    assert_eq!(
+        m.total_trades, 2,
+        "duplicate dedup_key must not double-count"
+    );
     assert_eq!(m.buy_count, 1);
     assert_eq!(m.sell_count, 1);
     assert_eq!(m.trading_volume_usd, Decimal::from(125));

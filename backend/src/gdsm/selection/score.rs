@@ -4,7 +4,8 @@ use rust_decimal::Decimal;
 
 use super::super::audit::{dec_str, AuditCheck};
 use super::super::engine::{
-    resting_pair_economics, Aggressor, GdsmConfig, EngineState, Leg, MarketSnap, Regime, RestingPairEconomics,
+    resting_pair_economics, Aggressor, EngineState, GdsmConfig, Leg, MarketSnap, Regime,
+    RestingPairEconomics,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -179,7 +180,8 @@ pub fn compute_score_factors(
     });
     total += liq_pts;
 
-    let (exec_pts, exec_note) = execution_points(input.snap, econ, w.execution_quality, input.tape_penalty);
+    let (exec_pts, exec_note) =
+        execution_points(input.snap, econ, w.execution_quality, input.tape_penalty);
     if input.tape_penalty {
         reason_codes.push(super::codes::DATA_TAPE_MISSING.into());
     }
@@ -195,7 +197,12 @@ pub fn compute_score_factors(
     total += exec_pts;
 
     let days = (input.snap.end_ts - input.now) / 86_400;
-    let horizon_pts = horizon_points(days, input.cfg.horizon_min_days, input.cfg.horizon_max_days, w.horizon);
+    let horizon_pts = horizon_points(
+        days,
+        input.cfg.horizon_min_days,
+        input.cfg.horizon_max_days,
+        w.horizon,
+    );
     factors.push(ScoreFactor {
         name: "horizon",
         weight: w.horizon,
@@ -242,12 +249,14 @@ fn execution_points(
             "Tape missing or empty; conservative execution score capped at 50%".into(),
         );
     }
-    let yes_confirmed = snap.trades.iter().any(|p| {
-        p.leg == Leg::Yes && p.aggressor == Aggressor::Sell && p.price <= yes_bid
-    });
-    let no_confirmed = snap.trades.iter().any(|p| {
-        p.leg == Leg::No && p.aggressor == Aggressor::Sell && p.price <= no_bid
-    });
+    let yes_confirmed = snap
+        .trades
+        .iter()
+        .any(|p| p.leg == Leg::Yes && p.aggressor == Aggressor::Sell && p.price <= yes_bid);
+    let no_confirmed = snap
+        .trades
+        .iter()
+        .any(|p| p.leg == Leg::No && p.aggressor == Aggressor::Sell && p.price <= no_bid);
     let unit = match (yes_confirmed, no_confirmed) {
         (true, true) => one(),
         (true, false) | (false, true) => Decimal::new(55, 2),
@@ -277,12 +286,23 @@ fn market_quality_points(snap: &MarketSnap, cfg: &GdsmConfig, weight: u32) -> u3
     if cfg.all_binary {
         return weight;
     }
-    let tagset: std::collections::BTreeSet<_> = snap.tags.iter().map(|t| t.to_ascii_lowercase()).collect();
-    let wanted: std::collections::BTreeSet<_> = cfg.categories.iter().map(|t| t.to_ascii_lowercase()).collect();
+    let tagset: std::collections::BTreeSet<_> =
+        snap.tags.iter().map(|t| t.to_ascii_lowercase()).collect();
+    let wanted: std::collections::BTreeSet<_> = cfg
+        .categories
+        .iter()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
     let tagged = tagset.iter().any(|t| {
-        wanted.iter().any(|w| t.contains(w.as_str()) || w.contains(t.as_str()))
+        wanted
+            .iter()
+            .any(|w| t.contains(w.as_str()) || w.contains(t.as_str()))
     });
-    if tagged { weight } else { weight / 3 }
+    if tagged {
+        weight
+    } else {
+        weight / 3
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -302,12 +322,14 @@ pub fn classify_tape(snap: &MarketSnap, econ: &RestingPairEconomics) -> TapeQual
     let (Some(yes_bid), Some(no_bid)) = (econ.yes_bid, econ.no_bid) else {
         return TapeQuality::Partial;
     };
-    let yes_hit = snap.trades.iter().any(|p| {
-        p.leg == Leg::Yes && p.aggressor == Aggressor::Sell && p.price <= yes_bid
-    });
-    let no_hit = snap.trades.iter().any(|p| {
-        p.leg == Leg::No && p.aggressor == Aggressor::Sell && p.price <= no_bid
-    });
+    let yes_hit = snap
+        .trades
+        .iter()
+        .any(|p| p.leg == Leg::Yes && p.aggressor == Aggressor::Sell && p.price <= yes_bid);
+    let no_hit = snap
+        .trades
+        .iter()
+        .any(|p| p.leg == Leg::No && p.aggressor == Aggressor::Sell && p.price <= no_bid);
     if yes_hit && no_hit {
         TapeQuality::DualConfirmed
     } else {
@@ -383,8 +405,14 @@ mod tests {
         use std::str::FromStr;
         let d = |s: &str| Decimal::from_str(s).unwrap();
         Book {
-            bids: vec![Level { price: d(bid), size: d(bsz) }],
-            asks: vec![Level { price: d(ask), size: d(asz) }],
+            bids: vec![Level {
+                price: d(bid),
+                size: d(bsz),
+            }],
+            asks: vec![Level {
+                price: d(ask),
+                size: d(asz),
+            }],
             tick_size: d("0.01"),
         }
     }
@@ -419,20 +447,49 @@ mod tests {
         let snap = base_snap(1_000, "0.40", "0.52");
         let cfg = paper_10k();
         let tape = TapeQuality::DualConfirmed;
-        assert_eq!(assign_tier(Some(44), false, true, &snap, &cfg, false, tape), Tier::Rejected);
-        assert_eq!(assign_tier(Some(45), false, true, &snap, &cfg, false, tape), Tier::Moderate);
-        assert_eq!(assign_tier(Some(64), false, true, &snap, &cfg, false, tape), Tier::Moderate);
-        assert_eq!(assign_tier(Some(65), false, true, &snap, &cfg, false, tape), Tier::Good);
-        assert_eq!(assign_tier(Some(79), false, true, &snap, &cfg, false, tape), Tier::Good);
-        assert_eq!(assign_tier(Some(80), false, true, &snap, &cfg, false, tape), Tier::Excellent);
-        assert_eq!(assign_tier(Some(81), false, true, &snap, &cfg, false, tape), Tier::Excellent);
+        assert_eq!(
+            assign_tier(Some(44), false, true, &snap, &cfg, false, tape),
+            Tier::Rejected
+        );
+        assert_eq!(
+            assign_tier(Some(45), false, true, &snap, &cfg, false, tape),
+            Tier::Moderate
+        );
+        assert_eq!(
+            assign_tier(Some(64), false, true, &snap, &cfg, false, tape),
+            Tier::Moderate
+        );
+        assert_eq!(
+            assign_tier(Some(65), false, true, &snap, &cfg, false, tape),
+            Tier::Good
+        );
+        assert_eq!(
+            assign_tier(Some(79), false, true, &snap, &cfg, false, tape),
+            Tier::Good
+        );
+        assert_eq!(
+            assign_tier(Some(80), false, true, &snap, &cfg, false, tape),
+            Tier::Excellent
+        );
+        assert_eq!(
+            assign_tier(Some(81), false, true, &snap, &cfg, false, tape),
+            Tier::Excellent
+        );
     }
 
     #[test]
     fn hard_reject_overrides_high_score() {
         let snap = base_snap(1_000, "0.40", "0.52");
         assert_eq!(
-            assign_tier(Some(99), true, true, &snap, &paper_10k(), false, TapeQuality::DualConfirmed),
+            assign_tier(
+                Some(99),
+                true,
+                true,
+                &snap,
+                &paper_10k(),
+                false,
+                TapeQuality::DualConfirmed
+            ),
             Tier::Rejected
         );
     }
@@ -441,7 +498,15 @@ mod tests {
     fn good_requires_pair_ok() {
         let snap = base_snap(1_000, "0.40", "0.52");
         assert_eq!(
-            assign_tier(Some(90), false, false, &snap, &paper_10k(), false, TapeQuality::DualConfirmed),
+            assign_tier(
+                Some(90),
+                false,
+                false,
+                &snap,
+                &paper_10k(),
+                false,
+                TapeQuality::DualConfirmed
+            ),
             Tier::Moderate
         );
     }

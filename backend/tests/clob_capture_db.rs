@@ -6,31 +6,41 @@ use std::collections::BTreeSet;
 
 use chrono::Utc;
 use pommarket::clob_capture::{
-    add_watch, desired_tokens, insert_segment, interrupt_capturing, remove_watch, replace_watch_outcomes, set_gamma_event_recording,
-    set_settings, settings, sync_subscriptions, upsert_watch, DesiredToken, SegmentWrite, WatchOutcome, SCHEMA_VERSION,
-};
-use serde_json::Value;
-use pommarket::historical_backtest::Catalog;
-use pommarket::historical_data::{
-    apply_polymarket_import, catalog_recording_flags, list_markets, ImportPreview, MarketListQuery, OutcomeToken, ResolvedMarket,
+    add_watch, desired_tokens, insert_segment, interrupt_capturing, remove_watch,
+    replace_watch_outcomes, set_gamma_event_recording, set_settings, settings, sync_subscriptions,
+    upsert_watch, DesiredToken, SegmentWrite, WatchOutcome, SCHEMA_VERSION,
 };
 use pommarket::db::{begin_as, connect, migrate, verify_migration_ledger};
+use pommarket::historical_backtest::Catalog;
+use pommarket::historical_data::{
+    apply_polymarket_import, catalog_recording_flags, list_markets, ImportPreview, MarketListQuery,
+    OutcomeToken, ResolvedMarket,
+};
+use serde_json::Value;
 use test_support::assert_test_database_url;
 use uuid::Uuid;
 
 fn assert_local(url: &str) {
     assert_test_database_url(url);
-    assert!(url.contains("@127.0.0.1:5440/") || url.contains("@localhost:5440/"), "refusing non-local database url");
+    assert!(
+        url.contains("@127.0.0.1:5440/") || url.contains("@localhost:5440/"),
+        "refusing non-local database url"
+    );
 }
 
 fn find_market_in_catalog(items: &[Value], condition: &str) -> Option<Value> {
     for item in items {
-        if item.get("kind").and_then(|v| v.as_str()) == Some("market") && item.get("condition_id").and_then(|v| v.as_str()) == Some(condition) {
+        if item.get("kind").and_then(|v| v.as_str()) == Some("market")
+            && item.get("condition_id").and_then(|v| v.as_str()) == Some(condition)
+        {
             return Some(item.clone());
         }
         if item.get("kind").and_then(|v| v.as_str()) == Some("event_group") {
             if let Some(markets) = item.get("markets").and_then(|v| v.as_array()) {
-                if let Some(row) = markets.iter().find(|row| row.get("condition_id").and_then(|v| v.as_str()) == Some(condition)) {
+                if let Some(row) = markets
+                    .iter()
+                    .find(|row| row.get("condition_id").and_then(|v| v.as_str()) == Some(condition))
+                {
                     return Some(row.clone());
                 }
             }
@@ -46,18 +56,45 @@ async fn clob_capture_manifest_does_not_touch_live_fills() {
     assert_local(&url);
     migrate(&url).await.unwrap();
     let pool = connect(&url).await.unwrap();
-    let version: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 44 AND success")
+    let version: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 44 AND success")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(version, 1);
+    let fills_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(version, 1);
-    let fills_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills").fetch_one(&pool).await.unwrap();
-    let orders_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orders").fetch_one(&pool).await.unwrap();
+    let orders_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orders")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
 
     let mut tx = pool.begin().await.unwrap();
     let prefs = settings(&mut tx).await.unwrap();
-    set_settings(&mut tx, false, prefs.warn_bytes, prefs.limit_bytes, prefs.free_floor_bytes).await.unwrap();
-    let id = add_watch(&mut tx, "0xabc", "yes-token", Some("no-token"), Some("Rain"), None, None, None, None).await.unwrap();
+    set_settings(
+        &mut tx,
+        false,
+        prefs.warn_bytes,
+        prefs.limit_bytes,
+        prefs.free_floor_bytes,
+    )
+    .await
+    .unwrap();
+    let id = add_watch(
+        &mut tx,
+        "0xabc",
+        "yes-token",
+        Some("no-token"),
+        Some("Rain"),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let desired = desired_tokens(&mut tx).await.unwrap();
     assert!(desired.iter().any(|row| row.token_id == "yes-token"));
     assert!(desired.iter().any(|row| row.token_id == "no-token"));
@@ -127,17 +164,24 @@ async fn clob_capture_manifest_does_not_touch_live_fills() {
     .await
     .unwrap();
     assert_eq!(interrupt_capturing(&mut tx).await.unwrap(), 1);
-    let session_status: String = sqlx::query_scalar("SELECT status FROM clob_capture_sessions WHERE id = $1")
-        .bind(session)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
+    let session_status: String =
+        sqlx::query_scalar("SELECT status FROM clob_capture_sessions WHERE id = $1")
+            .bind(session)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     assert_eq!(session_status, "closed");
     remove_watch(&mut tx, id).await.unwrap();
     tx.commit().await.unwrap();
 
-    let fills_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills").fetch_one(&pool).await.unwrap();
-    let orders_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orders").fetch_one(&pool).await.unwrap();
+    let fills_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let orders_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orders")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(fills_before, fills_after);
     assert_eq!(orders_before, orders_after);
 }
@@ -172,9 +216,21 @@ async fn import_upsert_subscribes_every_outcome_token() {
             icon_url: None,
             neg_risk: false,
             outcomes: vec![
-                OutcomeToken { index: 0, name: "A".into(), token_id: "tok-a".into() },
-                OutcomeToken { index: 1, name: "B".into(), token_id: "tok-b".into() },
-                OutcomeToken { index: 2, name: "C".into(), token_id: "tok-c".into() },
+                OutcomeToken {
+                    index: 0,
+                    name: "A".into(),
+                    token_id: "tok-a".into(),
+                },
+                OutcomeToken {
+                    index: 1,
+                    name: "B".into(),
+                    token_id: "tok-b".into(),
+                },
+                OutcomeToken {
+                    index: 2,
+                    name: "C".into(),
+                    token_id: "tok-c".into(),
+                },
             ],
         }],
     };
@@ -183,7 +239,9 @@ async fn import_upsert_subscribes_every_outcome_token() {
     let desired = desired_tokens(&mut tx).await.unwrap();
     for token in ["tok-a", "tok-b", "tok-c"] {
         assert!(
-            desired.iter().any(|r| r.condition_id == condition && r.token_id == token),
+            desired
+                .iter()
+                .any(|r| r.condition_id == condition && r.token_id == token),
             "missing {token}"
         );
     }
@@ -193,10 +251,26 @@ async fn import_upsert_subscribes_every_outcome_token() {
             outcome_count: 4,
             markets: vec![ResolvedMarket {
                 outcomes: vec![
-                    OutcomeToken { index: 0, name: "A".into(), token_id: "tok-a".into() },
-                    OutcomeToken { index: 1, name: "B".into(), token_id: "tok-b".into() },
-                    OutcomeToken { index: 2, name: "C".into(), token_id: "tok-c".into() },
-                    OutcomeToken { index: 3, name: "D".into(), token_id: "tok-d".into() },
+                    OutcomeToken {
+                        index: 0,
+                        name: "A".into(),
+                        token_id: "tok-a".into(),
+                    },
+                    OutcomeToken {
+                        index: 1,
+                        name: "B".into(),
+                        token_id: "tok-b".into(),
+                    },
+                    OutcomeToken {
+                        index: 2,
+                        name: "C".into(),
+                        token_id: "tok-c".into(),
+                    },
+                    OutcomeToken {
+                        index: 3,
+                        name: "D".into(),
+                        token_id: "tok-d".into(),
+                    },
                 ],
                 ..preview.markets[0].clone()
             }],
@@ -207,11 +281,12 @@ async fn import_upsert_subscribes_every_outcome_token() {
     .unwrap();
     assert_eq!(repeat.updated, 1);
     assert_eq!(repeat.created, 0);
-    let outcome_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clob_capture_outcomes WHERE watchlist_id = $1")
-        .bind(applied.market_ids[0])
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
+    let outcome_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM clob_capture_outcomes WHERE watchlist_id = $1")
+            .bind(applied.market_ids[0])
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     assert_eq!(outcome_rows, 4);
     let stale: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM clob_capture_outcomes WHERE watchlist_id = $1 AND token_id = 'tok-c' AND outcome_index = 2",
@@ -256,8 +331,16 @@ async fn replace_watch_outcomes_fallback_without_rows() {
         id,
         &condition,
         &[
-            WatchOutcome { index: 0, name: "Yes".into(), token_id: "y".into() },
-            WatchOutcome { index: 1, name: "No".into(), token_id: "n".into() },
+            WatchOutcome {
+                index: 0,
+                name: "Yes".into(),
+                token_id: "y".into(),
+            },
+            WatchOutcome {
+                index: 1,
+                name: "No".into(),
+                token_id: "n".into(),
+            },
         ],
     )
     .await
@@ -281,11 +364,12 @@ async fn migration_52_outcomes_and_backfill() {
     assert_local(&url);
     migrate(&url).await.unwrap();
     let pool = connect(&url).await.unwrap();
-  verify_migration_ledger(&pool).await.unwrap();
-    let head: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations WHERE success")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    verify_migration_ledger(&pool).await.unwrap();
+    let head: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations WHERE success")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert!(head >= 52, "expected migration head >= 52, got {head}");
     let table: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'clob_capture_outcomes')",
@@ -329,17 +413,26 @@ async fn migration_52_outcomes_and_backfill() {
         watch_id,
         &condition,
         &[
-            WatchOutcome { index: 0, name: "Yes".into(), token_id: "bf-yes".into() },
-            WatchOutcome { index: 1, name: "No".into(), token_id: "bf-no".into() },
+            WatchOutcome {
+                index: 0,
+                name: "Yes".into(),
+                token_id: "bf-yes".into(),
+            },
+            WatchOutcome {
+                index: 1,
+                name: "No".into(),
+                token_id: "bf-no".into(),
+            },
         ],
     )
     .await
     .unwrap();
-    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clob_capture_outcomes WHERE watchlist_id = $1")
-        .bind(watch_id)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM clob_capture_outcomes WHERE watchlist_id = $1")
+            .bind(watch_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     assert_eq!(rows, 2);
     remove_watch(&mut tx, watch_id).await.unwrap();
     tx.commit().await.unwrap();
@@ -355,18 +448,19 @@ async fn replace_watch_outcomes_drops_stale_rows() {
     let stamp = Uuid::new_v4();
     let condition = format!("0xreplace{stamp}");
     let mut tx = pool.begin().await.unwrap();
-    let (id, _) = upsert_watch(&mut tx, &condition, "t0", Some("t1"), None, None, None, None, None, None, None, None)
-        .await
-        .unwrap();
-    replace_watch_outcomes(
+    let (id, _) = upsert_watch(
         &mut tx,
-        id,
         &condition,
-        &[
-            WatchOutcome { index: 0, name: "A".into(), token_id: "t0".into() },
-            WatchOutcome { index: 1, name: "B".into(), token_id: "t1".into() },
-            WatchOutcome { index: 2, name: "C".into(), token_id: "t2".into() },
-        ],
+        "t0",
+        Some("t1"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
     )
     .await
     .unwrap();
@@ -375,16 +469,43 @@ async fn replace_watch_outcomes_drops_stale_rows() {
         id,
         &condition,
         &[
-            WatchOutcome { index: 0, name: "Only".into(), token_id: "solo".into() },
+            WatchOutcome {
+                index: 0,
+                name: "A".into(),
+                token_id: "t0".into(),
+            },
+            WatchOutcome {
+                index: 1,
+                name: "B".into(),
+                token_id: "t1".into(),
+            },
+            WatchOutcome {
+                index: 2,
+                name: "C".into(),
+                token_id: "t2".into(),
+            },
         ],
     )
     .await
     .unwrap();
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clob_capture_outcomes WHERE watchlist_id = $1")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
+    replace_watch_outcomes(
+        &mut tx,
+        id,
+        &condition,
+        &[WatchOutcome {
+            index: 0,
+            name: "Only".into(),
+            token_id: "solo".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM clob_capture_outcomes WHERE watchlist_id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     assert_eq!(count, 1);
     let stale: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM clob_capture_outcomes WHERE watchlist_id = $1 AND token_id IN ('t0', 't1', 't2')",
@@ -408,9 +529,22 @@ async fn upsert_watch_single_row_per_condition() {
     let stamp = Uuid::new_v4();
     let condition = format!("0xdup{stamp}");
     let mut tx = pool.begin().await.unwrap();
-    let (id1, created) = upsert_watch(&mut tx, &condition, "a", Some("b"), Some("Q"), None, None, Some("evt-99"), None, None, None, None)
-        .await
-        .unwrap();
+    let (id1, created) = upsert_watch(
+        &mut tx,
+        &condition,
+        "a",
+        Some("b"),
+        Some("Q"),
+        None,
+        None,
+        Some("evt-99"),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(created);
     let (id2, created2) = upsert_watch(
         &mut tx,
@@ -438,11 +572,12 @@ async fn upsert_watch_single_row_per_condition() {
     .await
     .unwrap();
     assert_eq!(active, 1);
-    let event_id: Option<String> = sqlx::query_scalar("SELECT gamma_event_id FROM clob_capture_watchlist WHERE id = $1")
-        .bind(id1)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
+    let event_id: Option<String> =
+        sqlx::query_scalar("SELECT gamma_event_id FROM clob_capture_watchlist WHERE id = $1")
+            .bind(id1)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     assert_eq!(event_id.as_deref(), Some("evt-99"));
     remove_watch(&mut tx, id1).await.unwrap();
     tx.commit().await.unwrap();
@@ -458,9 +593,19 @@ async fn legacy_desired_tokens_without_outcome_rows() {
     let stamp = Uuid::new_v4();
     let condition = format!("0xlegacy{stamp}");
     let mut tx = pool.begin().await.unwrap();
-    let id = add_watch(&mut tx, &condition, "leg-yes", Some("leg-no"), Some("Legacy"), None, None, None, None)
-        .await
-        .unwrap();
+    let id = add_watch(
+        &mut tx,
+        &condition,
+        "leg-yes",
+        Some("leg-no"),
+        Some("Legacy"),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     sqlx::query("DELETE FROM clob_capture_outcomes WHERE watchlist_id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -488,17 +633,42 @@ async fn multi_outcome_desired_tokens_sync_all_tokens() {
     let stamp = Uuid::new_v4();
     let condition = format!("0xncap{stamp}");
     let mut tx = pool.begin().await.unwrap();
-    let (id, _) = upsert_watch(&mut tx, &condition, "n0", Some("n1"), None, None, None, None, None, None, None, None)
-        .await
-        .unwrap();
+    let (id, _) = upsert_watch(
+        &mut tx,
+        &condition,
+        "n0",
+        Some("n1"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     replace_watch_outcomes(
         &mut tx,
         id,
         &condition,
         &[
-            WatchOutcome { index: 0, name: "One".into(), token_id: "n0".into() },
-            WatchOutcome { index: 1, name: "Two".into(), token_id: "n1".into() },
-            WatchOutcome { index: 2, name: "Three".into(), token_id: "n2".into() },
+            WatchOutcome {
+                index: 0,
+                name: "One".into(),
+                token_id: "n0".into(),
+            },
+            WatchOutcome {
+                index: 1,
+                name: "Two".into(),
+                token_id: "n1".into(),
+            },
+            WatchOutcome {
+                index: 2,
+                name: "Three".into(),
+                token_id: "n2".into(),
+            },
         ],
     )
     .await
@@ -506,7 +676,9 @@ async fn multi_outcome_desired_tokens_sync_all_tokens() {
     let desired = desired_tokens(&mut tx).await.unwrap();
     for token in ["n0", "n1", "n2"] {
         assert!(
-            desired.iter().any(|r| r.condition_id == condition && r.token_id == token),
+            desired
+                .iter()
+                .any(|r| r.condition_id == condition && r.token_id == token),
             "missing desired token {token}"
         );
     }
@@ -564,9 +736,21 @@ async fn catalog_api_includes_outcome_metadata() {
             icon_url: None,
             neg_risk: true,
             outcomes: vec![
-                OutcomeToken { index: 0, name: "Alpha".into(), token_id: "cat-a".into() },
-                OutcomeToken { index: 1, name: "Beta".into(), token_id: "cat-b".into() },
-                OutcomeToken { index: 2, name: "Gamma".into(), token_id: "cat-c".into() },
+                OutcomeToken {
+                    index: 0,
+                    name: "Alpha".into(),
+                    token_id: "cat-a".into(),
+                },
+                OutcomeToken {
+                    index: 1,
+                    name: "Beta".into(),
+                    token_id: "cat-b".into(),
+                },
+                OutcomeToken {
+                    index: 2,
+                    name: "Gamma".into(),
+                    token_id: "cat-c".into(),
+                },
             ],
         }],
     };
@@ -583,7 +767,9 @@ async fn catalog_api_includes_outcome_metadata() {
     assert_eq!(row["outcome_count"].as_i64(), Some(3));
     let outcomes = row["outcomes"].as_array().expect("outcomes");
     assert_eq!(outcomes.len(), 3);
-    assert!(outcomes.iter().any(|o| o["name"] == "Gamma" && o["token_id"] == "cat-c"));
+    assert!(outcomes
+        .iter()
+        .any(|o| o["name"] == "Gamma" && o["token_id"] == "cat-c"));
 
     let mut tx = pool.begin().await.unwrap();
     remove_watch(&mut tx, applied.market_ids[0]).await.unwrap();
@@ -600,17 +786,42 @@ async fn outcome_rows_preserve_index_name_and_token() {
     let stamp = Uuid::new_v4();
     let condition = format!("0xmeta{stamp}");
     let mut tx = pool.begin().await.unwrap();
-    let (id, _) = upsert_watch(&mut tx, &condition, "x0", Some("x1"), None, None, None, None, None, None, None, None)
-        .await
-        .unwrap();
+    let (id, _) = upsert_watch(
+        &mut tx,
+        &condition,
+        "x0",
+        Some("x1"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     replace_watch_outcomes(
         &mut tx,
         id,
         &condition,
         &[
-            WatchOutcome { index: 0, name: "First".into(), token_id: "x0".into() },
-            WatchOutcome { index: 1, name: "Second".into(), token_id: "x1".into() },
-            WatchOutcome { index: 2, name: "Third".into(), token_id: "x2".into() },
+            WatchOutcome {
+                index: 0,
+                name: "First".into(),
+                token_id: "x0".into(),
+            },
+            WatchOutcome {
+                index: 1,
+                name: "Second".into(),
+                token_id: "x1".into(),
+            },
+            WatchOutcome {
+                index: 2,
+                name: "Third".into(),
+                token_id: "x2".into(),
+            },
         ],
     )
     .await
@@ -659,7 +870,8 @@ async fn catalog_market_row(pool: &sqlx::PgPool, condition: &str) -> serde_json:
     .unwrap();
     tx.commit().await.unwrap();
     let items = body["items"].as_array().unwrap();
-    find_market_in_catalog(items, condition).unwrap_or_else(|| panic!("catalog row missing for {condition}"))
+    find_market_in_catalog(items, condition)
+        .unwrap_or_else(|| panic!("catalog row missing for {condition}"))
 }
 
 fn kill_stale_capture_binaries() {
@@ -672,9 +884,15 @@ fn kill_stale_capture_binaries() {
 async fn ensure_capture_disabled(pool: &sqlx::PgPool) {
     let mut tx = pool.begin().await.unwrap();
     let prefs = settings(&mut tx).await.unwrap();
-    set_settings(&mut tx, false, prefs.warn_bytes, prefs.limit_bytes, prefs.free_floor_bytes)
-        .await
-        .unwrap();
+    set_settings(
+        &mut tx,
+        false,
+        prefs.warn_bytes,
+        prefs.limit_bytes,
+        prefs.free_floor_bytes,
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
 }
 
@@ -690,17 +908,42 @@ async fn partial_outcome_subscription_via_build_flags() {
     let condition = format!("0xpartial{stamp}");
     let catalog = Catalog::default();
     let mut tx = pool.begin().await.unwrap();
-    let (watch_id, _) = upsert_watch(&mut tx, &condition, "p0", Some("p1"), Some("Tri"), None, None, None, None, None, None, None)
-        .await
-        .unwrap();
+    let (watch_id, _) = upsert_watch(
+        &mut tx,
+        &condition,
+        "p0",
+        Some("p1"),
+        Some("Tri"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     replace_watch_outcomes(
         &mut tx,
         watch_id,
         &condition,
         &[
-            WatchOutcome { index: 0, name: "Alpha".into(), token_id: "p0".into() },
-            WatchOutcome { index: 1, name: "Beta".into(), token_id: "p1".into() },
-            WatchOutcome { index: 2, name: "Gamma".into(), token_id: "p2".into() },
+            WatchOutcome {
+                index: 0,
+                name: "Alpha".into(),
+                token_id: "p0".into(),
+            },
+            WatchOutcome {
+                index: 1,
+                name: "Beta".into(),
+                token_id: "p1".into(),
+            },
+            WatchOutcome {
+                index: 2,
+                name: "Gamma".into(),
+                token_id: "p2".into(),
+            },
         ],
     )
     .await
@@ -719,11 +962,13 @@ async fn partial_outcome_subscription_via_build_flags() {
     tx.commit().await.unwrap();
     let row = catalog_market_row(&pool, &condition).await;
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
-    let flags = catalog_recording_flags(&mut tx, &catalog, &condition).await.unwrap();
+    let flags = catalog_recording_flags(&mut tx, &catalog, &condition)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(row["outcome_count"].as_i64(), Some(3));
     assert_eq!(row["outcomes"].as_array().map(|a| a.len()), Some(3));
-  assert_eq!(row["subscription_active"].as_bool(), Some(false));
+    assert_eq!(row["subscription_active"].as_bool(), Some(false));
     assert!(!flags.token_subscribed);
 
     // 2 of 3 subscribed
@@ -737,11 +982,17 @@ async fn partial_outcome_subscription_via_build_flags() {
     tx.commit().await.unwrap();
     let row = catalog_market_row(&pool, &condition).await;
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
-    let flags = catalog_recording_flags(&mut tx, &catalog, &condition).await.unwrap();
+    let flags = catalog_recording_flags(&mut tx, &catalog, &condition)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(row["outcome_count"].as_i64(), Some(3));
     assert_eq!(row["outcomes"].as_array().unwrap().len(), 3);
-    assert!(row["outcomes"].as_array().unwrap().iter().any(|o| o["name"] == "Gamma"));
+    assert!(row["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["name"] == "Gamma"));
     assert_eq!(row["subscription_active"].as_bool(), Some(false));
     assert!(!flags.token_subscribed);
 
@@ -760,7 +1011,9 @@ async fn partial_outcome_subscription_via_build_flags() {
     tx.commit().await.unwrap();
     let row = catalog_market_row(&pool, &condition).await;
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
-    let flags = catalog_recording_flags(&mut tx, &catalog, &condition).await.unwrap();
+    let flags = catalog_recording_flags(&mut tx, &catalog, &condition)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(row["outcome_count"].as_i64(), Some(3));
     assert_eq!(row["subscription_active"].as_bool(), Some(true));
@@ -782,7 +1035,10 @@ fn resolved_market(condition: &str, tokens: &[(&str, &str)]) -> ResolvedMarket {
             token_id: (*token).into(),
         })
         .collect();
-    let yes = outcomes.first().map(|o| o.token_id.clone()).unwrap_or_default();
+    let yes = outcomes
+        .first()
+        .map(|o| o.token_id.clone())
+        .unwrap_or_default();
     let no = outcomes.get(1).map(|o| o.token_id.clone());
     ResolvedMarket {
         condition_id: condition.into(),
@@ -809,11 +1065,13 @@ async fn outcome_token_rows(pool: &sqlx::PgPool, condition: &str) -> i64 {
 }
 
 async fn active_watch_id(pool: &sqlx::PgPool, condition: &str) -> Option<Uuid> {
-    sqlx::query_scalar("SELECT id FROM clob_capture_watchlist WHERE condition_id = $1 AND removed_at IS NULL")
-        .bind(condition)
-        .fetch_optional(pool)
-        .await
-        .unwrap()
+    sqlx::query_scalar(
+        "SELECT id FROM clob_capture_watchlist WHERE condition_id = $1 AND removed_at IS NULL",
+    )
+    .bind(condition)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -849,7 +1107,10 @@ async fn import_remove_reimport_restores_same_watch_row() {
     let mut tx = pool.begin().await.unwrap();
     let second = apply_polymarket_import(&mut tx, &preview).await.unwrap();
     tx.commit().await.unwrap();
-    assert_eq!(second.market_ids[0], watch_id, "restored soft-deleted watchlist row");
+    assert_eq!(
+        second.market_ids[0], watch_id,
+        "restored soft-deleted watchlist row"
+    );
     assert_eq!(outcome_token_rows(&pool, &condition).await, 2);
     let dup: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM (
@@ -936,7 +1197,10 @@ async fn reimport_replaces_changed_outcome_set() {
             event_slug: None,
             market_count: 1,
             outcome_count: 3,
-            markets: vec![resolved_market(&condition, &[("A", "t0"), ("B", "t1"), ("C", "t2")])],
+            markets: vec![resolved_market(
+                &condition,
+                &[("A", "t0"), ("B", "t1"), ("C", "t2")],
+            )],
         },
     )
     .await
@@ -1071,12 +1335,20 @@ async fn killed_capture_restarts_with_a_new_snapshot() {
     kill_stale_capture_binaries();
     let pool = connect(&url).await.unwrap();
     ensure_capture_disabled(&pool).await;
-    let fills_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills").fetch_one(&pool).await.unwrap();
-    let orders_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orders").fetch_one(&pool).await.unwrap();
-    let rotation_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clob_capture_gaps WHERE reason = 'session_rotation'")
+    let fills_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills")
         .fetch_one(&pool)
         .await
         .unwrap();
+    let orders_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orders")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let rotation_before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM clob_capture_gaps WHERE reason = 'session_rotation'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let dir = std::env::temp_dir().join(format!("clob-crash-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let prefs = {
@@ -1125,7 +1397,15 @@ async fn killed_capture_restarts_with_a_new_snapshot() {
         )
         .await
         .unwrap();
-        set_settings(&mut tx, true, prefs.warn_bytes, prefs.limit_bytes, prefs.free_floor_bytes).await.unwrap();
+        set_settings(
+            &mut tx,
+            true,
+            prefs.warn_bytes,
+            prefs.limit_bytes,
+            prefs.free_floor_bytes,
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         (prefs, watch)
     };
@@ -1138,7 +1418,10 @@ async fn killed_capture_restarts_with_a_new_snapshot() {
             .env("WORKER_DATABASE_URL", &url)
             .env("APP_DATABASE_URL", &url)
             .env("JWT_SECRET", "integration-test-jwt-secret-0123456789abcdef")
-            .env("ENCRYPTION_MASTER_KEY", "integration-test-master-key-32-chars-min")
+            .env(
+                "ENCRYPTION_MASTER_KEY",
+                "integration-test-master-key-32-chars-min",
+            )
             .env("ENCRYPTION_KEY_ID", "k1")
             .env("CONFIRM_LIVE_TRADING", "false")
             .env("ENVIRONMENT", "test")
@@ -1148,7 +1431,10 @@ async fn killed_capture_restarts_with_a_new_snapshot() {
             .env("POM_SKIP_STARTUP_MIGRATION", "true")
             .env("POLYMARKET_CLOB_HOST", "https://clob.polymarket.com")
             .env("POLYMARKET_GAMMA_HOST", "https://gamma-api.polymarket.com")
-            .env("POLYMARKET_DATA_API_HOST", "https://data-api.polymarket.com")
+            .env(
+                "POLYMARKET_DATA_API_HOST",
+                "https://data-api.polymarket.com",
+            )
             .env("POLYMARKET_RTDS_URL", "wss://ws-live-data.polymarket.com")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::from(err))
@@ -1156,19 +1442,32 @@ async fn killed_capture_restarts_with_a_new_snapshot() {
             .expect("spawn capture")
     };
     let mut first = spawn();
-    let saw_open = wait_until(&pool, "SELECT COUNT(*) FROM clob_capture_segments WHERE status = 'capturing'", 1, 30).await;
-    let status: String = sqlx::query_scalar("SELECT connection_status FROM clob_capture_health WHERE id = 1")
-        .fetch_one(&pool)
-        .await
-        .unwrap_or_else(|_| "unknown".into());
+    let saw_open = wait_until(
+        &pool,
+        "SELECT COUNT(*) FROM clob_capture_segments WHERE status = 'capturing'",
+        1,
+        30,
+    )
+    .await;
+    let status: String =
+        sqlx::query_scalar("SELECT connection_status FROM clob_capture_health WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_else(|_| "unknown".into());
     let _ = first.kill();
     let _ = first.wait();
     if !saw_open {
         kill_stale_capture_binaries();
         let mut tx = pool.begin().await.unwrap();
-        set_settings(&mut tx, false, prefs.0.warn_bytes, prefs.0.limit_bytes, prefs.0.free_floor_bytes)
-            .await
-            .unwrap();
+        set_settings(
+            &mut tx,
+            false,
+            prefs.0.warn_bytes,
+            prefs.0.limit_bytes,
+            prefs.0.free_floor_bytes,
+        )
+        .await
+        .unwrap();
         remove_watch(&mut tx, prefs.1).await.unwrap();
         tx.commit().await.unwrap();
         let detail: String = std::fs::read_to_string(&stderr_path).unwrap_or_default();
@@ -1200,20 +1499,37 @@ async fn killed_capture_restarts_with_a_new_snapshot() {
     kill_stale_capture_binaries();
     {
         let mut tx = pool.begin().await.unwrap();
-        set_settings(&mut tx, false, prefs.0.warn_bytes, prefs.0.limit_bytes, prefs.0.free_floor_bytes)
-            .await
-            .unwrap();
+        set_settings(
+            &mut tx,
+            false,
+            prefs.0.warn_bytes,
+            prefs.0.limit_bytes,
+            prefs.0.free_floor_bytes,
+        )
+        .await
+        .unwrap();
         remove_watch(&mut tx, prefs.1).await.unwrap();
         tx.commit().await.unwrap();
     }
     let _ = std::fs::remove_dir_all(&dir);
-    let rotation_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clob_capture_gaps WHERE reason = 'session_rotation'")
+    let rotation_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM clob_capture_gaps WHERE reason = 'session_rotation'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let fills_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills")
         .fetch_one(&pool)
         .await
         .unwrap();
-    let fills_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills").fetch_one(&pool).await.unwrap();
-    let orders_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orders").fetch_one(&pool).await.unwrap();
-    assert!(recovered, "restart did not mark the killed segment interrupted");
+    let orders_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orders")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        recovered,
+        "restart did not mark the killed segment interrupted"
+    );
     assert!(fresh_snapshot, "restart did not flush a new snapshot");
     assert_eq!(rotation_before, rotation_after);
     assert_eq!(fills_before, fills_after);
@@ -1244,8 +1560,16 @@ async fn event_group_lists_nested_markets() {
             icon_url: None,
             neg_risk: false,
             outcomes: vec![
-                OutcomeToken { index: 0, name: "Yes".into(), token_id: format!("y{i}") },
-                OutcomeToken { index: 1, name: "No".into(), token_id: format!("n{i}") },
+                OutcomeToken {
+                    index: 0,
+                    name: "Yes".into(),
+                    token_id: format!("y{i}"),
+                },
+                OutcomeToken {
+                    index: 1,
+                    name: "No".into(),
+                    token_id: format!("n{i}"),
+                },
             ],
         })
         .collect();
@@ -1269,7 +1593,10 @@ async fn event_group_lists_nested_markets() {
     let items = body["items"].as_array().expect("items");
     let group = items
         .iter()
-        .find(|row| row.get("kind").and_then(|v| v.as_str()) == Some("event_group") && row.get("gamma_event_id").and_then(|v| v.as_str()) == Some(gamma.as_str()))
+        .find(|row| {
+            row.get("kind").and_then(|v| v.as_str()) == Some("event_group")
+                && row.get("gamma_event_id").and_then(|v| v.as_str()) == Some(gamma.as_str())
+        })
         .expect("event group row");
     assert_eq!(group["market_count"].as_u64(), Some(18));
     assert_eq!(group["markets"].as_array().unwrap().len(), 18);
@@ -1279,11 +1606,12 @@ async fn event_group_lists_nested_markets() {
     }));
     {
         let mut tx = pool.begin().await.unwrap();
-        let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM clob_capture_watchlist WHERE gamma_event_id = $1")
-            .bind(&gamma)
-            .fetch_all(&mut *tx)
-            .await
-            .unwrap();
+        let ids: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM clob_capture_watchlist WHERE gamma_event_id = $1")
+                .bind(&gamma)
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
         for id in ids {
             remove_watch(&mut tx, id).await.unwrap();
         }
@@ -1322,14 +1650,18 @@ async fn gamma_event_recording_bulk() {
     }
     tx.commit().await.unwrap();
     let mut tx = pool.begin().await.unwrap();
-    let updated = set_gamma_event_recording(&mut tx, &gamma, false).await.unwrap();
-    assert_eq!(updated, 3);
-    tx.commit().await.unwrap();
-    let enabled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clob_capture_watchlist WHERE gamma_event_id = $1 AND record_enabled")
-        .bind(&gamma)
-        .fetch_one(&pool)
+    let updated = set_gamma_event_recording(&mut tx, &gamma, false)
         .await
         .unwrap();
+    assert_eq!(updated, 3);
+    tx.commit().await.unwrap();
+    let enabled: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM clob_capture_watchlist WHERE gamma_event_id = $1 AND record_enabled",
+    )
+    .bind(&gamma)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(enabled, 0);
 }
 

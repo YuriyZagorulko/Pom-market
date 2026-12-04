@@ -12,7 +12,9 @@ use rust_decimal::Decimal;
 use crate::gdsm::{paper_10k, QuoteMode, SimMode};
 
 use super::catalog::{Catalog, MarketEntry, TokenEntry};
-use super::execute::{preflight, run_gdsm, validate_market, Coverage, MarketSpec, Resume, RunOutput, RunSpec};
+use super::execute::{
+    preflight, run_gdsm, validate_market, Coverage, MarketSpec, Resume, RunOutput, RunSpec,
+};
 use super::replay::{sort_events, visible_book, ReplayEvent, ReplayKind};
 
 const BASE_MS: i64 = 1_700_000_000_000;
@@ -91,17 +93,41 @@ fn pair_books(second: i64) -> Vec<ReplayEvent> {
     ]
 }
 
-fn trade(token: &str, ts_ms: i64, ordinal: i64, id: &str, price: &str, size: &str, sell: bool) -> ReplayEvent {
-    ev(ts_ms, ordinal, token, 1, token, ReplayKind::Trade { id: id.into(), price: dec(price), size: dec(size), aggressor_sell: sell })
+fn trade(
+    token: &str,
+    ts_ms: i64,
+    ordinal: i64,
+    id: &str,
+    price: &str,
+    size: &str,
+    sell: bool,
+) -> ReplayEvent {
+    ev(
+        ts_ms,
+        ordinal,
+        token,
+        1,
+        token,
+        ReplayKind::Trade {
+            id: id.into(),
+            price: dec(price),
+            size: dec(size),
+            aggressor_sell: sell,
+        },
+    )
 }
 
 fn run(events: Vec<ReplayEvent>, spec: &RunSpec) -> RunOutput {
     run_gdsm(events, spec, None).unwrap()
 }
 
-fn run_with_audit(events: Vec<ReplayEvent>, spec: &RunSpec) -> (RunOutput, Vec<super::execute::StepAuditEnvelope>) {
+fn run_with_audit(
+    events: Vec<ReplayEvent>,
+    spec: &RunSpec,
+) -> (RunOutput, Vec<super::execute::StepAuditEnvelope>) {
     let mut audit = Some(Vec::new());
-    let output = super::execute::run_gdsm_with_records(events, spec, None, &mut None, &mut audit).unwrap();
+    let output =
+        super::execute::run_gdsm_with_records(events, spec, None, &mut None, &mut audit).unwrap();
     (output, audit.unwrap_or_default())
 }
 
@@ -128,8 +154,24 @@ fn flat_tape() -> Vec<ReplayEvent> {
     for second in 0..4 {
         events.extend(pair_books(second));
     }
-    events.push(trade("yes-tok", BASE_MS + 2_000, 5, "yes-print", "0.39", "100", true));
-    events.push(trade("no-tok", BASE_MS + 2_000, 5, "no-print", "0.49", "80", true));
+    events.push(trade(
+        "yes-tok",
+        BASE_MS + 2_000,
+        5,
+        "yes-print",
+        "0.39",
+        "100",
+        true,
+    ));
+    events.push(trade(
+        "no-tok",
+        BASE_MS + 2_000,
+        5,
+        "no-print",
+        "0.49",
+        "80",
+        true,
+    ));
     events
 }
 
@@ -142,12 +184,20 @@ fn replay_audit_decisions_are_deterministic_across_two_runs() {
     let left_ids: Vec<String> = left
         .1
         .iter()
-        .flat_map(|env| env.decisions.iter().map(|row| format!("{}:{}:{}", env.step_index, row.seq, row.action)))
+        .flat_map(|env| {
+            env.decisions
+                .iter()
+                .map(|row| format!("{}:{}:{}", env.step_index, row.seq, row.action))
+        })
         .collect();
     let right_ids: Vec<String> = right
         .1
         .iter()
-        .flat_map(|env| env.decisions.iter().map(|row| format!("{}:{}:{}", env.step_index, row.seq, row.action)))
+        .flat_map(|env| {
+            env.decisions
+                .iter()
+                .map(|row| format!("{}:{}:{}", env.step_index, row.seq, row.action))
+        })
         .collect();
     assert_eq!(left_ids, right_ids);
     assert_eq!(left.0.report.fingerprint, right.0.report.fingerprint);
@@ -162,7 +212,10 @@ fn replay_audits_include_rejected_alternatives_on_quote_rejects() {
         .iter()
         .flat_map(|env| env.decisions.iter())
         .find(|row| row.action == "REJECT_QUOTE_CAPITAL_LIMIT" || row.action == "REJECT");
-    assert!(capital_reject.is_some(), "expected capital-related reject audit");
+    assert!(
+        capital_reject.is_some(),
+        "expected capital-related reject audit"
+    );
     assert!(
         capital_reject
             .unwrap()
@@ -183,15 +236,27 @@ fn replay_audit_tracks_fill_merge_and_hold_cycles() {
         .collect();
     assert!(actions.iter().any(|row| row.starts_with("FILL_")));
     assert!(actions.iter().any(|row| row == "MERGE"));
-    assert!(envelopes.iter().all(|env| !env.triggers.is_empty() || env.historical_ts > 0));
+    assert!(envelopes
+        .iter()
+        .all(|env| !env.triggers.is_empty() || env.historical_ts > 0));
     assert!(output.state.merges.len() >= 1);
 }
 
 #[test]
 fn manual_fill_merge_and_residual_match_the_hand_calculation() {
     let output = run(flat_tape(), &spec("10000", 0, SimMode::Conservative));
-    let yes = output.state.fills.iter().find(|fill| fill.leg == crate::gdsm::Leg::Yes).unwrap();
-    let no = output.state.fills.iter().find(|fill| fill.leg == crate::gdsm::Leg::No).unwrap();
+    let yes = output
+        .state
+        .fills
+        .iter()
+        .find(|fill| fill.leg == crate::gdsm::Leg::Yes)
+        .unwrap();
+    let no = output
+        .state
+        .fills
+        .iter()
+        .find(|fill| fill.leg == crate::gdsm::Leg::No)
+        .unwrap();
     assert_eq!(yes.price, dec("0.39"));
     assert_eq!(yes.shares, dec("100"));
     assert_eq!(yes.fee, Decimal::ZERO);
@@ -212,7 +277,15 @@ fn manual_fill_merge_and_residual_match_the_hand_calculation() {
     assert_eq!(output.report.fees, Decimal::ZERO);
     assert_eq!(output.report.max_drawdown, Decimal::ZERO);
     assert!(output.state.capital.identity_ok());
-    assert!(output.state.orders.iter().filter(|order| order.live()).count() >= 2);
+    assert!(
+        output
+            .state
+            .orders
+            .iter()
+            .filter(|order| order.live())
+            .count()
+            >= 2
+    );
 }
 
 #[test]
@@ -220,34 +293,117 @@ fn equal_timestamps_keep_every_row_and_the_later_ordinal_wins_the_book() {
     let mut events = pair_books(0);
     events.push(book("yes-tok", BASE_MS, 8, "0.30", "0.32", "1000"));
     events.push(book("yes-tok", BASE_MS, 3, "0.40", "0.42", "1000"));
-    events.push(trade("yes-tok", BASE_MS, 4, "same-second", "0.29", "100", true));
+    events.push(trade(
+        "yes-tok",
+        BASE_MS,
+        4,
+        "same-second",
+        "0.29",
+        "100",
+        true,
+    ));
     events.reverse();
     let once = run(events.clone(), &spec("10000", 0, SimMode::Conservative));
     let twice = run(events, &spec("10000", 0, SimMode::Conservative));
     same(&once, &twice);
-    assert_eq!(once.report.fills, 0, "a print cannot fill the quote placed in its own second");
-    let yes = once.state.orders.iter().find(|order| order.leg == crate::gdsm::Leg::Yes).unwrap();
+    assert_eq!(
+        once.report.fills, 0,
+        "a print cannot fill the quote placed in its own second"
+    );
+    let yes = once
+        .state
+        .orders
+        .iter()
+        .find(|order| order.leg == crate::gdsm::Leg::Yes)
+        .unwrap();
     assert_eq!(yes.limit, dec("0.30"));
     let mut next = pair_books(1);
-    next.push(trade("yes-tok", BASE_MS + 1_000, 4, "later", "0.29", "100", true));
+    next.push(trade(
+        "yes-tok",
+        BASE_MS + 1_000,
+        4,
+        "later",
+        "0.29",
+        "100",
+        true,
+    ));
     next.extend(pair_books(0));
     next.push(book("yes-tok", BASE_MS, 8, "0.30", "0.32", "1000"));
     let later = run(next, &spec("10000", 0, SimMode::Conservative));
-    let fill = later.state.fills.iter().find(|fill| fill.price == dec("0.29")).unwrap();
+    let fill = later
+        .state
+        .fills
+        .iter()
+        .find(|fill| fill.price == dec("0.29"))
+        .unwrap();
     assert_eq!(fill.shares, dec("100"));
-    assert!(later.state.fills.iter().all(|fill| fill.price == dec("0.29") || fill.price == dec("0.49")));
+    assert!(later
+        .state
+        .fills
+        .iter()
+        .all(|fill| fill.price == dec("0.29") || fill.price == dec("0.49")));
 }
 
 #[test]
 fn sort_uses_ordinal_then_segment_and_hides_the_future() {
     let mut events = vec![
-        ev(BASE_MS, 2, "b", 0, "yes-tok", ReplayKind::Level { bid: true, price: dec("0.41"), size: dec("5") }),
-        ev(BASE_MS, 2, "a", 1, "yes-tok", ReplayKind::Level { bid: true, price: dec("0.41"), size: dec("9") }),
-        ev(BASE_MS, 1, "z", 0, "yes-tok", ReplayKind::Book { bids: vec![(dec("0.40"), dec("1"))], asks: vec![(dec("0.42"), dec("1"))], tick: dec("0.01") }),
-        ev(BASE_MS + 5_000, 0, "a", 0, "yes-tok", ReplayKind::Level { bid: true, price: dec("0.10"), size: dec("1") }),
+        ev(
+            BASE_MS,
+            2,
+            "b",
+            0,
+            "yes-tok",
+            ReplayKind::Level {
+                bid: true,
+                price: dec("0.41"),
+                size: dec("5"),
+            },
+        ),
+        ev(
+            BASE_MS,
+            2,
+            "a",
+            1,
+            "yes-tok",
+            ReplayKind::Level {
+                bid: true,
+                price: dec("0.41"),
+                size: dec("9"),
+            },
+        ),
+        ev(
+            BASE_MS,
+            1,
+            "z",
+            0,
+            "yes-tok",
+            ReplayKind::Book {
+                bids: vec![(dec("0.40"), dec("1"))],
+                asks: vec![(dec("0.42"), dec("1"))],
+                tick: dec("0.01"),
+            },
+        ),
+        ev(
+            BASE_MS + 5_000,
+            0,
+            "a",
+            0,
+            "yes-tok",
+            ReplayKind::Level {
+                bid: true,
+                price: dec("0.10"),
+                size: dec("1"),
+            },
+        ),
     ];
     sort_events(&mut events);
-    assert_eq!(events.iter().map(|event| (event.ordinal, event.segment_sha.as_str(), event.row_index)).collect::<Vec<_>>(), vec![(1, "z", 0), (2, "a", 1), (2, "b", 0), (0, "a", 0)]);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| (event.ordinal, event.segment_sha.as_str(), event.row_index))
+            .collect::<Vec<_>>(),
+        vec![(1, "z", 0), (2, "a", 1), (2, "b", 0), (0, "a", 0)]
+    );
     let (bids, _) = visible_book(&events, "yes-tok", BASE_MS);
     assert_eq!(bids[0].1, dec("5"));
     let (early, _) = visible_book(&events, "yes-tok", BASE_MS - 1);
@@ -258,13 +414,35 @@ fn sort_uses_ordinal_then_segment_and_hides_the_future() {
 fn partial_fills_fees_cancel_and_reopen_keep_the_cash_identity() {
     let mut events = pair_books(0);
     events.extend(pair_books(1));
-    events.push(trade("yes-tok", BASE_MS + 2_000, 2, "p1", "0.39", "10", true));
+    events.push(trade(
+        "yes-tok",
+        BASE_MS + 2_000,
+        2,
+        "p1",
+        "0.39",
+        "10",
+        true,
+    ));
     events.extend(pair_books(2));
-    events.push(trade("yes-tok", BASE_MS + 3_000, 2, "p2", "0.39", "15", true));
+    events.push(trade(
+        "yes-tok",
+        BASE_MS + 3_000,
+        2,
+        "p2",
+        "0.39",
+        "15",
+        true,
+    ));
     events.extend(pair_books(3));
     let mut priced = spec("10000", 100, SimMode::Conservative);
     let output = run(events, &priced);
-    let yes: Decimal = output.state.fills.iter().filter(|fill| fill.leg == crate::gdsm::Leg::Yes).map(|fill| fill.shares).sum();
+    let yes: Decimal = output
+        .state
+        .fills
+        .iter()
+        .filter(|fill| fill.leg == crate::gdsm::Leg::Yes)
+        .map(|fill| fill.shares)
+        .sum();
     assert_eq!(yes, dec("25"));
     assert_eq!(output.report.fees, dec("0.0975"));
     assert_eq!(output.report.partial_fills, 1);
@@ -277,15 +455,52 @@ fn partial_fills_fees_cancel_and_reopen_keep_the_cash_identity() {
 
     let mut gap = pair_books(0);
     gap.extend(pair_books(1));
-    gap.push(trade("yes-tok", BASE_MS + 2_000, 2, "only", "0.39", "10", true));
+    gap.push(trade(
+        "yes-tok",
+        BASE_MS + 2_000,
+        2,
+        "only",
+        "0.39",
+        "10",
+        true,
+    ));
     gap.extend(pair_books(2));
-    gap.push(ev(BASE_MS + 3_000, 1, "yes-tok", 3, "yes-tok", ReplayKind::Gap { reason: "disconnect".into() }));
-    gap.push(ev(BASE_MS + 5_000, 1, "yes-tok", 4, "yes-tok", ReplayKind::Trade { id: "during-gap".into(), price: dec("0.01"), size: dec("100"), aggressor_sell: true }));
+    gap.push(ev(
+        BASE_MS + 3_000,
+        1,
+        "yes-tok",
+        3,
+        "yes-tok",
+        ReplayKind::Gap {
+            reason: "disconnect".into(),
+        },
+    ));
+    gap.push(ev(
+        BASE_MS + 5_000,
+        1,
+        "yes-tok",
+        4,
+        "yes-tok",
+        ReplayKind::Trade {
+            id: "during-gap".into(),
+            price: dec("0.01"),
+            size: dec("100"),
+            aggressor_sell: true,
+        },
+    ));
     priced.config.fee_bps = 0;
     let halted = run(gap, &priced);
     assert_eq!(halted.state.markets["cond"].yes_shares, dec("10"));
-    assert!(halted.state.fills.iter().all(|fill| fill.price == dec("0.39")));
-    assert!(halted.state.orders.iter().any(|order| order.status == crate::gdsm::OrderStatus::Cancelled));
+    assert!(halted
+        .state
+        .fills
+        .iter()
+        .all(|fill| fill.price == dec("0.39")));
+    assert!(halted
+        .state
+        .orders
+        .iter()
+        .any(|order| order.status == crate::gdsm::OrderStatus::Cancelled));
     assert_eq!(halted.state.capital.reserved, Decimal::ZERO);
     assert_eq!(halted.state.capital.invested, dec("3.9"));
     assert_eq!(halted.state.capital.available, dec("9996.1"));
@@ -313,32 +528,86 @@ fn optimistic_fills_at_the_touch_and_conservative_does_not() {
     let mut events = Vec::new();
     events.extend(pair_books(0));
     events.extend(pair_books(1));
-    events.push(trade("yes-tok", BASE_MS + 1_000, 9, "touch", "0.40", "1100", true));
+    events.push(trade(
+        "yes-tok",
+        BASE_MS + 1_000,
+        9,
+        "touch",
+        "0.40",
+        "1100",
+        true,
+    ));
     let conservative = run(events.clone(), &spec("10000", 0, SimMode::Conservative));
     let optimistic = run(events, &spec("10000", 0, SimMode::Optimistic));
-    assert!(conservative.state.fills.iter().all(|fill| fill.price != dec("0.40")));
-    let fill = optimistic.state.fills.iter().find(|fill| fill.price == dec("0.40")).unwrap();
+    assert!(conservative
+        .state
+        .fills
+        .iter()
+        .all(|fill| fill.price != dec("0.40")));
+    let fill = optimistic
+        .state
+        .fills
+        .iter()
+        .find(|fill| fill.price == dec("0.40"))
+        .unwrap();
     assert_eq!(fill.shares, dec("100"));
     assert_eq!(fill.quality, crate::gdsm::FillQuality::EstimatedQueue);
-    assert_ne!(conservative.report.fingerprint, optimistic.report.fingerprint);
+    assert_ne!(
+        conservative.report.fingerprint,
+        optimistic.report.fingerprint
+    );
 }
 
 #[test]
 fn duplicate_and_foreign_prints_do_not_create_extra_shares() {
     let mut events = flat_tape();
-    events.push(trade("yes-tok", BASE_MS + 2_000, 6, "yes-print", "0.39", "100", true));
-    events.push(trade("stranger", BASE_MS + 2_000, 7, "foreign", "0.01", "500", true));
+    events.push(trade(
+        "yes-tok",
+        BASE_MS + 2_000,
+        6,
+        "yes-print",
+        "0.39",
+        "100",
+        true,
+    ));
+    events.push(trade(
+        "stranger",
+        BASE_MS + 2_000,
+        7,
+        "foreign",
+        "0.01",
+        "500",
+        true,
+    ));
     let output = run(events, &spec("10000", 0, SimMode::Conservative));
-    let yes: Decimal = output.state.fills.iter().filter(|fill| fill.leg == crate::gdsm::Leg::Yes).map(|fill| fill.shares).sum();
+    let yes: Decimal = output
+        .state
+        .fills
+        .iter()
+        .filter(|fill| fill.leg == crate::gdsm::Leg::Yes)
+        .map(|fill| fill.shares)
+        .sum();
     assert_eq!(yes, dec("100"));
-    assert!(output.state.fills.iter().all(|fill| fill.price != dec("0.01")));
+    assert!(output
+        .state
+        .fills
+        .iter()
+        .all(|fill| fill.price != dec("0.01")));
 }
 
 #[test]
 fn buy_aggressor_does_not_fill_a_resting_bid() {
     let mut events = pair_books(0);
     events.extend(pair_books(1));
-    events.push(trade("yes-tok", BASE_MS + 1_000, 4, "buy", "0.39", "100", false));
+    events.push(trade(
+        "yes-tok",
+        BASE_MS + 1_000,
+        4,
+        "buy",
+        "0.39",
+        "100",
+        false,
+    ));
     let output = run(events, &spec("10000", 0, SimMode::Conservative));
     assert!(output.state.fills.is_empty());
 }
@@ -346,8 +615,24 @@ fn buy_aggressor_does_not_fill_a_resting_bid() {
 #[test]
 fn a_second_round_merges_again_without_reusing_the_first_print() {
     let mut events = flat_tape();
-    events.push(trade("yes-tok", BASE_MS + 3_000, 6, "yes-2", "0.39", "100", true));
-    events.push(trade("no-tok", BASE_MS + 3_000, 6, "no-2", "0.49", "80", true));
+    events.push(trade(
+        "yes-tok",
+        BASE_MS + 3_000,
+        6,
+        "yes-2",
+        "0.39",
+        "100",
+        true,
+    ));
+    events.push(trade(
+        "no-tok",
+        BASE_MS + 3_000,
+        6,
+        "no-2",
+        "0.49",
+        "80",
+        true,
+    ));
     let output = run(events, &spec("10000", 0, SimMode::Conservative));
     assert_eq!(output.state.merges.len(), 2);
     assert_eq!(output.report.open_inventory[0].paired, Decimal::ZERO);
@@ -359,33 +644,118 @@ fn a_second_round_merges_again_without_reusing_the_first_print() {
 
 #[test]
 fn gaps_block_decisions_until_both_books_return_and_positions_remain() {
-    let mut before = vec![ev(BASE_MS, 1, "yes-tok", 0, "yes-tok", ReplayKind::Gap { reason: "before".into() })];
+    let mut before = vec![ev(
+        BASE_MS,
+        1,
+        "yes-tok",
+        0,
+        "yes-tok",
+        ReplayKind::Gap {
+            reason: "before".into(),
+        },
+    )];
     before.extend(pair_books(2));
-    before.push(trade("yes-tok", BASE_MS + 3_000, 4, "after-gap", "0.39", "100", true));
+    before.push(trade(
+        "yes-tok",
+        BASE_MS + 3_000,
+        4,
+        "after-gap",
+        "0.39",
+        "100",
+        true,
+    ));
     before.extend(pair_books(3));
     let opened = run(before, &spec("10000", 0, SimMode::Conservative));
-    assert!(opened.state.fills.iter().any(|fill| fill.price == dec("0.39")));
-    assert!(opened.state.fills.iter().all(|fill| fill.price != Decimal::ZERO));
+    assert!(opened
+        .state
+        .fills
+        .iter()
+        .any(|fill| fill.price == dec("0.39")));
+    assert!(opened
+        .state
+        .fills
+        .iter()
+        .all(|fill| fill.price != Decimal::ZERO));
 
     let mut only_yes = pair_books(0);
-    only_yes.push(ev(BASE_MS + 1_000, 1, "yes-tok", 2, "yes-tok", ReplayKind::Gap { reason: "yes-only".into() }));
-    only_yes.push(trade("yes-tok", BASE_MS + 1_000, 3, "ghost", "0.39", "100", true));
+    only_yes.push(ev(
+        BASE_MS + 1_000,
+        1,
+        "yes-tok",
+        2,
+        "yes-tok",
+        ReplayKind::Gap {
+            reason: "yes-only".into(),
+        },
+    ));
+    only_yes.push(trade(
+        "yes-tok",
+        BASE_MS + 1_000,
+        3,
+        "ghost",
+        "0.39",
+        "100",
+        true,
+    ));
     let yes_gap = run(only_yes, &spec("10000", 0, SimMode::Conservative));
     assert!(yes_gap.state.fills.is_empty());
     assert!(yes_gap.report.gaps >= 1);
 
     let mut only_no = pair_books(0);
-    only_no.push(ev(BASE_MS + 1_000, 1, "no-tok", 2, "no-tok", ReplayKind::Gap { reason: "no-only".into() }));
+    only_no.push(ev(
+        BASE_MS + 1_000,
+        1,
+        "no-tok",
+        2,
+        "no-tok",
+        ReplayKind::Gap {
+            reason: "no-only".into(),
+        },
+    ));
     let no_gap = run(only_no, &spec("10000", 0, SimMode::Conservative));
-    assert!(no_gap.state.markets.values().all(|market| market.yes_shares == Decimal::ZERO && market.no_shares == Decimal::ZERO) || no_gap.state.markets.is_empty() || no_gap.state.fills.is_empty());
+    assert!(
+        no_gap
+            .state
+            .markets
+            .values()
+            .all(|market| market.yes_shares == Decimal::ZERO && market.no_shares == Decimal::ZERO)
+            || no_gap.state.markets.is_empty()
+            || no_gap.state.fills.is_empty()
+    );
 
     let mut recover = pair_books(0);
-    recover.push(ev(BASE_MS + 1_000, 1, "yes-tok", 2, "yes-tok", ReplayKind::Gap { reason: "down".into() }));
-    recover.push(ev(BASE_MS + 1_000, 1, "no-tok", 2, "no-tok", ReplayKind::Gap { reason: "down".into() }));
+    recover.push(ev(
+        BASE_MS + 1_000,
+        1,
+        "yes-tok",
+        2,
+        "yes-tok",
+        ReplayKind::Gap {
+            reason: "down".into(),
+        },
+    ));
+    recover.push(ev(
+        BASE_MS + 1_000,
+        1,
+        "no-tok",
+        2,
+        "no-tok",
+        ReplayKind::Gap {
+            reason: "down".into(),
+        },
+    ));
     recover.extend(pair_books(4));
     let back = run(recover, &spec("10000", 0, SimMode::Conservative));
-    assert!(back.state.orders.iter().any(|order| order.placed_ts == BASE + 4 && order.live()));
-    assert!(back.state.orders.iter().any(|order| order.status == crate::gdsm::OrderStatus::Cancelled));
+    assert!(back
+        .state
+        .orders
+        .iter()
+        .any(|order| order.placed_ts == BASE + 4 && order.live()));
+    assert!(back
+        .state
+        .orders
+        .iter()
+        .any(|order| order.status == crate::gdsm::OrderStatus::Cancelled));
 }
 
 #[test]
@@ -413,7 +783,11 @@ fn expiration_stops_trading_and_must_be_explicit() {
     expired.markets[0].end_ts = BASE + 2;
     let output = run(flat_tape(), &expired);
     assert!(output.state.fills.is_empty());
-    assert!(output.state.orders.iter().all(|order| order.placed_ts < BASE + 2));
+    assert!(output
+        .state
+        .orders
+        .iter()
+        .all(|order| order.placed_ts < BASE + 2));
 
     expired.markets[0].end_ts = 0;
     assert!(run_gdsm(flat_tape(), &expired, None).is_err());
@@ -433,21 +807,46 @@ fn pause_resume_and_a_restart_match_the_continuous_run() {
     assert!(paused.report.stopped);
     assert!(paused.state.fills.is_empty());
     let carried = Resume::carry(&paused);
-    let resumed = run_gdsm(events.clone(), &spec("10000", 0, SimMode::Conservative), Some(carried.clone())).unwrap();
+    let resumed = run_gdsm(
+        events.clone(),
+        &spec("10000", 0, SimMode::Conservative),
+        Some(carried.clone()),
+    )
+    .unwrap();
     same(&resumed, &full);
     let encoded = serde_json::to_string(&carried).unwrap();
     let decoded: Resume = serde_json::from_str(&encoded).unwrap();
-    let restarted = run_gdsm(events.clone(), &spec("10000", 0, SimMode::Conservative), Some(decoded)).unwrap();
+    let restarted = run_gdsm(
+        events.clone(),
+        &spec("10000", 0, SimMode::Conservative),
+        Some(decoded),
+    )
+    .unwrap();
     same(&restarted, &full);
-    let again = run_gdsm(events, &spec("10000", 0, SimMode::Conservative), Some(Resume::carry(&full))).unwrap();
+    let again = run_gdsm(
+        events,
+        &spec("10000", 0, SimMode::Conservative),
+        Some(Resume::carry(&full)),
+    )
+    .unwrap();
     same(&again, &full);
 
     let mut bad = Resume::carry(&paused);
     bad.state.capital.bankroll = dec("1");
-    assert!(run_gdsm(flat_tape(), &spec("10000", 0, SimMode::Conservative), Some(bad)).is_err());
+    assert!(run_gdsm(
+        flat_tape(),
+        &spec("10000", 0, SimMode::Conservative),
+        Some(bad)
+    )
+    .is_err());
     let mut past = Resume::carry(&paused);
     past.next_step = 99;
-    assert!(run_gdsm(flat_tape(), &spec("10000", 0, SimMode::Conservative), Some(past)).is_err());
+    assert!(run_gdsm(
+        flat_tape(),
+        &spec("10000", 0, SimMode::Conservative),
+        Some(past)
+    )
+    .is_err());
 }
 
 #[test]
@@ -455,13 +854,26 @@ fn a_jump_between_pause_and_resume_still_matches() {
     let mut events = pair_books(0);
     events.push(book("yes-tok", BASE_MS + 1_000, 1, "0.50", "0.52", "1000"));
     events.push(book("no-tok", BASE_MS + 1_000, 1, "0.50", "0.52", "1000"));
-    events.push(trade("yes-tok", BASE_MS + 3_000, 4, "after-jump", "0.39", "100", true));
+    events.push(trade(
+        "yes-tok",
+        BASE_MS + 3_000,
+        4,
+        "after-jump",
+        "0.39",
+        "100",
+        true,
+    ));
     events.extend(pair_books(3));
     let full = run(events.clone(), &spec("10000", 0, SimMode::Conservative));
     let mut stop = spec("10000", 0, SimMode::Conservative);
     stop.max_steps = Some(1);
     let paused = run(events.clone(), &stop);
-    let resumed = run_gdsm(events, &spec("10000", 0, SimMode::Conservative), Some(Resume::carry(&paused))).unwrap();
+    let resumed = run_gdsm(
+        events,
+        &spec("10000", 0, SimMode::Conservative),
+        Some(Resume::carry(&paused)),
+    )
+    .unwrap();
     same(&resumed, &full);
     assert!(full.state.fills.is_empty());
 }
@@ -482,16 +894,32 @@ fn fingerprint_changes_with_market_config_and_execution() {
     let mut mode = base.clone();
     mode.sim_mode = SimMode::Optimistic;
     assert_ne!(key, super::execute::idempotency_key(&fee, &["seg".into()]));
-    assert_ne!(key, super::execute::idempotency_key(&ended, &["seg".into()]));
-    assert_ne!(key, super::execute::idempotency_key(&swapped, &["seg".into()]));
+    assert_ne!(
+        key,
+        super::execute::idempotency_key(&ended, &["seg".into()])
+    );
+    assert_ne!(
+        key,
+        super::execute::idempotency_key(&swapped, &["seg".into()])
+    );
     assert_ne!(key, super::execute::idempotency_key(&mode, &["seg".into()]));
-    assert_ne!(key, super::execute::idempotency_key(&base, &["other".into()]));
-    assert_eq!(super::execute::idempotency_key(&base, &["b".into(), "a".into()]), super::execute::idempotency_key(&base, &["a".into(), "b".into()]));
+    assert_ne!(
+        key,
+        super::execute::idempotency_key(&base, &["other".into()])
+    );
+    assert_eq!(
+        super::execute::idempotency_key(&base, &["b".into(), "a".into()]),
+        super::execute::idempotency_key(&base, &["a".into(), "b".into()])
+    );
 
     let swapped_run = run(flat_tape(), &swapped);
     let straight = run(flat_tape(), &base);
     assert_ne!(swapped_run.report.fingerprint, straight.report.fingerprint);
-    assert!(swapped_run.state.fills.iter().any(|fill| fill.leg == crate::gdsm::Leg::No && fill.price == dec("0.39")));
+    assert!(swapped_run
+        .state
+        .fills
+        .iter()
+        .any(|fill| fill.leg == crate::gdsm::Leg::No && fill.price == dec("0.39")));
 }
 
 #[test]
@@ -503,23 +931,70 @@ fn preflight_rejects_trade_only_gaps_and_a_short_period() {
         min_ts_ms: Some(BASE_MS),
         max_ts_ms: Some(BASE_MS + 4_000),
         tokens: [
-            ("yes-tok".into(), TokenEntry { token_id: "yes-tok".into(), books: 2, ..TokenEntry::default() }),
-            ("no-tok".into(), TokenEntry { token_id: "no-tok".into(), books: 2, ..TokenEntry::default() }),
+            (
+                "yes-tok".into(),
+                TokenEntry {
+                    token_id: "yes-tok".into(),
+                    books: 2,
+                    ..TokenEntry::default()
+                },
+            ),
+            (
+                "no-tok".into(),
+                TokenEntry {
+                    token_id: "no-tok".into(),
+                    books: 2,
+                    ..TokenEntry::default()
+                },
+            ),
         ]
         .into(),
         ..MarketEntry::default()
     };
-    let catalog = Catalog { indexed: true, markets: [("cond".into(), entry)].into(), ..Catalog::default() };
+    let catalog = Catalog {
+        indexed: true,
+        markets: [("cond".into(), entry)].into(),
+        ..Catalog::default()
+    };
     let markets = spec("10000", 0, SimMode::Conservative).markets;
-    let ready = preflight(&catalog, &markets, &["polymarket_clob/l2_capture".into()], &Coverage { from_ms: Some(BASE_MS), to_ms: Some(BASE_MS + 4_000) });
+    let ready = preflight(
+        &catalog,
+        &markets,
+        &["polymarket_clob/l2_capture".into()],
+        &Coverage {
+            from_ms: Some(BASE_MS),
+            to_ms: Some(BASE_MS + 4_000),
+        },
+    );
     assert!(ready.ready, "{:?}", ready.reasons);
-    let early = preflight(&catalog, &markets, &["polymarket_clob/l2_capture".into()], &Coverage { from_ms: Some(BASE_MS - 1), to_ms: None });
+    let early = preflight(
+        &catalog,
+        &markets,
+        &["polymarket_clob/l2_capture".into()],
+        &Coverage {
+            from_ms: Some(BASE_MS - 1),
+            to_ms: None,
+        },
+    );
     assert!(!early.ready);
-    let late = preflight(&catalog, &markets, &["polymarket_clob/l2_capture".into()], &Coverage { from_ms: None, to_ms: Some(BASE_MS + 5_000) });
+    let late = preflight(
+        &catalog,
+        &markets,
+        &["polymarket_clob/l2_capture".into()],
+        &Coverage {
+            from_ms: None,
+            to_ms: Some(BASE_MS + 5_000),
+        },
+    );
     assert!(!late.ready);
     let mut gappy = catalog.clone();
     gappy.markets.get_mut("cond").unwrap().gaps = 2;
-    let blocked = preflight(&gappy, &markets, &["polymarket_clob/l2_capture".into()], &Coverage::default());
+    let blocked = preflight(
+        &gappy,
+        &markets,
+        &["polymarket_clob/l2_capture".into()],
+        &Coverage::default(),
+    );
     assert!(!blocked.ready);
 }
 
@@ -537,19 +1012,46 @@ fn two_markets_share_cash_and_do_not_share_fills() {
             }
         }
     }
-    both.push(trade("yes-tok", BASE_MS + 1_000, 5, "only-cond", "0.39", "100", true));
+    both.push(trade(
+        "yes-tok",
+        BASE_MS + 1_000,
+        5,
+        "only-cond",
+        "0.39",
+        "100",
+        true,
+    ));
     let mut rich = spec("10000", 0, SimMode::Conservative);
-    rich.markets.push(MarketSpec { condition_id: "other".into(), ..market(BASE + 40 * 86_400) });
+    rich.markets.push(MarketSpec {
+        condition_id: "other".into(),
+        ..market(BASE + 40 * 86_400)
+    });
     let output = run(both.clone(), &rich);
-    assert!(output.state.orders.iter().any(|order| order.condition_id == "cond"));
-    assert!(output.state.orders.iter().any(|order| order.condition_id == "other"));
-    assert!(output.state.fills.iter().all(|fill| fill.condition_id == "cond"));
+    assert!(output
+        .state
+        .orders
+        .iter()
+        .any(|order| order.condition_id == "cond"));
+    assert!(output
+        .state
+        .orders
+        .iter()
+        .any(|order| order.condition_id == "other"));
+    assert!(output
+        .state
+        .fills
+        .iter()
+        .all(|fill| fill.condition_id == "cond"));
     assert!(output.state.capital.identity_ok());
 
     let mut tight = rich.clone();
     tight.capital = dec("80");
     let starved = run(both, &tight);
-    assert!(starved.state.orders.iter().all(|order| order.condition_id == "cond"));
+    assert!(starved
+        .state
+        .orders
+        .iter()
+        .all(|order| order.condition_id == "cond"));
     assert!(starved.report.rejected >= 1);
     assert!(starved.state.capital.available >= Decimal::ZERO);
     assert!(starved.state.capital.identity_ok());
@@ -567,11 +1069,28 @@ fn empty_tape_has_finite_metrics_and_utc_days_do_not_merge() {
 
     let mut events = pair_books(0);
     let next_day = 86_400;
-    events.push(book("yes-tok", BASE_MS + next_day * 1000, 1, "0.40", "0.42", "1000"));
-    events.push(book("no-tok", BASE_MS + next_day * 1000, 1, "0.50", "0.52", "1000"));
+    events.push(book(
+        "yes-tok",
+        BASE_MS + next_day * 1000,
+        1,
+        "0.40",
+        "0.42",
+        "1000",
+    ));
+    events.push(book(
+        "no-tok",
+        BASE_MS + next_day * 1000,
+        1,
+        "0.50",
+        "0.52",
+        "1000",
+    ));
     let spanned = run(events, &spec("10000", 0, SimMode::Conservative));
     assert!(spanned.report.daily_pnl.len() >= 2);
-    assert_ne!(spanned.report.daily_pnl[0].day, spanned.report.daily_pnl[1].day);
+    assert_ne!(
+        spanned.report.daily_pnl[0].day,
+        spanned.report.daily_pnl[1].day
+    );
 }
 
 #[test]
@@ -582,9 +1101,16 @@ fn a_few_thousand_events_stay_deterministic() {
     }
     let started = std::time::Instant::now();
     let output = run(events, &spec("10000", 0, SimMode::Conservative));
-    assert!(started.elapsed().as_secs() < 5, "elapsed {:?}", started.elapsed());
+    assert!(
+        started.elapsed().as_secs() < 5,
+        "elapsed {:?}",
+        started.elapsed()
+    );
     assert!(output.state.capital.identity_ok());
-    assert_eq!(output.report.strategy_version, super::execute::STRATEGY_VERSION);
+    assert_eq!(
+        output.report.strategy_version,
+        super::execute::STRATEGY_VERSION
+    );
 }
 
 #[test]

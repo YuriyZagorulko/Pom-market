@@ -6,13 +6,20 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::capture_supervisor::{admin_recording_status, admin_recording_status_label, process_running, recording_phase, RecordingPhase};
-use crate::historical_data::recording_events::recording_quality_summary;
-use crate::clob_capture::{desired_tokens, health, open_gap_count, settings, supervisor_state, watchlist, Health, Settings};
-use crate::historical_data::grouping::{group_market_items, group_matches_query, market_matches_query, paginate_catalog_rows};
-use crate::historical_data::sources::{sources_payload, unified_markets, UnifiedMarket};
+use crate::capture_supervisor::{
+    admin_recording_status, admin_recording_status_label, process_running, recording_phase,
+    RecordingPhase,
+};
+use crate::clob_capture::{
+    desired_tokens, health, open_gap_count, settings, supervisor_state, watchlist, Health, Settings,
+};
 use crate::db::Tx;
 use crate::historical_backtest::{load_catalog, Catalog, MarketEntry};
+use crate::historical_data::grouping::{
+    group_market_items, group_matches_query, market_matches_query, paginate_catalog_rows,
+};
+use crate::historical_data::recording_events::recording_quality_summary;
+use crate::historical_data::sources::{sources_payload, unified_markets, UnifiedMarket};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarketCatalogScope {
@@ -23,7 +30,12 @@ pub enum MarketCatalogScope {
 
 impl MarketListQuery {
     pub fn resolved_scope(&self) -> MarketCatalogScope {
-        match self.scope.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        match self
+            .scope
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
             Some(s) if s == "archive" => MarketCatalogScope::Archive,
             Some(s) if s == "all" => MarketCatalogScope::All,
             _ => MarketCatalogScope::Watchlist,
@@ -45,10 +57,17 @@ pub struct MarketListQuery {
 }
 
 /// Catalog bucket for a unified market row (watchlist membership is `watch_id`, not `record_enabled` alone).
-pub fn catalog_membership(row: &UnifiedMarket, catalog: &Catalog, has_segment_stats: bool) -> &'static str {
+pub fn catalog_membership(
+    row: &UnifiedMarket,
+    catalog: &Catalog,
+    has_segment_stats: bool,
+) -> &'static str {
     if row.watch_id.is_some() {
         "watchlist"
-    } else if row.sources.contains("archive") || catalog.markets.contains_key(&row.condition_id) || has_segment_stats {
+    } else if row.sources.contains("archive")
+        || catalog.markets.contains_key(&row.condition_id)
+        || has_segment_stats
+    {
         "archive"
     } else {
         "other"
@@ -101,7 +120,8 @@ pub fn recording_flags(
     );
     let events_received = health.last_event_at.is_some();
     let parquet_persisted = segment_bytes > 0 || health.parquet_bytes > 0;
-    let recording_active = global_enabled && record_enabled && token_subscribed && live && capturing;
+    let recording_active =
+        global_enabled && record_enabled && token_subscribed && live && capturing;
     RecordingFlags {
         global_enabled,
         record_requested: record_enabled,
@@ -133,11 +153,20 @@ pub async fn status_overview(tx: &mut Tx<'_>) -> Result<Value, String> {
         .unwrap_or(false);
     let phase = recording_phase(&live, running, target_token_count, open_gaps);
     let phase_str = recording_phase_label(&phase);
-    let admin_status = admin_recording_status(&live, &phase, running, open_gaps, sup.supervisor_last_error.as_deref());
+    let admin_status = admin_recording_status(
+        &live,
+        &phase,
+        running,
+        open_gaps,
+        sup.supervisor_last_error.as_deref(),
+    );
     let admin_status_str = admin_recording_status_label(&admin_status);
     let quality = recording_quality_summary(tx).await?;
     let service_warning = sup.supervisor_desired == "running"
-        && matches!(phase, RecordingPhase::Stopped | RecordingPhase::Error | RecordingPhase::Starting)
+        && matches!(
+            phase,
+            RecordingPhase::Stopped | RecordingPhase::Error | RecordingPhase::Starting
+        )
         && prefs.enabled;
     Ok(json!({
         "capture_enabled": prefs.enabled,
@@ -200,11 +229,17 @@ fn recording_phase_label(phase: &RecordingPhase) -> &'static str {
     }
 }
 
-pub async fn list_markets(tx: &mut Tx<'_>, catalog: &Catalog, query: &MarketListQuery) -> Result<Value, String> {
+pub async fn list_markets(
+    tx: &mut Tx<'_>,
+    catalog: &Catalog,
+    query: &MarketListQuery,
+) -> Result<Value, String> {
     let mut unified = unified_markets(tx, catalog).await?;
     let stats = stats_map(tx).await?;
     for (condition_id, _) in &stats {
-        unified.entry(condition_id.clone()).or_insert_with(|| UnifiedMarket::new(condition_id.clone()));
+        unified
+            .entry(condition_id.clone())
+            .or_insert_with(|| UnifiedMarket::new(condition_id.clone()));
     }
     let scope = query.resolved_scope();
     let mut total_active = 0usize;
@@ -231,10 +266,13 @@ pub async fn list_markets(tx: &mut Tx<'_>, catalog: &Catalog, query: &MarketList
         if !scope_matches(scope, membership) {
             continue;
         }
-        let stat = stats.get(&row.condition_id).cloned().unwrap_or_else(|| ConditionStats {
-            condition_id: row.condition_id.clone(),
-            ..Default::default()
-        });
+        let stat = stats
+            .get(&row.condition_id)
+            .cloned()
+            .unwrap_or_else(|| ConditionStats {
+                condition_id: row.condition_id.clone(),
+                ..Default::default()
+            });
         let catalog_entry = catalog.markets.get(&row.condition_id);
         let flags = build_flags(&prefs, &live, &row, &subs, &sub_conditions, &stat);
         let backtest = backtest_ready(catalog_entry, &row);
@@ -253,7 +291,15 @@ pub async fn list_markets(tx: &mut Tx<'_>, catalog: &Catalog, query: &MarketList
                 continue;
             }
         }
-        let mut payload = market_json(&row, &stat, catalog_entry, &flags, &recording, &quality, backtest);
+        let mut payload = market_json(
+            &row,
+            &stat,
+            catalog_entry,
+            &flags,
+            &recording,
+            &quality,
+            backtest,
+        );
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("kind".into(), json!("market"));
             obj.insert("catalog_scope".into(), json!(membership));
@@ -297,7 +343,11 @@ pub async fn list_markets(tx: &mut Tx<'_>, catalog: &Catalog, query: &MarketList
     }))
 }
 
-pub async fn market_detail(tx: &mut Tx<'_>, catalog: &Catalog, condition_id: &str) -> Result<Value, String> {
+pub async fn market_detail(
+    tx: &mut Tx<'_>,
+    catalog: &Catalog,
+    condition_id: &str,
+) -> Result<Value, String> {
     let map = unified_markets(tx, catalog).await?;
     let Some(row) = map.get(condition_id).cloned() else {
         return Err("market not found in unified catalog".into());
@@ -348,7 +398,10 @@ pub async fn market_detail(tx: &mut Tx<'_>, catalog: &Catalog, condition_id: &st
     let quality = quality_label(catalog_entry, &stat, backtest.ready);
     let event_kinds = segment_event_kind_totals(tx, condition_id).await?;
     let by_token = segment_totals_by_token(tx, condition_id).await?;
-    let retention_history = crate::historical_data::retention::retention_history(tx, condition_id, 20).await.unwrap_or_default();
+    let retention_history =
+        crate::historical_data::retention::retention_history(tx, condition_id, 20)
+            .await
+            .unwrap_or_default();
     let capture_progress = parse_capture_progress(&live);
     Ok(json!({
         "market": market_json(&row, &stat, catalog_entry, &flags, &recording, &quality, backtest),
@@ -423,7 +476,11 @@ fn market_storage_json(row: &UnifiedMarket, stat: &ConditionStats, by_token: &[V
     })
 }
 
-fn market_quality_json(live: &Health, stat: &ConditionStats, catalog_entry: Option<&MarketEntry>) -> Value {
+fn market_quality_json(
+    live: &Health,
+    stat: &ConditionStats,
+    catalog_entry: Option<&MarketEntry>,
+) -> Value {
     json!({
         "gaps": stat.gaps.max(catalog_entry.map(|e| e.gaps as i64).unwrap_or(0)),
         "lifetime_gap_count": live.gap_count,
@@ -452,7 +509,10 @@ async fn segment_event_kind_totals(tx: &mut Tx<'_>, condition_id: &str) -> Resul
     }))
 }
 
-async fn segment_totals_by_token(tx: &mut Tx<'_>, condition_id: &str) -> Result<Vec<Value>, String> {
+async fn segment_totals_by_token(
+    tx: &mut Tx<'_>,
+    condition_id: &str,
+) -> Result<Vec<Value>, String> {
     let rows: Vec<(String, i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT token_id, COUNT(*)::bigint, COALESCE(SUM(row_count),0), COALESCE(SUM(byte_size),0),
                 COALESCE(SUM(snapshot_count),0), COALESCE(SUM(delta_count),0), COALESCE(SUM(trade_count),0)
@@ -547,7 +607,11 @@ fn backtest_ready(entry: Option<&MarketEntry>, row: &UnifiedMarket) -> BacktestR
             l2_no: false,
         };
     };
-    let l2_yes = entry.tokens.get(&row.yes_token_id).map(|t| t.books > 0).unwrap_or(false);
+    let l2_yes = entry
+        .tokens
+        .get(&row.yes_token_id)
+        .map(|t| t.books > 0)
+        .unwrap_or(false);
     let l2_no = entry.tokens.get(no).map(|t| t.books > 0).unwrap_or(false);
     if !l2_yes {
         reasons.push("Missing YES L2".into());
@@ -661,13 +725,23 @@ pub async fn catalog_recording_flags(
     let subs = subscribed_tokens(tx).await?;
     let sub_conditions = subscribed_conditions(tx).await?;
     let stats = stats_map(tx).await?;
-    let stat = stats.get(condition_id).cloned().unwrap_or_else(|| ConditionStats {
-        condition_id: condition_id.to_string(),
-        ..Default::default()
-    });
+    let stat = stats
+        .get(condition_id)
+        .cloned()
+        .unwrap_or_else(|| ConditionStats {
+            condition_id: condition_id.to_string(),
+            ..Default::default()
+        });
     let prefs = settings(tx).await?;
     let live = health(tx).await?;
-    Ok(build_flags(&prefs, &live, row, &subs, &sub_conditions, &stat))
+    Ok(build_flags(
+        &prefs,
+        &live,
+        row,
+        &subs,
+        &sub_conditions,
+        &stat,
+    ))
 }
 
 fn build_flags(
@@ -725,7 +799,11 @@ fn recording_label(flags: &RecordingFlags) -> String {
     "waiting".into()
 }
 
-fn quality_label(entry: Option<&MarketEntry>, stat: &ConditionStats, backtest_ready: bool) -> String {
+fn quality_label(
+    entry: Option<&MarketEntry>,
+    stat: &ConditionStats,
+    backtest_ready: bool,
+) -> String {
     if backtest_ready {
         "ready_for_backtest".into()
     } else if stat.segments == 0 {
@@ -751,19 +829,40 @@ fn recording_filter_matches(filter: &str, flags: &RecordingFlags, label: &str) -
 
 fn matches_query(row: &UnifiedMarket, needle: &str) -> bool {
     row.condition_id.to_lowercase().contains(needle)
-        || row.question.as_deref().is_some_and(|q| q.to_lowercase().contains(needle))
-        || row.market_slug.as_deref().is_some_and(|s| s.to_lowercase().contains(needle))
-        || row.event_slug.as_deref().is_some_and(|s| s.to_lowercase().contains(needle))
+        || row
+            .question
+            .as_deref()
+            .is_some_and(|q| q.to_lowercase().contains(needle))
+        || row
+            .market_slug
+            .as_deref()
+            .is_some_and(|s| s.to_lowercase().contains(needle))
+        || row
+            .event_slug
+            .as_deref()
+            .is_some_and(|s| s.to_lowercase().contains(needle))
 }
 
 fn sort_items(items: &mut [Value], sort: Option<&str>) {
     let key = sort.unwrap_or("name");
     items.sort_by(|a, b| {
         let cmp = match key {
-            "events" => a["events"].as_i64().unwrap_or(0).cmp(&b["events"].as_i64().unwrap_or(0)),
-            "last" => a["last_ms"].as_i64().unwrap_or(0).cmp(&b["last_ms"].as_i64().unwrap_or(0)),
-            "gaps" => a["gaps"].as_i64().unwrap_or(0).cmp(&b["gaps"].as_i64().unwrap_or(0)),
-            "bytes" => a["bytes"].as_i64().unwrap_or(0).cmp(&b["bytes"].as_i64().unwrap_or(0)),
+            "events" => a["events"]
+                .as_i64()
+                .unwrap_or(0)
+                .cmp(&b["events"].as_i64().unwrap_or(0)),
+            "last" => a["last_ms"]
+                .as_i64()
+                .unwrap_or(0)
+                .cmp(&b["last_ms"].as_i64().unwrap_or(0)),
+            "gaps" => a["gaps"]
+                .as_i64()
+                .unwrap_or(0)
+                .cmp(&b["gaps"].as_i64().unwrap_or(0)),
+            "bytes" => a["bytes"]
+                .as_i64()
+                .unwrap_or(0)
+                .cmp(&b["bytes"].as_i64().unwrap_or(0)),
             _ => a["question"]
                 .as_str()
                 .unwrap_or("")
@@ -790,7 +889,10 @@ async fn stats_map(tx: &mut Tx<'_>) -> Result<BTreeMap<String, ConditionStats>, 
     .fetch_all(&mut **tx)
     .await
     .map_err(|err| err.to_string())?;
-    Ok(rows.into_iter().map(|r| (r.condition_id.clone(), r)).collect())
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.condition_id.clone(), r))
+        .collect())
 }
 
 async fn subscribed_conditions(tx: &mut Tx<'_>) -> Result<BTreeSet<String>, String> {
@@ -804,10 +906,12 @@ async fn subscribed_conditions(tx: &mut Tx<'_>) -> Result<BTreeSet<String>, Stri
 }
 
 async fn subscribed_tokens(tx: &mut Tx<'_>) -> Result<BTreeSet<String>, String> {
-    let rows: Vec<String> = sqlx::query_scalar("SELECT token_id FROM clob_capture_subscriptions WHERE ended_at IS NULL")
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(|err| err.to_string())?;
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT token_id FROM clob_capture_subscriptions WHERE ended_at IS NULL",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
     Ok(rows.into_iter().collect())
 }
 
@@ -885,7 +989,10 @@ mod status_tests {
             .last_heartbeat_at
             .map(|at| Utc::now().signed_duration_since(at) <= chrono::Duration::seconds(45))
             .unwrap_or(false)
-            && !matches!(health.connection_status.as_str(), "stopped" | "idle" | "offline");
+            && !matches!(
+                health.connection_status.as_str(),
+                "stopped" | "idle" | "offline"
+            );
         assert!(!process_running);
     }
 }

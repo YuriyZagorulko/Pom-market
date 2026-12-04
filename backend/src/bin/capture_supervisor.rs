@@ -6,9 +6,7 @@ use pommarket::capture_supervisor::{acquire_singleton_lock, run_server, Supervis
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
-    pommarket::init_tracing(
-        &std::env::var("LOG_FORMAT").unwrap_or_else(|_| "json".into()),
-    );
+    pommarket::init_tracing(&std::env::var("LOG_FORMAT").unwrap_or_else(|_| "json".into()));
     let cfg = SupervisorConfig::from_env().map_err(anyhow::Error::msg)?;
     let lock_path = std::env::var("CAPTURE_SUPERVISOR_LOCK")
         .map(PathBuf::from)

@@ -39,7 +39,10 @@ fn small_buy_override_proportional_leader_four_not_point_four() {
         available_balance_usd: d("8000"),
         allow_subminimum_paper_trades: false,
     };
-    assert_eq!(capped_copy_notional(&params, d("4"), &limits).unwrap(), d("4"));
+    assert_eq!(
+        capped_copy_notional(&params, d("4"), &limits).unwrap(),
+        d("4")
+    );
 }
 
 #[test]
@@ -102,14 +105,30 @@ fn fixed_small_buy_override_below_threshold() {
 
 #[test]
 fn sell_reconciliation_leader_half_follower_sixty() {
-    let plan = plan_exit(d("60"), d("100"), d("50"), Decimal::ZERO, d("0.5"), d("1"), false);
+    let plan = plan_exit(
+        d("60"),
+        d("100"),
+        d("50"),
+        Decimal::ZERO,
+        d("0.5"),
+        d("1"),
+        false,
+    );
     assert!(plan.reject.is_none());
     assert_eq!(plan.shares, d("30"));
 }
 
 #[test]
 fn sell_no_position_when_follower_never_bought() {
-    let plan = plan_exit(Decimal::ZERO, Decimal::ZERO, d("50"), Decimal::ZERO, d("0.5"), d("1"), false);
+    let plan = plan_exit(
+        Decimal::ZERO,
+        Decimal::ZERO,
+        d("50"),
+        Decimal::ZERO,
+        d("0.5"),
+        d("1"),
+        false,
+    );
     assert_eq!(plan.reject, Some(RejectReason::NoPosition));
 }
 

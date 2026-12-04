@@ -4,30 +4,39 @@ mod compose;
 mod grouping;
 mod import;
 mod purge;
-pub mod retention;
 pub mod recording;
 mod recording_events;
+pub mod retention;
 mod sources;
 pub mod supervisor_client;
 
 pub use compose::{
-    catalog_membership, catalog_recording_flags, list_markets, market_detail, quality_overview, recording_flags, storage_overview,
-    status_overview, MarketCatalogScope, MarketListQuery, RecordingFlags,
+    catalog_membership, catalog_recording_flags, list_markets, market_detail, quality_overview,
+    recording_flags, status_overview, storage_overview, MarketCatalogScope, MarketListQuery,
+    RecordingFlags,
 };
-pub use sources::{unified_markets, UnifiedMarket};
 pub use import::{
-    apply_polymarket_import, backfill_watchlist_icons, preview_polymarket_import, resolve_polymarket_ref, ImportApplyResult,
-    ImportPreview, OutcomeToken, ResolvedMarket,
+    apply_polymarket_import, backfill_watchlist_icons, preview_polymarket_import,
+    resolve_polymarket_ref, ImportApplyResult, ImportPreview, OutcomeToken, ResolvedMarket,
 };
 pub use purge::{execute_archive_purge, plan_archive_purge};
-pub use recording_events::{insert_recording_event, list_recording_events, recording_quality_summary, RecordingEventWrite};
+pub use recording_events::{
+    insert_recording_event, list_recording_events, recording_quality_summary, RecordingEventWrite,
+};
+pub use sources::{unified_markets, UnifiedMarket};
 
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::db::Tx;
 
-pub async fn insert_audit(tx: &mut Tx<'_>, actor_id: Option<Uuid>, action: &str, condition_id: Option<&str>, detail: Value) -> Result<(), String> {
+pub async fn insert_audit(
+    tx: &mut Tx<'_>,
+    actor_id: Option<Uuid>,
+    action: &str,
+    condition_id: Option<&str>,
+    detail: Value,
+) -> Result<(), String> {
     sqlx::query(
         "INSERT INTO historical_data_audit (actor_id, action, condition_id, detail) VALUES ($1, $2, $3, $4)",
     )
@@ -47,7 +56,14 @@ pub async fn audit_log(
     condition: Option<&str>,
     action: Option<&str>,
 ) -> Result<Vec<Value>, String> {
-    let rows: Vec<(Uuid, Option<Uuid>, String, Option<String>, Value, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+    let rows: Vec<(
+        Uuid,
+        Option<Uuid>,
+        String,
+        Option<String>,
+        Value,
+        chrono::DateTime<chrono::Utc>,
+    )> = sqlx::query_as(
         "SELECT id, actor_id, action, condition_id, detail, created_at
          FROM historical_data_audit
          WHERE ($2::text IS NULL OR condition_id = $2)

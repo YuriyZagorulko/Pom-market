@@ -34,19 +34,17 @@ impl ModeChangeReject {
         match self {
             Self::NotFound => "strategy not found".into(),
             Self::Enabled => "disable the strategy before changing trading mode".into(),
-            Self::ActiveOrders => "resolve or cancel active orders before changing trading mode".into(),
+            Self::ActiveOrders => {
+                "resolve or cancel active orders before changing trading mode".into()
+            }
             Self::OpenPositions => "close open positions before changing trading mode".into(),
             Self::UnresolvedExecution => {
                 "wait for hard close or other execution operations to finish".into()
             }
             Self::LiveNotReady => LIVE_TRADING_NOT_READY_CODE.into(),
             Self::CredentialsMissing => ACCOUNT_CREDENTIALS_REQUIRED_CODE.into(),
-            Self::PaperAccountNoLive => {
-                crate::trading_account::PAPER_ACCOUNT_NO_LIVE_CODE.into()
-            }
-            Self::InvalidMode => {
-                "operating_mode must be paper_trading or live_trading".into()
-            }
+            Self::PaperAccountNoLive => crate::trading_account::PAPER_ACCOUNT_NO_LIVE_CODE.into(),
+            Self::InvalidMode => "operating_mode must be paper_trading or live_trading".into(),
             Self::BadRequest(msg) => (*msg).into(),
         }
     }

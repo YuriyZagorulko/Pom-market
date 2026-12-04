@@ -3,8 +3,8 @@
 mod test_support;
 
 use pommarket::db::{connect, migrate};
-use pommarket::historical_replay::{build_analytics_report, summarize};
 use pommarket::historical_backtest::HistoricalReport;
+use pommarket::historical_replay::{build_analytics_report, summarize};
 use rust_decimal::Decimal;
 use serde_json::json;
 use std::str::FromStr;
@@ -59,7 +59,10 @@ async fn analytics_reconciliation_on_empty_report_shape() {
     };
     let snap = build_analytics_report(&report, &json!({ "events_loaded": 3 }), &json!({}), &[]);
     assert_eq!(snap["reconciliation"]["matches"], true);
-    assert_eq!(snap["version"], pommarket::historical_replay::ANALYTICS_VERSION);
+    assert_eq!(
+        snap["version"],
+        pommarket::historical_replay::ANALYTICS_VERSION
+    );
     let rows = vec![(
         "1:1:MERGE".into(),
         "MERGE".into(),

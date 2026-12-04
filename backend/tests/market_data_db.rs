@@ -2,14 +2,19 @@
 
 mod test_support;
 
-use pommarket::clob_capture::market_data_store::{cleanup_plan, list_markets, remove_markets, save_market, save_rollups};
+use pommarket::clob_capture::market_data_store::{
+    cleanup_plan, list_markets, remove_markets, save_market, save_rollups,
+};
 use pommarket::db::{begin_as, connect, migrate};
 use test_support::assert_test_database_url;
 use uuid::Uuid;
 
 fn assert_local(url: &str) {
     assert_test_database_url(url);
-    assert!(url.contains("@127.0.0.1:5440/") || url.contains("@localhost:5440/"), "refusing non-local database url");
+    assert!(
+        url.contains("@127.0.0.1:5440/") || url.contains("@localhost:5440/"),
+        "refusing non-local database url"
+    );
 }
 
 async fn insert_user(pool: &sqlx::PgPool, email: &str) -> Uuid {
@@ -34,12 +39,40 @@ async fn users_keep_separate_preferences_and_shared_segments() {
     let kinds = vec!["book".into(), "last_trade_price".into()];
     {
         let mut tx = begin_as(&pool, Some(user_a), "user").await.unwrap();
-        save_market(&mut tx, user_a, &condition, Some("Alpha"), Some("macro"), Some("yes"), None, false, &kinds, Some(7), true).await.unwrap();
+        save_market(
+            &mut tx,
+            user_a,
+            &condition,
+            Some("Alpha"),
+            Some("macro"),
+            Some("yes"),
+            None,
+            false,
+            &kinds,
+            Some(7),
+            true,
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
     }
     {
         let mut tx = begin_as(&pool, Some(user_b), "user").await.unwrap();
-        save_market(&mut tx, user_b, &condition, Some("Beta"), Some("macro"), Some("yes"), None, false, &kinds, None, true).await.unwrap();
+        save_market(
+            &mut tx,
+            user_b,
+            &condition,
+            Some("Beta"),
+            Some("macro"),
+            Some("yes"),
+            None,
+            false,
+            &kinds,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
     }
     sqlx::query(
@@ -50,29 +83,50 @@ async fn users_keep_separate_preferences_and_shared_segments() {
     .execute(&pool)
     .await
     .unwrap();
-    let segment_id: Uuid = sqlx::query_scalar("SELECT id FROM clob_capture_segments WHERE condition_id = $1")
-        .bind(&condition)
-        .fetch_one(&pool)
+    let segment_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM clob_capture_segments WHERE condition_id = $1")
+            .bind(&condition)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let point = vec![(
+        "yes".into(),
+        60_000_i64,
+        0_i64,
+        "mid".into(),
+        "ok".into(),
+        Some("0.41".into()),
+    )];
+    let mut tx = begin_as(&pool, None, "worker").await.unwrap();
+    let first = save_rollups(&mut tx, segment_id, "abc", &point)
         .await
         .unwrap();
-    let point = vec![("yes".into(), 60_000_i64, 0_i64, "mid".into(), "ok".into(), Some("0.41".into()))];
-    let mut tx = begin_as(&pool, None, "worker").await.unwrap();
-    let first = save_rollups(&mut tx, segment_id, "abc", &point).await.unwrap();
-    let second = save_rollups(&mut tx, segment_id, "abc", &point).await.unwrap();
+    let second = save_rollups(&mut tx, segment_id, "abc", &point)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(first, 1);
     assert_eq!(second, 0);
 
     let mut tx = begin_as(&pool, Some(user_a), "user").await.unwrap();
-    let listed = list_markets(&mut tx, user_a, &condition, "", "", 50, 0).await.unwrap();
+    let listed = list_markets(&mut tx, user_a, &condition, "", "", 50, 0)
+        .await
+        .unwrap();
     let items = listed["items"].as_array().unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["question"], "Alpha");
     let plan = cleanup_plan(&mut tx, user_a, &condition).await.unwrap();
-    assert_eq!(plan["delete_bytes"], 0, "the other user's forever policy keeps the shared segment");
-    let removed = remove_markets(&mut tx, user_a, &[condition.clone()]).await.unwrap();
+    assert_eq!(
+        plan["delete_bytes"], 0,
+        "the other user's forever policy keeps the shared segment"
+    );
+    let removed = remove_markets(&mut tx, user_a, &[condition.clone()])
+        .await
+        .unwrap();
     assert_eq!(removed, 1);
-    let foreign = remove_markets(&mut tx, user_a, std::slice::from_ref(&condition)).await.unwrap();
+    let foreign = remove_markets(&mut tx, user_a, std::slice::from_ref(&condition))
+        .await
+        .unwrap();
     assert_eq!(foreign, 0);
     tx.commit().await.unwrap();
 
@@ -82,7 +136,10 @@ async fn users_keep_separate_preferences_and_shared_segments() {
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("SET LOCAL ROLE pommarket_app").execute(&mut *tx).await.unwrap();
+    sqlx::query("SET LOCAL ROLE pommarket_app")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     let visible: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM market_data_preferences")
         .fetch_one(&mut *tx)
         .await
@@ -90,7 +147,20 @@ async fn users_keep_separate_preferences_and_shared_segments() {
     assert_eq!(visible, 1);
     tx.commit().await.unwrap();
 
-    sqlx::query("DELETE FROM clob_capture_segments WHERE condition_id = $1").bind(&condition).execute(&pool).await.unwrap();
-    sqlx::query("DELETE FROM market_data_preferences WHERE condition_id = $1").bind(&condition).execute(&pool).await.unwrap();
-    sqlx::query("DELETE FROM users WHERE id IN ($1, $2)").bind(user_a).bind(user_b).execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM clob_capture_segments WHERE condition_id = $1")
+        .bind(&condition)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM market_data_preferences WHERE condition_id = $1")
+        .bind(&condition)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+        .bind(user_a)
+        .bind(user_b)
+        .execute(&pool)
+        .await
+        .unwrap();
 }

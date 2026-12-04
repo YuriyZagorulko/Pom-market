@@ -223,20 +223,25 @@ async fn setup_pipeline_env() -> (
 }
 
 async fn fund_strategy_from_bootstrap(pool: &sqlx::PgPool, strategy_id: Uuid) {
-    let mut tx = begin_as(pool, Some(
-        sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM copy_strategies WHERE id = $1")
-            .bind(strategy_id)
-            .fetch_one(pool)
-            .await
-            .unwrap(),
-    ), "user")
+    let mut tx = begin_as(
+        pool,
+        Some(
+            sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM copy_strategies WHERE id = $1")
+                .bind(strategy_id)
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+        ),
+        "user",
+    )
     .await
     .unwrap();
-    let account: Uuid = sqlx::query_scalar("SELECT trading_account_id FROM copy_strategies WHERE id = $1")
-        .bind(strategy_id)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
+    let account: Uuid =
+        sqlx::query_scalar("SELECT trading_account_id FROM copy_strategies WHERE id = $1")
+            .bind(strategy_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     let user: Uuid = sqlx::query_scalar("SELECT user_id FROM copy_strategies WHERE id = $1")
         .bind(strategy_id)
         .fetch_one(&mut *tx)
@@ -318,14 +323,13 @@ async fn position_id_for_token(
     token: &str,
 ) -> Uuid {
     let mut tx = begin_as(pool, Some(user_id), "user").await.unwrap();
-    let id: Uuid = sqlx::query_scalar(
-        "SELECT id FROM positions WHERE strategy_id = $1 AND token_id = $2",
-    )
-    .bind(strategy_id)
-    .bind(token)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
+    let id: Uuid =
+        sqlx::query_scalar("SELECT id FROM positions WHERE strategy_id = $1 AND token_id = $2")
+            .bind(strategy_id)
+            .bind(token)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     tx.commit().await.unwrap();
     id
 }
@@ -450,13 +454,12 @@ async fn e2e_two_cycles_incremental_closed_pnl() {
     assert_eq!(cycle1.len(), 1);
     let pnl_after_c1 = cycle1[0].1;
     let mut tx = begin_as(&pool, Some(user_id), "user").await.unwrap();
-    let baseline_before_reopen: Decimal = sqlx::query_scalar(
-        "SELECT realized_pnl_usd FROM positions WHERE id = $1",
-    )
-    .bind(position_id)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
+    let baseline_before_reopen: Decimal =
+        sqlx::query_scalar("SELECT realized_pnl_usd FROM positions WHERE id = $1")
+            .bind(position_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     tx.commit().await.unwrap();
 
     run_trade(
@@ -484,13 +487,12 @@ async fn e2e_two_cycles_incremental_closed_pnl() {
     assert_eq!(closes.len(), 2);
     assert_eq!(closes[0].1, pnl_after_c1, "cycle 0 snapshot is immutable");
     let mut tx = begin_as(&pool, Some(user_id), "user").await.unwrap();
-    let cumulative: Decimal = sqlx::query_scalar(
-        "SELECT realized_pnl_usd FROM positions WHERE id = $1",
-    )
-    .bind(position_id)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
+    let cumulative: Decimal =
+        sqlx::query_scalar("SELECT realized_pnl_usd FROM positions WHERE id = $1")
+            .bind(position_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     tx.commit().await.unwrap();
     let cycle2_only = closes[1].1;
     assert_eq!(cycle2_only, cumulative - baseline_before_reopen);
@@ -512,7 +514,9 @@ async fn e2e_two_cycles_incremental_closed_pnl() {
     );
 
     let mut tx = begin_as(&pool, Some(user_id), "user").await.unwrap();
-    let prior = prior_close_realized_sum(&mut tx, position_id, 1).await.unwrap();
+    let prior = prior_close_realized_sum(&mut tx, position_id, 1)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(prior, pnl_after_c1);
 
@@ -524,13 +528,12 @@ async fn e2e_two_cycles_incremental_closed_pnl() {
     .fetch_one(&mut *tx)
     .await
     .unwrap();
-    let close_dup: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM position_close_events WHERE position_id = $1",
-    )
-    .bind(position_id)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
+    let close_dup: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM position_close_events WHERE position_id = $1")
+            .bind(position_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(perf_realized, cumulative);
     assert_eq!(close_dup, 2);
@@ -562,12 +565,24 @@ async fn e2e_hard_close_partial_no_closed_event() {
     .fetch_one(&migration)
     .await
     .unwrap();
-    let op = start_hard_close(&worker, user_id, account_id, None, Some("hc-e2e-partial".into()))
-        .await
-        .unwrap();
-    process_pending_operations(&worker, &ThinSellBook, &test_public_client(), Decimal::ZERO, 3)
-        .await
-        .unwrap();
+    let op = start_hard_close(
+        &worker,
+        user_id,
+        account_id,
+        None,
+        Some("hc-e2e-partial".into()),
+    )
+    .await
+    .unwrap();
+    process_pending_operations(
+        &worker,
+        &ThinSellBook,
+        &test_public_client(),
+        Decimal::ZERO,
+        3,
+    )
+    .await
+    .unwrap();
     let mid: Decimal = sqlx::query_scalar("SELECT open_shares FROM positions WHERE id = $1")
         .bind(position_id)
         .fetch_one(&migration)
@@ -575,13 +590,12 @@ async fn e2e_hard_close_partial_no_closed_event() {
         .unwrap();
     assert!(mid > Decimal::ZERO);
     let mut tx = begin_as(&migration, Some(user_id), "user").await.unwrap();
-    let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM position_close_events WHERE position_id = $1",
-    )
-    .bind(position_id)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
+    let n: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM position_close_events WHERE position_id = $1")
+            .bind(position_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(n, 0);
     let _ = op;
@@ -624,9 +638,15 @@ async fn e2e_hard_close_full_one_closed() {
     let _op = start_hard_close(&worker, user_id, account_id, None, Some("hc-e2e-1".into()))
         .await
         .unwrap();
-    process_pending_operations(&worker, &DeepSellBook, &test_public_client(), Decimal::ZERO, 12)
-        .await
-        .unwrap();
+    process_pending_operations(
+        &worker,
+        &DeepSellBook,
+        &test_public_client(),
+        Decimal::ZERO,
+        12,
+    )
+    .await
+    .unwrap();
     let open: Decimal = sqlx::query_scalar("SELECT open_shares FROM positions WHERE id = $1")
         .bind(position_id)
         .fetch_one(&migration)
@@ -646,13 +666,12 @@ async fn e2e_hard_close_full_one_closed() {
     let close = close.expect("full hard close records one CLOSED event");
     assert_eq!(close.0, "hard_close");
     let mut tx = begin_as(&migration, Some(user_id), "user").await.unwrap();
-    let cumulative: Decimal = sqlx::query_scalar(
-        "SELECT realized_pnl_usd FROM positions WHERE id = $1",
-    )
-    .bind(position_id)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
+    let cumulative: Decimal =
+        sqlx::query_scalar("SELECT realized_pnl_usd FROM positions WHERE id = $1")
+            .bind(position_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(close.1, cumulative);
 }
@@ -774,8 +793,7 @@ async fn e2e_resolution_after_partial_sell_includes_cycle_fills() {
     .unwrap();
     assert_eq!(snap.4, "resolution_win");
     assert!(
-        snap.2.map(|p| p > Decimal::ZERO).unwrap_or(false)
-            || snap.2.is_none(),
+        snap.2.map(|p| p > Decimal::ZERO).unwrap_or(false) || snap.2.is_none(),
         "exit price must come from sell fills only, not resolution"
     );
     assert!(
@@ -785,13 +803,12 @@ async fn e2e_resolution_after_partial_sell_includes_cycle_fills() {
         open_before_settle
     );
     assert!(snap.1 > Decimal::ZERO);
-    let cumulative: Decimal = sqlx::query_scalar(
-        "SELECT realized_pnl_usd FROM positions WHERE id = $1",
-    )
-    .bind(pos_id)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
+    let cumulative: Decimal =
+        sqlx::query_scalar("SELECT realized_pnl_usd FROM positions WHERE id = $1")
+            .bind(pos_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(snap.3, cumulative);
 }
@@ -808,9 +825,17 @@ async fn e2e_reprocessing_leader_sell_does_not_duplicate_close() {
     .await;
     let sell = trade("sell", "100", &wallet, token);
     let out = ingest(&pool, &sell).await.unwrap();
-    process_event(&pool, &vault, &book, &pipeline, &data, &app_cfg, out.event_id)
-        .await
-        .unwrap();
+    process_event(
+        &pool,
+        &vault,
+        &book,
+        &pipeline,
+        &data,
+        &app_cfg,
+        out.event_id,
+    )
+    .await
+    .unwrap();
     let out2 = ingest(&pool, &sell).await.unwrap();
     assert!(!out2.created || out2.duplicate_fragment);
     if out2.created {

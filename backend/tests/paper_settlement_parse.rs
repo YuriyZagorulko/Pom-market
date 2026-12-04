@@ -1,4 +1,4 @@
-use pommarket::polymarket::http::{MarketResolutionKind, resolution_for_token};
+use pommarket::polymarket::http::{resolution_for_token, MarketResolutionKind};
 use rust_decimal::Decimal;
 use serde_json::json;
 

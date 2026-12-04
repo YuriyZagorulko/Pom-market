@@ -5,8 +5,8 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use pommarket::backtest::{
-    archive_market, dry_run, ingest_local, key_status, prepare_engine_events, replay_file, DryRequest, FetchRequest, MarketMeta,
-    MarketlensHttp,
+    archive_market, dry_run, ingest_local, key_status, prepare_engine_events, replay_file,
+    DryRequest, FetchRequest, MarketMeta, MarketlensHttp,
 };
 
 #[tokio::main]
@@ -15,10 +15,21 @@ async fn main() {
     let command = args.next().unwrap_or_default();
     let rest: Vec<String> = args.collect();
     let flag = |name: &str| -> String {
-        rest.windows(2).find(|pair| pair[0] == name).map(|pair| pair[1].clone()).unwrap_or_default()
+        rest.windows(2)
+            .find(|pair| pair[0] == name)
+            .map(|pair| pair[1].clone())
+            .unwrap_or_default()
     };
-    let cache = PathBuf::from(if flag("--cache").is_empty() { "var/backtest-cache".into() } else { flag("--cache") });
-    let base = if flag("--base").is_empty() { "https://api.marketlens.trade/v1".into() } else { flag("--base") };
+    let cache = PathBuf::from(if flag("--cache").is_empty() {
+        "var/backtest-cache".into()
+    } else {
+        flag("--cache")
+    });
+    let base = if flag("--base").is_empty() {
+        "https://api.marketlens.trade/v1".into()
+    } else {
+        flag("--base")
+    };
     let key = env::var("MARKETLENS_API_KEY").unwrap_or_default();
     match command.as_str() {
         "key-check" => {
@@ -27,7 +38,10 @@ async fn main() {
                 return;
             }
             match MarketlensHttp::open(&base, &key) {
-                Ok(mut http) => println!("{}", serde_json::json!({"key": key_status(&mut http).await})),
+                Ok(mut http) => println!(
+                    "{}",
+                    serde_json::json!({"key": key_status(&mut http).await})
+                ),
                 Err(err) => {
                     eprintln!("{err}");
                     std::process::exit(1);
@@ -44,7 +58,10 @@ async fn main() {
             };
             match open_http(&base, &key).await {
                 Ok(mut http) => match dry_run(&mut http, &request).await {
-                    Ok(quote) => println!("{}", serde_json::to_string_pretty(&quote).unwrap_or_else(|_| "{}".into())),
+                    Ok(quote) => println!(
+                        "{}",
+                        serde_json::to_string_pretty(&quote).unwrap_or_else(|_| "{}".into())
+                    ),
                     Err(err) => fail(&err),
                 },
                 Err(err) => fail(&err),
@@ -62,8 +79,15 @@ async fn main() {
             match open_http(&base, &key).await {
                 Ok(mut http) => {
                     let outcome = archive_market(&mut http, &request).await;
-                    let code = if outcome.status == "complete" || outcome.status == "partial" { 0 } else { 1 };
-                    println!("{}", serde_json::to_string_pretty(&outcome).unwrap_or_else(|_| "{}".into()));
+                    let code = if outcome.status == "complete" || outcome.status == "partial" {
+                        0
+                    } else {
+                        1
+                    };
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&outcome).unwrap_or_else(|_| "{}".into())
+                    );
                     std::process::exit(code);
                 }
                 Err(err) => fail(&err),
@@ -92,7 +116,10 @@ async fn main() {
                 .join(format!("coalesce={coalesce}"))
                 .join("normalized.parquet");
             match replay_file(&path) {
-                Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())),
+                Ok(report) => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                ),
                 Err(err) => fail(&err),
             }
         }
@@ -106,7 +133,11 @@ async fn main() {
 fn meta_from_flags(flag: &dyn Fn(&str) -> String) -> MarketMeta {
     let text = |name: &str| {
         let value = flag(name);
-        if value.is_empty() { None } else { Some(value) }
+        if value.is_empty() {
+            None
+        } else {
+            Some(value)
+        }
     };
     MarketMeta {
         market_id: flag("--market"),
@@ -122,8 +153,16 @@ fn meta_from_flags(flag: &dyn Fn(&str) -> String) -> MarketMeta {
     }
 }
 
-fn print_outcome(cache: &Path, request: &FetchRequest, meta: &MarketMeta, outcome: &pommarket::backtest::L2Outcome) {
-    println!("{}", serde_json::to_string_pretty(outcome).unwrap_or_else(|_| "{}".into()));
+fn print_outcome(
+    cache: &Path,
+    request: &FetchRequest,
+    meta: &MarketMeta,
+    outcome: &pommarket::backtest::L2Outcome,
+) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(outcome).unwrap_or_else(|_| "{}".into())
+    );
     if outcome.status == "complete" || outcome.status == "partial" {
         let path = cache
             .join("v1")

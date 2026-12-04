@@ -3,7 +3,8 @@
 mod test_support;
 
 use pommarket::clob_capture::{
-    add_watch, desired_tokens, replace_watch_outcomes, strategy_market_tokens, sync_subscriptions, DesiredToken, WatchOutcome,
+    add_watch, desired_tokens, replace_watch_outcomes, strategy_market_tokens, sync_subscriptions,
+    DesiredToken, WatchOutcome,
 };
 use pommarket::db::{begin_as, connect, migrate};
 use rust_decimal::Decimal;
@@ -12,7 +13,10 @@ use uuid::Uuid;
 
 fn assert_local(url: &str) {
     assert_test_database_url(url);
-    assert!(url.contains("@127.0.0.1:5440/") || url.contains("@localhost:5440/"), "refusing non-local database url");
+    assert!(
+        url.contains("@127.0.0.1:5440/") || url.contains("@localhost:5440/"),
+        "refusing non-local database url"
+    );
 }
 
 #[tokio::test]
@@ -28,16 +32,17 @@ async fn desired_tokens_excludes_strategy_only_markets() {
     let strategy_condition = format!("0xstrat{short}");
     let strategy_token = format!("tok-strat-{stamp}");
 
-    let user_id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = 'admin@example.com'")
-        .fetch_optional(&pool)
-        .await
-        .unwrap()
-        .unwrap_or(
-            sqlx::query_scalar("SELECT id FROM users ORDER BY created_at LIMIT 1")
-                .fetch_one(&pool)
-                .await
-                .unwrap(),
-        );
+    let user_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM users WHERE email = 'admin@example.com'")
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+            .unwrap_or(
+                sqlx::query_scalar("SELECT id FROM users ORDER BY created_at LIMIT 1")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap(),
+            );
     let account_id: Uuid = sqlx::query_scalar(
         "INSERT INTO trading_accounts (user_id, name, operating_mode, account_type, status)
          VALUES ($1, $2, 'paper_trading', 'paper', 'connected') RETURNING id",
@@ -130,10 +135,16 @@ async fn desired_tokens_excludes_strategy_only_markets() {
     let mut tx = begin_as(&pool, None, "worker").await.unwrap();
     let capture = desired_tokens(&mut tx).await.unwrap();
     let strategies = strategy_market_tokens(&mut tx).await.unwrap();
-    assert!(capture.iter().any(|t| t.token_id == yes_token && t.condition_id == watch_condition));
-    assert!(capture.iter().any(|t| t.token_id == no_token && t.condition_id == watch_condition));
+    assert!(capture
+        .iter()
+        .any(|t| t.token_id == yes_token && t.condition_id == watch_condition));
+    assert!(capture
+        .iter()
+        .any(|t| t.token_id == no_token && t.condition_id == watch_condition));
     assert!(!capture.iter().any(|t| t.condition_id == strategy_condition));
-    assert!(strategies.iter().any(|t| t.condition_id == strategy_condition));
+    assert!(strategies
+        .iter()
+        .any(|t| t.condition_id == strategy_condition));
 
     let mut merged = capture.clone();
     merged.extend(strategies);
@@ -153,7 +164,10 @@ async fn desired_tokens_excludes_strategy_only_markets() {
     .fetch_one(&mut *tx)
     .await
     .unwrap();
-    assert_eq!(active_strategy, 0, "strategy-only market must not get persistent capture subscription");
+    assert_eq!(
+        active_strategy, 0,
+        "strategy-only market must not get persistent capture subscription"
+    );
     assert_eq!(active_watch, 2);
     tx.rollback().await.unwrap();
 }
@@ -168,9 +182,19 @@ async fn sync_subscriptions_idempotent_for_watchlist() {
     let stamp = Uuid::new_v4();
     let condition = format!("0xidem{stamp}");
     let mut tx = begin_as(&pool, None, "worker").await.unwrap();
-    add_watch(&mut tx, &condition, "y1", Some("n1"), None, None, None, None, None)
-        .await
-        .unwrap();
+    add_watch(
+        &mut tx,
+        &condition,
+        "y1",
+        Some("n1"),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let desired = desired_tokens(&mut tx).await.unwrap();
     sync_subscriptions(&mut tx, &desired).await.unwrap();
     sync_subscriptions(&mut tx, &desired).await.unwrap();

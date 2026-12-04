@@ -6,9 +6,9 @@ use uuid::Uuid;
 use crate::db::begin_as;
 use crate::engine::{limit_price, walk_book, FeeSchedule, OrderBook, RejectReason};
 use crate::pipeline::{
-    cancel_open_buy_orders, cancel_open_buy_orders_for_strategy,
-    cancel_open_sell_orders, cancel_open_sell_orders_for_strategy, paper_sell_position,
-    reserved_sell_shares, reset_pending_exit_shares, sellable_shares,
+    cancel_open_buy_orders, cancel_open_buy_orders_for_strategy, cancel_open_sell_orders,
+    cancel_open_sell_orders_for_strategy, paper_sell_position, reserved_sell_shares,
+    reset_pending_exit_shares, sellable_shares,
 };
 
 /// Cap per worker/API tick so one HTTP hard-close start can drain a full strategy book.
@@ -372,8 +372,15 @@ pub async fn process_pending_operations(
     .await?;
     poll.commit().await?;
     for op_id in op_ids {
-        if let Err(err) =
-            process_one_operation(pool, books, client, op_id, default_fee_rate, default_fee_exponent).await
+        if let Err(err) = process_one_operation(
+            pool,
+            books,
+            client,
+            op_id,
+            default_fee_rate,
+            default_fee_exponent,
+        )
+        .await
         {
             tracing::warn!(operation_id = %op_id, error = %err, "hard close tick failed");
         }
@@ -450,12 +457,11 @@ async fn process_one_operation(
         match result {
             Ok(()) => {
                 let mut status_tx = begin_as(pool, None, "worker").await?;
-                let item_status: String = sqlx::query_scalar(
-                    "SELECT status FROM hard_close_items WHERE id = $1",
-                )
-                .bind(item_id)
-                .fetch_one(&mut *status_tx)
-                .await?;
+                let item_status: String =
+                    sqlx::query_scalar("SELECT status FROM hard_close_items WHERE id = $1")
+                        .bind(item_id)
+                        .fetch_one(&mut *status_tx)
+                        .await?;
                 status_tx.commit().await?;
                 if item_status == "partial" {
                     deferred_partial_items.insert(item_id);
@@ -535,26 +541,43 @@ async fn load_open_positions(
          ORDER BY token_id, strategy_id NULLS FIRST, id"
     };
     let rows = if let Some(sid) = strategy_id {
-        sqlx::query_as::<_, (Uuid, String, Option<String>, String, Option<Uuid>, Decimal, Decimal)>(
-            sql,
-        )
+        sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                String,
+                Option<String>,
+                String,
+                Option<Uuid>,
+                Decimal,
+                Decimal,
+            ),
+        >(sql)
         .bind(account_id)
         .bind(sid)
         .fetch_all(&mut **tx)
         .await?
     } else {
-        sqlx::query_as::<_, (Uuid, String, Option<String>, String, Option<Uuid>, Decimal, Decimal)>(
-            sql,
-        )
+        sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                String,
+                Option<String>,
+                String,
+                Option<Uuid>,
+                Decimal,
+                Decimal,
+            ),
+        >(sql)
         .bind(account_id)
         .fetch_all(&mut **tx)
         .await?
     };
     Ok(rows
-    .into_iter()
-    .map(
-        |(id, token_id, market_title, source_wallet, strategy_id, open_shares, pending_exit_shares)| {
-            PositionLot {
+        .into_iter()
+        .map(
+            |(
                 id,
                 token_id,
                 market_title,
@@ -562,10 +585,19 @@ async fn load_open_positions(
                 strategy_id,
                 open_shares,
                 pending_exit_shares,
-            }
-        },
-    )
-    .collect())
+            )| {
+                PositionLot {
+                    id,
+                    token_id,
+                    market_title,
+                    source_wallet,
+                    strategy_id,
+                    open_shares,
+                    pending_exit_shares,
+                }
+            },
+        )
+        .collect())
 }
 
 async fn reclaim_stale_in_progress_items(pool: &PgPool, op_id: Uuid) -> anyhow::Result<()> {
@@ -732,7 +764,7 @@ async fn finalize_operation(pool: &PgPool, op_id: Uuid) -> anyhow::Result<()> {
         .execute(&mut *tx)
         .await?;
     }
-  let audit_action = if strategy_id.is_some() {
+    let audit_action = if strategy_id.is_some() {
         "strategy_hard_close_finished"
     } else {
         "hard_close_finished"

@@ -14,7 +14,9 @@ use tokio::sync::Mutex;
 
 use crate::capture_supervisor::config::SupervisorConfig;
 use crate::capture_supervisor::db;
-use crate::capture_supervisor::docker::{self, compose_requires_backend_image, docker_from, resolve_pom_backend_image, ContainerState};
+use crate::capture_supervisor::docker::{
+    self, compose_requires_backend_image, docker_from, resolve_pom_backend_image, ContainerState,
+};
 use crate::capture_supervisor::hdd;
 use crate::capture_supervisor::reconcile::{reconcile_once, ReconcileReport};
 use crate::capture_supervisor::resilience::{self, bootstrap_supervisor_db};
@@ -47,7 +49,9 @@ struct VersionBody {
 pub async fn run_server(cfg: SupervisorConfig) -> Result<(), String> {
     let docker_cfg = docker_from(&cfg);
     match resolve_pom_backend_image(&docker_cfg) {
-        Ok(image) => tracing::info!(%image, compose = %cfg.compose_file.display(), "capture image for compose"),
+        Ok(image) => {
+            tracing::info!(%image, compose = %cfg.compose_file.display(), "capture image for compose")
+        }
         Err(err) if compose_requires_backend_image(&cfg.compose_file) => {
             tracing::warn!(error = %err, "capture compose is missing POM_BACKEND_IMAGE");
         }
@@ -93,8 +97,14 @@ pub async fn run_server(cfg: SupervisorConfig) -> Result<(), String> {
     let initial_last = state.last_reconcile.clone();
     let initial_streak = state.db_transient_streak.clone();
     tokio::spawn(async move {
-        let report =
-            run_reconcile_tracked(&initial_cfg, &initial_db, &*initial_guard, &initial_last, &initial_streak).await;
+        let report = run_reconcile_tracked(
+            &initial_cfg,
+            &initial_db,
+            &*initial_guard,
+            &initial_last,
+            &initial_streak,
+        )
+        .await;
         if let Some(stage) = report.stage.as_deref() {
             tracing::info!(stage, desired = %report.desired, container = %report.container, "startup reconcile");
         }
@@ -103,7 +113,8 @@ pub async fn run_server(cfg: SupervisorConfig) -> Result<(), String> {
         let period = std::time::Duration::from_secs(reconcile_cfg.reconcile_seconds.max(5));
         loop {
             tokio::time::sleep(period).await;
-            let report = run_reconcile_tracked(&reconcile_cfg, &reconcile_db, &*guard, &last, &streak).await;
+            let report =
+                run_reconcile_tracked(&reconcile_cfg, &reconcile_db, &*guard, &last, &streak).await;
             if report.error.is_some() {
                 tracing::warn!(
                     stage = report.stage.as_deref().unwrap_or("unknown"),
@@ -113,7 +124,9 @@ pub async fn run_server(cfg: SupervisorConfig) -> Result<(), String> {
             }
         }
     });
-    axum::serve(listener, app).await.map_err(|e| e.to_string())?;
+    axum::serve(listener, app)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -138,7 +151,11 @@ async fn run_reconcile_tracked(
     report
 }
 
-async fn require_bearer(State(state): State<AppState>, request: Request, next: Next) -> Result<Response, ApiError> {
+async fn require_bearer(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
     let auth = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -177,7 +194,11 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
 async fn status(State(state): State<AppState>) -> Json<StatusBody> {
     let _ = state.db.ensure_healthy().await;
     let pool = state.db.pool().await;
-    let db_status = if state.db.ping().await.is_ok() { "ok" } else { "degraded" };
+    let db_status = if state.db.ping().await.is_ok() {
+        "ok"
+    } else {
+        "degraded"
+    };
     let sup = db::load_state(&pool).await.ok();
     let docker_cfg = docker_from(&state.cfg);
     let container = match docker::container_state_async(&docker_cfg).await {
@@ -208,9 +229,16 @@ async fn status(State(state): State<AppState>) -> Json<StatusBody> {
             "detail": row.detail,
         })
     });
-    let last_reconcile = sup.as_ref().and_then(|s| s.supervisor_last_reconcile_at.map(|t| t.to_rfc3339()));
-    let running_image = docker::capture_container_image_id_async(&docker_cfg).await.ok().flatten();
-    let expected_digest = std::env::var("POM_BACKEND_IMAGE_DIGEST").ok().filter(|s| !s.is_empty());
+    let last_reconcile = sup
+        .as_ref()
+        .and_then(|s| s.supervisor_last_reconcile_at.map(|t| t.to_rfc3339()));
+    let running_image = docker::capture_container_image_id_async(&docker_cfg)
+        .await
+        .ok()
+        .flatten();
+    let expected_digest = std::env::var("POM_BACKEND_IMAGE_DIGEST")
+        .ok()
+        .filter(|s| !s.is_empty());
     let mismatch = match (expected_digest.as_deref(), running_image.as_deref()) {
         (Some(expected), Some(running)) => expected != running,
         _ => false,

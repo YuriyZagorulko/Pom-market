@@ -18,7 +18,12 @@ pub enum RecordingPhase {
     Error,
 }
 
-pub fn recording_phase(health: &Health, process_running: bool, target_token_count: i64, open_gaps: i64) -> RecordingPhase {
+pub fn recording_phase(
+    health: &Health,
+    process_running: bool,
+    target_token_count: i64,
+    open_gaps: i64,
+) -> RecordingPhase {
     let conn = health.connection_status.as_str();
     if !process_running {
         return RecordingPhase::Stopped;
@@ -28,7 +33,9 @@ pub fn recording_phase(health: &Health, process_running: bool, target_token_coun
     }
     let heartbeat_fresh = health
         .last_heartbeat_at
-        .map(|at: DateTime<Utc>| Utc::now().signed_duration_since(at) <= chrono::Duration::seconds(45))
+        .map(|at: DateTime<Utc>| {
+            Utc::now().signed_duration_since(at) <= chrono::Duration::seconds(45)
+        })
         .unwrap_or(false);
     if matches!(conn, "reconnecting" | "awaiting_snapshot") {
         if heartbeat_fresh && health.subscribed_tokens > 0 && (health.degraded || open_gaps > 0) {
@@ -85,14 +92,20 @@ pub fn admin_recording_status(
     if health.disk_warning {
         return AdminRecordingStatus::StorageUnavailable;
     }
-    if matches!(health.connection_status.as_str(), "reconnecting" | "awaiting_snapshot") {
+    if matches!(
+        health.connection_status.as_str(),
+        "reconnecting" | "awaiting_snapshot"
+    ) {
         return AdminRecordingStatus::Reconnecting;
     }
     if !process_running && health.connection_status.as_str() == "offline" {
         return AdminRecordingStatus::Recovering;
     }
     if open_gaps > 0 {
-        if matches!(phase, RecordingPhase::RecordingActive | RecordingPhase::Degraded) {
+        if matches!(
+            phase,
+            RecordingPhase::RecordingActive | RecordingPhase::Degraded
+        ) {
             return AdminRecordingStatus::RecordingInterrupted;
         }
     }
@@ -132,5 +145,8 @@ pub fn process_running(health: &Health) -> bool {
         .last_heartbeat_at
         .map(|at| Utc::now().signed_duration_since(at) <= chrono::Duration::seconds(45))
         .unwrap_or(false)
-        && !matches!(health.connection_status.as_str(), "stopped" | "idle" | "offline")
+        && !matches!(
+            health.connection_status.as_str(),
+            "stopped" | "idle" | "offline"
+        )
 }

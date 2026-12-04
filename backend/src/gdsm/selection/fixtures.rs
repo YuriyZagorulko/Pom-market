@@ -11,8 +11,14 @@ fn d(s: &str) -> Decimal {
 
 pub fn book(bid: &str, bsz: &str, ask: &str, asz: &str) -> Book {
     Book {
-        bids: vec![Level { price: d(bid), size: d(bsz) }],
-        asks: vec![Level { price: d(ask), size: d(asz) }],
+        bids: vec![Level {
+            price: d(bid),
+            size: d(bsz),
+        }],
+        asks: vec![Level {
+            price: d(ask),
+            size: d(asz),
+        }],
         tick_size: d("0.01"),
     }
 }

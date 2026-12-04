@@ -5,11 +5,14 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::capture_supervisor::{process_running, recording_phase, RecordingPhase};
-use crate::clob_capture::{desired_tokens, finish_supervisor_operation, health, open_gap_count, request_recording_start, request_recording_stop, supervisor_state};
+use crate::clob_capture::{
+    desired_tokens, finish_supervisor_operation, health, open_gap_count, request_recording_start,
+    request_recording_stop, supervisor_state,
+};
 use crate::db::{begin_as, Tx};
 use crate::historical_data::insert_audit;
-use crate::historical_data::{insert_recording_event, RecordingEventWrite};
 use crate::historical_data::supervisor_client::{supervisor_detail, CaptureSupervisorClient};
+use crate::historical_data::{insert_recording_event, RecordingEventWrite};
 
 fn start_wait_secs() -> u64 {
     std::env::var("CAPTURE_RECORDING_START_WAIT_SECS")
@@ -32,10 +35,18 @@ fn stop_wait_secs() -> u64 {
         .unwrap_or(60)
 }
 
-pub async fn start_recording(pool: &sqlx::PgPool, actor: Uuid, client: &CaptureSupervisorClient) -> Result<Value, RecordingError> {
+pub async fn start_recording(
+    pool: &sqlx::PgPool,
+    actor: Uuid,
+    client: &CaptureSupervisorClient,
+) -> Result<Value, RecordingError> {
     let (version, desired_changed) = {
-        let mut tx = begin_as(pool, Some(actor), "admin").await.map_err(RecordingError::internal)?;
-        let (version, _prefs, desired_changed) = request_recording_start(&mut tx).await.map_err(RecordingError::from_store)?;
+        let mut tx = begin_as(pool, Some(actor), "admin")
+            .await
+            .map_err(RecordingError::internal)?;
+        let (version, _prefs, desired_changed) = request_recording_start(&mut tx)
+            .await
+            .map_err(RecordingError::from_store)?;
         insert_audit(
             &mut tx,
             Some(actor),
@@ -79,12 +90,18 @@ pub async fn start_recording(pool: &sqlx::PgPool, actor: Uuid, client: &CaptureS
     };
     let process_up = report.container == "running";
     let (audit_action, err, stage) = match phase {
-        RecordingPhase::RecordingActive | RecordingPhase::Degraded => ("recording_started", None, None),
+        RecordingPhase::RecordingActive | RecordingPhase::Degraded => {
+            ("recording_started", None, None)
+        }
         RecordingPhase::Starting | RecordingPhase::Connecting => {
             if !desired_changed && process_up {
                 ("recording_started", None, None)
             } else {
-                ("recording_started", Some("process up; awaiting subscriptions"), Some("awaiting_active"))
+                (
+                    "recording_started",
+                    Some("process up; awaiting subscriptions"),
+                    Some("awaiting_active"),
+                )
             }
         }
         RecordingPhase::Stopped | RecordingPhase::Error => {
@@ -103,8 +120,12 @@ pub async fn start_recording(pool: &sqlx::PgPool, actor: Uuid, client: &CaptureS
             }
         }
     };
-    let mut tx = begin_as(pool, Some(actor), "admin").await.map_err(RecordingError::internal)?;
-    finish_supervisor_operation(&mut tx, err, stage).await.map_err(RecordingError::from_store)?;
+    let mut tx = begin_as(pool, Some(actor), "admin")
+        .await
+        .map_err(RecordingError::internal)?;
+    finish_supervisor_operation(&mut tx, err, stage)
+        .await
+        .map_err(RecordingError::from_store)?;
     insert_audit(
         &mut tx,
         Some(actor),
@@ -114,18 +135,30 @@ pub async fn start_recording(pool: &sqlx::PgPool, actor: Uuid, client: &CaptureS
     )
     .await
     .map_err(RecordingError::internal)?;
-    let body = status_snapshot(&mut tx).await.map_err(RecordingError::from_store)?;
+    let body = status_snapshot(&mut tx)
+        .await
+        .map_err(RecordingError::from_store)?;
     tx.commit().await.map_err(RecordingError::internal)?;
     if audit_action == "recording_start_failed" {
-        return Err(RecordingError::bad("capture did not reach an active recording state"));
+        return Err(RecordingError::bad(
+            "capture did not reach an active recording state",
+        ));
     }
     Ok(body)
 }
 
-pub async fn stop_recording(pool: &sqlx::PgPool, actor: Uuid, client: &CaptureSupervisorClient) -> Result<Value, RecordingError> {
+pub async fn stop_recording(
+    pool: &sqlx::PgPool,
+    actor: Uuid,
+    client: &CaptureSupervisorClient,
+) -> Result<Value, RecordingError> {
     let version = {
-        let mut tx = begin_as(pool, Some(actor), "admin").await.map_err(RecordingError::internal)?;
-        let version = request_recording_stop(&mut tx).await.map_err(RecordingError::from_store)?;
+        let mut tx = begin_as(pool, Some(actor), "admin")
+            .await
+            .map_err(RecordingError::internal)?;
+        let version = request_recording_stop(&mut tx)
+            .await
+            .map_err(RecordingError::from_store)?;
         insert_audit(
             &mut tx,
             Some(actor),
@@ -151,12 +184,24 @@ pub async fn stop_recording(pool: &sqlx::PgPool, actor: Uuid, client: &CaptureSu
             Some("stop_timeout"),
         )
     };
-    let mut tx = begin_as(pool, Some(actor), "admin").await.map_err(RecordingError::internal)?;
-    finish_supervisor_operation(&mut tx, err, stage).await.map_err(RecordingError::from_store)?;
-    insert_audit(&mut tx, Some(actor), audit_action, None, json!({ "supervisor_version": version }))
+    let mut tx = begin_as(pool, Some(actor), "admin")
         .await
         .map_err(RecordingError::internal)?;
-    let body = status_snapshot(&mut tx).await.map_err(RecordingError::from_store)?;
+    finish_supervisor_operation(&mut tx, err, stage)
+        .await
+        .map_err(RecordingError::from_store)?;
+    insert_audit(
+        &mut tx,
+        Some(actor),
+        audit_action,
+        None,
+        json!({ "supervisor_version": version }),
+    )
+    .await
+    .map_err(RecordingError::internal)?;
+    let body = status_snapshot(&mut tx)
+        .await
+        .map_err(RecordingError::from_store)?;
     tx.commit().await.map_err(RecordingError::internal)?;
     Ok(body)
 }
@@ -180,23 +225,43 @@ async fn status_snapshot(tx: &mut Tx<'_>) -> Result<Value, String> {
     }))
 }
 
-async fn wait_start_phase(pool: &sqlx::PgPool, expect_version: i64, max_secs: u64) -> Result<RecordingPhase, RecordingError> {
+async fn wait_start_phase(
+    pool: &sqlx::PgPool,
+    expect_version: i64,
+    max_secs: u64,
+) -> Result<RecordingPhase, RecordingError> {
     let deadline = Utc::now() + chrono::Duration::seconds(max_secs as i64);
     loop {
-        let mut tx = begin_as(pool, None, "admin").await.map_err(RecordingError::internal)?;
-        let sup = supervisor_state(&mut tx).await.map_err(RecordingError::from_store)?;
+        let mut tx = begin_as(pool, None, "admin")
+            .await
+            .map_err(RecordingError::internal)?;
+        let sup = supervisor_state(&mut tx)
+            .await
+            .map_err(RecordingError::from_store)?;
         if sup.supervisor_version != expect_version || sup.supervisor_desired != "running" {
             tx.commit().await.ok();
-            return Err(RecordingError::conflict("recording state changed during start"));
+            return Err(RecordingError::conflict(
+                "recording state changed during start",
+            ));
         }
         let live = health(&mut tx).await.map_err(RecordingError::from_store)?;
-        let targets = desired_tokens(&mut tx).await.map_err(RecordingError::from_store)?.len() as i64;
+        let targets = desired_tokens(&mut tx)
+            .await
+            .map_err(RecordingError::from_store)?
+            .len() as i64;
         let running = process_running(&live);
-        let open_gaps = open_gap_count(&mut tx).await.map_err(RecordingError::from_store)?;
+        let open_gaps = open_gap_count(&mut tx)
+            .await
+            .map_err(RecordingError::from_store)?;
         let phase = recording_phase(&live, running, targets, open_gaps);
         tx.commit().await.map_err(RecordingError::internal)?;
         if running {
-            if targets == 0 || matches!(phase, RecordingPhase::RecordingActive | RecordingPhase::Degraded) {
+            if targets == 0
+                || matches!(
+                    phase,
+                    RecordingPhase::RecordingActive | RecordingPhase::Degraded
+                )
+            {
                 return Ok(phase);
             }
         }
@@ -211,11 +276,19 @@ async fn wait_start_phase(pool: &sqlx::PgPool, expect_version: i64, max_secs: u6
     }
 }
 
-async fn wait_stop(pool: &sqlx::PgPool, expect_version: i64, max_secs: u64) -> Result<bool, RecordingError> {
+async fn wait_stop(
+    pool: &sqlx::PgPool,
+    expect_version: i64,
+    max_secs: u64,
+) -> Result<bool, RecordingError> {
     let deadline = Utc::now() + chrono::Duration::seconds(max_secs as i64);
     loop {
-        let mut tx = begin_as(pool, None, "admin").await.map_err(RecordingError::internal)?;
-        let sup = supervisor_state(&mut tx).await.map_err(RecordingError::from_store)?;
+        let mut tx = begin_as(pool, None, "admin")
+            .await
+            .map_err(RecordingError::internal)?;
+        let sup = supervisor_state(&mut tx)
+            .await
+            .map_err(RecordingError::from_store)?;
         if sup.supervisor_version != expect_version {
             tx.commit().await.ok();
             return Ok(true);
@@ -238,8 +311,13 @@ pub struct RecordingError {
     pub message: String,
 }
 
-fn trust_supervisor_report(report: &crate::historical_data::supervisor_client::ReconcileReport) -> bool {
-    std::env::var("CAPTURE_RECORDING_TRUST_SUPERVISOR").ok().as_deref() == Some("true")
+fn trust_supervisor_report(
+    report: &crate::historical_data::supervisor_client::ReconcileReport,
+) -> bool {
+    std::env::var("CAPTURE_RECORDING_TRUST_SUPERVISOR")
+        .ok()
+        .as_deref()
+        == Some("true")
         && report.container == "running"
         && report.hdd_ok
 }
@@ -251,7 +329,9 @@ async fn finish_supervisor_unreachable(
     op: &str,
     err: &str,
 ) -> Result<Value, RecordingError> {
-    let mut tx = begin_as(pool, Some(actor), "admin").await.map_err(RecordingError::internal)?;
+    let mut tx = begin_as(pool, Some(actor), "admin")
+        .await
+        .map_err(RecordingError::internal)?;
     let msg = format!("supervisor {op} failed: {err}");
     finish_supervisor_operation(&mut tx, Some(&msg), Some("supervisor_unreachable"))
         .await

@@ -4,8 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pommarket::capture_supervisor::resilience::{connect_supervisor_pool, ping_database};
-use pommarket::db_resilience::{database_host_stability_warning, PoolConnectOptions, ResilientDbPool};
-use pommarket::db::{migrate, connect};
+use pommarket::db::{connect, migrate};
+use pommarket::db_resilience::{
+    database_host_stability_warning, PoolConnectOptions, ResilientDbPool,
+};
 use test_support::assert_test_database_url;
 
 mod test_support;
@@ -15,7 +17,9 @@ mod test_support;
 async fn resilient_pool_reconnects_after_close() {
     let url = std::env::var("WORKER_DATABASE_URL").unwrap();
     assert_test_database_url(&url);
-    migrate(&std::env::var("MIGRATION_DATABASE_URL").unwrap()).await.unwrap();
+    migrate(&std::env::var("MIGRATION_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
     let options = PoolConnectOptions {
         acquire_timeout: Duration::from_secs(10),
         max_connections: 3,
@@ -33,9 +37,8 @@ async fn resilient_pool_reconnects_after_close() {
 
 #[tokio::test]
 async fn worker_url_without_ipv4_literal_is_preferred() {
-    let url = std::env::var("WORKER_DATABASE_URL").unwrap_or_else(|_| {
-        "postgres://pommarket_worker:x@postgres:5432/pommarket".into()
-    });
+    let url = std::env::var("WORKER_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://pommarket_worker:x@postgres:5432/pommarket".into());
     assert!(database_host_stability_warning(&url).is_none() || url.contains("127.0.0.1"));
 }
 

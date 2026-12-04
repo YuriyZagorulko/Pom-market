@@ -242,10 +242,7 @@ mod origin_tests {
     fn production_cors_includes_public_api_origin() {
         let prev = std::env::var("PUBLIC_API_ORIGIN").ok();
         let prev_cors = std::env::var("CORS_ORIGINS").ok();
-        std::env::set_var(
-            "PUBLIC_API_ORIGIN",
-            "https://pommarket-api.pomvix.com",
-        );
+        std::env::set_var("PUBLIC_API_ORIGIN", "https://pommarket-api.pomvix.com");
         std::env::remove_var("CORS_ORIGINS");
 
         let cfg = cors_fixture(
@@ -253,9 +250,7 @@ mod origin_tests {
             "https://pommarket.pomvix.com",
         );
         let origins = cfg.cors_origins();
-        assert!(origins
-            .iter()
-            .any(|o| o == "https://pommarket.pomvix.com"));
+        assert!(origins.iter().any(|o| o == "https://pommarket.pomvix.com"));
         assert!(origins
             .iter()
             .any(|o| o == "https://pommarket-admin.pomvix.com"));

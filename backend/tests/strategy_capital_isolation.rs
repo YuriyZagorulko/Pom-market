@@ -78,11 +78,12 @@ async fn seed_order_for_strategy(
     token: &str,
     side: &str,
 ) -> Uuid {
-    let trader_id: Uuid = sqlx::query_scalar("SELECT source_trader_id FROM copy_strategies WHERE id = $1")
-        .bind(strategy)
-        .fetch_one(pool)
-        .await
-        .unwrap();
+    let trader_id: Uuid =
+        sqlx::query_scalar("SELECT source_trader_id FROM copy_strategies WHERE id = $1")
+            .bind(strategy)
+            .fetch_one(pool)
+            .await
+            .unwrap();
     let event_id: Uuid = sqlx::query_scalar(
         "INSERT INTO source_events (dedup_key, source_wallet, token_id, side, price, size_shares, notional_usd, event_ts, origin, status, raw)
          VALUES ($1,'0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',$2,$3,0.5,10,5,now(),'test','processed','{}'::jsonb)
@@ -133,16 +134,44 @@ async fn strategy_a_buy_does_not_reduce_strategy_b_available() {
     let pool = connect(&url).await.unwrap();
     truncate_integration_tables(&pool, &url).await;
     let (user, account) = seed_shared_account(&pool).await;
-    let strategy_a = seed_strategy(&pool, user, account, 4000, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").await;
-    let strategy_b = seed_strategy(&pool, user, account, 10000, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").await;
+    let strategy_a = seed_strategy(
+        &pool,
+        user,
+        account,
+        4000,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
+    .await;
+    let strategy_b = seed_strategy(
+        &pool,
+        user,
+        account,
+        10000,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    )
+    .await;
 
     let mut tx = begin_as(&pool, Some(user), "user").await.unwrap();
-    allocate_to_strategy(&mut tx, user, account, strategy_a, Decimal::from(4000), "alloc-a")
-        .await
-        .unwrap();
-    allocate_to_strategy(&mut tx, user, account, strategy_b, Decimal::from(10000), "alloc-b")
-        .await
-        .unwrap();
+    allocate_to_strategy(
+        &mut tx,
+        user,
+        account,
+        strategy_a,
+        Decimal::from(4000),
+        "alloc-a",
+    )
+    .await
+    .unwrap();
+    allocate_to_strategy(
+        &mut tx,
+        user,
+        account,
+        strategy_b,
+        Decimal::from(10000),
+        "alloc-b",
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
 
     let order_a =
@@ -188,16 +217,44 @@ async fn strategy_a_sell_and_resolution_do_not_credit_strategy_b() {
     let pool = connect(&url).await.unwrap();
     truncate_integration_tables(&pool, &url).await;
     let (user, account) = seed_shared_account(&pool).await;
-    let strategy_a = seed_strategy(&pool, user, account, 1000, "cccccccccccccccccccccccccccccccccccccccc").await;
-    let strategy_b = seed_strategy(&pool, user, account, 2000, "dddddddddddddddddddddddddddddddddddddddd").await;
+    let strategy_a = seed_strategy(
+        &pool,
+        user,
+        account,
+        1000,
+        "cccccccccccccccccccccccccccccccccccccccc",
+    )
+    .await;
+    let strategy_b = seed_strategy(
+        &pool,
+        user,
+        account,
+        2000,
+        "dddddddddddddddddddddddddddddddddddddddd",
+    )
+    .await;
 
     let mut tx = begin_as(&pool, Some(user), "user").await.unwrap();
-    allocate_to_strategy(&mut tx, user, account, strategy_a, Decimal::from(1000), "alloc-a2")
-        .await
-        .unwrap();
-    allocate_to_strategy(&mut tx, user, account, strategy_b, Decimal::from(2000), "alloc-b2")
-        .await
-        .unwrap();
+    allocate_to_strategy(
+        &mut tx,
+        user,
+        account,
+        strategy_a,
+        Decimal::from(1000),
+        "alloc-a2",
+    )
+    .await
+    .unwrap();
+    allocate_to_strategy(
+        &mut tx,
+        user,
+        account,
+        strategy_b,
+        Decimal::from(2000),
+        "alloc-b2",
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
 
     let position_a = Uuid::new_v4();
@@ -223,8 +280,7 @@ async fn strategy_a_sell_and_resolution_do_not_credit_strategy_b() {
     .await
     .unwrap();
 
-    let order =
-        seed_order_for_strategy(&pool, user, account, strategy_a, "token-a", "sell").await;
+    let order = seed_order_for_strategy(&pool, user, account, strategy_a, "token-a", "sell").await;
     let fill = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO fills (id, user_id, trading_account_id, order_id, price, shares, notional_usd, fee_usd, fee_status)
@@ -298,20 +354,47 @@ async fn failed_reserve_release_only_touches_owning_strategy() {
     let pool = connect(&url).await.unwrap();
     truncate_integration_tables(&pool, &url).await;
     let (user, account) = seed_shared_account(&pool).await;
-    let strategy_a = seed_strategy(&pool, user, account, 500, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").await;
-    let strategy_b = seed_strategy(&pool, user, account, 500, "ffffffffffffffffffffffffffffffffffffffff").await;
+    let strategy_a = seed_strategy(
+        &pool,
+        user,
+        account,
+        500,
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    )
+    .await;
+    let strategy_b = seed_strategy(
+        &pool,
+        user,
+        account,
+        500,
+        "ffffffffffffffffffffffffffffffffffffffff",
+    )
+    .await;
 
     let mut tx = begin_as(&pool, Some(user), "user").await.unwrap();
-    allocate_to_strategy(&mut tx, user, account, strategy_a, Decimal::from(500), "alloc-a3")
-        .await
-        .unwrap();
-    allocate_to_strategy(&mut tx, user, account, strategy_b, Decimal::from(500), "alloc-b3")
-        .await
-        .unwrap();
+    allocate_to_strategy(
+        &mut tx,
+        user,
+        account,
+        strategy_a,
+        Decimal::from(500),
+        "alloc-a3",
+    )
+    .await
+    .unwrap();
+    allocate_to_strategy(
+        &mut tx,
+        user,
+        account,
+        strategy_b,
+        Decimal::from(500),
+        "alloc-b3",
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
 
-    let order =
-        seed_order_for_strategy(&pool, user, account, strategy_a, "token-res", "buy").await;
+    let order = seed_order_for_strategy(&pool, user, account, strategy_a, "token-res", "buy").await;
     let mut tx = begin_as(&pool, None, "worker").await.unwrap();
     reserve_order_cash(
         &mut tx,
@@ -324,9 +407,17 @@ async fn failed_reserve_release_only_touches_owning_strategy() {
     )
     .await
     .unwrap();
-    release_order_reserve(&mut tx, user, account, strategy_a, order, Decimal::from(100), "rel")
-        .await
-        .unwrap();
+    release_order_reserve(
+        &mut tx,
+        user,
+        account,
+        strategy_a,
+        order,
+        Decimal::from(100),
+        "rel",
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
 
     let (avail_a, reserved_a): (Decimal, Decimal) = sqlx::query_as(
@@ -357,19 +448,54 @@ async fn explicit_withdraw_leaves_sibling_unchanged() {
     let pool = connect(&url).await.unwrap();
     truncate_integration_tables(&pool, &url).await;
     let (user, account) = seed_shared_account(&pool).await;
-    let strategy_a = seed_strategy(&pool, user, account, 800, "1111111111111111111111111111111111111111").await;
-    let strategy_b = seed_strategy(&pool, user, account, 1200, "2222222222222222222222222222222222222222").await;
+    let strategy_a = seed_strategy(
+        &pool,
+        user,
+        account,
+        800,
+        "1111111111111111111111111111111111111111",
+    )
+    .await;
+    let strategy_b = seed_strategy(
+        &pool,
+        user,
+        account,
+        1200,
+        "2222222222222222222222222222222222222222",
+    )
+    .await;
 
     let mut tx = begin_as(&pool, Some(user), "user").await.unwrap();
-    allocate_to_strategy(&mut tx, user, account, strategy_a, Decimal::from(800), "alloc-a4")
-        .await
-        .unwrap();
-    allocate_to_strategy(&mut tx, user, account, strategy_b, Decimal::from(1200), "alloc-b4")
-        .await
-        .unwrap();
-    withdraw_from_strategy(&mut tx, user, account, strategy_a, Decimal::from(200), "wd-a")
-        .await
-        .unwrap();
+    allocate_to_strategy(
+        &mut tx,
+        user,
+        account,
+        strategy_a,
+        Decimal::from(800),
+        "alloc-a4",
+    )
+    .await
+    .unwrap();
+    allocate_to_strategy(
+        &mut tx,
+        user,
+        account,
+        strategy_b,
+        Decimal::from(1200),
+        "alloc-b4",
+    )
+    .await
+    .unwrap();
+    withdraw_from_strategy(
+        &mut tx,
+        user,
+        account,
+        strategy_a,
+        Decimal::from(200),
+        "wd-a",
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
 
     let funded_b: Decimal = sqlx::query_scalar(

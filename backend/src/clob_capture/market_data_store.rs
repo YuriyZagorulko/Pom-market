@@ -10,8 +10,9 @@ use uuid::Uuid;
 
 use crate::clob_capture::logic::DesiredToken;
 use crate::clob_capture::market_data::{
-    book_quote, coverage, daily_forecast, fate_for_policy, kind_catalog, normalize_kinds, normalize_retention, shared_fate,
-    trade_stats, RetentionPolicy, SegmentFate, SegmentSpan, SUPPORTED_KINDS,
+    book_quote, coverage, daily_forecast, fate_for_policy, kind_catalog, normalize_kinds,
+    normalize_retention, shared_fate, trade_stats, RetentionPolicy, SegmentFate, SegmentSpan,
+    SUPPORTED_KINDS,
 };
 use crate::clob_capture::{desired_tokens, health, settings};
 use crate::db::Tx;
@@ -53,32 +54,52 @@ pub async fn preference_targets(tx: &mut Tx<'_>) -> Result<Vec<DesiredToken>, St
     .map_err(|err| err.to_string())?;
     let mut out = Vec::new();
     for (user_id, condition_id, yes, no) in rows {
-        for (token, outcome) in [(yes.unwrap_or_default(), "yes"), (no.unwrap_or_default(), "no")] {
+        for (token, outcome) in [
+            (yes.unwrap_or_default(), "yes"),
+            (no.unwrap_or_default(), "no"),
+        ] {
             if token.is_empty() {
                 continue;
             }
             let mut consumers = BTreeSet::new();
             consumers.insert(format!("user:{user_id}"));
-            out.push(DesiredToken { condition_id: condition_id.clone(), token_id: token, outcome: outcome.into(), consumers });
+            out.push(DesiredToken {
+                condition_id: condition_id.clone(),
+                token_id: token,
+                outcome: outcome.into(),
+                consumers,
+            });
         }
     }
     Ok(out)
 }
 
 pub async fn kind_filters(tx: &mut Tx<'_>) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
-    let rows: Vec<(String, Value)> = sqlx::query_as("SELECT condition_id, kinds FROM market_data_preferences WHERE capture_enabled")
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(|err| err.to_string())?;
+    let rows: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT condition_id, kinds FROM market_data_preferences WHERE capture_enabled",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (condition, kinds) in rows {
-        let names = kinds.as_array().map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_string)).collect::<BTreeSet<_>>()).unwrap_or_default();
+        let names = kinds
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
         out.entry(condition).or_default().extend(names);
     }
     Ok(out)
 }
 
-pub async fn capture_targets(tx: &mut Tx<'_>) -> Result<(Vec<DesiredToken>, BTreeMap<String, BTreeSet<String>>), String> {
+pub async fn capture_targets(
+    tx: &mut Tx<'_>,
+) -> Result<(Vec<DesiredToken>, BTreeMap<String, BTreeSet<String>>), String> {
     let tokens = desired_tokens(tx).await?;
     Ok((tokens, BTreeMap::new()))
 }
@@ -125,17 +146,28 @@ pub async fn save_market(
     Ok(())
 }
 
-pub async fn remove_markets(tx: &mut Tx<'_>, user_id: Uuid, conditions: &[String]) -> Result<u64, String> {
-    let result = sqlx::query("DELETE FROM market_data_preferences WHERE user_id = $1 AND condition_id = ANY($2)")
-        .bind(user_id)
-        .bind(conditions)
-        .execute(&mut **tx)
-        .await
-        .map_err(|err| err.to_string())?;
+pub async fn remove_markets(
+    tx: &mut Tx<'_>,
+    user_id: Uuid,
+    conditions: &[String],
+) -> Result<u64, String> {
+    let result = sqlx::query(
+        "DELETE FROM market_data_preferences WHERE user_id = $1 AND condition_id = ANY($2)",
+    )
+    .bind(user_id)
+    .bind(conditions)
+    .execute(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
     Ok(result.rows_affected())
 }
 
-pub async fn set_capture(tx: &mut Tx<'_>, user_id: Uuid, conditions: &[String], enabled: bool) -> Result<u64, String> {
+pub async fn set_capture(
+    tx: &mut Tx<'_>,
+    user_id: Uuid,
+    conditions: &[String],
+    enabled: bool,
+) -> Result<u64, String> {
     let result = sqlx::query("UPDATE market_data_preferences SET capture_enabled = $3, updated_at = now() WHERE user_id = $1 AND condition_id = ANY($2)")
         .bind(user_id)
         .bind(conditions)
@@ -146,7 +178,15 @@ pub async fn set_capture(tx: &mut Tx<'_>, user_id: Uuid, conditions: &[String], 
     Ok(result.rows_affected())
 }
 
-pub async fn list_markets(tx: &mut Tx<'_>, user_id: Uuid, query: &str, category: &str, capture: &str, limit: i64, offset: i64) -> Result<Value, String> {
+pub async fn list_markets(
+    tx: &mut Tx<'_>,
+    user_id: Uuid,
+    query: &str,
+    category: &str,
+    capture: &str,
+    limit: i64,
+    offset: i64,
+) -> Result<Value, String> {
     let rows: Vec<PrefRow> = sqlx::query_as(
         "SELECT condition_id, question, category, yes_token_id, no_token_id, capture_enabled, kinds, retention_days, auto_delete
          FROM market_data_preferences
@@ -180,11 +220,20 @@ pub async fn list_markets(tx: &mut Tx<'_>, user_id: Uuid, query: &str, category:
     .await
     .map_err(|err| err.to_string())?;
     let stats = stats_for(tx, user_id).await?;
-    let items: Vec<Value> = rows.into_iter().map(|row| market_json(&row, stats.get(&row.condition_id))).collect();
-    Ok(json!({ "items": items, "total": total, "kinds": kind_catalog(), "retention_choices": [7, 30, 60, 90, 180] }))
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|row| market_json(&row, stats.get(&row.condition_id)))
+        .collect();
+    Ok(
+        json!({ "items": items, "total": total, "kinds": kind_catalog(), "retention_choices": [7, 30, 60, 90, 180] }),
+    )
 }
 
-pub async fn market_detail(tx: &mut Tx<'_>, user_id: Uuid, condition_id: &str) -> Result<Value, String> {
+pub async fn market_detail(
+    tx: &mut Tx<'_>,
+    user_id: Uuid,
+    condition_id: &str,
+) -> Result<Value, String> {
     let row: Option<PrefRow> = sqlx::query_as(
         "SELECT condition_id, question, category, yes_token_id, no_token_id, capture_enabled, kinds, retention_days, auto_delete
          FROM market_data_preferences WHERE user_id = $1 AND condition_id = $2",
@@ -194,9 +243,19 @@ pub async fn market_detail(tx: &mut Tx<'_>, user_id: Uuid, condition_id: &str) -
     .fetch_optional(&mut **tx)
     .await
     .map_err(|err| err.to_string())?;
-    let Some(row) = row else { return Err("market not found".into()) };
+    let Some(row) = row else {
+        return Err("market not found".into());
+    };
     let stats = stats_for(tx, user_id).await?;
-    let segments: Vec<(Uuid, Option<i64>, Option<i64>, i64, i64, String, Option<String>)> = sqlx::query_as(
+    let segments: Vec<(
+        Uuid,
+        Option<i64>,
+        Option<i64>,
+        i64,
+        i64,
+        String,
+        Option<String>,
+    )> = sqlx::query_as(
         "SELECT s.id, s.data_start_ms, s.data_end_ms, s.row_count, s.byte_size, s.status, st.state
          FROM clob_capture_segments s
          LEFT JOIN market_data_segment_state st ON st.segment_id = s.id
@@ -250,7 +309,10 @@ pub async fn storage_view(tx: &mut Tx<'_>, user_id: Uuid) -> Result<Value, Strin
     .fetch_all(&mut **tx)
     .await
     .map_err(|err| err.to_string())?;
-    let days: Vec<u64> = by_day.into_iter().map(|(bytes,)| bytes.max(0) as u64).collect();
+    let days: Vec<u64> = by_day
+        .into_iter()
+        .map(|(bytes,)| bytes.max(0) as u64)
+        .collect();
     let forecast = daily_forecast(&days, None);
     let freed: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(st.freed_bytes), 0) FROM market_data_segment_state st
@@ -281,55 +343,90 @@ pub async fn storage_view(tx: &mut Tx<'_>, user_id: Uuid) -> Result<Value, Strin
 
 pub async fn quality_view(tx: &mut Tx<'_>, user_id: Uuid) -> Result<Value, String> {
     let stats = stats_for(tx, user_id).await?;
-    let items: Vec<Value> = stats.values().map(|row| {
-        let covered = coverage(row.rows.max(0) as u64, row.gaps.max(0) as u64);
-        json!({
-            "condition_id": row.condition_id,
-            "gaps": row.gaps,
-            "segments": row.segments,
-            "capturing": row.capturing,
-            "coverage": covered,
-            "checksums_present": true,
+    let items: Vec<Value> = stats
+        .values()
+        .map(|row| {
+            let covered = coverage(row.rows.max(0) as u64, row.gaps.max(0) as u64);
+            json!({
+                "condition_id": row.condition_id,
+                "gaps": row.gaps,
+                "segments": row.segments,
+                "capturing": row.capturing,
+                "coverage": covered,
+                "checksums_present": true,
+            })
         })
-    }).collect();
-    Ok(json!({ "items": items, "reconnects": "Reconnect counts stay on the capture health row and are not invented per market." }))
+        .collect();
+    Ok(
+        json!({ "items": items, "reconnects": "Reconnect counts stay on the capture health row and are not invented per market." }),
+    )
 }
 
-pub async fn cleanup_plan(tx: &mut Tx<'_>, user_id: Uuid, condition_id: &str) -> Result<Value, String> {
-    let owned: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM market_data_preferences WHERE user_id = $1 AND condition_id = $2")
-        .bind(user_id)
-        .bind(condition_id)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|err| err.to_string())?;
+pub async fn cleanup_plan(
+    tx: &mut Tx<'_>,
+    user_id: Uuid,
+    condition_id: &str,
+) -> Result<Value, String> {
+    let owned: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM market_data_preferences WHERE user_id = $1 AND condition_id = $2",
+    )
+    .bind(user_id)
+    .bind(condition_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
     if owned == 0 {
         return Err("market not found".into());
     }
-    let policies: Vec<(Option<i32>, bool)> = sqlx::query_as("SELECT retention_days, auto_delete FROM market_data_peer_policies($1)")
+    let policies: Vec<(Option<i32>, bool)> =
+        sqlx::query_as("SELECT retention_days, auto_delete FROM market_data_peer_policies($1)")
+            .bind(condition_id)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(|err| err.to_string())?;
+    let segments: Vec<(Uuid, Option<i64>, Option<i64>, String, i64, Option<String>)> =
+        sqlx::query_as(
+            "SELECT s.id, s.data_start_ms, s.data_end_ms, s.status, s.byte_size, st.state
+         FROM clob_capture_segments s
+         LEFT JOIN market_data_segment_state st ON st.segment_id = s.id
+         WHERE s.condition_id = $1",
+        )
         .bind(condition_id)
         .fetch_all(&mut **tx)
         .await
         .map_err(|err| err.to_string())?;
-    let segments: Vec<(Uuid, Option<i64>, Option<i64>, String, i64, Option<String>)> = sqlx::query_as(
-        "SELECT s.id, s.data_start_ms, s.data_end_ms, s.status, s.byte_size, st.state
-         FROM clob_capture_segments s
-         LEFT JOIN market_data_segment_state st ON st.segment_id = s.id
-         WHERE s.condition_id = $1",
-    )
-    .bind(condition_id)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(|err| err.to_string())?;
     let now_ms = Utc::now().timestamp_millis();
     let mut delete_bytes = 0_u64;
     let mut repack = 0_u64;
     let mut items = Vec::new();
     for (id, start, end, status, bytes, state) in segments {
         let already = state.as_deref() == Some("deleted");
-        let span = SegmentSpan { id: id.to_string(), start_ms: start, end_ms: end, status, bytes: bytes.max(0) as u64 };
-        let fates: Vec<SegmentFate> = policies.iter().map(|(days, auto)| fate_for_policy(&span, RetentionPolicy { days: *days, auto_delete: *auto }, now_ms)).collect();
+        let span = SegmentSpan {
+            id: id.to_string(),
+            start_ms: start,
+            end_ms: end,
+            status,
+            bytes: bytes.max(0) as u64,
+        };
+        let fates: Vec<SegmentFate> = policies
+            .iter()
+            .map(|(days, auto)| {
+                fate_for_policy(
+                    &span,
+                    RetentionPolicy {
+                        days: *days,
+                        auto_delete: *auto,
+                    },
+                    now_ms,
+                )
+            })
+            .collect();
         let fate = shared_fate(&fates);
-        let releasable = if already { 0 } else { crate::clob_capture::market_data::deletion_bytes(fate, span.bytes, false) };
+        let releasable = if already {
+            0
+        } else {
+            crate::clob_capture::market_data::deletion_bytes(fate, span.bytes, false)
+        };
         if fate == SegmentFate::Delete && !already {
             delete_bytes = delete_bytes.saturating_add(releasable);
         }
@@ -353,9 +450,17 @@ pub async fn cleanup_plan(tx: &mut Tx<'_>, user_id: Uuid, condition_id: &str) ->
     }))
 }
 
-pub async fn record_cleanup(tx: &mut Tx<'_>, user_id: Uuid, condition_id: &str, dry_run: bool) -> Result<Value, String> {
+pub async fn record_cleanup(
+    tx: &mut Tx<'_>,
+    user_id: Uuid,
+    condition_id: &str,
+    dry_run: bool,
+) -> Result<Value, String> {
     let mut plan = cleanup_plan(tx, user_id, condition_id).await?;
-    let bytes = plan.get("delete_bytes").and_then(|v| v.as_u64()).unwrap_or(0) as i64;
+    let bytes = plan
+        .get("delete_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as i64;
     let status = if dry_run { "planned" } else { "blocked" };
     sqlx::query(
         "INSERT INTO market_data_cleanup_runs (user_id, dry_run, status, planned_bytes, freed_bytes, detail) VALUES ($1, $2, $3, $4, 0, $5)",
@@ -409,7 +514,12 @@ async fn rollups_for(tx: &mut Tx<'_>, condition_id: &str) -> Result<Vec<Value>, 
     })).collect())
 }
 
-pub async fn save_rollups(tx: &mut Tx<'_>, segment_id: Uuid, checksum: &str, points: &[(String, i64, i64, String, String, Option<String>)]) -> Result<u64, String> {
+pub async fn save_rollups(
+    tx: &mut Tx<'_>,
+    segment_id: Uuid,
+    checksum: &str,
+    points: &[(String, i64, i64, String, String, Option<String>)],
+) -> Result<u64, String> {
     let (existing, same): (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*)::bigint, COUNT(*) FILTER (WHERE source_checksum = $2)::bigint FROM market_data_rollups WHERE segment_id = $1",
     )
@@ -495,7 +605,10 @@ async fn stats_for(tx: &mut Tx<'_>, user_id: Uuid) -> Result<BTreeMap<String, St
     .fetch_all(&mut **tx)
     .await
     .map_err(|err| err.to_string())?;
-    Ok(rows.into_iter().map(|row| (row.condition_id.clone(), row)).collect())
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.condition_id.clone(), row))
+        .collect())
 }
 
 #[derive(Clone, sqlx::FromRow)]
@@ -536,7 +649,9 @@ pub async fn run_watchlist_capture_retention(
         }));
     }
     let now_ms = Utc::now().timestamp_millis();
-    let mut tx = crate::db::begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+    let mut tx = crate::db::begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
     let floor = settings(&mut tx).await?.free_floor_bytes.max(0) as u64;
     let segments: Vec<JobSegment> = sqlx::query_as(
         "SELECT s.id, s.condition_id, s.status, s.data_start_ms, s.data_end_ms, s.byte_size, s.path, s.checksum, st.state,
@@ -553,14 +668,26 @@ pub async fn run_watchlist_capture_retention(
 
     let plan_input: Vec<(Uuid, String, Option<i64>, Option<i64>, i64)> = segments
         .iter()
-        .map(|s| (s.id, s.status.clone(), s.data_start_ms, s.data_end_ms, s.byte_size))
+        .map(|s| {
+            (
+                s.id,
+                s.status.clone(),
+                s.data_start_ms,
+                s.data_end_ms,
+                s.byte_size,
+            )
+        })
         .collect();
     let plan_policy = crate::clob_capture::market_data::WatchlistRetentionPolicy {
         retention_enabled: policy.retention_enabled,
         retention_days: policy.retention_days,
         max_storage_bytes: policy.max_storage_bytes,
     };
-    let planned_ids = crate::clob_capture::market_data::plan_watchlist_retention(&plan_input, &plan_policy, now_ms);
+    let planned_ids = crate::clob_capture::market_data::plan_watchlist_retention(
+        &plan_input,
+        &plan_policy,
+        now_ms,
+    );
     let trigger_reason = if policy.retention_days.is_some() && policy.max_storage_bytes.is_some() {
         "age_and_storage"
     } else if policy.max_storage_bytes.is_some() {
@@ -591,10 +718,16 @@ pub async fn run_watchlist_capture_retention(
         if segment.status == "capturing" {
             continue;
         }
-        let Some(path) = segment.path.as_deref().and_then(|path| confined(root, Path::new(path))) else {
+        let Some(path) = segment
+            .path
+            .as_deref()
+            .and_then(|path| confined(root, Path::new(path)))
+        else {
             continue;
         };
-        let Some(guard) = super::segment_lock::SegmentGuard::try_acquire(pool, vec![segment.id]).await? else {
+        let Some(guard) =
+            super::segment_lock::SegmentGuard::try_acquire(pool, vec![segment.id]).await?
+        else {
             continue;
         };
         let outcome = apply_delete(pool, segment, &path, SegmentFate::Delete, free, floor).await;
@@ -625,9 +758,15 @@ pub async fn run_watchlist_capture_retention(
     }))
 }
 
-pub async fn run_retention(pool: &sqlx::PgPool, root: &Path, dry_run: bool) -> Result<Value, String> {
+pub async fn run_retention(
+    pool: &sqlx::PgPool,
+    root: &Path,
+    dry_run: bool,
+) -> Result<Value, String> {
     let now_ms = Utc::now().timestamp_millis();
-    let mut tx = crate::db::begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+    let mut tx = crate::db::begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
     let floor = settings(&mut tx).await?.free_floor_bytes.max(0) as u64;
     let policies: Vec<(String, Option<i32>, bool)> = sqlx::query_as(
         "SELECT condition_id, retention_days, auto_delete FROM market_data_preferences",
@@ -648,7 +787,10 @@ pub async fn run_retention(pool: &sqlx::PgPool, root: &Path, dry_run: bool) -> R
 
     let mut by_condition: BTreeMap<String, Vec<RetentionPolicy>> = BTreeMap::new();
     for (condition, days, auto_delete) in policies {
-        by_condition.entry(condition).or_default().push(RetentionPolicy { days, auto_delete });
+        by_condition
+            .entry(condition)
+            .or_default()
+            .push(RetentionPolicy { days, auto_delete });
     }
     segments.sort_by_key(|segment| segment.id);
     let free = crate::clob_capture::parquet::free_bytes(root);
@@ -656,7 +798,10 @@ pub async fn run_retention(pool: &sqlx::PgPool, root: &Path, dry_run: bool) -> R
     let mut freed = 0_i64;
     let mut items = Vec::new();
     for segment in segments {
-        let pols = by_condition.get(&segment.condition_id).cloned().unwrap_or_default();
+        let pols = by_condition
+            .get(&segment.condition_id)
+            .cloned()
+            .unwrap_or_default();
         let span = SegmentSpan {
             id: segment.id.to_string(),
             start_ms: segment.data_start_ms,
@@ -664,7 +809,11 @@ pub async fn run_retention(pool: &sqlx::PgPool, root: &Path, dry_run: bool) -> R
             status: segment.status.clone(),
             bytes: segment.byte_size.max(0) as u64,
         };
-        let fates: Vec<SegmentFate> = pols.iter().copied().map(|policy| fate_for_policy(&span, policy, now_ms)).collect();
+        let fates: Vec<SegmentFate> = pols
+            .iter()
+            .copied()
+            .map(|policy| fate_for_policy(&span, policy, now_ms))
+            .collect();
         let fate = shared_fate(&fates);
         let in_progress = matches!(segment.state.as_deref(), Some("deleting") | Some("repack"));
         if !in_progress && fate == SegmentFate::Keep {
@@ -675,7 +824,11 @@ pub async fn run_retention(pool: &sqlx::PgPool, root: &Path, dry_run: bool) -> R
             continue;
         }
         if segment.path.is_none() && segment.state.as_deref() == Some("deleting") {
-            let bytes = segment.detail.get("planned_bytes").and_then(|value| value.as_i64()).unwrap_or(0);
+            let bytes = segment
+                .detail
+                .get("planned_bytes")
+                .and_then(|value| value.as_i64())
+                .unwrap_or(0);
             if !dry_run {
                 if let Err(err) = finalize_deleted(pool, &segment, bytes, false).await {
                     items.push(json!({"id": segment.id, "condition_id": segment.condition_id, "action": "error", "reason": err}));
@@ -685,7 +838,11 @@ pub async fn run_retention(pool: &sqlx::PgPool, root: &Path, dry_run: bool) -> R
             items.push(json!({"id": segment.id, "condition_id": segment.condition_id, "action": "delete", "bytes": bytes, "applied": !dry_run}));
             continue;
         }
-        let Some(path) = segment.path.as_deref().and_then(|path| confined(root, Path::new(path))) else {
+        let Some(path) = segment
+            .path
+            .as_deref()
+            .and_then(|path| confined(root, Path::new(path)))
+        else {
             items.push(json!({"id": segment.id, "condition_id": segment.condition_id, "action": "skip", "reason": "path is outside the capture directory"}));
             continue;
         };
@@ -704,7 +861,10 @@ pub async fn run_retention(pool: &sqlx::PgPool, root: &Path, dry_run: bool) -> R
             items.push(json!({"id": segment.id, "condition_id": segment.condition_id, "action": action_name, "bytes": span.bytes, "applied": false}));
             continue;
         }
-        if segment.state.as_deref() == Some("deleted") && !path.exists() && !path.with_extension("deleting").exists() {
+        if segment.state.as_deref() == Some("deleted")
+            && !path.exists()
+            && !path.with_extension("deleting").exists()
+        {
             items.push(json!({"id": segment.id, "condition_id": segment.condition_id, "action": "delete", "bytes": 0, "applied": false, "reason": "already deleted"}));
             continue;
         }
@@ -712,12 +872,22 @@ pub async fn run_retention(pool: &sqlx::PgPool, root: &Path, dry_run: bool) -> R
             items.push(json!({"id": segment.id, "condition_id": segment.condition_id, "action": "skip", "reason": "free space is below the floor"}));
             continue;
         }
-        let Some(guard) = super::segment_lock::SegmentGuard::try_acquire(pool, vec![segment.id]).await? else {
+        let Some(guard) =
+            super::segment_lock::SegmentGuard::try_acquire(pool, vec![segment.id]).await?
+        else {
             items.push(json!({"id": segment.id, "condition_id": segment.condition_id, "action": "busy", "reason": "segment lock is held"}));
             continue;
         };
         let outcome = if action_name == "repack" {
-            apply_repack(pool, &segment, &path, cutoff.unwrap_or(i64::MIN), free, floor).await
+            apply_repack(
+                pool,
+                &segment,
+                &path,
+                cutoff.unwrap_or(i64::MIN),
+                free,
+                floor,
+            )
+            .await
         } else {
             apply_delete(pool, &segment, &path, fate, free, floor).await
         };
@@ -731,13 +901,18 @@ pub async fn run_retention(pool: &sqlx::PgPool, root: &Path, dry_run: bool) -> R
         }
     }
     let status = if dry_run { "planned" } else { "completed" };
-    let detail = json!({"actor": "system", "items": items, "free_bytes": free, "free_floor_bytes": floor});
+    let detail =
+        json!({"actor": "system", "items": items, "free_bytes": free, "free_floor_bytes": floor});
     record_retention_history(pool, dry_run, status, planned, freed, &detail).await?;
-    Ok(json!({"dry_run": dry_run, "status": status, "planned_bytes": planned, "freed_bytes": freed, "items": detail["items"]}))
+    Ok(
+        json!({"dry_run": dry_run, "status": status, "planned_bytes": planned, "freed_bytes": freed, "items": detail["items"]}),
+    )
 }
 
 pub async fn run_rollup(pool: &sqlx::PgPool, root: &Path, dry_run: bool) -> Result<Value, String> {
-    let mut tx = crate::db::begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+    let mut tx = crate::db::begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
     let segments: Vec<JobSegment> = sqlx::query_as(
         "SELECT s.id, s.condition_id, s.status, s.data_start_ms, s.data_end_ms, s.byte_size, s.path, s.checksum, st.state,
                 COALESCE(st.detail, '{}'::jsonb) AS detail
@@ -755,13 +930,25 @@ pub async fn run_rollup(pool: &sqlx::PgPool, root: &Path, dry_run: bool) -> Resu
     let mut errors = Vec::new();
     let mut by_condition: BTreeMap<String, Vec<JobSegment>> = BTreeMap::new();
     for segment in segments {
-        if matches!(segment.state.as_deref(), Some("deleted") | Some("deleting") | Some("repack")) || segment.checksum.is_none() {
+        if matches!(
+            segment.state.as_deref(),
+            Some("deleted") | Some("deleting") | Some("repack")
+        ) || segment.checksum.is_none()
+        {
             continue;
         }
-        if segment.path.as_deref().and_then(|path| confined(root, Path::new(path))).is_none() {
+        if segment
+            .path
+            .as_deref()
+            .and_then(|path| confined(root, Path::new(path)))
+            .is_none()
+        {
             continue;
         }
-        by_condition.entry(segment.condition_id.clone()).or_default().push(segment);
+        by_condition
+            .entry(segment.condition_id.clone())
+            .or_default()
+            .push(segment);
     }
     for (_condition, mut group) in by_condition {
         group.sort_by_key(|segment| segment.id);
@@ -774,7 +961,8 @@ pub async fn run_rollup(pool: &sqlx::PgPool, root: &Path, dry_run: bool) -> Resu
                 continue;
             }
             let ids: Vec<Uuid> = cluster.iter().map(|segment| segment.id).collect();
-            let Some(guard) = super::segment_lock::SegmentGuard::try_acquire(pool, ids).await? else {
+            let Some(guard) = super::segment_lock::SegmentGuard::try_acquire(pool, ids).await?
+            else {
                 busy += cluster.len() as i64;
                 continue;
             };
@@ -790,38 +978,94 @@ pub async fn run_rollup(pool: &sqlx::PgPool, root: &Path, dry_run: bool) -> Resu
             }
         }
     }
-    Ok(json!({"dry_run": dry_run, "segments": considered, "written": written, "busy": busy, "errors": errors}))
+    Ok(
+        json!({"dry_run": dry_run, "segments": considered, "written": written, "busy": busy, "errors": errors}),
+    )
 }
 
-async fn save_cluster(pool: &sqlx::PgPool, count: &[(JobSegment, Vec<(String, i64, i64, String, String, Option<String>)>)]) -> Result<i64, String> {
-    let mut tx = crate::db::begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+async fn save_cluster(
+    pool: &sqlx::PgPool,
+    count: &[(
+        JobSegment,
+        Vec<(String, i64, i64, String, String, Option<String>)>,
+    )],
+) -> Result<i64, String> {
+    let mut tx = crate::db::begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
     let mut added = 0_i64;
     for (segment, points) in count {
-        added += save_rollups(&mut tx, segment.id, segment.checksum.as_deref().unwrap_or(""), points).await? as i64;
+        added += save_rollups(
+            &mut tx,
+            segment.id,
+            segment.checksum.as_deref().unwrap_or(""),
+            points,
+        )
+        .await? as i64;
     }
     tx.commit().await.map_err(|err| err.to_string())?;
     Ok(added)
 }
 
-async fn rewrite_cluster(cluster: &[&JobSegment]) -> Result<Vec<(JobSegment, Vec<(String, i64, i64, String, String, Option<String>)>)>, String> {
+async fn rewrite_cluster(
+    cluster: &[&JobSegment],
+) -> Result<
+    Vec<(
+        JobSegment,
+        Vec<(String, i64, i64, String, String, Option<String>)>,
+    )>,
+    String,
+> {
     let mut loaded = Vec::new();
     for segment in cluster {
-        let path = segment.path.as_deref().ok_or_else(|| "segment path is missing".to_string())?;
+        let path = segment
+            .path
+            .as_deref()
+            .ok_or_else(|| "segment path is missing".to_string())?;
         let rows = crate::clob_capture::parquet::load_part(Path::new(path))?;
-        loaded.push((segment.id.to_string(), rows.into_iter().map(|row| row.row).collect::<Vec<_>>()));
+        loaded.push((
+            segment.id.to_string(),
+            rows.into_iter().map(|row| row.row).collect::<Vec<_>>(),
+        ));
     }
     let owners = crate::clob_capture::analytics::hash_owners(&loaded);
     let mut out = Vec::new();
     for (segment, (_id, rows)) in cluster.iter().zip(loaded) {
-        let owned = crate::clob_capture::analytics::rows_owned_by(&segment.id.to_string(), &rows, &owners);
-        let hashless = cluster.len() > 1 && owned.iter().any(|row| row.event_kind == "last_trade_price" && row.source_hash.as_ref().map(|hash| hash.is_empty()).unwrap_or(true));
-        let points = crate::clob_capture::analytics::rollup(&owned, segment.checksum.as_deref().unwrap_or(""))
-            .into_iter()
-            .map(|(point, _checksum)| {
-                let quality = if hashless && (point.metric == "volume" || point.metric == "trade_count") && point.quality == "ok" { "partial" } else { point.quality };
-                (point.token_id, point.bucket_ms, point.bucket_start_ms, point.metric.to_string(), quality.to_string(), point.value.map(|value| value.to_string()))
-            })
-            .collect();
+        let owned =
+            crate::clob_capture::analytics::rows_owned_by(&segment.id.to_string(), &rows, &owners);
+        let hashless = cluster.len() > 1
+            && owned.iter().any(|row| {
+                row.event_kind == "last_trade_price"
+                    && row
+                        .source_hash
+                        .as_ref()
+                        .map(|hash| hash.is_empty())
+                        .unwrap_or(true)
+            });
+        let points = crate::clob_capture::analytics::rollup(
+            &owned,
+            segment.checksum.as_deref().unwrap_or(""),
+        )
+        .into_iter()
+        .map(|(point, _checksum)| {
+            let quality = if hashless
+                && (point.metric == "volume" || point.metric == "trade_count")
+                && point.quality == "ok"
+            {
+                "partial"
+            } else {
+                point.quality
+            };
+            (
+                point.token_id,
+                point.bucket_ms,
+                point.bucket_start_ms,
+                point.metric.to_string(),
+                quality.to_string(),
+                point.value.map(|value| value.to_string()),
+            )
+        })
+        .collect();
         out.push(((*segment).clone(), points));
     }
     Ok(out)
@@ -851,7 +1095,14 @@ fn confined(root: &Path, path: &Path) -> Option<PathBuf> {
     Some(parent.join(path.file_name()?))
 }
 
-async fn apply_delete(pool: &sqlx::PgPool, segment: &JobSegment, path: &Path, fate: SegmentFate, free: u64, floor: u64) -> Result<i64, String> {
+async fn apply_delete(
+    pool: &sqlx::PgPool,
+    segment: &JobSegment,
+    path: &Path,
+    fate: SegmentFate,
+    free: u64,
+    floor: u64,
+) -> Result<i64, String> {
     if fate == SegmentFate::Keep && delete_reversible(path) {
         let journal = path.with_extension("journal");
         if journal.exists() {
@@ -862,7 +1113,14 @@ async fn apply_delete(pool: &sqlx::PgPool, segment: &JobSegment, path: &Path, fa
         return Ok(0);
     }
     if segment.state.as_deref() != Some("deleting") {
-        set_state(pool, segment.id, "deleting", 0, json!({"planned_bytes": segment.byte_size.max(0)})).await?;
+        set_state(
+            pool,
+            segment.id,
+            "deleting",
+            0,
+            json!({"planned_bytes": segment.byte_size.max(0)}),
+        )
+        .await?;
     }
     let effect = crate::clob_capture::retention::execute(
         path,
@@ -875,8 +1133,14 @@ async fn apply_delete(pool: &sqlx::PgPool, segment: &JobSegment, path: &Path, fa
         return Err("parquet is still present, so the manifest was not marked deleted".into());
     }
     let bytes = match effect {
-        crate::clob_capture::retention::FileEffect::Deleted { bytes, .. } if bytes > 0 => bytes as i64,
-        crate::clob_capture::retention::FileEffect::Deleted { .. } => segment.detail.get("planned_bytes").and_then(|value| value.as_i64()).unwrap_or(segment.byte_size.max(0)),
+        crate::clob_capture::retention::FileEffect::Deleted { bytes, .. } if bytes > 0 => {
+            bytes as i64
+        }
+        crate::clob_capture::retention::FileEffect::Deleted { .. } => segment
+            .detail
+            .get("planned_bytes")
+            .and_then(|value| value.as_i64())
+            .unwrap_or(segment.byte_size.max(0)),
         crate::clob_capture::retention::FileEffect::Skipped { reason } => return Err(reason.into()),
         crate::clob_capture::retention::FileEffect::Repacked { .. } => 0,
     };
@@ -888,9 +1152,23 @@ fn delete_reversible(path: &Path) -> bool {
     path.exists() && !path.with_extension("deleting").exists()
 }
 
-async fn apply_repack(pool: &sqlx::PgPool, segment: &JobSegment, path: &Path, cutoff_ms: i64, free: u64, floor: u64) -> Result<i64, String> {
+async fn apply_repack(
+    pool: &sqlx::PgPool,
+    segment: &JobSegment,
+    path: &Path,
+    cutoff_ms: i64,
+    free: u64,
+    floor: u64,
+) -> Result<i64, String> {
     if segment.state.as_deref() != Some("repack") {
-        set_state(pool, segment.id, "repack", 0, json!({"cutoff_ms": cutoff_ms})).await?;
+        set_state(
+            pool,
+            segment.id,
+            "repack",
+            0,
+            json!({"cutoff_ms": cutoff_ms}),
+        )
+        .await?;
     }
     let before = segment.byte_size.max(0);
     let effect = crate::clob_capture::retention::execute(
@@ -901,14 +1179,34 @@ async fn apply_repack(pool: &sqlx::PgPool, segment: &JobSegment, path: &Path, cu
         floor,
     )?;
     match effect {
-        crate::clob_capture::retention::FileEffect::Repacked { bytes, start_ms, end_ms, sha256, .. } => {
+        crate::clob_capture::retention::FileEffect::Repacked {
+            bytes,
+            start_ms,
+            end_ms,
+            sha256,
+            ..
+        } => {
             let loaded = crate::clob_capture::parquet::load_part(path)?;
             let rows = loaded.len() as i64;
-            let snapshots = loaded.iter().filter(|row| row.row.event_kind == "book").count() as i64;
-            let deltas = loaded.iter().filter(|row| row.row.event_kind == "price_change").count() as i64;
-            let trades = loaded.iter().filter(|row| row.row.event_kind == "last_trade_price").count() as i64;
-            let gaps = loaded.iter().filter(|row| row.row.event_kind == "gap").count() as i64;
-            let mut tx = crate::db::begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+            let snapshots = loaded
+                .iter()
+                .filter(|row| row.row.event_kind == "book")
+                .count() as i64;
+            let deltas = loaded
+                .iter()
+                .filter(|row| row.row.event_kind == "price_change")
+                .count() as i64;
+            let trades = loaded
+                .iter()
+                .filter(|row| row.row.event_kind == "last_trade_price")
+                .count() as i64;
+            let gaps = loaded
+                .iter()
+                .filter(|row| row.row.event_kind == "gap")
+                .count() as i64;
+            let mut tx = crate::db::begin_as(pool, None, "worker")
+                .await
+                .map_err(|err| err.to_string())?;
             sqlx::query(
                 "UPDATE clob_capture_segments
                  SET data_start_ms = $2, data_end_ms = $3, row_count = $4, snapshot_count = $5, delta_count = $6,
@@ -929,26 +1227,50 @@ async fn apply_repack(pool: &sqlx::PgPool, segment: &JobSegment, path: &Path, cu
             .await
             .map_err(|err| err.to_string())?;
             tx.commit().await.map_err(|err| err.to_string())?;
-            set_state(pool, segment.id, "active", before.saturating_sub(bytes as i64), json!({"action": "repack"})).await?;
+            set_state(
+                pool,
+                segment.id,
+                "active",
+                before.saturating_sub(bytes as i64),
+                json!({"action": "repack"}),
+            )
+            .await?;
             Ok(before.saturating_sub(bytes as i64))
         }
         crate::clob_capture::retention::FileEffect::Deleted { bytes, .. } => {
             if path.exists() {
-                return Err("parquet is still present, so the manifest was not marked deleted".into());
+                return Err(
+                    "parquet is still present, so the manifest was not marked deleted".into(),
+                );
             }
             let freed = if bytes > 0 { bytes as i64 } else { before };
             finalize_deleted(pool, segment, freed, false).await?;
             Ok(freed)
         }
         crate::clob_capture::retention::FileEffect::Skipped { .. } => {
-            set_state(pool, segment.id, "active", 0, json!({"action": "repack-skipped"})).await?;
+            set_state(
+                pool,
+                segment.id,
+                "active",
+                0,
+                json!({"action": "repack-skipped"}),
+            )
+            .await?;
             Ok(0)
         }
     }
 }
 
-async fn set_state(pool: &sqlx::PgPool, id: Uuid, state: &str, freed: i64, detail: Value) -> Result<(), String> {
-    let mut tx = crate::db::begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+async fn set_state(
+    pool: &sqlx::PgPool,
+    id: Uuid,
+    state: &str,
+    freed: i64,
+    detail: Value,
+) -> Result<(), String> {
+    let mut tx = crate::db::begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
     sqlx::query(
         "INSERT INTO market_data_segment_state (segment_id, state, freed_bytes, detail)
          VALUES ($1, $2, $3, $4)
@@ -969,8 +1291,15 @@ async fn set_state(pool: &sqlx::PgPool, id: Uuid, state: &str, freed: i64, detai
     Ok(())
 }
 
-async fn finalize_deleted(pool: &sqlx::PgPool, segment: &JobSegment, freed: i64, policy_kept: bool) -> Result<(), String> {
-    let mut tx = crate::db::begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+async fn finalize_deleted(
+    pool: &sqlx::PgPool,
+    segment: &JobSegment,
+    freed: i64,
+    policy_kept: bool,
+) -> Result<(), String> {
+    let mut tx = crate::db::begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
     sqlx::query(
         "UPDATE clob_capture_segments
          SET byte_size = 0, path = NULL, row_count = 0, snapshot_count = 0, delta_count = 0, trade_count = 0, gap_count = 0, checksum = NULL, updated_at = now()
@@ -1027,8 +1356,17 @@ async fn finalize_deleted(pool: &sqlx::PgPool, segment: &JobSegment, freed: i64,
     Ok(())
 }
 
-async fn record_retention_history(pool: &sqlx::PgPool, dry_run: bool, status: &str, planned: i64, freed: i64, detail: &Value) -> Result<(), String> {
-    let mut tx = crate::db::begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+async fn record_retention_history(
+    pool: &sqlx::PgPool,
+    dry_run: bool,
+    status: &str,
+    planned: i64,
+    freed: i64,
+    detail: &Value,
+) -> Result<(), String> {
+    let mut tx = crate::db::begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
     sqlx::query("INSERT INTO market_data_cleanup_runs (user_id, dry_run, status, planned_bytes, freed_bytes, detail) VALUES (NULL, $1, $2, $3, $4, $5)")
         .bind(dry_run)
         .bind(status)
@@ -1038,8 +1376,19 @@ async fn record_retention_history(pool: &sqlx::PgPool, dry_run: bool, status: &s
         .execute(&mut *tx)
         .await
         .map_err(|err| err.to_string())?;
-    let items = detail.get("items").and_then(|value| value.as_array()).cloned().unwrap_or_default();
-    let conditions: Vec<String> = items.iter().filter_map(|item| item.get("condition_id").and_then(|value| value.as_str()).map(str::to_string)).collect();
+    let items = detail
+        .get("items")
+        .and_then(|value| value.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let conditions: Vec<String> = items
+        .iter()
+        .filter_map(|item| {
+            item.get("condition_id")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+        })
+        .collect();
     let owners: Vec<(Uuid, String)> = if conditions.is_empty() {
         Vec::new()
     } else {
@@ -1051,11 +1400,25 @@ async fn record_retention_history(pool: &sqlx::PgPool, dry_run: bool, status: &s
     };
     let mut by_user: BTreeMap<Uuid, Vec<Value>> = BTreeMap::new();
     for (user_id, condition_id) in owners {
-        let mine: Vec<Value> = items.iter().filter(|item| item.get("condition_id").and_then(|value| value.as_str()) == Some(condition_id.as_str())).cloned().collect();
+        let mine: Vec<Value> = items
+            .iter()
+            .filter(|item| {
+                item.get("condition_id").and_then(|value| value.as_str())
+                    == Some(condition_id.as_str())
+            })
+            .cloned()
+            .collect();
         by_user.entry(user_id).or_default().extend(mine);
     }
     for (user_id, mine) in by_user {
-        let user_freed: i64 = mine.iter().map(|item| item.get("bytes").and_then(|value| value.as_i64()).unwrap_or(0)).sum();
+        let user_freed: i64 = mine
+            .iter()
+            .map(|item| {
+                item.get("bytes")
+                    .and_then(|value| value.as_i64())
+                    .unwrap_or(0)
+            })
+            .sum();
         let user_detail = json!({"actor": "system", "items": mine});
         sqlx::query("INSERT INTO market_data_cleanup_runs (user_id, dry_run, status, planned_bytes, freed_bytes, detail) VALUES ($1, $2, $3, $4, $5, $6)")
             .bind(user_id)
@@ -1073,7 +1436,9 @@ async fn record_retention_history(pool: &sqlx::PgPool, dry_run: bool, status: &s
 }
 
 async fn cluster_is_current(pool: &sqlx::PgPool, cluster: &[&JobSegment]) -> Result<bool, String> {
-    let mut tx = crate::db::begin_as(pool, None, "worker").await.map_err(|err| err.to_string())?;
+    let mut tx = crate::db::begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
     for segment in cluster {
         let checksum = segment.checksum.as_deref().unwrap_or("");
         let (existing, same): (i64, i64) = sqlx::query_as(
@@ -1116,14 +1481,24 @@ fn overlap_clusters(segments: &[JobSegment]) -> Vec<Vec<&JobSegment>> {
     }
     let mut groups: BTreeMap<usize, Vec<&JobSegment>> = BTreeMap::new();
     for (index, segment) in segments.iter().enumerate() {
-        groups.entry(find(&mut parent, index)).or_default().push(segment);
+        groups
+            .entry(find(&mut parent, index))
+            .or_default()
+            .push(segment);
     }
     groups.into_values().collect()
 }
 
 fn ranges_overlap(left: &JobSegment, right: &JobSegment) -> bool {
-    match (left.data_start_ms, left.data_end_ms, right.data_start_ms, right.data_end_ms) {
-        (Some(left_start), Some(left_end), Some(right_start), Some(right_end)) => left_start <= right_end && right_start <= left_end,
+    match (
+        left.data_start_ms,
+        left.data_end_ms,
+        right.data_start_ms,
+        right.data_end_ms,
+    ) {
+        (Some(left_start), Some(left_end), Some(right_start), Some(right_end)) => {
+            left_start <= right_end && right_start <= left_end
+        }
         _ => true,
     }
 }
@@ -1160,7 +1535,16 @@ mod tests {
         }
     }
 
-    async fn insert_segment(pool: &sqlx::PgPool, condition: &str, status: &str, path: &Path, start: i64, end: i64, checksum: &str, bytes: u64) -> Uuid {
+    async fn insert_segment(
+        pool: &sqlx::PgPool,
+        condition: &str,
+        status: &str,
+        path: &Path,
+        start: i64,
+        end: i64,
+        checksum: &str,
+        bytes: u64,
+    ) -> Uuid {
         sqlx::query_scalar(
             "INSERT INTO clob_capture_segments (condition_id, token_id, capture_date, status, data_start_ms, data_end_ms, row_count, byte_size, checksum, schema_version, path)
              VALUES ($1, 'yes', CURRENT_DATE, $2, $3, $4, 2, $5, $6, 'clob-capture-1', $7) RETURNING id",
@@ -1206,26 +1590,134 @@ mod tests {
             .unwrap();
         let kinds = vec!["book".into(), "last_trade_price".into()];
         for condition in [&old_c, &repack_c, &live_c, &shared_c, &roll_c] {
-            let mut tx = crate::db::begin_as(&pool, Some(user), "user").await.unwrap();
-            save_market(&mut tx, user, condition, Some("Q"), None, Some("yes"), None, false, &kinds, Some(1), true).await.unwrap();
+            let mut tx = crate::db::begin_as(&pool, Some(user), "user")
+                .await
+                .unwrap();
+            save_market(
+                &mut tx,
+                user,
+                condition,
+                Some("Q"),
+                None,
+                Some("yes"),
+                None,
+                false,
+                &kinds,
+                Some(1),
+                true,
+            )
+            .await
+            .unwrap();
             tx.commit().await.unwrap();
         }
         {
-            let mut tx = crate::db::begin_as(&pool, Some(keeper), "user").await.unwrap();
-            save_market(&mut tx, keeper, &shared_c, Some("Q"), None, Some("yes"), None, false, &kinds, None, false).await.unwrap();
+            let mut tx = crate::db::begin_as(&pool, Some(keeper), "user")
+                .await
+                .unwrap();
+            save_market(
+                &mut tx,
+                keeper,
+                &shared_c,
+                Some("Q"),
+                None,
+                Some("yes"),
+                None,
+                false,
+                &kinds,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
             tx.commit().await.unwrap();
         }
         let now = Utc::now().timestamp_millis();
-        let (old_sha, old_len) = store_part(&root.join("old.parquet"), &[part(1, "yes", "last_trade_price"), part(2, "yes", "last_trade_price")]).unwrap();
-        let (repack_sha, repack_len) = store_part(&root.join("repack.parquet"), &[part(1, "yes", "book"), part(now, "yes", "book")]).unwrap();
-        let (live_sha, live_len) = store_part(&root.join("live.parquet"), &[part(1, "yes", "last_trade_price")]).unwrap();
-        let (shared_sha, shared_len) = store_part(&root.join("shared.parquet"), &[part(1, "yes", "last_trade_price"), part(2, "yes", "last_trade_price")]).unwrap();
-        let (roll_sha, roll_len) = store_part(&root.join("roll.parquet"), &[part(now, "yes", "gap"), part(now, "no", "best_bid_ask")]).unwrap();
-        let old_id = insert_segment(&pool, &old_c, "complete", &root.join("old.parquet"), 1, 2, &old_sha, old_len).await;
-        let repack_id = insert_segment(&pool, &repack_c, "complete", &root.join("repack.parquet"), 1, now, &repack_sha, repack_len).await;
-        let _live_id = insert_segment(&pool, &live_c, "capturing", &root.join("live.parquet"), 1, 2, &live_sha, live_len).await;
-        let _shared_id = insert_segment(&pool, &shared_c, "complete", &root.join("shared.parquet"), 1, 2, &shared_sha, shared_len).await;
-        let roll_id = insert_segment(&pool, &roll_c, "complete", &root.join("roll.parquet"), now, now, &roll_sha, roll_len).await;
+        let (old_sha, old_len) = store_part(
+            &root.join("old.parquet"),
+            &[
+                part(1, "yes", "last_trade_price"),
+                part(2, "yes", "last_trade_price"),
+            ],
+        )
+        .unwrap();
+        let (repack_sha, repack_len) = store_part(
+            &root.join("repack.parquet"),
+            &[part(1, "yes", "book"), part(now, "yes", "book")],
+        )
+        .unwrap();
+        let (live_sha, live_len) = store_part(
+            &root.join("live.parquet"),
+            &[part(1, "yes", "last_trade_price")],
+        )
+        .unwrap();
+        let (shared_sha, shared_len) = store_part(
+            &root.join("shared.parquet"),
+            &[
+                part(1, "yes", "last_trade_price"),
+                part(2, "yes", "last_trade_price"),
+            ],
+        )
+        .unwrap();
+        let (roll_sha, roll_len) = store_part(
+            &root.join("roll.parquet"),
+            &[part(now, "yes", "gap"), part(now, "no", "best_bid_ask")],
+        )
+        .unwrap();
+        let old_id = insert_segment(
+            &pool,
+            &old_c,
+            "complete",
+            &root.join("old.parquet"),
+            1,
+            2,
+            &old_sha,
+            old_len,
+        )
+        .await;
+        let repack_id = insert_segment(
+            &pool,
+            &repack_c,
+            "complete",
+            &root.join("repack.parquet"),
+            1,
+            now,
+            &repack_sha,
+            repack_len,
+        )
+        .await;
+        let _live_id = insert_segment(
+            &pool,
+            &live_c,
+            "capturing",
+            &root.join("live.parquet"),
+            1,
+            2,
+            &live_sha,
+            live_len,
+        )
+        .await;
+        let _shared_id = insert_segment(
+            &pool,
+            &shared_c,
+            "complete",
+            &root.join("shared.parquet"),
+            1,
+            2,
+            &shared_sha,
+            shared_len,
+        )
+        .await;
+        let roll_id = insert_segment(
+            &pool,
+            &roll_c,
+            "complete",
+            &root.join("roll.parquet"),
+            now,
+            now,
+            &roll_sha,
+            roll_len,
+        )
+        .await;
 
         let dry = run_retention(&pool, &root, true).await.unwrap();
         assert_eq!(dry["dry_run"], true);
@@ -1235,29 +1727,79 @@ mod tests {
         assert!(!root.join("old.parquet").exists());
         assert!(root.join("live.parquet").exists());
         assert!(root.join("shared.parquet").exists());
-        let repack_rows: i64 = sqlx::query_scalar("SELECT row_count FROM clob_capture_segments WHERE id = $1").bind(repack_id).fetch_one(&pool).await.unwrap();
-        let repack_start: i64 = sqlx::query_scalar("SELECT data_start_ms FROM clob_capture_segments WHERE id = $1").bind(repack_id).fetch_one(&pool).await.unwrap();
+        let repack_rows: i64 =
+            sqlx::query_scalar("SELECT row_count FROM clob_capture_segments WHERE id = $1")
+                .bind(repack_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let repack_start: i64 =
+            sqlx::query_scalar("SELECT data_start_ms FROM clob_capture_segments WHERE id = $1")
+                .bind(repack_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(repack_rows, 1);
         assert_eq!(repack_start, now);
-        let freed_once: i64 = sqlx::query_scalar("SELECT freed_bytes FROM market_data_segment_state WHERE segment_id = $1").bind(old_id).fetch_one(&pool).await.unwrap();
+        let freed_once: i64 = sqlx::query_scalar(
+            "SELECT freed_bytes FROM market_data_segment_state WHERE segment_id = $1",
+        )
+        .bind(old_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert!(freed_once > 0);
 
         {
-            let mut tx = crate::db::begin_as(&pool, Some(keeper), "user").await.unwrap();
-            remove_markets(&mut tx, keeper, &[shared_c.clone()]).await.unwrap();
+            let mut tx = crate::db::begin_as(&pool, Some(keeper), "user")
+                .await
+                .unwrap();
+            remove_markets(&mut tx, keeper, &[shared_c.clone()])
+                .await
+                .unwrap();
             tx.commit().await.unwrap();
         }
         let crash = root.join("crash.parquet");
-        let (crash_sha, crash_len) = store_part(&crash, &[part(1, "yes", "last_trade_price"), part(2, "yes", "last_trade_price")]).unwrap();
+        let (crash_sha, crash_len) = store_part(
+            &crash,
+            &[
+                part(1, "yes", "last_trade_price"),
+                part(2, "yes", "last_trade_price"),
+            ],
+        )
+        .unwrap();
         let crash_c = format!("0x{stamp:x}crash");
         {
-            let mut tx = crate::db::begin_as(&pool, Some(user), "user").await.unwrap();
-            save_market(&mut tx, user, &crash_c, Some("Q"), None, Some("yes"), None, false, &kinds, Some(1), true).await.unwrap();
+            let mut tx = crate::db::begin_as(&pool, Some(user), "user")
+                .await
+                .unwrap();
+            save_market(
+                &mut tx,
+                user,
+                &crash_c,
+                Some("Q"),
+                None,
+                Some("yes"),
+                None,
+                false,
+                &kinds,
+                Some(1),
+                true,
+            )
+            .await
+            .unwrap();
             tx.commit().await.unwrap();
         }
-        let crash_id = insert_segment(&pool, &crash_c, "complete", &crash, 1, 2, &crash_sha, crash_len).await;
+        let crash_id = insert_segment(
+            &pool, &crash_c, "complete", &crash, 1, 2, &crash_sha, crash_len,
+        )
+        .await;
         std::fs::rename(&crash, crash.with_extension("deleting")).unwrap();
-        std::fs::write(crash.with_extension("journal"), format!("deleting {crash_len}")).unwrap();
+        std::fs::write(
+            crash.with_extension("journal"),
+            format!("deleting {crash_len}"),
+        )
+        .unwrap();
         sqlx::query("INSERT INTO market_data_segment_state (segment_id, state, freed_bytes) VALUES ($1, 'deleting', 0)")
             .bind(crash_id)
             .execute(&pool)
@@ -1267,26 +1809,76 @@ mod tests {
         assert!(!crash.exists());
         assert!(!root.join("shared.parquet").exists());
         assert!(root.join("live.parquet").exists());
-        let crash_freed: i64 = sqlx::query_scalar("SELECT freed_bytes FROM market_data_segment_state WHERE segment_id = $1").bind(crash_id).fetch_one(&pool).await.unwrap();
+        let crash_freed: i64 = sqlx::query_scalar(
+            "SELECT freed_bytes FROM market_data_segment_state WHERE segment_id = $1",
+        )
+        .bind(crash_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(crash_freed, crash_len as i64);
         let gone_c = format!("0x{stamp:x}gone");
         {
-            let mut tx = crate::db::begin_as(&pool, Some(user), "user").await.unwrap();
-            save_market(&mut tx, user, &gone_c, Some("Q"), None, Some("yes"), None, false, &kinds, Some(1), true).await.unwrap();
+            let mut tx = crate::db::begin_as(&pool, Some(user), "user")
+                .await
+                .unwrap();
+            save_market(
+                &mut tx,
+                user,
+                &gone_c,
+                Some("Q"),
+                None,
+                Some("yes"),
+                None,
+                false,
+                &kinds,
+                Some(1),
+                true,
+            )
+            .await
+            .unwrap();
             tx.commit().await.unwrap();
         }
-        let gone_id = insert_segment(&pool, &gone_c, "complete", &root.join("gone.parquet"), 1, 2, "gone", 40).await;
+        let gone_id = insert_segment(
+            &pool,
+            &gone_c,
+            "complete",
+            &root.join("gone.parquet"),
+            1,
+            2,
+            "gone",
+            40,
+        )
+        .await;
         sqlx::query("INSERT INTO market_data_segment_state (segment_id, state, freed_bytes, detail) VALUES ($1, 'deleting', 0, '{\"planned_bytes\":40}')")
             .bind(gone_id)
             .execute(&pool)
             .await
             .unwrap();
         run_retention(&pool, &root, false).await.unwrap();
-        let gone_freed: i64 = sqlx::query_scalar("SELECT freed_bytes FROM market_data_segment_state WHERE segment_id = $1").bind(gone_id).fetch_one(&pool).await.unwrap();
+        let gone_freed: i64 = sqlx::query_scalar(
+            "SELECT freed_bytes FROM market_data_segment_state WHERE segment_id = $1",
+        )
+        .bind(gone_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(gone_freed, 40);
         run_retention(&pool, &root, false).await.unwrap();
-        let crash_again: i64 = sqlx::query_scalar("SELECT freed_bytes FROM market_data_segment_state WHERE segment_id = $1").bind(crash_id).fetch_one(&pool).await.unwrap();
-        let gone_again: i64 = sqlx::query_scalar("SELECT freed_bytes FROM market_data_segment_state WHERE segment_id = $1").bind(gone_id).fetch_one(&pool).await.unwrap();
+        let crash_again: i64 = sqlx::query_scalar(
+            "SELECT freed_bytes FROM market_data_segment_state WHERE segment_id = $1",
+        )
+        .bind(crash_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let gone_again: i64 = sqlx::query_scalar(
+            "SELECT freed_bytes FROM market_data_segment_state WHERE segment_id = $1",
+        )
+        .bind(gone_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(crash_again, crash_freed);
         assert_eq!(gone_again, 40);
 
@@ -1311,10 +1903,29 @@ mod tests {
         assert!(!no_mid.is_empty());
         assert!(no_mid.iter().all(|row| row.0.is_some() && row.1 == "ok"));
 
-        sqlx::query("DELETE FROM clob_capture_segments WHERE condition_id LIKE $1").bind(format!("0x{stamp:x}%")).execute(&pool).await.unwrap();
-        sqlx::query("DELETE FROM market_data_preferences WHERE condition_id LIKE $1").bind(format!("0x{stamp:x}%")).execute(&pool).await.unwrap();
-        sqlx::query("DELETE FROM market_data_cleanup_runs WHERE user_id IS NULL AND detail::text LIKE $1").bind(format!("%{stamp}%")).execute(&pool).await.unwrap();
-        sqlx::query("DELETE FROM users WHERE id IN ($1, $2)").bind(user).bind(keeper).execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM clob_capture_segments WHERE condition_id LIKE $1")
+            .bind(format!("0x{stamp:x}%"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM market_data_preferences WHERE condition_id LIKE $1")
+            .bind(format!("0x{stamp:x}%"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "DELETE FROM market_data_cleanup_runs WHERE user_id IS NULL AND detail::text LIKE $1",
+        )
+        .bind(format!("%{stamp}%"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+            .bind(user)
+            .bind(keeper)
+            .execute(&pool)
+            .await
+            .unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1343,22 +1954,70 @@ mod tests {
             .unwrap();
         let kinds = vec!["last_trade_price".into()];
         {
-            let mut tx = crate::db::begin_as(&pool, Some(user), "user").await.unwrap();
-            save_market(&mut tx, user, &condition, Some("Q"), None, Some("yes"), Some("no"), false, &kinds, Some(1), true).await.unwrap();
+            let mut tx = crate::db::begin_as(&pool, Some(user), "user")
+                .await
+                .unwrap();
+            save_market(
+                &mut tx,
+                user,
+                &condition,
+                Some("Q"),
+                None,
+                Some("yes"),
+                Some("no"),
+                false,
+                &kinds,
+                Some(1),
+                true,
+            )
+            .await
+            .unwrap();
             tx.commit().await.unwrap();
         }
         let now = Utc::now().timestamp_millis();
         let old = root.join("old.parquet");
-        let (old_sha, old_len) = store_part(&old, &[part(1, "yes", "last_trade_price"), part(2, "yes", "last_trade_price")]).unwrap();
-        let old_id = insert_segment(&pool, &condition, "complete", &old, 1, 2, &old_sha, old_len).await;
+        let (old_sha, old_len) = store_part(
+            &old,
+            &[
+                part(1, "yes", "last_trade_price"),
+                part(2, "yes", "last_trade_price"),
+            ],
+        )
+        .unwrap();
+        let old_id =
+            insert_segment(&pool, &condition, "complete", &old, 1, 2, &old_sha, old_len).await;
         run_rollup(&pool, &root, false).await.unwrap();
-        let (left, right) = tokio::join!(run_retention(&pool, &root, false), run_retention(&pool, &root, false));
+        let (left, right) = tokio::join!(
+            run_retention(&pool, &root, false),
+            run_retention(&pool, &root, false)
+        );
         assert!(left.is_ok() && right.is_ok());
         assert!(!old.exists());
-        let (bytes, path): (i64, Option<String>) = sqlx::query_as("SELECT byte_size, path FROM clob_capture_segments WHERE id = $1").bind(old_id).fetch_one(&pool).await.unwrap();
-        let state: String = sqlx::query_scalar("SELECT state FROM market_data_segment_state WHERE segment_id = $1").bind(old_id).fetch_one(&pool).await.unwrap();
-        let rollups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM market_data_rollups WHERE segment_id = $1").bind(old_id).fetch_one(&pool).await.unwrap();
-        let freed: i64 = sqlx::query_scalar("SELECT freed_bytes FROM market_data_segment_state WHERE segment_id = $1").bind(old_id).fetch_one(&pool).await.unwrap();
+        let (bytes, path): (i64, Option<String>) =
+            sqlx::query_as("SELECT byte_size, path FROM clob_capture_segments WHERE id = $1")
+                .bind(old_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM market_data_segment_state WHERE segment_id = $1")
+                .bind(old_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let rollups: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM market_data_rollups WHERE segment_id = $1")
+                .bind(old_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let freed: i64 = sqlx::query_scalar(
+            "SELECT freed_bytes FROM market_data_segment_state WHERE segment_id = $1",
+        )
+        .bind(old_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(bytes, 0);
         assert!(path.is_none());
         assert_eq!(state, "deleted");
@@ -1372,28 +2031,68 @@ mod tests {
         assert!(system_rows > 0);
 
         let kept = root.join("kept.parquet");
-        let (kept_sha, kept_len) = store_part(&kept, &[part(1, "yes", "last_trade_price")]).unwrap();
-        let kept_id = insert_segment(&pool, &condition, "complete", &kept, 1, 2, &kept_sha, kept_len).await;
+        let (kept_sha, kept_len) =
+            store_part(&kept, &[part(1, "yes", "last_trade_price")]).unwrap();
+        let kept_id = insert_segment(
+            &pool, &condition, "complete", &kept, 1, 2, &kept_sha, kept_len,
+        )
+        .await;
         sqlx::query("INSERT INTO market_data_segment_state (segment_id, state, freed_bytes) VALUES ($1, 'deleting', 0)")
             .bind(kept_id)
             .execute(&pool)
             .await
             .unwrap();
         {
-            let mut tx = crate::db::begin_as(&pool, Some(user), "user").await.unwrap();
-            save_market(&mut tx, user, &condition, Some("Q"), None, Some("yes"), Some("no"), false, &kinds, None, false).await.unwrap();
+            let mut tx = crate::db::begin_as(&pool, Some(user), "user")
+                .await
+                .unwrap();
+            save_market(
+                &mut tx,
+                user,
+                &condition,
+                Some("Q"),
+                None,
+                Some("yes"),
+                Some("no"),
+                false,
+                &kinds,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
             tx.commit().await.unwrap();
         }
         run_retention(&pool, &root, false).await.unwrap();
         assert!(kept.exists());
-        let kept_state: String = sqlx::query_scalar("SELECT state FROM market_data_segment_state WHERE segment_id = $1").bind(kept_id).fetch_one(&pool).await.unwrap();
+        let kept_state: String =
+            sqlx::query_scalar("SELECT state FROM market_data_segment_state WHERE segment_id = $1")
+                .bind(kept_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(kept_state, "active");
 
         let retired = root.join("retired.parquet");
-        let (retired_sha, retired_len) = store_part(&retired, &[part(1, "yes", "last_trade_price")]).unwrap();
-        let retired_id = insert_segment(&pool, &condition, "complete", &retired, 1, 2, &retired_sha, retired_len).await;
+        let (retired_sha, retired_len) =
+            store_part(&retired, &[part(1, "yes", "last_trade_price")]).unwrap();
+        let retired_id = insert_segment(
+            &pool,
+            &condition,
+            "complete",
+            &retired,
+            1,
+            2,
+            &retired_sha,
+            retired_len,
+        )
+        .await;
         std::fs::rename(&retired, retired.with_extension("deleting")).unwrap();
-        std::fs::write(retired.with_extension("journal"), format!("deleting {retired_len}")).unwrap();
+        std::fs::write(
+            retired.with_extension("journal"),
+            format!("deleting {retired_len}"),
+        )
+        .unwrap();
         sqlx::query("INSERT INTO market_data_segment_state (segment_id, state, freed_bytes, detail) VALUES ($1, 'deleting', 0, '{\"planned_bytes\":1}')")
             .bind(retired_id)
             .execute(&pool)
@@ -1401,25 +2100,67 @@ mod tests {
             .unwrap();
         run_retention(&pool, &root, false).await.unwrap();
         assert!(!retired.exists());
-        let retired_state: String = sqlx::query_scalar("SELECT state FROM market_data_segment_state WHERE segment_id = $1").bind(retired_id).fetch_one(&pool).await.unwrap();
+        let retired_state: String =
+            sqlx::query_scalar("SELECT state FROM market_data_segment_state WHERE segment_id = $1")
+                .bind(retired_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(retired_state, "deleted");
 
         {
-            let mut tx = crate::db::begin_as(&pool, Some(user), "user").await.unwrap();
-            save_market(&mut tx, user, &condition, Some("Q"), None, Some("yes"), Some("no"), false, &kinds, Some(1), true).await.unwrap();
+            let mut tx = crate::db::begin_as(&pool, Some(user), "user")
+                .await
+                .unwrap();
+            save_market(
+                &mut tx,
+                user,
+                &condition,
+                Some("Q"),
+                None,
+                Some("yes"),
+                Some("no"),
+                false,
+                &kinds,
+                Some(1),
+                true,
+            )
+            .await
+            .unwrap();
             tx.commit().await.unwrap();
         }
         let broken = root.join("broken.parquet");
         store_part(&broken, &[part(1, "yes", "book"), part(now, "yes", "book")]).unwrap();
         std::fs::write(&broken, b"not parquet").unwrap();
-        let broken_id = insert_segment(&pool, &condition, "complete", &broken, 1, now, "broken", 11).await;
+        let broken_id =
+            insert_segment(&pool, &condition, "complete", &broken, 1, now, "broken", 11).await;
         let sibling = root.join("sibling.parquet");
-        let (sibling_sha, sibling_len) = store_part(&sibling, &[part(1, "yes", "last_trade_price")]).unwrap();
-        let sibling_id = insert_segment(&pool, &condition, "complete", &sibling, 1, 2, &sibling_sha, sibling_len).await;
+        let (sibling_sha, sibling_len) =
+            store_part(&sibling, &[part(1, "yes", "last_trade_price")]).unwrap();
+        let sibling_id = insert_segment(
+            &pool,
+            &condition,
+            "complete",
+            &sibling,
+            1,
+            2,
+            &sibling_sha,
+            sibling_len,
+        )
+        .await;
         let report = run_retention(&pool, &root, false).await.unwrap();
-        assert!(report["items"].as_array().unwrap().iter().any(|item| item["action"] == "error"));
+        assert!(report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["action"] == "error"));
         assert!(broken.exists());
-        let broken_rows: i64 = sqlx::query_scalar("SELECT row_count FROM clob_capture_segments WHERE id = $1").bind(broken_id).fetch_one(&pool).await.unwrap();
+        let broken_rows: i64 =
+            sqlx::query_scalar("SELECT row_count FROM clob_capture_segments WHERE id = $1")
+                .bind(broken_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(broken_rows, 2);
         assert!(!sibling.exists());
         let _ = sibling_id;
@@ -1433,8 +2174,21 @@ mod tests {
         let right_path = root.join("right.parquet");
         let (left_sha, left_len) = store_part(&left_path, &[left_row]).unwrap();
         let (right_sha, right_len) = store_part(&right_path, &[right_row]).unwrap();
-        let left_id = insert_segment(&pool, &overlap, "complete", &left_path, now, now, &left_sha, left_len).await;
-        let right_id = insert_segment(&pool, &overlap, "complete", &right_path, now, now, &right_sha, right_len).await;
+        let left_id = insert_segment(
+            &pool, &overlap, "complete", &left_path, now, now, &left_sha, left_len,
+        )
+        .await;
+        let right_id = insert_segment(
+            &pool,
+            &overlap,
+            "complete",
+            &right_path,
+            now,
+            now,
+            &right_sha,
+            right_len,
+        )
+        .await;
         run_rollup(&pool, &root, false).await.unwrap();
         let volume: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(value), 0)::bigint FROM market_data_rollups WHERE metric = 'volume' AND segment_id IN ($1, $2)")
             .bind(left_id)
@@ -1447,31 +2201,107 @@ mod tests {
         assert_eq!(again["written"], 0);
 
         let shared = root.join("shared.parquet");
-        let (shared_sha, shared_len) = store_part(&shared, &[part(1, "yes", "last_trade_price")]).unwrap();
-        let shared_id = insert_segment(&pool, &overlap, "complete", &shared, 1, 2, &shared_sha, shared_len).await;
+        let (shared_sha, shared_len) =
+            store_part(&shared, &[part(1, "yes", "last_trade_price")]).unwrap();
+        let shared_id = insert_segment(
+            &pool,
+            &overlap,
+            "complete",
+            &shared,
+            1,
+            2,
+            &shared_sha,
+            shared_len,
+        )
+        .await;
         {
-            let mut tx = crate::db::begin_as(&pool, Some(user), "user").await.unwrap();
-            save_market(&mut tx, user, &overlap, Some("Q"), None, Some("yes"), Some("no"), false, &kinds, Some(1), true).await.unwrap();
+            let mut tx = crate::db::begin_as(&pool, Some(user), "user")
+                .await
+                .unwrap();
+            save_market(
+                &mut tx,
+                user,
+                &overlap,
+                Some("Q"),
+                None,
+                Some("yes"),
+                Some("no"),
+                false,
+                &kinds,
+                Some(1),
+                true,
+            )
+            .await
+            .unwrap();
             tx.commit().await.unwrap();
         }
         {
-            let mut tx = crate::db::begin_as(&pool, Some(keeper), "user").await.unwrap();
-            save_market(&mut tx, keeper, &overlap, Some("Q"), None, Some("yes"), Some("no"), false, &kinds, None, false).await.unwrap();
+            let mut tx = crate::db::begin_as(&pool, Some(keeper), "user")
+                .await
+                .unwrap();
+            save_market(
+                &mut tx,
+                keeper,
+                &overlap,
+                Some("Q"),
+                None,
+                Some("yes"),
+                Some("no"),
+                false,
+                &kinds,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
             tx.commit().await.unwrap();
         }
         run_retention(&pool, &root, false).await.unwrap();
         assert!(shared.exists());
         run_rollup(&pool, &root, false).await.unwrap();
-        sqlx::query("DELETE FROM market_data_preferences WHERE user_id = $1 AND condition_id = $2").bind(keeper).bind(&overlap).execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM market_data_preferences WHERE user_id = $1 AND condition_id = $2")
+            .bind(keeper)
+            .bind(&overlap)
+            .execute(&pool)
+            .await
+            .unwrap();
         run_retention(&pool, &root, false).await.unwrap();
         assert!(!shared.exists());
-        let shared_rollups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM market_data_rollups WHERE segment_id = $1").bind(shared_id).fetch_one(&pool).await.unwrap();
+        let shared_rollups: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM market_data_rollups WHERE segment_id = $1")
+                .bind(shared_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(shared_rollups, 0);
 
-        sqlx::query("DELETE FROM clob_capture_segments WHERE condition_id = $1 OR condition_id = $2").bind(&condition).bind(&overlap).execute(&pool).await.unwrap();
-        sqlx::query("DELETE FROM market_data_preferences WHERE condition_id = $1 OR condition_id = $2").bind(&condition).bind(&overlap).execute(&pool).await.unwrap();
-        sqlx::query("DELETE FROM market_data_cleanup_runs WHERE detail::text LIKE $1").bind(format!("%{stamp}%")).execute(&pool).await.unwrap();
-        sqlx::query("DELETE FROM users WHERE id IN ($1, $2)").bind(user).bind(keeper).execute(&pool).await.unwrap();
+        sqlx::query(
+            "DELETE FROM clob_capture_segments WHERE condition_id = $1 OR condition_id = $2",
+        )
+        .bind(&condition)
+        .bind(&overlap)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "DELETE FROM market_data_preferences WHERE condition_id = $1 OR condition_id = $2",
+        )
+        .bind(&condition)
+        .bind(&overlap)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM market_data_cleanup_runs WHERE detail::text LIKE $1")
+            .bind(format!("%{stamp}%"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+            .bind(user)
+            .bind(keeper)
+            .execute(&pool)
+            .await
+            .unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1495,13 +2325,33 @@ mod tests {
             .unwrap();
         let kinds = vec!["book".into(), "last_trade_price".into()];
         {
-            let mut tx = crate::db::begin_as(&pool, Some(user), "user").await.unwrap();
-            save_market(&mut tx, user, &condition, Some("Q"), None, Some("yes"), Some("no"), false, &kinds, Some(1), true).await.unwrap();
+            let mut tx = crate::db::begin_as(&pool, Some(user), "user")
+                .await
+                .unwrap();
+            save_market(
+                &mut tx,
+                user,
+                &condition,
+                Some("Q"),
+                None,
+                Some("yes"),
+                Some("no"),
+                false,
+                &kinds,
+                Some(1),
+                true,
+            )
+            .await
+            .unwrap();
             tx.commit().await.unwrap();
         }
         let now = Utc::now().timestamp_millis();
         let path = root.join("span.parquet");
-        let (sha, len) = store_part(&path, &[part(1, "yes", "book"), part(now, "yes", "last_trade_price")]).unwrap();
+        let (sha, len) = store_part(
+            &path,
+            &[part(1, "yes", "book"), part(now, "yes", "last_trade_price")],
+        )
+        .unwrap();
         let id = insert_segment(&pool, &condition, "complete", &path, 1, now, &sha, len).await;
         run_rollup(&pool, &root, false).await.unwrap();
         let stale_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM market_data_rollups WHERE segment_id = $1 AND bucket_start_ms < $2")
@@ -1521,10 +2371,15 @@ mod tests {
             .unwrap();
         run_retention(&pool, &root, false).await.unwrap();
         let loaded = crate::clob_capture::parquet::load_part(&path).unwrap();
-        assert!(loaded.iter().all(|row| row.row.exchange_ts_ms.unwrap_or(0) >= now - 86_400_000));
+        assert!(loaded
+            .iter()
+            .all(|row| row.row.exchange_ts_ms.unwrap_or(0) >= now - 86_400_000));
         assert!(!path.with_extension("next").exists());
         assert!(!path.with_extension("journal").exists());
-        let (first, second) = tokio::join!(run_rollup(&pool, &root, false), run_rollup(&pool, &root, false));
+        let (first, second) = tokio::join!(
+            run_rollup(&pool, &root, false),
+            run_rollup(&pool, &root, false)
+        );
         assert!(first.is_ok() && second.is_ok());
         let stale_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM market_data_rollups WHERE segment_id = $1 AND bucket_start_ms < $2")
             .bind(id)
@@ -1533,7 +2388,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stale_after, 0);
-        let checksum: String = sqlx::query_scalar("SELECT checksum FROM clob_capture_segments WHERE id = $1").bind(id).fetch_one(&pool).await.unwrap();
+        let checksum: String =
+            sqlx::query_scalar("SELECT checksum FROM clob_capture_segments WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         let mismatched: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM market_data_rollups WHERE segment_id = $1 AND source_checksum <> $2")
             .bind(id)
             .bind(&checksum)
@@ -1545,17 +2405,48 @@ mod tests {
         assert_eq!(repeat["written"], 0);
 
         let doomed = root.join("doomed.parquet");
-        let (doomed_sha, doomed_len) = store_part(&doomed, &[part(1, "yes", "last_trade_price")]).unwrap();
-        let doomed_id = insert_segment(&pool, &condition, "complete", &doomed, 1, 2, &doomed_sha, doomed_len).await;
-        let (retain, roll) = tokio::join!(run_retention(&pool, &root, false), run_rollup(&pool, &root, false));
+        let (doomed_sha, doomed_len) =
+            store_part(&doomed, &[part(1, "yes", "last_trade_price")]).unwrap();
+        let doomed_id = insert_segment(
+            &pool,
+            &condition,
+            "complete",
+            &doomed,
+            1,
+            2,
+            &doomed_sha,
+            doomed_len,
+        )
+        .await;
+        let (retain, roll) = tokio::join!(
+            run_retention(&pool, &root, false),
+            run_rollup(&pool, &root, false)
+        );
         assert!(retain.is_ok() && roll.is_ok());
         assert!(!doomed.exists());
-        let doomed_rollups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM market_data_rollups WHERE segment_id = $1").bind(doomed_id).fetch_one(&pool).await.unwrap();
+        let doomed_rollups: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM market_data_rollups WHERE segment_id = $1")
+                .bind(doomed_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(doomed_rollups, 0);
 
-        sqlx::query("DELETE FROM clob_capture_segments WHERE condition_id = $1").bind(&condition).execute(&pool).await.unwrap();
-        sqlx::query("DELETE FROM market_data_preferences WHERE condition_id = $1").bind(&condition).execute(&pool).await.unwrap();
-        sqlx::query("DELETE FROM users WHERE id = $1").bind(user).execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM clob_capture_segments WHERE condition_id = $1")
+            .bind(&condition)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM market_data_preferences WHERE condition_id = $1")
+            .bind(&condition)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1580,8 +2471,24 @@ mod tests {
         let owned = format!("0x{stamp:x}");
         let reverse = format!("{owned}bb");
         for condition in [&owned, &reverse] {
-            let mut tx = crate::db::begin_as(&pool, Some(user), "user").await.unwrap();
-            save_market(&mut tx, user, condition, Some("Q"), None, Some("yes"), Some("no"), false, &kinds, None, false).await.unwrap();
+            let mut tx = crate::db::begin_as(&pool, Some(user), "user")
+                .await
+                .unwrap();
+            save_market(
+                &mut tx,
+                user,
+                condition,
+                Some("Q"),
+                None,
+                Some("yes"),
+                Some("no"),
+                false,
+                &kinds,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
             tx.commit().await.unwrap();
         }
         let now = Utc::now().timestamp_millis();
@@ -1592,18 +2499,35 @@ mod tests {
         let right_path = root.join("right.parquet");
         let (left_sha, left_len) = store_part(&left_path, &[shared.clone()]).unwrap();
         let (right_sha, right_len) = store_part(&right_path, &[shared]).unwrap();
-        let left_id = insert_segment(&pool, &owned, "complete", &left_path, now, now, &left_sha, left_len).await;
-        let right_id = insert_segment(&pool, &owned, "complete", &right_path, now, now, &right_sha, right_len).await;
-        let (owner_id, owner_path, owner_len, survivor_id) = if left_id.to_string() < right_id.to_string() {
-            (left_id, left_path.clone(), left_len, right_id)
-        } else {
-            (right_id, right_path.clone(), right_len, left_id)
-        };
+        let left_id = insert_segment(
+            &pool, &owned, "complete", &left_path, now, now, &left_sha, left_len,
+        )
+        .await;
+        let right_id = insert_segment(
+            &pool,
+            &owned,
+            "complete",
+            &right_path,
+            now,
+            now,
+            &right_sha,
+            right_len,
+        )
+        .await;
+        let (owner_id, owner_path, owner_len, survivor_id) =
+            if left_id.to_string() < right_id.to_string() {
+                (left_id, left_path.clone(), left_len, right_id)
+            } else {
+                (right_id, right_path.clone(), right_len, left_id)
+            };
         let mut solo = part(1, "yes", "last_trade_price");
         solo.row.source_hash = Some("trade-solo".into());
         let solo_path = root.join("solo.parquet");
         let (solo_sha, solo_len) = store_part(&solo_path, &[solo]).unwrap();
-        let solo_id = insert_segment(&pool, &owned, "complete", &solo_path, 1, 2, &solo_sha, solo_len).await;
+        let solo_id = insert_segment(
+            &pool, &owned, "complete", &solo_path, 1, 2, &solo_sha, solo_len,
+        )
+        .await;
 
         let mut other = part(now, "yes", "last_trade_price");
         other.row.source_hash = Some("trade-reverse".into());
@@ -1612,28 +2536,49 @@ mod tests {
         let high_path = root.join("high.parquet");
         let (low_sha, low_len) = store_part(&low_path, &[other.clone()]).unwrap();
         let (high_sha, high_len) = store_part(&high_path, &[other]).unwrap();
-        let low_id = insert_segment(&pool, &reverse, "complete", &low_path, now, now, &low_sha, low_len).await;
-        let high_id = insert_segment(&pool, &reverse, "complete", &high_path, now, now, &high_sha, high_len).await;
-        let (keeper_id, dropped_id, dropped_path, dropped_len) = if low_id.to_string() < high_id.to_string() {
-            (low_id, high_id, high_path.clone(), high_len)
-        } else {
-            (high_id, low_id, low_path.clone(), low_len)
-        };
+        let low_id = insert_segment(
+            &pool, &reverse, "complete", &low_path, now, now, &low_sha, low_len,
+        )
+        .await;
+        let high_id = insert_segment(
+            &pool, &reverse, "complete", &high_path, now, now, &high_sha, high_len,
+        )
+        .await;
+        let (keeper_id, dropped_id, dropped_path, dropped_len) =
+            if low_id.to_string() < high_id.to_string() {
+                (low_id, high_id, high_path.clone(), high_len)
+            } else {
+                (high_id, low_id, low_path.clone(), low_len)
+            };
 
         run_rollup(&pool, &root, false).await.unwrap();
         assert_eq!(volume_of(&pool, owner_id).await, 10);
         assert_eq!(volume_of(&pool, survivor_id).await, 0);
         assert_eq!(volume_of(&pool, keeper_id).await, 10);
         assert_eq!(volume_of(&pool, dropped_id).await, 0);
-        let solo_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM market_data_rollups WHERE segment_id = $1").bind(solo_id).fetch_one(&pool).await.unwrap();
+        let solo_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM market_data_rollups WHERE segment_id = $1")
+                .bind(solo_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(solo_rows > 0);
 
         retire_segment(&owner_path, owner_id, owner_len, &pool).await;
         run_retention(&pool, &root, false).await.unwrap();
         assert!(!owner_path.exists());
-        let survivor_path = if survivor_id == left_id { &left_path } else { &right_path };
+        let survivor_path = if survivor_id == left_id {
+            &left_path
+        } else {
+            &right_path
+        };
         assert!(survivor_path.exists());
-        let solo_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM market_data_rollups WHERE segment_id = $1").bind(solo_id).fetch_one(&pool).await.unwrap();
+        let solo_after: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM market_data_rollups WHERE segment_id = $1")
+                .bind(solo_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(solo_after, solo_rows);
         let rebuilt = run_rollup(&pool, &root, false).await.unwrap();
         assert!(rebuilt["written"].as_i64().unwrap() > 0);
@@ -1645,7 +2590,11 @@ mod tests {
         retire_segment(&dropped_path, dropped_id, dropped_len, &pool).await;
         run_retention(&pool, &root, false).await.unwrap();
         assert!(!dropped_path.exists());
-        let keeper_path = if keeper_id == low_id { &low_path } else { &high_path };
+        let keeper_path = if keeper_id == low_id {
+            &low_path
+        } else {
+            &high_path
+        };
         assert!(keeper_path.exists());
         run_rollup(&pool, &root, false).await.unwrap();
         assert_eq!(volume_of(&pool, dropped_id).await, 0);
@@ -1653,9 +2602,27 @@ mod tests {
         let steady = run_rollup(&pool, &root, false).await.unwrap();
         assert_eq!(steady["written"], 0);
 
-        sqlx::query("DELETE FROM clob_capture_segments WHERE condition_id = $1 OR condition_id = $2").bind(&owned).bind(&reverse).execute(&pool).await.unwrap();
-        sqlx::query("DELETE FROM market_data_preferences WHERE condition_id = $1 OR condition_id = $2").bind(&owned).bind(&reverse).execute(&pool).await.unwrap();
-        sqlx::query("DELETE FROM users WHERE id = $1").bind(user).execute(&pool).await.unwrap();
+        sqlx::query(
+            "DELETE FROM clob_capture_segments WHERE condition_id = $1 OR condition_id = $2",
+        )
+        .bind(&owned)
+        .bind(&reverse)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "DELETE FROM market_data_preferences WHERE condition_id = $1 OR condition_id = $2",
+        )
+        .bind(&owned)
+        .bind(&reverse)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 

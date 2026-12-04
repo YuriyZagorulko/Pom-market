@@ -83,6 +83,27 @@ pub enum OrderStatus {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderSide {
+    #[default]
+    Buy,
+    Sell,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InventoryPhase {
+    #[default]
+    Normal,
+    SecondLegCompletion,
+    PairedMergeEligible,
+    UnwindRequired,
+    UnwindInProgress,
+    Flat,
+    ManualResidual,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FillQuality {
@@ -167,6 +188,16 @@ pub struct GdsmConfig {
     /// Cancel resting bids older than this (seconds) even when price is stable.
     #[serde(default = "default_max_order_age_secs")]
     pub max_order_age_secs: i64,
+    /// Owner-approved automatic unwind (paper sell simulation). Off by default.
+    #[serde(default)]
+    pub unwind_enabled: bool,
+    /// Maximum realized loss per market unwind when `unwind_enabled`. Zero disables loss-taking.
+    #[serde(default)]
+    pub unwind_max_loss_usd: Decimal,
+}
+
+fn default_inventory_phase() -> InventoryPhase {
+    InventoryPhase::Normal
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -205,7 +236,7 @@ fn default_max_order_age_secs() -> i64 {
 /// Rolling hour for `max_reprices_per_market`. Expires even without a successful replace.
 const REPRICE_WINDOW_SECS: i64 = 3600;
 
-fn has_inventory(shares: Decimal) -> bool {
+pub fn has_inventory(shares: Decimal) -> bool {
     shares > dec("0.0000001")
 }
 
@@ -256,6 +287,8 @@ pub fn paper_10k() -> GdsmConfig {
         reprice_cooldown_secs: default_reprice_cooldown_secs(),
         max_reprices_per_market: default_max_reprices_per_market(),
         max_order_age_secs: default_max_order_age_secs(),
+        unwind_enabled: false,
+        unwind_max_loss_usd: zero(),
     }
 }
 
@@ -417,6 +450,8 @@ pub struct Inventory {
     pub realized: Decimal,
     pub unpaired_since: Option<i64>,
     pub merged_shares: Decimal,
+    #[serde(default = "default_inventory_phase")]
+    pub phase: InventoryPhase,
 }
 
 impl Inventory {
@@ -432,6 +467,7 @@ impl Inventory {
             realized: zero(),
             unpaired_since: None,
             merged_shares: zero(),
+            phase: InventoryPhase::Normal,
         }
     }
 
@@ -500,6 +536,28 @@ impl Inventory {
             self.unpaired_since = Some(now);
         }
     }
+
+    pub fn reduce(
+        &mut self,
+        leg: Leg,
+        shares: Decimal,
+        cost_removed: Decimal,
+        pnl: Decimal,
+        now: i64,
+    ) {
+        match leg {
+            Leg::Yes => {
+                self.yes_shares = (self.yes_shares - shares).max(zero());
+                self.yes_cost = (self.yes_cost - cost_removed).max(zero());
+            }
+            Leg::No => {
+                self.no_shares = (self.no_shares - shares).max(zero());
+                self.no_cost = (self.no_cost - cost_removed).max(zero());
+            }
+        }
+        self.realized += pnl;
+        self.touch_unpaired(now);
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -507,6 +565,8 @@ pub struct RestingOrder {
     pub id: String,
     pub condition_id: String,
     pub leg: Leg,
+    #[serde(default)]
+    pub side: OrderSide,
     pub limit: Decimal,
     pub original_shares: Decimal,
     pub filled_shares: Decimal,
@@ -661,12 +721,13 @@ impl EngineState {
         self.orders.iter().map(|o| o.reserved_usd).sum()
     }
 
-    pub fn live_leg_count(&self, condition_id: &str, leg: Leg) -> usize {
+    pub fn live_leg_count(&self, condition_id: &str, leg: Leg, side: OrderSide) -> usize {
         self.orders
             .iter()
             .filter(|o| {
                 o.condition_id == condition_id
                     && o.leg == leg
+                    && o.side == side
                     && o.live()
                     && o.remaining() > dec("0.0000001")
             })
@@ -1006,12 +1067,12 @@ pub fn max_second_leg_price(cfg: &GdsmConfig, avg_filled_other: Decimal) -> Opti
     }
 }
 
-fn one_sided_missing_leg(inv: &Inventory, leg: Leg) -> bool {
+pub fn one_sided_missing_leg(inv: &Inventory, leg: Leg) -> bool {
     !has_inventory(inv.shares(leg)) && has_inventory(inv.shares(leg.other()))
 }
 
 /// Leg with strictly positive unpaired inventory while the opposite leg is fully paired.
-fn inventory_excess_leg(inv: &Inventory) -> Option<Leg> {
+pub fn inventory_excess_leg(inv: &Inventory) -> Option<Leg> {
     let uy = inv.unpaired(Leg::Yes);
     let un = inv.unpaired(Leg::No);
     let eps = dec("0.0000001");
@@ -1412,6 +1473,7 @@ pub fn step(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
         &mut report,
     );
     merge_ready(state, input.config, input.now, &mut report);
+    super::inventory_lifecycle::sync_inventory_phases(state, input.config, input.now);
     let daily_stop = daily_loss_hit(state, input.config, input.now);
     if daily_stop {
         cancel_all(
@@ -1504,15 +1566,36 @@ pub fn step(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
         let audit_start = report.audits.len();
         let placed_before = report.placed.len();
         let notes_before = report.notes.len();
-        quote(
-            state,
-            input.mode,
-            input.config,
-            input.now,
-            snap,
-            regime,
-            &mut report,
-        );
+        let phase = state
+            .markets
+            .get(&snap.condition_id)
+            .map(|m| m.phase)
+            .unwrap_or(InventoryPhase::Normal);
+        if matches!(
+            phase,
+            InventoryPhase::UnwindRequired
+                | InventoryPhase::UnwindInProgress
+                | InventoryPhase::ManualResidual
+        ) {
+            super::inventory_lifecycle::quote_unwind(
+                state,
+                input.config,
+                input.now,
+                snap,
+                regime,
+                &mut report,
+            );
+        } else {
+            quote(
+                state,
+                input.mode,
+                input.config,
+                input.now,
+                snap,
+                regime,
+                &mut report,
+            );
+        }
         if report.audits.len() == audit_start {
             let placed_new = report.placed.len() > placed_before;
             let notes_new = report.notes.len() > notes_before;
@@ -1674,7 +1757,7 @@ pub fn normalize_engine_after_load(state: &mut EngineState) {
 
 /// Called after JSON restore when duplicate live orders indicate a crash mid-replace.
 pub fn reconcile_duplicates_after_load(state: &mut EngineState) {
-    let mut keeper: BTreeMap<(String, Leg), usize> = BTreeMap::new();
+    let mut keeper: BTreeMap<(String, Leg, OrderSide), usize> = BTreeMap::new();
     let mut drop: Vec<(usize, Decimal)> = Vec::new();
     for (idx, order) in state.orders.iter().enumerate() {
         if !matches!(
@@ -1684,7 +1767,7 @@ pub fn reconcile_duplicates_after_load(state: &mut EngineState) {
         {
             continue;
         }
-        let key = (order.condition_id.clone(), order.leg);
+        let key = (order.condition_id.clone(), order.leg, order.side);
         if let Some(&first) = keeper.get(&key) {
             let drop_idx = if state.orders[idx].placed_ts > state.orders[first].placed_ts {
                 idx
@@ -1875,13 +1958,8 @@ fn detect_regime(state: &EngineState, cfg: &GdsmConfig, now: i64, snaps: &[Marke
     if snaps.iter().any(|s| s.jump.abs() >= cfg.event_jump) {
         return Regime::Event;
     }
-    let timed_out = state.markets.values().any(|m| {
-        m.unpaired_since
-            .map(|t| now - t >= cfg.second_leg_timeout_secs && m.unpaired_cost() > zero())
-            .unwrap_or(false)
-    });
     let cap = state.unpaired_total() >= cfg.max_unpaired_total_usd - dec("0.01");
-    if timed_out || cap {
+    if cap {
         return Regime::ReduceOnly;
     }
     if snaps.iter().any(|s| s.volatility >= cfg.trend_volatility) {
@@ -2094,6 +2172,202 @@ fn apply_cancels(
     state.capital.available += release;
 }
 
+/// Returns true when the print was consumed for this sell order (fill or reject logged).
+fn apply_sell_print(
+    state: &mut EngineState,
+    cfg: &GdsmConfig,
+    sim: SimMode,
+    now: i64,
+    regime: Regime,
+    snap: &MarketSnap,
+    report: &mut StepReport,
+    order_index: usize,
+    order: &RestingOrder,
+    print: &Print,
+    seen: &mut BTreeSet<String>,
+    left: &mut Decimal,
+    produced: &mut Vec<(Decimal, FillRecord, String, String, OrderSide)>,
+) -> bool {
+    let key = format!("{}:{}", print.id, order.id);
+    if seen.contains(&key) {
+        return true;
+    }
+    if print.ts < order.placed_ts {
+        fill_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            order,
+            print,
+            "REJECT_FILL_BEFORE_ORDER",
+            "print ts precedes sell order placement",
+            vec![],
+        );
+        seen.insert(key);
+        return true;
+    }
+    if order.cancel_effective_ts.is_some_and(|t| print.ts >= t) {
+        fill_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            order,
+            print,
+            "REJECT_FILL_ORDER_CANCELLED",
+            "print arrived after sell cancel became effective",
+            vec![],
+        );
+        seen.insert(key);
+        return true;
+    }
+    if print.aggressor == Aggressor::Sell {
+        fill_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            order,
+            print,
+            "REJECT_FILL_SELL_AGGRESSOR",
+            "sell aggressor does not lift resting ask",
+            vec![super::audit::AuditCheck {
+                name: "aggressor".into(),
+                passed: false,
+                explanation: "resting sell needs buy-through print".into(),
+                observed: Some("SELL".into()),
+                limit: None,
+            }],
+        );
+        seen.insert(key);
+        return true;
+    }
+    let (take, quality) = match (sim, print.aggressor) {
+        (SimMode::Conservative, Aggressor::Unknown) => (zero(), FillQuality::EstimatedUnknownSide),
+        (_, Aggressor::Unknown) => {
+            if print.price < order.limit {
+                (zero(), FillQuality::EstimatedUnknownSide)
+            } else {
+                (
+                    min_d(order.remaining(), *left),
+                    FillQuality::EstimatedUnknownSide,
+                )
+            }
+        }
+        (_, _) => {
+            if print.price > order.limit {
+                (
+                    min_d(order.remaining(), *left),
+                    FillQuality::ConfirmedThrough,
+                )
+            } else if sim == SimMode::Optimistic && print.price == order.limit {
+                let ahead = order.queue_ahead.unwrap_or(zero());
+                let after_queue = (*left - ahead).max(zero());
+                (
+                    min_d(order.remaining(), after_queue),
+                    FillQuality::EstimatedQueue,
+                )
+            } else {
+                (zero(), FillQuality::ConfirmedThrough)
+            }
+        }
+    };
+    if take <= zero() {
+        if !matches!(
+            (sim, print.aggressor),
+            (SimMode::Conservative, Aggressor::Unknown)
+        ) {
+            fill_reject(
+                state,
+                cfg,
+                snap,
+                now,
+                regime,
+                report,
+                order,
+                print,
+                "REJECT_FILL_PRICE",
+                "print did not cross resting sell for available liquidity",
+                vec![],
+            );
+        }
+        seen.insert(key);
+        return true;
+    }
+    let inv_shares = state
+        .markets
+        .get(&snap.condition_id)
+        .map(|m| m.shares(order.leg))
+        .unwrap_or(zero());
+    let take = min_d(take, inv_shares);
+    if take <= zero() {
+        fill_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            order,
+            print,
+            "REJECT_FILL_INSUFFICIENT_INVENTORY",
+            "sell fill would exceed owned shares",
+            vec![],
+        );
+        seen.insert(key);
+        return true;
+    }
+    let notional = take * print.price;
+    let fee = fee_on(notional, cfg.fee_bps);
+    if sim == SimMode::Optimistic && print.price == order.limit {
+        let ahead = state.orders[order_index].queue_ahead.unwrap_or(zero());
+        state.orders[order_index].queue_estimated = true;
+        state.orders[order_index].queue_ahead = Some((ahead - *left).max(zero()));
+    }
+    state.orders[order_index].filled_shares += take;
+    let leftover = if state.orders[order_index].remaining() <= dec("0.0000001") {
+        state.orders[order_index].status = OrderStatus::Filled;
+        zero()
+    } else if state.orders[order_index].status == OrderStatus::CancelPending {
+        zero()
+    } else {
+        state.orders[order_index].status = OrderStatus::Partial;
+        zero()
+    };
+    let filled_order = state.orders[order_index].clone();
+    sync_pending_replace_after_order(state, &filled_order);
+    state.seq += 1;
+    let rec = FillRecord {
+        id: format!("fill-{}", state.seq),
+        order_id: order.id.clone(),
+        condition_id: snap.condition_id.clone(),
+        leg: order.leg,
+        price: print.price,
+        shares: take,
+        notional,
+        fee,
+        quality,
+        ts: print.ts,
+    };
+    seen.insert(key.clone());
+    *left -= take;
+    produced.push((
+        leftover,
+        rec,
+        snap.event_group.clone(),
+        key,
+        OrderSide::Sell,
+    ));
+    true
+}
+
 fn apply_trades(
     state: &mut EngineState,
     cfg: &GdsmConfig,
@@ -2104,7 +2378,7 @@ fn apply_trades(
     report: &mut StepReport,
 ) {
     let mut seen = state.fill_keys.clone();
-    let mut produced: Vec<(Decimal, FillRecord, String, String)> = Vec::new();
+    let mut produced: Vec<(Decimal, FillRecord, String, String, OrderSide)> = Vec::new();
     for snap in snaps {
         if !snap.data_ok {
             continue;
@@ -2124,6 +2398,25 @@ fn apply_trades(
                 let key = format!("{}:{}", print.id, order.id);
                 if seen.contains(&key) {
                     continue;
+                }
+                if order.side == OrderSide::Sell {
+                    if apply_sell_print(
+                        state,
+                        cfg,
+                        sim,
+                        now,
+                        regime,
+                        snap,
+                        report,
+                        order_index,
+                        &order,
+                        print,
+                        &mut seen,
+                        &mut left,
+                        &mut produced,
+                    ) {
+                        continue;
+                    }
                 }
                 if print.ts < order.placed_ts {
                     fill_reject(
@@ -2362,17 +2655,12 @@ fn apply_trades(
                 };
                 seen.insert(key.clone());
                 left -= take;
-                produced.push((leftover, rec, snap.event_group.clone(), key));
+                produced.push((leftover, rec, snap.event_group.clone(), key, OrderSide::Buy));
             }
         }
     }
-    for (leftover, rec, group, key) in produced {
+    for (leftover, rec, group, key, side) in produced {
         let before = state.state_slice(&rec.condition_id, cfg);
-        state.capital.reserved =
-            (state.capital.reserved - rec.notional - rec.fee - leftover).max(zero());
-        state.capital.invested += rec.notional;
-        state.capital.available += leftover;
-        state.capital.realized -= rec.fee;
         let title = snaps
             .iter()
             .find(|s| s.condition_id == rec.condition_id)
@@ -2382,20 +2670,45 @@ fn apply_trades(
             .markets
             .entry(rec.condition_id.clone())
             .or_insert_with(|| Inventory::new(&rec.condition_id, &group, &title));
-        let other_before = inv.shares(rec.leg.other());
-        let since = inv.unpaired_since;
-        inv.add(rec.leg, rec.shares, rec.notional, rec.ts);
-        if other_before <= zero()
-            && inv.shares(rec.leg) > zero()
-            && inv.shares(rec.leg.other()) > zero()
-        {
-            if let Some(started) = since {
-                state.stats.second_leg_secs.push((rec.ts - started).max(0));
+        if side == OrderSide::Sell {
+            let avg = inv.avg(rec.leg);
+            let cost_removed = rec.shares * avg;
+            let pnl = rec.notional - rec.fee - cost_removed;
+            inv.reduce(rec.leg, rec.shares, cost_removed, pnl, rec.ts);
+            state.capital.invested = (state.capital.invested - cost_removed).max(zero());
+            state.capital.available += rec.notional - rec.fee;
+            state.capital.realized += pnl;
+        } else {
+            state.capital.reserved =
+                (state.capital.reserved - rec.notional - rec.fee - leftover).max(zero());
+            state.capital.invested += rec.notional;
+            state.capital.available += leftover;
+            state.capital.realized -= rec.fee;
+            let other_before = inv.shares(rec.leg.other());
+            let since = inv.unpaired_since;
+            inv.add(rec.leg, rec.shares, rec.notional, rec.ts);
+            if other_before <= zero()
+                && inv.shares(rec.leg) > zero()
+                && inv.shares(rec.leg.other()) > zero()
+            {
+                if let Some(started) = since {
+                    state.stats.second_leg_secs.push((rec.ts - started).max(0));
+                }
             }
         }
         state.fill_keys.insert(key);
         report.new_fills.push(rec.clone());
         state.fills.push(rec.clone());
+        let fill_action = if side == OrderSide::Sell {
+            format!("FILL_SELL_{}", super::audit::leg_label(rec.leg))
+        } else {
+            format!("FILL_{}", super::audit::leg_label(rec.leg))
+        };
+        let fill_reason = if side == OrderSide::Sell {
+            "print matched resting ask (buy aggressor)"
+        } else {
+            "print matched resting bid"
+        };
         push_audit(
             report,
             state,
@@ -2403,8 +2716,8 @@ fn apply_trades(
             &rec.condition_id,
             now,
             regime,
-            &format!("FILL_{}", super::audit::leg_label(rec.leg)),
-            "print matched resting bid",
+            &fill_action,
+            fill_reason,
             vec![super::audit::AuditCheck {
                 name: "fill_simulation".into(),
                 passed: true,
@@ -2850,6 +3163,30 @@ fn quote(
             );
             return;
         }
+        let est_shares = (cfg.max_clip_usd / yes_bid.min(no_bid)).floor();
+        let sim_check =
+            super::feasibility::assess_simultaneous_entry(snap, cfg, yes_bid, no_bid, est_shares);
+        if !sim_check.feasible {
+            quote_reject(
+                state,
+                cfg,
+                snap,
+                now,
+                regime,
+                report,
+                "REJECT_QUOTE_SECOND_LEG_INFEASIBLE",
+                &sim_check.detail,
+                vec![super::audit::AuditCheck {
+                    name: "second_leg_feasibility".into(),
+                    passed: false,
+                    explanation: sim_check.code.into(),
+                    observed: Some(sim_check.detail.clone()),
+                    limit: None,
+                }],
+                vec!["PLACE_BID_YES".into(), "PLACE_BID_NO".into()],
+            );
+            return;
+        }
         place_leg_internal(
             state,
             cfg,
@@ -2883,7 +3220,14 @@ fn quote(
     let yes_sh = inv.map(|m| m.yes_shares).unwrap_or(zero());
     let no_sh = inv.map(|m| m.no_shares).unwrap_or(zero());
     if yes_sh <= zero() && no_sh <= zero() {
-        if matches!(regime, Regime::ReduceOnly) {
+        let phase = state
+            .markets
+            .get(&snap.condition_id)
+            .map(|m| m.phase)
+            .unwrap_or(InventoryPhase::Normal);
+        if matches!(regime, Regime::ReduceOnly)
+            || super::inventory_lifecycle::market_blocks_new_first_leg(phase)
+        {
             quote_reject(
                 state,
                 cfg,
@@ -2892,11 +3236,11 @@ fn quote(
                 regime,
                 report,
                 "REJECT_QUOTE_REDUCE_ONLY",
-                "reduce-only, no new first leg",
+                "reduce-only or unwind phase, no new first leg",
                 vec![super::audit::AuditCheck {
                     name: "regime".into(),
                     passed: false,
-                    explanation: "ReduceOnly blocks opening inventory".into(),
+                    explanation: "new first leg blocked".into(),
                     observed: Some(super::audit::regime_label(regime)),
                     limit: None,
                 }],
@@ -3169,6 +3513,22 @@ pub fn buy_on_tick(book: &Book, price: Decimal) -> Option<Decimal> {
     }
 }
 
+/// Sell limits round up to the token tick and must stay strictly above the bid.
+pub fn sell_on_tick(book: &Book, price: Decimal) -> Option<Decimal> {
+    let tick = if book.tick_size > zero() {
+        book.tick_size
+    } else {
+        default_tick()
+    };
+    let px = (price / tick).ceil() * tick;
+    let bid = book.best_bid()?.price;
+    if px <= bid || px > one() {
+        None
+    } else {
+        Some(px)
+    }
+}
+
 fn first_leg(snap: &MarketSnap) -> Leg {
     let yes = snap
         .yes
@@ -3371,6 +3731,7 @@ fn manage_resting_leg(
     let Some(index) = state.orders.iter().position(|o| {
         o.condition_id == snap.condition_id
             && o.leg == leg
+            && o.side == OrderSide::Buy
             && matches!(o.status, OrderStatus::Open | OrderStatus::Partial)
     }) else {
         return false;
@@ -3529,6 +3890,18 @@ fn manage_resting_leg(
     }
 
     if stale {
+        let inv = state.markets.get(&snap.condition_id);
+        if inv.is_some_and(|m| {
+            super::inventory_lifecycle::hold_stale_unfillable_second_leg(
+                snap,
+                cfg,
+                m,
+                leg,
+                order.limit,
+            )
+        }) {
+            return false;
+        }
         schedule_order_cancel(
             state,
             cfg,
@@ -3685,7 +4058,7 @@ fn apply_pending_replaces(
             });
             continue;
         }
-        if state.live_leg_count(&req.condition_id, req.leg) > 0 {
+        if state.live_leg_count(&req.condition_id, req.leg, OrderSide::Buy) > 0 {
             continue;
         }
         let Some(snap) = snaps.iter().find(|s| s.condition_id == req.condition_id) else {
@@ -3863,7 +4236,62 @@ fn place_leg_internal(
         }
     }
     let before = state.state_slice(&snap.condition_id, cfg);
-    if state.live_leg_count(&snap.condition_id, leg) > 0 {
+    if state.live_leg_count(&snap.condition_id, leg, OrderSide::Buy) > 0 {
+        return;
+    }
+    let phase = state
+        .markets
+        .get(&snap.condition_id)
+        .map(|m| m.phase)
+        .unwrap_or(InventoryPhase::Normal);
+    if let Some(inv_ref) = state.markets.get(&snap.condition_id) {
+        if super::inventory_lifecycle::market_blocks_heavy_leg_buy(phase, leg, inv_ref) {
+            place_reject(
+                state,
+                cfg,
+                snap,
+                now,
+                regime,
+                report,
+                leg,
+                "REJECT_QUOTE_UNWIND_BLOCK",
+                "unwind phase blocks additional exposure on heavy leg",
+                super::audit::AuditCheck {
+                    name: "inventory_phase".into(),
+                    passed: false,
+                    explanation: format!("{:?}", phase),
+                    observed: None,
+                    limit: None,
+                },
+            );
+            return;
+        }
+    }
+    let opening_first = state
+        .markets
+        .get(&snap.condition_id)
+        .map(|m| !has_inventory(m.yes_shares) && !has_inventory(m.no_shares))
+        .unwrap_or(true)
+        && other_leg_limit.is_none();
+    if opening_first && super::inventory_lifecycle::market_blocks_new_first_leg(phase) {
+        place_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            leg,
+            "REJECT_QUOTE_PHASE_FIRST_LEG",
+            "lifecycle phase blocks new first leg",
+            super::audit::AuditCheck {
+                name: "inventory_phase".into(),
+                passed: false,
+                explanation: format!("{:?}", phase),
+                observed: None,
+                limit: None,
+            },
+        );
         return;
     }
     if !placement_pair_economics_ok(cfg, state, snap, leg, limit, other_leg_limit) {
@@ -4053,6 +4481,30 @@ fn place_leg_internal(
         );
         return;
     }
+    if opening_first {
+        let check = super::feasibility::assess_second_leg_completion(snap, cfg, leg, limit, shares);
+        if !check.feasible {
+            place_reject(
+                state,
+                cfg,
+                snap,
+                now,
+                regime,
+                report,
+                leg,
+                "REJECT_QUOTE_SECOND_LEG_INFEASIBLE",
+                &check.detail,
+                super::audit::AuditCheck {
+                    name: "second_leg_feasibility".into(),
+                    passed: false,
+                    explanation: check.code.into(),
+                    observed: Some(check.detail.clone()),
+                    limit: None,
+                },
+            );
+            return;
+        }
+    }
     let notional = shares * limit;
     let fee = fee_on(notional, cfg.fee_bps);
     let reserve = notional + fee;
@@ -4177,6 +4629,7 @@ fn place_leg_internal(
         id: id.clone(),
         condition_id: snap.condition_id.clone(),
         leg,
+        side: OrderSide::Buy,
         limit,
         original_shares: shares,
         filled_shares: zero(),
@@ -4401,6 +4854,7 @@ mod tests {
             id: format!("ord-inject-{}-{}", leg_tag(leg), state.seq),
             condition_id: "c1".into(),
             leg,
+            side: OrderSide::Buy,
             limit,
             original_shares: shares,
             filled_shares: zero(),
@@ -4974,7 +5428,15 @@ mod tests {
             now,
             &cfg,
         );
-        assert_eq!(rich_report.placed.len(), 1);
+        assert_eq!(
+            rich_report.placed.len(),
+            0,
+            "rich no book blocks first leg when second leg is infeasible"
+        );
+        assert!(rich_report
+            .audits
+            .iter()
+            .any(|a| a.action == "REJECT_QUOTE_SECOND_LEG_INFEASIBLE"));
     }
 
     #[test]
@@ -5417,43 +5879,15 @@ mod tests {
     fn bid_sum_does_not_buy_the_second_leg_when_the_ask_is_too_expensive() {
         let cfg = cfg_small();
         let now = 1_000_000;
-        let mut first = snap(now);
-        first.yes = book("0.60", "500", "0.63", "500");
-        first.no = book("0.64", "500", "0.67", "500");
-        let (mut state, placed) = run(
-            QuoteMode::Asymmetric,
-            SimMode::Conservative,
-            vec![first.clone()],
-            now,
-            &cfg,
-        );
-        assert_eq!(placed.placed.len(), 1);
-        assert_eq!(state.orders[0].leg, Leg::Yes);
-        let limit = state.orders[0].limit;
-        let mut hit = first;
-        hit.book_ts = now + 2;
-        hit.trades = vec![sell_at(
-            "yes-fill",
-            Leg::Yes,
-            limit - dec("0.01"),
-            dec("1000"),
-            now + 1,
-        )];
-        step(
-            &mut state,
-            StepInput {
-                now: now + 2,
-                mode: QuoteMode::Asymmetric,
-                sim: SimMode::Conservative,
-                config: &cfg,
-                snaps: &[hit],
-            },
-        );
+        let mut state = EngineState::new(dec("10000"));
+        seed_inventory(&mut state, Leg::Yes, dec("40"), dec("16"), now);
         let avg = state.markets["c1"].avg(Leg::Yes);
-        let mut later = snap(now + 4);
-        later.book_ts = now + 4;
-        later.yes = book("0.58", "500", "0.61", "500");
-        later.no = book("0.36", "500", "0.40", "500");
+        let mut frame = snap(now + 4);
+        frame.book_ts = now + 4;
+        let no_ask = one() - avg + dec("0.03");
+        let no_bid = (no_ask - dec("0.05")).max(dec("0.01"));
+        frame.no = book(&no_bid.to_string(), "500", &no_ask.to_string(), "500");
+        assert!(!pair_ok(&cfg, avg, no_ask));
         let report = step(
             &mut state,
             StepInput {
@@ -5461,16 +5895,25 @@ mod tests {
                 mode: QuoteMode::Asymmetric,
                 sim: SimMode::Conservative,
                 config: &cfg,
-                snaps: &[later],
+                snaps: &[frame],
             },
         );
-        assert!(avg + dec("0.36") <= cfg.max_pair_cost);
-        assert!(avg + dec("0.40") > cfg.max_pair_cost);
-        assert!(report
-            .audits
+        assert!(
+            report.audits.iter().any(|row| {
+                row.action == "REJECT_QUOTE_SECOND_PAIR_ASK"
+                    || row.action == "REJECT_QUOTE_SECOND_PAIR_LIMIT"
+            }),
+            "got: {:?}",
+            report
+                .audits
+                .iter()
+                .map(|a| (a.action.clone(), a.decision_reason.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert!(!state
+            .orders
             .iter()
-            .any(|row| row.action == "REJECT_QUOTE_SECOND_PAIR_ASK"));
-        assert!(state.orders.iter().all(|o| !o.live()));
+            .any(|o| o.leg == Leg::No && o.side == OrderSide::Buy && o.live()));
         assert!(state.capital.identity_ok());
     }
 
@@ -5981,6 +6424,7 @@ mod tests {
                 id: id.into(),
                 condition_id: "c1".into(),
                 leg: Leg::Yes,
+                side: OrderSide::Buy,
                 limit: dec("0.40"),
                 original_shares: dec("30"),
                 filled_shares: zero(),
@@ -6158,6 +6602,7 @@ mod tests {
             id: "ord-yes".into(),
             condition_id: "c1".into(),
             leg: Leg::Yes,
+            side: OrderSide::Buy,
             limit: dec("0.48"),
             original_shares: dec("30"),
             filled_shares: zero(),
@@ -6389,6 +6834,7 @@ mod tests {
             id: id.into(),
             condition_id: "c1".into(),
             leg,
+            side: OrderSide::Buy,
             limit,
             original_shares: shares,
             filled_shares: zero(),
@@ -6840,7 +7286,10 @@ mod tests {
             now,
             &cfg,
         );
-        assert_eq!(state.live_leg_count("c1", state.orders[0].leg), 1);
+        assert_eq!(
+            state.live_leg_count("c1", state.orders[0].leg, OrderSide::Buy),
+            1
+        );
         step(
             &mut state,
             StepInput {
@@ -6853,7 +7302,7 @@ mod tests {
         );
         for leg in [Leg::Yes, Leg::No] {
             assert!(
-                state.live_leg_count("c1", leg) <= 1,
+                state.live_leg_count("c1", leg, OrderSide::Buy) <= 1,
                 "duplicate live {leg:?}"
             );
         }
@@ -8092,5 +8541,104 @@ mod tests {
             assert!(order.limit <= cap2);
         }
         assert!(state.capital.identity_ok());
+    }
+
+    #[test]
+    fn paper_sell_fills_on_buy_aggressor_through_limit() {
+        let cfg = cfg_small();
+        let now = 4_000_000;
+        let mut state = EngineState::new(dec("1000"));
+        let mut inv = Inventory::new("c1", "iran", "Ceasefire");
+        inv.add(Leg::Yes, dec("20"), dec("8"), now);
+        state.markets.insert("c1".into(), inv);
+        state.capital.invested = dec("8");
+        state.capital.available = dec("992");
+        state.orders.push(RestingOrder {
+            id: "sell-y".into(),
+            condition_id: "c1".into(),
+            leg: Leg::Yes,
+            side: OrderSide::Sell,
+            limit: dec("0.44"),
+            original_shares: dec("20"),
+            filled_shares: zero(),
+            reserved_usd: zero(),
+            status: OrderStatus::Open,
+            placed_ts: now,
+            cancel_effective_ts: None,
+            queue_ahead: Some(zero()),
+            queue_estimated: false,
+        });
+        let mut frame = snap(now + 1);
+        frame.trades = vec![Print {
+            id: "buy-hit".into(),
+            leg: Leg::Yes,
+            price: dec("0.45"),
+            size: dec("5"),
+            ts: now + 1,
+            aggressor: Aggressor::Buy,
+        }];
+        let report = step(
+            &mut state,
+            StepInput {
+                now: now + 1,
+                mode: QuoteMode::Asymmetric,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[frame],
+            },
+        );
+        assert_eq!(report.new_fills.len(), 1);
+        assert_eq!(state.markets["c1"].yes_shares, dec("15"));
+        assert!(state.capital.realized > zero());
+        assert!(state.capital.identity_ok());
+    }
+
+    #[test]
+    fn unpaired_timeout_does_not_force_portfolio_reduce_only() {
+        let mut cfg = cfg_small();
+        let now = 5_000_000;
+        let mut state = EngineState::new(dec("10000"));
+        let mut inv = Inventory::new("c1", "iran", "Ceasefire");
+        inv.no_shares = dec("30");
+        inv.no_cost = dec("12");
+        inv.unpaired_since = Some(now - cfg.second_leg_timeout_secs - 10);
+        state.markets.insert("c1".into(), inv);
+        state.capital.invested = dec("12");
+        state.capital.available = dec("9988");
+        let regime = detect_regime(&state, &cfg, now, &[snap(now)]);
+        assert_eq!(regime, Regime::Quiet);
+        super::super::inventory_lifecycle::sync_inventory_phases(&mut state, &cfg, now);
+        assert_eq!(state.markets["c1"].phase, InventoryPhase::ManualResidual);
+    }
+
+    #[test]
+    fn stale_unfillable_second_leg_skips_hourly_stale_cancel() {
+        let mut cfg = cfg_small();
+        cfg.max_order_age_secs = 10;
+        cfg.cancel_delay_secs = 0;
+        let now = 6_000_000;
+        let mut state = EngineState::new(dec("10000"));
+        seed_inventory(&mut state, Leg::No, dec("40"), dec("15"), now);
+        let cap = max_second_leg_price(&cfg, state.markets["c1"].avg(Leg::No)).unwrap();
+        inject_resting(&mut state, Leg::Yes, cap, dec("30"), cap * dec("30"), now);
+        let mut frame = snap(now);
+        frame.yes = book("0.58", "500", "0.64", "500");
+        let _ = step(
+            &mut state,
+            StepInput {
+                now: now + 20,
+                mode: QuoteMode::Hybrid,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[frame],
+            },
+        );
+        assert!(
+            state
+                .orders
+                .iter()
+                .any(|o| o.leg == Leg::Yes && o.side == OrderSide::Buy && o.live()),
+            "stale churn should not cancel cap bid when ask is above max second-leg price"
+        );
     }
 }

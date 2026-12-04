@@ -37,7 +37,9 @@ async fn plant_copy_order(
     with_fill: bool,
 ) -> Uuid {
     // source_events writes require worker session (RLS); orders/decisions allow worker + app.user_id.
-    let mut tx = begin_as(&api.worker, Some(user_id), "worker").await.unwrap();
+    let mut tx = begin_as(&api.worker, Some(user_id), "worker")
+        .await
+        .unwrap();
     let (trader_id, wallet): (Uuid, String) = sqlx::query_as(
         "SELECT st.id, st.wallet_address FROM copy_strategies s
          JOIN source_traders st ON st.id = s.source_trader_id WHERE s.id = $1",
@@ -198,22 +200,18 @@ async fn delete_rejects_each_active_order_status() {
             "status {status}: {body:?}"
         );
         assert!(
-            body["error"]
-                .as_str()
-                .unwrap_or("")
-                .contains("open order"),
+            body["error"].as_str().unwrap_or("").contains("open order"),
             "status {status}: {}",
             body["error"].as_str().unwrap_or("")
         );
 
         let mut tx = begin_as(&api.worker, Some(user_id), "user").await.unwrap();
-        let still_there: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM copy_strategies WHERE id = $1)",
-        )
-        .bind(strategy)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
+        let still_there: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM copy_strategies WHERE id = $1)")
+                .bind(strategy)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
         tx.commit().await.unwrap();
         assert!(still_there, "strategy should remain for status {status}");
     }
@@ -226,29 +224,30 @@ async fn delete_rejected_partial_fill_preserves_fills_and_ledger() {
     let email = format!("del-partial-{}@example.com", Uuid::new_v4());
     let (token, user_id, account, _trader, strategy) = seed_user_strategy(&api, &email).await;
 
-    let order_id = plant_copy_order(&api, user_id, account, strategy, "partially_filled", true).await;
-    let (funded_before, avail_before, _, _) = strategy_capital_snapshot(&api, user_id, strategy).await;
+    let order_id =
+        plant_copy_order(&api, user_id, account, strategy, "partially_filled", true).await;
+    let (funded_before, avail_before, _, _) =
+        strategy_capital_snapshot(&api, user_id, strategy).await;
 
     let mut tx = begin_as(&api.worker, Some(user_id), "user").await.unwrap();
-    let fills_before: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM fills WHERE order_id = $1")
-            .bind(order_id)
+    let fills_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills WHERE order_id = $1")
+        .bind(order_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let ledger_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM capital_ledger_entries WHERE strategy_id = $1")
+            .bind(strategy)
             .fetch_one(&mut *tx)
             .await
             .unwrap();
-    let ledger_before: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM capital_ledger_entries WHERE strategy_id = $1",
-    )
-    .bind(strategy)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
     tx.commit().await.unwrap();
 
     let (http_status, _) = delete_http(&api, &token, strategy).await;
     assert_eq!(http_status, StatusCode::BAD_REQUEST);
 
-    let (funded_after, avail_after, _, _) = strategy_capital_snapshot(&api, user_id, strategy).await;
+    let (funded_after, avail_after, _, _) =
+        strategy_capital_snapshot(&api, user_id, strategy).await;
     assert_eq!(funded_before, funded_after);
     assert_eq!(avail_before, avail_after);
 
@@ -261,13 +260,12 @@ async fn delete_rejected_partial_fill_preserves_fills_and_ledger() {
     assert_eq!(fills_before, fills_after);
     assert_eq!(fills_before, 1);
 
-    let ledger_after: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM capital_ledger_entries WHERE strategy_id = $1",
-    )
-    .bind(strategy)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
+    let ledger_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM capital_ledger_entries WHERE strategy_id = $1")
+            .bind(strategy)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(ledger_before, ledger_after);
 }
@@ -319,7 +317,11 @@ async fn delete_financial_integrity_and_sibling_strategy_unchanged() {
     assert_eq!(cap_b_before, cap_b_after);
 
     let reconcile = reconcile_account(&api.worker, account).await.unwrap();
-    assert!(reconcile.reconciled, "discrepancy {}", reconcile.discrepancy_usd);
+    assert!(
+        reconcile.reconciled,
+        "discrepancy {}",
+        reconcile.discrepancy_usd
+    );
 }
 
 #[tokio::test]
@@ -331,16 +333,17 @@ async fn delete_isolation_source_events_and_sibling_history() {
     let strategy_b = seed_second_strategy(&api, &token, user_id, account, Decimal::from(100)).await;
 
     let mut tx = begin_as(&api.worker, Some(user_id), "user").await.unwrap();
-    let wallet_a: String = sqlx::query_scalar(
-        "SELECT wallet_address FROM source_traders WHERE id = $1",
-    )
-    .bind(trader_a)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
+    let wallet_a: String =
+        sqlx::query_scalar("SELECT wallet_address FROM source_traders WHERE id = $1")
+            .bind(trader_a)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     tx.commit().await.unwrap();
 
-    let mut tx = begin_as(&api.worker, Some(user_id), "worker").await.unwrap();
+    let mut tx = begin_as(&api.worker, Some(user_id), "worker")
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO source_events (dedup_key, source_wallet, token_id, side, price, size_shares, notional_usd, event_ts, origin, status, raw)
          VALUES ('iso-keep-event', $1, 'tok-iso', 'buy', 0.4, 5, 2, now(), 'test', 'processed', '{}'::jsonb)",
@@ -360,13 +363,12 @@ async fn delete_isolation_source_events_and_sibling_history() {
             .fetch_one(&mut *tx)
             .await
             .unwrap();
-    let decisions_b_before: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM copy_decisions WHERE strategy_id = $1",
-    )
-    .bind(strategy_b)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
+    let decisions_b_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM copy_decisions WHERE strategy_id = $1")
+            .bind(strategy_b)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     tx.commit().await.unwrap();
 
     let (http_status, _) = delete_http(&api, &token, strategy_a).await;
@@ -381,13 +383,12 @@ async fn delete_isolation_source_events_and_sibling_history() {
             .unwrap();
     assert_eq!(source_events_before, source_events_after);
 
-    let decisions_b_after: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM copy_decisions WHERE strategy_id = $1",
-    )
-    .bind(strategy_b)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
+    let decisions_b_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM copy_decisions WHERE strategy_id = $1")
+            .bind(strategy_b)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     assert_eq!(decisions_b_before, decisions_b_after);
     tx.commit().await.unwrap();
 
@@ -411,13 +412,12 @@ async fn delete_isolation_source_events_and_sibling_history() {
     )
     .unwrap();
     let mut tx = begin_as(&api.worker, Some(user_id), "user").await.unwrap();
-    let new_decisions: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM copy_decisions WHERE strategy_id = $1",
-    )
-    .bind(strategy_new)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
+    let new_decisions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM copy_decisions WHERE strategy_id = $1")
+            .bind(strategy_new)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(new_decisions, 0);
 }
@@ -454,15 +454,9 @@ async fn concurrent_double_delete_returns_capital_once() {
         .iter()
         .filter(|&&x| x)
         .count();
-    let predictable_second = |s: StatusCode| {
-        s == StatusCode::CONFLICT || s == StatusCode::NOT_FOUND || !s.is_success()
-    };
-    assert!(
-        successes <= 1,
-        "r1={:?} r2={:?}",
-        r1.0,
-        r2.0
-    );
+    let predictable_second =
+        |s: StatusCode| s == StatusCode::CONFLICT || s == StatusCode::NOT_FOUND || !s.is_success();
+    assert!(successes <= 1, "r1={:?} r2={:?}", r1.0, r2.0);
     if successes == 1 {
         let other = if r1.0.is_success() { r2.0 } else { r1.0 };
         assert!(
@@ -473,11 +467,12 @@ async fn concurrent_double_delete_returns_capital_once() {
 
     let mut tx = begin_as(&api.worker, Some(user_id), "user").await.unwrap();
     let unalloc_after = unallocated_cash_in_tx(&mut tx, account).await.unwrap();
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM copy_strategies WHERE id = $1)")
-        .bind(strategy)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM copy_strategies WHERE id = $1)")
+            .bind(strategy)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     tx.commit().await.unwrap();
 
     assert!(!exists);
@@ -501,9 +496,8 @@ async fn concurrent_delete_vs_open_position_is_consistent() {
     let worker = api.worker.clone();
     let token_del = token.clone();
 
-    let delete_task = tokio::spawn(async move {
-        delete_http_client(&client, &base, &path, &token_del).await
-    });
+    let delete_task =
+        tokio::spawn(async move { delete_http_client(&client, &base, &path, &token_del).await });
 
     let position_task = tokio::spawn(async move {
         let mut tx = begin_as(&worker, Some(user_id), "user").await.unwrap();
@@ -531,11 +525,12 @@ async fn concurrent_delete_vs_open_position_is_consistent() {
     let (del_status, _) = del_res.unwrap();
 
     let mut tx = begin_as(&api.worker, Some(user_id), "user").await.unwrap();
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM copy_strategies WHERE id = $1)")
-        .bind(strategy)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM copy_strategies WHERE id = $1)")
+            .bind(strategy)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     let open_pos: i64 = if exists {
         sqlx::query_scalar(
             "SELECT COUNT(*) FROM positions WHERE strategy_id = $1 AND open_shares > 0",

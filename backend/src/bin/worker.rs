@@ -8,12 +8,15 @@ use tokio::time::sleep;
 
 use pommarket::config::Config;
 use pommarket::data_api_ingest::{
-    decide_pagination_stop, finish_stream_checkpoint, load_checkpoint_store, persist_ingest_diagnostics,
-    save_checkpoint_store, stream_checkpoint_mut, IngestPollDiagnostics, IngestStream,
-    PaginationStopReason, StreamTickCounters, WalletIngestDiagnostics, DATA_API_PAGE_SIZE,
-    DEFAULT_MAX_PAGES_PER_TICK,
+    decide_pagination_stop, finish_stream_checkpoint, load_checkpoint_store,
+    persist_ingest_diagnostics, save_checkpoint_store, stream_checkpoint_mut,
+    IngestPollDiagnostics, IngestStream, PaginationStopReason, StreamTickCounters,
+    WalletIngestDiagnostics, DATA_API_PAGE_SIZE, DEFAULT_MAX_PAGES_PER_TICK,
 };
-use pommarket::db::{begin_as, connect_with_retry, migrate_with_retry, verify_migration_ledger, embedded_migration_head_version};
+use pommarket::db::{
+    begin_as, connect_with_retry, embedded_migration_head_version, migrate_with_retry,
+    verify_migration_ledger,
+};
 use pommarket::db_resilience::{is_transient_db_error, PoolConnectOptions, ResilientDbPool};
 use pommarket::pipeline::{ingest, process_event, Books, PipelineConfig};
 use pommarket::polymarket::http::PublicClient;
@@ -137,8 +140,7 @@ async fn main() -> anyhow::Result<()> {
     let gdsm_selection_client = client.clone();
     let gdsm_selection_gamma = cfg.gamma_host.clone();
     let gdsm_selection_data = cfg.data_api_host.clone();
-    let gdsm_selection_every =
-        Duration::from_secs(cfg.gdsm_selection_poll_seconds.max(15));
+    let gdsm_selection_every = Duration::from_secs(cfg.gdsm_selection_poll_seconds.max(15));
     let replay_db = db.clone();
     tokio::spawn(async move {
         loop {
@@ -181,14 +183,13 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(async move {
         loop {
             let pool = gdsm_selection_db.pool().await;
-            if let Err(err) =
-                pommarket::gdsm::tick_selection(
-                    &pool,
-                    &gdsm_selection_client,
-                    &gdsm_selection_gamma,
-                    &gdsm_selection_data,
-                )
-                .await
+            if let Err(err) = pommarket::gdsm::tick_selection(
+                &pool,
+                &gdsm_selection_client,
+                &gdsm_selection_gamma,
+                &gdsm_selection_data,
+            )
+            .await
             {
                 refresh_if_transient(&gdsm_selection_db, &err).await;
                 tracing::warn!(
@@ -203,7 +204,9 @@ async fn main() -> anyhow::Result<()> {
     loop {
         let pool = db.pool().await;
         heartbeat(&pool).await;
-        if let Err(err) = pommarket::source_trader_analytics::run_pending_syncs(&pool, &client).await {
+        if let Err(err) =
+            pommarket::source_trader_analytics::run_pending_syncs(&pool, &client).await
+        {
             refresh_if_transient(&db, &err.to_string()).await;
             tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "source trader analytics sync failed");
         }
@@ -257,12 +260,7 @@ async fn main() -> anyhow::Result<()> {
             tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "paper settlement tick failed");
         }
         if let Err(err) = pommarket::liquidity_retry::process_liquidity_retries(
-            &pool,
-            &vault,
-            &books,
-            &pipeline,
-            &client,
-            &cfg,
+            &pool, &vault, &books, &pipeline, &client, &cfg,
         )
         .await
         {
@@ -310,15 +308,23 @@ async fn main() -> anyhow::Result<()> {
                     .map(std::path::PathBuf::from);
                 match pommarket::clob_capture::resolve_capture_dir(explicit.as_deref()) {
                     Ok(root) => {
-                        match pommarket::historical_data::retention::run_all_watchlist_retention(&pool, &root).await {
-                            Ok(summary) => tracing::info!(?summary, "historical watchlist retention tick"),
+                        match pommarket::historical_data::retention::run_all_watchlist_retention(
+                            &pool, &root,
+                        )
+                        .await
+                        {
+                            Ok(summary) => {
+                                tracing::info!(?summary, "historical watchlist retention tick")
+                            }
                             Err(err) => {
                                 refresh_if_transient(&db, &err).await;
                                 tracing::warn!(error = %err, "historical watchlist retention tick failed");
                             }
                         }
                     }
-                    Err(err) => tracing::warn!(error = %err, "historical watchlist retention: bad capture dir"),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "historical watchlist retention: bad capture dir")
+                    }
                 }
                 last_watchlist_retention = Instant::now();
             }

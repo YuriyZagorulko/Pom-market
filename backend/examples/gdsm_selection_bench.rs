@@ -16,7 +16,8 @@ async fn main() {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(25);
-    let gamma = env::var("GAMMA_HOST").unwrap_or_else(|_| "https://gamma-api.polymarket.com".into());
+    let gamma =
+        env::var("GAMMA_HOST").unwrap_or_else(|_| "https://gamma-api.polymarket.com".into());
     let data_api =
         env::var("DATA_API_HOST").unwrap_or_else(|_| "https://data-api.polymarket.com".into());
     let clob = env::var("CLOB_HOST").unwrap_or_else(|_| "https://clob.polymarket.com".into());
@@ -35,9 +36,7 @@ async fn main() {
     println!("elapsed_ms={}", elapsed.as_millis());
     println!(
         "gamma_seen={} listed={} gamma_error={:?}",
-        report.gamma.seen,
-        report.gamma.listed,
-        report.gamma.error
+        report.gamma.seen, report.gamma.listed, report.gamma.error
     );
     println!(
         "clob requested={} ok={} misses={}",

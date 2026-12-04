@@ -58,11 +58,16 @@ impl UnifiedMarket {
     }
 }
 
-pub async fn unified_markets(tx: &mut Tx<'_>, catalog: &Catalog) -> Result<BTreeMap<String, UnifiedMarket>, String> {
+pub async fn unified_markets(
+    tx: &mut Tx<'_>,
+    catalog: &Catalog,
+) -> Result<BTreeMap<String, UnifiedMarket>, String> {
     let mut map: BTreeMap<String, UnifiedMarket> = BTreeMap::new();
     let watch_outcomes = outcomes_by_watchlist(tx).await.unwrap_or_default();
     for row in watchlist(tx).await? {
-        let entry = map.entry(row.condition_id.clone()).or_insert_with(|| UnifiedMarket::new(row.condition_id.clone()));
+        let entry = map
+            .entry(row.condition_id.clone())
+            .or_insert_with(|| UnifiedMarket::new(row.condition_id.clone()));
         entry.watch_id = Some(row.id);
         entry.question = row.question.clone();
         entry.market_slug = row.market_slug.clone();
@@ -81,12 +86,17 @@ pub async fn unified_markets(tx: &mut Tx<'_>, catalog: &Catalog) -> Result<BTree
         entry.created_at = Some(row.created_at);
         entry.sources.insert("watchlist".into());
         if let Some(items) = watch_outcomes.get(&row.id) {
-            entry.outcomes = items.iter().map(|o| (o.name.clone(), o.token_id.clone())).collect();
+            entry.outcomes = items
+                .iter()
+                .map(|o| (o.name.clone(), o.token_id.clone()))
+                .collect();
         }
     }
     let strategies = strategy_market_tokens(tx).await?;
     for token in &strategies {
-        let entry = map.entry(token.condition_id.clone()).or_insert_with(|| UnifiedMarket::new(token.condition_id.clone()));
+        let entry = map
+            .entry(token.condition_id.clone())
+            .or_insert_with(|| UnifiedMarket::new(token.condition_id.clone()));
         for consumer in &token.consumers {
             if let Some(id) = consumer.strip_prefix("strategy:") {
                 entry.sources.insert("copy_strategy".into());
@@ -99,12 +109,16 @@ pub async fn unified_markets(tx: &mut Tx<'_>, catalog: &Catalog) -> Result<BTree
         if token.outcome.eq_ignore_ascii_case("yes") && entry.yes_token_id.is_empty() {
             entry.yes_token_id = token.token_id.clone();
         }
-        if token.outcome.eq_ignore_ascii_case("no") && entry.no_token_id.as_deref().unwrap_or("").is_empty() {
+        if token.outcome.eq_ignore_ascii_case("no")
+            && entry.no_token_id.as_deref().unwrap_or("").is_empty()
+        {
             entry.no_token_id = Some(token.token_id.clone());
         }
     }
     for condition_id in catalog.markets.keys() {
-        let entry = map.entry(condition_id.clone()).or_insert_with(|| UnifiedMarket::new(condition_id.clone()));
+        let entry = map
+            .entry(condition_id.clone())
+            .or_insert_with(|| UnifiedMarket::new(condition_id.clone()));
         entry.sources.insert("archive".into());
         if entry.yes_token_id.is_empty() || entry.no_token_id.as_deref().unwrap_or("").is_empty() {
             if let Some(market) = catalog.markets.get(condition_id) {

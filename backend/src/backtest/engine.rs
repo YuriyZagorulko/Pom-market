@@ -182,12 +182,18 @@ impl Book {
                 .bids
                 .iter()
                 .rev()
-                .map(|(p, s)| crate::engine::BookLevel { price: *p, size: *s })
+                .map(|(p, s)| crate::engine::BookLevel {
+                    price: *p,
+                    size: *s,
+                })
                 .collect(),
             asks: self
                 .asks
                 .iter()
-                .map(|(p, s)| crate::engine::BookLevel { price: *p, size: *s })
+                .map(|(p, s)| crate::engine::BookLevel {
+                    price: *p,
+                    size: *s,
+                })
                 .collect(),
             tick: Decimal::new(1, 2),
             min_order_size: Decimal::ZERO,
@@ -195,7 +201,11 @@ impl Book {
     }
 
     fn set(&mut self, side_bid: bool, price: Decimal, size: Decimal) {
-        let side = if side_bid { &mut self.bids } else { &mut self.asks };
+        let side = if side_bid {
+            &mut self.bids
+        } else {
+            &mut self.asks
+        };
         if size <= Decimal::ZERO {
             side.remove(&price);
         } else {
@@ -220,7 +230,9 @@ struct Books {
 
 impl Books {
     fn book_mut(&mut self, token: &str) -> &mut Book {
-        self.by_token.entry(token.to_string()).or_insert_with(Book::new)
+        self.by_token
+            .entry(token.to_string())
+            .or_insert_with(Book::new)
     }
 }
 
@@ -258,7 +270,9 @@ pub fn run_backtest(input: &RunInput) -> RunReport {
     let mut events = input.events.clone();
     events.sort_by(|a, b| a.ts_ms.cmp(&b.ts_ms).then(a.seq.cmp(&b.seq)));
     let fingerprint = fingerprint(&events);
-    let mut books = Books { by_token: BTreeMap::new() };
+    let mut books = Books {
+        by_token: BTreeMap::new(),
+    };
     let mut seen_prints = HashSet::new();
     let mut fills = Vec::new();
     let mut resting: Vec<Resting> = Vec::new();
@@ -330,19 +344,44 @@ pub fn run_backtest(input: &RunInput) -> RunReport {
                     if fee.is_some() {
                         *fees_known += fee_pay;
                     }
-                    apply_lot(lots, &order.token, order.side_buy, sim.fill.shares, sim.fill.notional, fee_pay);
+                    apply_lot(
+                        lots,
+                        &order.token,
+                        order.side_buy,
+                        sim.fill.shares,
+                        sim.fill.notional,
+                        fee_pay,
+                    );
                     if order.side_buy {
-                        *cash -= sim.fill.notional + if fee.is_some() { fee_pay } else { Decimal::ZERO };
+                        *cash -= sim.fill.notional
+                            + if fee.is_some() {
+                                fee_pay
+                            } else {
+                                Decimal::ZERO
+                            };
                     } else {
-                        *cash += sim.fill.notional - if fee.is_some() { fee_pay } else { Decimal::ZERO };
+                        *cash += sim.fill.notional
+                            - if fee.is_some() {
+                                fee_pay
+                            } else {
+                                Decimal::ZERO
+                            };
                     }
-                    let pnl_delta = if order.side_buy { Decimal::ZERO } else { sim.fill.notional - fee_pay };
+                    let pnl_delta = if order.side_buy {
+                        Decimal::ZERO
+                    } else {
+                        sim.fill.notional - fee_pay
+                    };
                     if order.train {
                         *train_pnl += pnl_delta;
                     } else {
                         *holdout_pnl += pnl_delta;
                     }
-                    books.book_mut(&order.token).take(!order.side_buy, sim.fill.vwap, sim.fill.shares);
+                    books.book_mut(&order.token).take(
+                        !order.side_buy,
+                        sim.fill.vwap,
+                        sim.fill.shares,
+                    );
                     fills.push(SimFill {
                         order_id: order.id,
                         market: order.market,
@@ -391,7 +430,12 @@ pub fn run_backtest(input: &RunInput) -> RunReport {
                     book.set(false, level.price, level.size);
                 }
             }
-            EventKind::Delta { token, side_bid, price, size } => {
+            EventKind::Delta {
+                token,
+                side_bid,
+                price,
+                size,
+            } => {
                 let book = books.book_mut(token);
                 let before = book.size_at(*side_bid, *price);
                 book.set(*side_bid, *price, *size);
@@ -411,8 +455,18 @@ pub fn run_backtest(input: &RunInput) -> RunReport {
                     }
                 }
             }
-            EventKind::TradePrint { trade_id, token, mirror_id, price, size } => {
-                if seen_prints.contains(trade_id) || mirror_id.as_ref().is_some_and(|id| seen_prints.contains(id)) {
+            EventKind::TradePrint {
+                trade_id,
+                token,
+                mirror_id,
+                price,
+                size,
+            } => {
+                if seen_prints.contains(trade_id)
+                    || mirror_id
+                        .as_ref()
+                        .is_some_and(|id| seen_prints.contains(id))
+                {
                     continue;
                 }
                 seen_prints.insert(trade_id.clone());
@@ -425,7 +479,10 @@ pub fn run_backtest(input: &RunInput) -> RunReport {
                     if left <= Decimal::ZERO {
                         break;
                     }
-                    if order.token != *token || order.limit != *price || order.remaining <= Decimal::ZERO {
+                    if order.token != *token
+                        || order.limit != *price
+                        || order.remaining <= Decimal::ZERO
+                    {
                         continue;
                     }
                     if event.ts_ms < order.live_at {
@@ -456,9 +513,19 @@ pub fn run_backtest(input: &RunInput) -> RunReport {
                     let fee_pay = fee.unwrap_or(Decimal::ZERO);
                     apply_lot(&mut lots, token, order.side_buy, take, notional, fee_pay);
                     if order.side_buy {
-                        cash -= notional + if fee.is_some() { fee_pay } else { Decimal::ZERO };
+                        cash -= notional
+                            + if fee.is_some() {
+                                fee_pay
+                            } else {
+                                Decimal::ZERO
+                            };
                     } else {
-                        cash += notional - if fee.is_some() { fee_pay } else { Decimal::ZERO };
+                        cash += notional
+                            - if fee.is_some() {
+                                fee_pay
+                            } else {
+                                Decimal::ZERO
+                            };
                     }
                     fills.push(SimFill {
                         order_id: order.id,
@@ -469,7 +536,12 @@ pub fn run_backtest(input: &RunInput) -> RunReport {
                         shares: take,
                         notional,
                         fee_usd: fee,
-                        fee_status: if fee.is_some() { "estimated" } else { "unknown" }.into(),
+                        fee_status: if fee.is_some() {
+                            "estimated"
+                        } else {
+                            "unknown"
+                        }
+                        .into(),
                         ts_ms: event.ts_ms,
                         source_trade_id: Some(trade_id.clone()),
                         execution: "queue".into(),
@@ -477,7 +549,16 @@ pub fn run_backtest(input: &RunInput) -> RunReport {
                     });
                 }
             }
-            EventKind::Leader { leader_trade_id, market, token, side_buy, price, size, notional, .. } => {
+            EventKind::Leader {
+                leader_trade_id,
+                market,
+                token,
+                side_buy,
+                price,
+                size,
+                notional,
+                ..
+            } => {
                 saw_leader = true;
                 let book_missing = !books.by_token.contains_key(token);
                 if book_missing {
@@ -515,10 +596,15 @@ pub fn run_backtest(input: &RunInput) -> RunReport {
                 let limit = if *side_buy {
                     (*price * (Decimal::ONE + slip)).round_dp(4)
                 } else {
-                    (*price * (Decimal::ONE - slip)).max(Decimal::new(1, 4)).round_dp(4)
+                    (*price * (Decimal::ONE - slip))
+                        .max(Decimal::new(1, 4))
+                        .round_dp(4)
                 };
                 let _ = size;
-                let train = input.config.holdout_start_ms.is_none_or(|h| event.ts_ms < h);
+                let train = input
+                    .config
+                    .holdout_start_ms
+                    .is_none_or(|h| event.ts_ms < h);
                 pending.push(PendingFak {
                     id: next_id,
                     live_at: event.ts_ms + input.config.latency_ms,
@@ -531,20 +617,31 @@ pub fn run_backtest(input: &RunInput) -> RunReport {
                 });
                 next_id += 1;
             }
-            EventKind::Resolved { market, winner_token } => {
+            EventKind::Resolved {
+                market,
+                winner_token,
+            } => {
                 let tokens: Vec<String> = lots.keys().cloned().collect();
                 for token in tokens {
                     let lot = lots.get_mut(&token).unwrap();
                     if lot.shares <= Decimal::ZERO {
                         continue;
                     }
-                    let payout_px = if token == *winner_token { Decimal::ONE } else { Decimal::ZERO };
+                    let payout_px = if token == *winner_token {
+                        Decimal::ONE
+                    } else {
+                        Decimal::ZERO
+                    };
                     let payout = lot.shares * payout_px;
                     let released = lot.cost;
                     lot.realized += payout - released;
                     cash += payout;
                     let pnl = payout - released;
-                    if input.config.holdout_start_ms.is_none_or(|h| event.ts_ms < h) {
+                    if input
+                        .config
+                        .holdout_start_ms
+                        .is_none_or(|h| event.ts_ms < h)
+                    {
                         train_pnl += pnl;
                     } else {
                         holdout_pnl += pnl;
@@ -591,7 +688,8 @@ pub fn run_backtest(input: &RunInput) -> RunReport {
     );
 
     if !input.config.neg_risk {
-        if let Some((pairs, pnl, collateral)) = merge_binary(&mut lots, input.config.merge_gas_usd) {
+        if let Some((pairs, pnl, collateral)) = merge_binary(&mut lots, input.config.merge_gas_usd)
+        {
             merge_pairs = pairs;
             merge_pnl = pnl;
             cash += collateral;
@@ -600,7 +698,8 @@ pub fn run_backtest(input: &RunInput) -> RunReport {
     }
 
     let (unrealized, withheld) = unrealized(&lots, &books);
-    let final_equity = cash + lots.values().map(|l| l.cost).sum::<Decimal>() + unrealized.unwrap_or(Decimal::ZERO);
+    let final_equity =
+        cash + lots.values().map(|l| l.cost).sum::<Decimal>() + unrealized.unwrap_or(Decimal::ZERO);
     let realized = lots.values().map(|l| l.realized).sum::<Decimal>() + merge_pnl;
     let mut reasons = Vec::new();
     if !saw_leader {
@@ -632,8 +731,17 @@ pub fn run_backtest(input: &RunInput) -> RunReport {
         initial_capital: input.config.initial_capital,
         final_equity,
         net_pnl_ex_estimates: final_equity - input.config.initial_capital,
-        fees_usd: if fee_unknown || input.config.fee.is_none() { None } else { Some(fees_known) },
-        fees_quality: if input.config.fee.is_none() || fee_unknown { "unavailable" } else { "known" }.into(),
+        fees_usd: if fee_unknown || input.config.fee.is_none() {
+            None
+        } else {
+            Some(fees_known)
+        },
+        fees_quality: if input.config.fee.is_none() || fee_unknown {
+            "unavailable"
+        } else {
+            "known"
+        }
+        .into(),
         maker_rebates: "unavailable".into(),
         liquidity_rewards: "unavailable".into(),
         realized_pnl: realized,
@@ -669,7 +777,14 @@ fn strategy_params(s: &StrategySnap) -> StrategyModeParams {
     }
 }
 
-fn apply_lot(lots: &mut BTreeMap<String, Lot>, token: &str, side_buy: bool, shares: Decimal, notional: Decimal, fee: Decimal) {
+fn apply_lot(
+    lots: &mut BTreeMap<String, Lot>,
+    token: &str,
+    side_buy: bool,
+    shares: Decimal,
+    notional: Decimal,
+    fee: Decimal,
+) {
     let lot = lots.entry(token.to_string()).or_insert(Lot {
         shares: Decimal::ZERO,
         cost: Decimal::ZERO,
@@ -681,7 +796,11 @@ fn apply_lot(lots: &mut BTreeMap<String, Lot>, token: &str, side_buy: bool, shar
         return;
     }
     let sold = shares.min(lot.shares);
-    let released = if lot.shares > Decimal::ZERO { lot.cost * sold / lot.shares } else { Decimal::ZERO };
+    let released = if lot.shares > Decimal::ZERO {
+        lot.cost * sold / lot.shares
+    } else {
+        Decimal::ZERO
+    };
     lot.realized += notional - released - fee;
     lot.shares = (lot.shares - sold).max(Decimal::ZERO);
     lot.cost = (lot.cost - released).max(Decimal::ZERO);
@@ -693,7 +812,10 @@ fn mark_equity(cash: Decimal, lots: &BTreeMap<String, Lot>, books: &Books) -> De
         if lot.shares <= Decimal::ZERO {
             continue;
         }
-        let bid = books.by_token.get(token).and_then(|b| b.bids.iter().next_back().map(|(p, _)| *p));
+        let bid = books
+            .by_token
+            .get(token)
+            .and_then(|b| b.bids.iter().next_back().map(|(p, _)| *p));
         equity += match bid {
             Some(px) => lot.shares * px,
             None => lot.cost,
@@ -717,7 +839,11 @@ fn unrealized(lots: &BTreeMap<String, Lot>, books: &Books) -> (Option<Decimal>, 
             withheld = true;
             continue;
         };
-        let avg = if lot.shares > Decimal::ZERO { lot.cost / lot.shares } else { Decimal::ZERO };
+        let avg = if lot.shares > Decimal::ZERO {
+            lot.cost / lot.shares
+        } else {
+            Decimal::ZERO
+        };
         pnl += (*px - avg) * lot.shares;
     }
     if withheld {
@@ -727,7 +853,10 @@ fn unrealized(lots: &BTreeMap<String, Lot>, books: &Books) -> (Option<Decimal>, 
     }
 }
 
-fn merge_binary(lots: &mut BTreeMap<String, Lot>, gas: Decimal) -> Option<(Decimal, Decimal, Decimal)> {
+fn merge_binary(
+    lots: &mut BTreeMap<String, Lot>,
+    gas: Decimal,
+) -> Option<(Decimal, Decimal, Decimal)> {
     let yes = lots.get("yes").cloned();
     let no = lots.get("no").cloned();
     let (yes, no) = (yes?, no?);
@@ -798,7 +927,9 @@ pub fn place_resting_for_test(
         },
     });
     let _ = input_events.pop();
-    let mut books = Books { by_token: BTreeMap::new() };
+    let mut books = Books {
+        by_token: BTreeMap::new(),
+    };
     let mut seen = HashSet::new();
     let mut resting = vec![Resting {
         id: 1,
@@ -816,7 +947,12 @@ pub fn place_resting_for_test(
     let mut events = events.to_vec();
     events.sort_by(|a, b| a.ts_ms.cmp(&b.ts_ms).then(a.seq.cmp(&b.seq)));
     for event in &events {
-        if let EventKind::Snapshot { token: tok, bids, asks } = &event.kind {
+        if let EventKind::Snapshot {
+            token: tok,
+            bids,
+            asks,
+        } = &event.kind
+        {
             if tok == token {
                 let book = books.book_mut(tok);
                 book.bids.clear();
@@ -833,7 +969,14 @@ pub fn place_resting_for_test(
                 }
             }
         }
-        if let EventKind::TradePrint { trade_id, token: tok, mirror_id, price, size } = &event.kind {
+        if let EventKind::TradePrint {
+            trade_id,
+            token: tok,
+            mirror_id,
+            price,
+            size,
+        } = &event.kind
+        {
             if seen.contains(trade_id) || mirror_id.as_ref().is_some_and(|id| seen.contains(id)) {
                 continue;
             }
@@ -925,8 +1068,14 @@ mod tests {
             ts_ms: 0,
             kind: EventKind::Snapshot {
                 token: "yes".into(),
-                bids: vec![Level { price: Decimal::new(39, 2), size: Decimal::from(50) }],
-                asks: vec![Level { price: Decimal::new(40, 2), size: Decimal::from(50) }],
+                bids: vec![Level {
+                    price: Decimal::new(39, 2),
+                    size: Decimal::from(50),
+                }],
+                asks: vec![Level {
+                    price: Decimal::new(40, 2),
+                    size: Decimal::from(50),
+                }],
             },
         }
     }
@@ -935,23 +1084,51 @@ mod tests {
     fn future_events_are_invisible() {
         let events = vec![
             book_event(),
-            Event { seq: 1, ts_ms: 100, kind: EventKind::Resolved { market: "m".into(), winner_token: "yes".into() } },
+            Event {
+                seq: 1,
+                ts_ms: 100,
+                kind: EventKind::Resolved {
+                    market: "m".into(),
+                    winner_token: "yes".into(),
+                },
+            },
         ];
         assert_eq!(visible_until(&events, 50).len(), 1);
     }
 
     #[test]
     fn settlement_does_not_apply_before_resolution() {
-        let mut input = RunInput { config: cfg(), strategy: snap(), events: vec![
-            book_event(),
-            Event { seq: 1, ts_ms: 10, kind: EventKind::Leader {
-                leader_trade_id: "L1".into(), market: "m".into(), token: "yes".into(), complement: Some("no".into()),
-                side_buy: true, price: Decimal::new(40, 2), size: Decimal::from(10), notional: Decimal::new(4, 0),
-            }},
-        ]};
+        let mut input = RunInput {
+            config: cfg(),
+            strategy: snap(),
+            events: vec![
+                book_event(),
+                Event {
+                    seq: 1,
+                    ts_ms: 10,
+                    kind: EventKind::Leader {
+                        leader_trade_id: "L1".into(),
+                        market: "m".into(),
+                        token: "yes".into(),
+                        complement: Some("no".into()),
+                        side_buy: true,
+                        price: Decimal::new(40, 2),
+                        size: Decimal::from(10),
+                        notional: Decimal::new(4, 0),
+                    },
+                },
+            ],
+        };
         let before = run_backtest(&input);
         assert!(before.fills.iter().all(|f| f.execution != "settlement"));
-        input.events.push(Event { seq: 2, ts_ms: 20, kind: EventKind::Resolved { market: "m".into(), winner_token: "yes".into() } });
+        input.events.push(Event {
+            seq: 2,
+            ts_ms: 20,
+            kind: EventKind::Resolved {
+                market: "m".into(),
+                winner_token: "yes".into(),
+            },
+        });
         let after = run_backtest(&input);
         assert!(after.fills.iter().any(|f| f.execution == "settlement"));
     }
@@ -959,21 +1136,51 @@ mod tests {
     #[test]
     fn trade_print_and_mirror_fill_once() {
         let events = vec![
-            Event { seq: 0, ts_ms: 0, kind: EventKind::Snapshot {
-                token: "yes".into(),
-                bids: vec![Level { price: Decimal::new(40, 2), size: Decimal::from(5) }],
-                asks: vec![],
-            }},
-            Event { seq: 1, ts_ms: 10, kind: EventKind::TradePrint {
-                trade_id: "p1".into(), token: "yes".into(), mirror_id: Some("p1m".into()),
-                price: Decimal::new(40, 2), size: Decimal::from(8),
-            }},
-            Event { seq: 2, ts_ms: 11, kind: EventKind::TradePrint {
-                trade_id: "p1m".into(), token: "yes".into(), mirror_id: Some("p1".into()),
-                price: Decimal::new(40, 2), size: Decimal::from(8),
-            }},
+            Event {
+                seq: 0,
+                ts_ms: 0,
+                kind: EventKind::Snapshot {
+                    token: "yes".into(),
+                    bids: vec![Level {
+                        price: Decimal::new(40, 2),
+                        size: Decimal::from(5),
+                    }],
+                    asks: vec![],
+                },
+            },
+            Event {
+                seq: 1,
+                ts_ms: 10,
+                kind: EventKind::TradePrint {
+                    trade_id: "p1".into(),
+                    token: "yes".into(),
+                    mirror_id: Some("p1m".into()),
+                    price: Decimal::new(40, 2),
+                    size: Decimal::from(8),
+                },
+            },
+            Event {
+                seq: 2,
+                ts_ms: 11,
+                kind: EventKind::TradePrint {
+                    trade_id: "p1m".into(),
+                    token: "yes".into(),
+                    mirror_id: Some("p1".into()),
+                    price: Decimal::new(40, 2),
+                    size: Decimal::from(8),
+                },
+            },
         ];
-        let fills = place_resting_for_test(&events, 1, "yes", true, Decimal::new(40, 2), Decimal::from(10), QueueModel::Conservative, None);
+        let fills = place_resting_for_test(
+            &events,
+            1,
+            "yes",
+            true,
+            Decimal::new(40, 2),
+            Decimal::from(10),
+            QueueModel::Conservative,
+            None,
+        );
         let shares: Decimal = fills.iter().map(|f| f.shares).sum();
         assert_eq!(shares, Decimal::from(3));
         assert_eq!(fills.len(), 1);
@@ -982,69 +1189,180 @@ mod tests {
     #[test]
     fn price_touch_without_print_does_not_fill() {
         let events = vec![
-            Event { seq: 0, ts_ms: 0, kind: EventKind::Snapshot {
-                token: "yes".into(),
-                bids: vec![Level { price: Decimal::new(40, 2), size: Decimal::from(20) }],
-                asks: vec![Level { price: Decimal::new(41, 2), size: Decimal::from(20) }],
-            }},
-            Event { seq: 1, ts_ms: 5, kind: EventKind::Delta {
-                token: "yes".into(), side_bid: false, price: Decimal::new(40, 2), size: Decimal::from(10),
-            }},
+            Event {
+                seq: 0,
+                ts_ms: 0,
+                kind: EventKind::Snapshot {
+                    token: "yes".into(),
+                    bids: vec![Level {
+                        price: Decimal::new(40, 2),
+                        size: Decimal::from(20),
+                    }],
+                    asks: vec![Level {
+                        price: Decimal::new(41, 2),
+                        size: Decimal::from(20),
+                    }],
+                },
+            },
+            Event {
+                seq: 1,
+                ts_ms: 5,
+                kind: EventKind::Delta {
+                    token: "yes".into(),
+                    side_bid: false,
+                    price: Decimal::new(40, 2),
+                    size: Decimal::from(10),
+                },
+            },
         ];
-        let fills = place_resting_for_test(&events, 1, "yes", true, Decimal::new(40, 2), Decimal::from(5), QueueModel::Conservative, None);
+        let fills = place_resting_for_test(
+            &events,
+            1,
+            "yes",
+            true,
+            Decimal::new(40, 2),
+            Decimal::from(5),
+            QueueModel::Conservative,
+            None,
+        );
         assert!(fills.is_empty());
     }
 
     #[test]
     fn queue_ahead_is_consumed_before_our_size() {
         let events = vec![
-            Event { seq: 0, ts_ms: 0, kind: EventKind::Snapshot {
-                token: "yes".into(),
-                bids: vec![Level { price: Decimal::new(40, 2), size: Decimal::from(5) }],
-                asks: vec![],
-            }},
-            Event { seq: 1, ts_ms: 10, kind: EventKind::TradePrint {
-                trade_id: "p".into(), token: "yes".into(), mirror_id: None,
-                price: Decimal::new(40, 2), size: Decimal::from(5),
-            }},
-            Event { seq: 2, ts_ms: 11, kind: EventKind::TradePrint {
-                trade_id: "p2".into(), token: "yes".into(), mirror_id: None,
-                price: Decimal::new(40, 2), size: Decimal::from(2),
-            }},
+            Event {
+                seq: 0,
+                ts_ms: 0,
+                kind: EventKind::Snapshot {
+                    token: "yes".into(),
+                    bids: vec![Level {
+                        price: Decimal::new(40, 2),
+                        size: Decimal::from(5),
+                    }],
+                    asks: vec![],
+                },
+            },
+            Event {
+                seq: 1,
+                ts_ms: 10,
+                kind: EventKind::TradePrint {
+                    trade_id: "p".into(),
+                    token: "yes".into(),
+                    mirror_id: None,
+                    price: Decimal::new(40, 2),
+                    size: Decimal::from(5),
+                },
+            },
+            Event {
+                seq: 2,
+                ts_ms: 11,
+                kind: EventKind::TradePrint {
+                    trade_id: "p2".into(),
+                    token: "yes".into(),
+                    mirror_id: None,
+                    price: Decimal::new(40, 2),
+                    size: Decimal::from(2),
+                },
+            },
         ];
-        let fills = place_resting_for_test(&events, 1, "yes", true, Decimal::new(40, 2), Decimal::from(4), QueueModel::Conservative, None);
+        let fills = place_resting_for_test(
+            &events,
+            1,
+            "yes",
+            true,
+            Decimal::new(40, 2),
+            Decimal::from(4),
+            QueueModel::Conservative,
+            None,
+        );
         assert_eq!(fills.len(), 1);
         assert_eq!(fills[0].shares, Decimal::from(2));
     }
 
     #[test]
     fn cancel_latency_still_allows_a_print() {
-        let events = vec![Event { seq: 1, ts_ms: 10, kind: EventKind::TradePrint {
-            trade_id: "p".into(), token: "yes".into(), mirror_id: None, price: Decimal::new(40, 2), size: Decimal::from(1),
-        }}];
-        let kept = place_resting_for_test(&events, 0, "yes", true, Decimal::new(40, 2), Decimal::from(1), QueueModel::Conservative, Some(11));
+        let events = vec![Event {
+            seq: 1,
+            ts_ms: 10,
+            kind: EventKind::TradePrint {
+                trade_id: "p".into(),
+                token: "yes".into(),
+                mirror_id: None,
+                price: Decimal::new(40, 2),
+                size: Decimal::from(1),
+            },
+        }];
+        let kept = place_resting_for_test(
+            &events,
+            0,
+            "yes",
+            true,
+            Decimal::new(40, 2),
+            Decimal::from(1),
+            QueueModel::Conservative,
+            Some(11),
+        );
         assert_eq!(kept.len(), 1);
-        let gone = place_resting_for_test(&events, 0, "yes", true, Decimal::new(40, 2), Decimal::from(1), QueueModel::Conservative, Some(10));
+        let gone = place_resting_for_test(
+            &events,
+            0,
+            "yes",
+            true,
+            Decimal::new(40, 2),
+            Decimal::from(1),
+            QueueModel::Conservative,
+            Some(10),
+        );
         assert!(gone.is_empty());
     }
 
     #[test]
     fn order_latency_ignores_earlier_prints() {
-        let events = vec![Event { seq: 1, ts_ms: 5, kind: EventKind::TradePrint {
-            trade_id: "p".into(), token: "yes".into(), mirror_id: None, price: Decimal::new(40, 2), size: Decimal::from(3),
-        }}];
-        let fills = place_resting_for_test(&events, 10, "yes", true, Decimal::new(40, 2), Decimal::from(3), QueueModel::Conservative, None);
+        let events = vec![Event {
+            seq: 1,
+            ts_ms: 5,
+            kind: EventKind::TradePrint {
+                trade_id: "p".into(),
+                token: "yes".into(),
+                mirror_id: None,
+                price: Decimal::new(40, 2),
+                size: Decimal::from(3),
+            },
+        }];
+        let fills = place_resting_for_test(
+            &events,
+            10,
+            "yes",
+            true,
+            Decimal::new(40, 2),
+            Decimal::from(3),
+            QueueModel::Conservative,
+            None,
+        );
         assert!(fills.is_empty());
     }
 
     #[test]
     fn missing_book_does_not_invent_liquidity() {
-        let input = RunInput { config: cfg(), strategy: snap(), events: vec![Event {
-            seq: 1, ts_ms: 10, kind: EventKind::Leader {
-                leader_trade_id: "L".into(), market: "m".into(), token: "yes".into(), complement: None,
-                side_buy: true, price: Decimal::new(40, 2), size: Decimal::from(10), notional: Decimal::new(4, 0),
-            },
-        }]};
+        let input = RunInput {
+            config: cfg(),
+            strategy: snap(),
+            events: vec![Event {
+                seq: 1,
+                ts_ms: 10,
+                kind: EventKind::Leader {
+                    leader_trade_id: "L".into(),
+                    market: "m".into(),
+                    token: "yes".into(),
+                    complement: None,
+                    side_buy: true,
+                    price: Decimal::new(40, 2),
+                    size: Decimal::from(10),
+                    notional: Decimal::new(4, 0),
+                },
+            }],
+        };
         let report = run_backtest(&input);
         assert!(report.fills.is_empty());
         assert_eq!(report.confidence, "insufficient");
@@ -1052,23 +1370,57 @@ mod tests {
 
     #[test]
     fn same_inputs_are_reproducible_and_share_one_cash_pile() {
-        let second = Event { seq: 0, ts_ms: 0, kind: EventKind::Snapshot {
-            token: "no".into(),
-            bids: vec![Level { price: Decimal::new(50, 2), size: Decimal::from(10) }],
-            asks: vec![Level { price: Decimal::new(60, 2), size: Decimal::from(10) }],
-        }};
-        let input = RunInput { config: cfg(), strategy: snap(), events: vec![
-            book_event(),
-            second,
-            Event { seq: 1, ts_ms: 10, kind: EventKind::Leader {
-                leader_trade_id: "a".into(), market: "m".into(), token: "yes".into(), complement: None,
-                side_buy: true, price: Decimal::new(40, 2), size: Decimal::from(10), notional: Decimal::new(4, 0),
-            }},
-            Event { seq: 2, ts_ms: 11, kind: EventKind::Leader {
-                leader_trade_id: "b".into(), market: "n".into(), token: "no".into(), complement: None,
-                side_buy: true, price: Decimal::new(60, 2), size: Decimal::from(10), notional: Decimal::new(4, 0),
-            }},
-        ]};
+        let second = Event {
+            seq: 0,
+            ts_ms: 0,
+            kind: EventKind::Snapshot {
+                token: "no".into(),
+                bids: vec![Level {
+                    price: Decimal::new(50, 2),
+                    size: Decimal::from(10),
+                }],
+                asks: vec![Level {
+                    price: Decimal::new(60, 2),
+                    size: Decimal::from(10),
+                }],
+            },
+        };
+        let input = RunInput {
+            config: cfg(),
+            strategy: snap(),
+            events: vec![
+                book_event(),
+                second,
+                Event {
+                    seq: 1,
+                    ts_ms: 10,
+                    kind: EventKind::Leader {
+                        leader_trade_id: "a".into(),
+                        market: "m".into(),
+                        token: "yes".into(),
+                        complement: None,
+                        side_buy: true,
+                        price: Decimal::new(40, 2),
+                        size: Decimal::from(10),
+                        notional: Decimal::new(4, 0),
+                    },
+                },
+                Event {
+                    seq: 2,
+                    ts_ms: 11,
+                    kind: EventKind::Leader {
+                        leader_trade_id: "b".into(),
+                        market: "n".into(),
+                        token: "no".into(),
+                        complement: None,
+                        side_buy: true,
+                        price: Decimal::new(60, 2),
+                        size: Decimal::from(10),
+                        notional: Decimal::new(4, 0),
+                    },
+                },
+            ],
+        };
         let a = run_backtest(&input);
         let b = run_backtest(&input);
         assert_eq!(a.fingerprint, b.fingerprint);
@@ -1083,13 +1435,27 @@ mod tests {
         let mut strategy = snap();
         strategy.sizing_mode = "position_value_ratio".into();
         strategy.fixed_amount_usd = None;
-        let input = RunInput { config: cfg(), strategy, events: vec![
-            book_event(),
-            Event { seq: 1, ts_ms: 10, kind: EventKind::Leader {
-                leader_trade_id: "L".into(), market: "m".into(), token: "yes".into(), complement: None,
-                side_buy: true, price: Decimal::new(40, 2), size: Decimal::from(10), notional: Decimal::new(4, 0),
-            }},
-        ]};
+        let input = RunInput {
+            config: cfg(),
+            strategy,
+            events: vec![
+                book_event(),
+                Event {
+                    seq: 1,
+                    ts_ms: 10,
+                    kind: EventKind::Leader {
+                        leader_trade_id: "L".into(),
+                        market: "m".into(),
+                        token: "yes".into(),
+                        complement: None,
+                        side_buy: true,
+                        price: Decimal::new(40, 2),
+                        size: Decimal::from(10),
+                        notional: Decimal::new(4, 0),
+                    },
+                },
+            ],
+        };
         let report = run_backtest(&input);
         assert!(report.fills.is_empty());
         assert!(!report.unsupported.is_empty());
@@ -1098,8 +1464,22 @@ mod tests {
     #[test]
     fn merge_uses_cost_and_does_not_invent_profit() {
         let mut lots = BTreeMap::new();
-        lots.insert("yes".into(), Lot { shares: Decimal::ONE, cost: Decimal::new(60, 2), realized: Decimal::ZERO });
-        lots.insert("no".into(), Lot { shares: Decimal::ONE, cost: Decimal::new(50, 2), realized: Decimal::ZERO });
+        lots.insert(
+            "yes".into(),
+            Lot {
+                shares: Decimal::ONE,
+                cost: Decimal::new(60, 2),
+                realized: Decimal::ZERO,
+            },
+        );
+        lots.insert(
+            "no".into(),
+            Lot {
+                shares: Decimal::ONE,
+                cost: Decimal::new(50, 2),
+                realized: Decimal::ZERO,
+            },
+        );
         let (pairs, pnl, collateral) = merge_binary(&mut lots, Decimal::ZERO).unwrap();
         assert_eq!(pairs, Decimal::ONE);
         assert_eq!(collateral, Decimal::ONE);
@@ -1108,21 +1488,43 @@ mod tests {
 
     #[test]
     fn post_only_does_not_cross_the_spread() {
-        assert!(post_only_would_take(Some(Decimal::new(40, 2)), true, Decimal::new(40, 2)));
-        assert!(!post_only_would_take(Some(Decimal::new(41, 2)), true, Decimal::new(40, 2)));
+        assert!(post_only_would_take(
+            Some(Decimal::new(40, 2)),
+            true,
+            Decimal::new(40, 2)
+        ));
+        assert!(!post_only_would_take(
+            Some(Decimal::new(41, 2)),
+            true,
+            Decimal::new(40, 2)
+        ));
     }
 
     #[test]
     fn unknown_fee_is_not_reported_as_zero() {
         let mut config = cfg();
         config.fee = None;
-        let input = RunInput { config, strategy: snap(), events: vec![
-            book_event(),
-            Event { seq: 1, ts_ms: 10, kind: EventKind::Leader {
-                leader_trade_id: "L".into(), market: "m".into(), token: "yes".into(), complement: None,
-                side_buy: true, price: Decimal::new(40, 2), size: Decimal::from(10), notional: Decimal::new(4, 0),
-            }},
-        ]};
+        let input = RunInput {
+            config,
+            strategy: snap(),
+            events: vec![
+                book_event(),
+                Event {
+                    seq: 1,
+                    ts_ms: 10,
+                    kind: EventKind::Leader {
+                        leader_trade_id: "L".into(),
+                        market: "m".into(),
+                        token: "yes".into(),
+                        complement: None,
+                        side_buy: true,
+                        price: Decimal::new(40, 2),
+                        size: Decimal::from(10),
+                        notional: Decimal::new(4, 0),
+                    },
+                },
+            ],
+        };
         let report = run_backtest(&input);
         assert_eq!(report.fees_usd, None);
         assert_eq!(report.fees_quality, "unavailable");
@@ -1131,13 +1533,27 @@ mod tests {
 
     #[test]
     fn configured_fee_schedule_is_applied() {
-        let input = RunInput { config: cfg(), strategy: snap(), events: vec![
-            book_event(),
-            Event { seq: 1, ts_ms: 10, kind: EventKind::Leader {
-                leader_trade_id: "L".into(), market: "m".into(), token: "yes".into(), complement: None,
-                side_buy: true, price: Decimal::new(40, 2), size: Decimal::from(10), notional: Decimal::new(4, 0),
-            }},
-        ]};
+        let input = RunInput {
+            config: cfg(),
+            strategy: snap(),
+            events: vec![
+                book_event(),
+                Event {
+                    seq: 1,
+                    ts_ms: 10,
+                    kind: EventKind::Leader {
+                        leader_trade_id: "L".into(),
+                        market: "m".into(),
+                        token: "yes".into(),
+                        complement: None,
+                        side_buy: true,
+                        price: Decimal::new(40, 2),
+                        size: Decimal::from(10),
+                        notional: Decimal::new(4, 0),
+                    },
+                },
+            ],
+        };
         let report = run_backtest(&input);
         assert_eq!(report.fills.len(), 1);
         assert_eq!(report.fills[0].fee_usd, Some(Decimal::new(168, 3)));

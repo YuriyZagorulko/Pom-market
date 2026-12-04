@@ -107,23 +107,36 @@ impl PoolConnectOptions {
     pub fn service_from_env(prefix: &str) -> Self {
         let max_default = if prefix == "API" { 10 } else { 5 };
         Self {
-            acquire_timeout: Duration::from_secs(env_secs(&format!("{prefix}_DB_ACQUIRE_TIMEOUT_SECS"), 30).max(5)),
+            acquire_timeout: Duration::from_secs(
+                env_secs(&format!("{prefix}_DB_ACQUIRE_TIMEOUT_SECS"), 30).max(5),
+            ),
             max_connections: env_u32(&format!("{prefix}_DB_MAX_CONNECTIONS"), max_default).max(1),
             retry_initial: Duration::from_millis(500),
-            retry_max_interval: Duration::from_secs(env_secs(&format!("{prefix}_DB_RETRY_MAX_SECS"), 60).clamp(5, 300)),
+            retry_max_interval: Duration::from_secs(
+                env_secs(&format!("{prefix}_DB_RETRY_MAX_SECS"), 60).clamp(5, 300),
+            ),
         }
     }
 }
 
 fn env_secs(key: &str, default: u64) -> u64 {
-    std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 fn env_u32(key: &str, default: u32) -> u32 {
-    std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
-pub async fn connect_pool(database_url: &str, options: &PoolConnectOptions) -> Result<PgPool, String> {
+pub async fn connect_pool(
+    database_url: &str,
+    options: &PoolConnectOptions,
+) -> Result<PgPool, String> {
     PgPoolOptions::new()
         .max_connections(options.max_connections)
         .min_connections(1)
@@ -147,7 +160,8 @@ pub async fn wait_for_pool(database_url: &str, options: &PoolConnectOptions) -> 
                 return pool;
             }
             Err(err) => {
-                let delay = backoff_delay(attempt, options.retry_initial, options.retry_max_interval);
+                let delay =
+                    backoff_delay(attempt, options.retry_initial, options.retry_max_interval);
                 attempt += 1;
                 warn!(
                     attempt,
@@ -163,7 +177,10 @@ pub async fn wait_for_pool(database_url: &str, options: &PoolConnectOptions) -> 
 
 /// Retries transient PostgreSQL outages. Returns immediately on permanent misconfiguration
 /// (authentication, unknown database, invalid URL).
-pub async fn wait_for_pool_transient(database_url: &str, options: &PoolConnectOptions) -> Result<PgPool, String> {
+pub async fn wait_for_pool_transient(
+    database_url: &str,
+    options: &PoolConnectOptions,
+) -> Result<PgPool, String> {
     if let Some(w) = database_host_stability_warning(database_url) {
         warn!(%w, "database URL stability");
     }
@@ -178,7 +195,8 @@ pub async fn wait_for_pool_transient(database_url: &str, options: &PoolConnectOp
             }
             Err(err) if !is_transient_db_error(&err) => return Err(err),
             Err(err) => {
-                let delay = backoff_delay(attempt, options.retry_initial, options.retry_max_interval);
+                let delay =
+                    backoff_delay(attempt, options.retry_initial, options.retry_max_interval);
                 attempt += 1;
                 warn!(
                     attempt,
@@ -211,7 +229,11 @@ pub fn database_host(url: &str) -> Option<String> {
 /// Warn when the URL embeds a raw IPv4 (often a stale Docker container IP).
 pub fn database_host_stability_warning(url: &str) -> Option<String> {
     let host = database_host(url)?;
-    if host == "localhost" || host == "127.0.0.1" || host == "postgres" || host.ends_with(".internal") {
+    if host == "localhost"
+        || host == "127.0.0.1"
+        || host == "postgres"
+        || host.ends_with(".internal")
+    {
         return None;
     }
     if looks_like_ipv4(&host) {
@@ -245,7 +267,10 @@ impl ResilientDbPool {
     }
 
     /// Same as [`bootstrap`], but authentication and other permanent errors return immediately.
-    pub async fn bootstrap_transient(database_url: String, options: PoolConnectOptions) -> Result<Self, String> {
+    pub async fn bootstrap_transient(
+        database_url: String,
+        options: PoolConnectOptions,
+    ) -> Result<Self, String> {
         if let Some(w) = database_host_stability_warning(&database_url) {
             warn!(%w, "database URL stability");
         }
@@ -275,7 +300,8 @@ impl ResilientDbPool {
     }
 
     pub fn reconnect_count(&self) -> u32 {
-        self.reconnect_attempts.load(std::sync::atomic::Ordering::Relaxed)
+        self.reconnect_attempts
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn lock_read(&self) -> std::sync::RwLockReadGuard<'_, Arc<PgPool>> {
@@ -334,7 +360,11 @@ impl ResilientDbPool {
                 Err(err) if !is_transient_db_error(&err) => return Err(err),
                 Err(err) => {
                     last = err;
-                    let delay = backoff_delay(attempt, self.options.retry_initial, self.options.retry_max_interval);
+                    let delay = backoff_delay(
+                        attempt,
+                        self.options.retry_initial,
+                        self.options.retry_max_interval,
+                    );
                     attempt += 1;
                     if attempt >= max_attempts {
                         break;
@@ -435,13 +465,23 @@ mod tests {
 
     #[test]
     fn transient_db_errors_are_classified() {
-        assert!(is_transient_db_error("pool timed out while waiting for an open connection"));
+        assert!(is_transient_db_error(
+            "pool timed out while waiting for an open connection"
+        ));
         assert!(is_transient_db_error("connection refused"));
         assert!(is_transient_db_error("the database system is starting up"));
-        assert!(is_transient_db_error("server closed the connection unexpectedly"));
-        assert!(is_transient_db_error("temporary failure in name resolution"));
-        assert!(!is_transient_db_error("password authentication failed for user"));
-        assert!(!is_transient_db_error("database \"pommarket\" does not exist"));
+        assert!(is_transient_db_error(
+            "server closed the connection unexpectedly"
+        ));
+        assert!(is_transient_db_error(
+            "temporary failure in name resolution"
+        ));
+        assert!(!is_transient_db_error(
+            "password authentication failed for user"
+        ));
+        assert!(!is_transient_db_error(
+            "database \"pommarket\" does not exist"
+        ));
         assert!(!is_transient_db_error("no pg_hba.conf entry for host"));
         assert!(!is_transient_db_error("relation \"orders\" does not exist"));
     }

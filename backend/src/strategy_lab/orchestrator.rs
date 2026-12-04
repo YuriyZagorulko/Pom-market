@@ -5,8 +5,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::db::begin_as;
-use crate::historical_replay::{queue_replay_from_config, set_user_status};
 use crate::historical_replay::get_run_worker;
+use crate::historical_replay::{queue_replay_from_config, set_user_status};
 use crate::strategy_lab::store::{ExperimentRow, VariantRow};
 
 const TERMINAL_RUN: &[&str] = &["completed", "failed", "stopped"];
@@ -36,7 +36,9 @@ pub fn compute_progress(variants: &[VariantRow]) -> Value {
         }
     }
     if current.is_none() {
-        current = variants.iter().find(|v| v.replay_run_id.is_some() && v.status == "running");
+        current = variants
+            .iter()
+            .find(|v| v.replay_run_id.is_some() && v.status == "running");
     }
     json!({
         "total_variants": total,
@@ -65,7 +67,11 @@ pub fn can_start(status: &str, locked: bool) -> Result<(), String> {
     }
 }
 
-pub async fn start_experiment(pool: &PgPool, user_id: Uuid, experiment_id: Uuid) -> Result<ExperimentRow, String> {
+pub async fn start_experiment(
+    pool: &PgPool,
+    user_id: Uuid,
+    experiment_id: Uuid,
+) -> Result<ExperimentRow, String> {
     let exp = crate::strategy_lab::store::get_experiment(pool, user_id, experiment_id)
         .await?
         .ok_or_else(|| "experiment not found".to_string())?;
@@ -89,7 +95,9 @@ pub async fn start_experiment(pool: &PgPool, user_id: Uuid, experiment_id: Uuid)
             .ok_or_else(|| "experiment not found".to_string());
     }
     let progress = compute_progress(&variants);
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
     let updated = sqlx::query(
         "UPDATE gdsm_strategy_experiments SET status = 'queued', progress = $3, started_at = COALESCE(started_at, now())
          WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL AND locked_at IS NOT NULL AND status = 'draft'",
@@ -109,7 +117,11 @@ pub async fn start_experiment(pool: &PgPool, user_id: Uuid, experiment_id: Uuid)
         .ok_or_else(|| "experiment not found".to_string())
 }
 
-pub async fn cancel_experiment(pool: &PgPool, user_id: Uuid, experiment_id: Uuid) -> Result<ExperimentRow, String> {
+pub async fn cancel_experiment(
+    pool: &PgPool,
+    user_id: Uuid,
+    experiment_id: Uuid,
+) -> Result<ExperimentRow, String> {
     let exp = crate::strategy_lab::store::get_experiment(pool, user_id, experiment_id)
         .await?
         .ok_or_else(|| "experiment not found".to_string())?;
@@ -118,7 +130,9 @@ pub async fn cancel_experiment(pool: &PgPool, user_id: Uuid, experiment_id: Uuid
             return Ok(exp);
         }
         "queued" => {
-            let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+            let mut tx = begin_as(pool, Some(user_id), "user")
+                .await
+                .map_err(|e| e.to_string())?;
             sqlx::query(
                 "UPDATE gdsm_strategy_experiment_variants SET status = 'skipped'
                  WHERE experiment_id = $1 AND status = 'pending'",
@@ -139,7 +153,8 @@ pub async fn cancel_experiment(pool: &PgPool, user_id: Uuid, experiment_id: Uuid
             tx.commit().await.map_err(|e| e.to_string())?;
         }
         "running" | "cancel_requested" => {
-            let variants = crate::strategy_lab::store::list_variants(pool, user_id, experiment_id).await?;
+            let variants =
+                crate::strategy_lab::store::list_variants(pool, user_id, experiment_id).await?;
             for v in variants.iter().filter(|v| v.status == "running") {
                 if let Some(run_id) = v.replay_run_id {
                     let _ = set_user_status(
@@ -152,7 +167,9 @@ pub async fn cancel_experiment(pool: &PgPool, user_id: Uuid, experiment_id: Uuid
                     .await;
                 }
             }
-            let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+            let mut tx = begin_as(pool, Some(user_id), "user")
+                .await
+                .map_err(|e| e.to_string())?;
             sqlx::query(
                 "UPDATE gdsm_strategy_experiments SET status = 'cancel_requested', cancel_requested_at = COALESCE(cancel_requested_at, now())
                  WHERE id = $1 AND user_id = $2 AND status IN ('running', 'cancel_requested')",
@@ -165,7 +182,9 @@ pub async fn cancel_experiment(pool: &PgPool, user_id: Uuid, experiment_id: Uuid
             tx.commit().await.map_err(|e| e.to_string())?;
         }
         "draft" => {
-            let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+            let mut tx = begin_as(pool, Some(user_id), "user")
+                .await
+                .map_err(|e| e.to_string())?;
             sqlx::query(
                 "UPDATE gdsm_strategy_experiments SET status = 'cancelled', finished_at = now()
                  WHERE id = $1 AND user_id = $2",
@@ -185,7 +204,9 @@ pub async fn cancel_experiment(pool: &PgPool, user_id: Uuid, experiment_id: Uuid
 }
 
 async fn list_worker_experiments(pool: &PgPool) -> Result<Vec<ExperimentRow>, String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     let rows = sqlx::query_as::<_, ExperimentRow>(
         "SELECT id, user_id, name, description, status, dataset_condition_id, dataset_fingerprint,
                 fairness_bundle, baseline_gdsm_config, progress, experiment_report, locked_at,
@@ -201,8 +222,13 @@ async fn list_worker_experiments(pool: &PgPool) -> Result<Vec<ExperimentRow>, St
     Ok(rows)
 }
 
-async fn list_variants_worker(pool: &PgPool, experiment_id: Uuid) -> Result<Vec<VariantRow>, String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+async fn list_variants_worker(
+    pool: &PgPool,
+    experiment_id: Uuid,
+) -> Result<Vec<VariantRow>, String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     let rows = sqlx::query_as::<_, VariantRow>(
         "SELECT id, experiment_id, label, display_name, ordinal, config_snapshot, config_hash, gdsm_diff,
                 baseline_variant_id, replay_run_id, status, error, created_at
@@ -218,7 +244,11 @@ async fn list_variants_worker(pool: &PgPool, experiment_id: Uuid) -> Result<Vec<
     Ok(rows)
 }
 
-async fn sync_variant_from_replay(pool: &PgPool, user_id: Uuid, variant: &VariantRow) -> Result<VariantRow, String> {
+async fn sync_variant_from_replay(
+    pool: &PgPool,
+    user_id: Uuid,
+    variant: &VariantRow,
+) -> Result<VariantRow, String> {
     let Some(run_id) = variant.replay_run_id else {
         return Ok(variant.clone());
     };
@@ -227,7 +257,9 @@ async fn sync_variant_from_replay(pool: &PgPool, user_id: Uuid, variant: &Varian
     };
     if ACTIVE_RUN.contains(&run.status.as_str()) {
         if variant.status != "running" {
-            let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+            let mut tx = begin_as(pool, None, "worker")
+                .await
+                .map_err(|e| e.to_string())?;
             sqlx::query(
                 "UPDATE gdsm_strategy_experiment_variants SET status = 'running' WHERE id = $1 AND experiment_id = $2",
             )
@@ -253,7 +285,9 @@ async fn sync_variant_from_replay(pool: &PgPool, user_id: Uuid, variant: &Varian
         "stopped" => ("cancelled", Some("stopped")),
         _ => ("failed", Some(run.status.as_str())),
     };
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     sqlx::query(
         "UPDATE gdsm_strategy_experiment_variants SET status = $3, error = COALESCE($4, error)
          WHERE id = $1 AND experiment_id = $2 AND status = 'running'",
@@ -273,21 +307,30 @@ async fn sync_variant_from_replay(pool: &PgPool, user_id: Uuid, variant: &Varian
         .ok_or_else(|| "variant missing".to_string())
 }
 
-async fn finalize_experiment_if_done(pool: &PgPool, exp: &ExperimentRow, variants: &[VariantRow]) -> Result<(), String> {
-    let open = variants.iter().any(|v| matches!(v.status.as_str(), "pending" | "running"));
+async fn finalize_experiment_if_done(
+    pool: &PgPool,
+    exp: &ExperimentRow,
+    variants: &[VariantRow],
+) -> Result<(), String> {
+    let open = variants
+        .iter()
+        .any(|v| matches!(v.status.as_str(), "pending" | "running"));
     if open {
         return Ok(());
     }
     let failed = variants.iter().any(|v| v.status == "failed");
-    let final_status = if exp.status == "cancel_requested" || variants.iter().any(|v| v.status == "cancelled") {
-        "cancelled"
-    } else if failed {
-        "failed"
-    } else {
-        "completed"
-    };
+    let final_status =
+        if exp.status == "cancel_requested" || variants.iter().any(|v| v.status == "cancelled") {
+            "cancelled"
+        } else if failed {
+            "failed"
+        } else {
+            "completed"
+        };
     let progress = compute_progress(variants);
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     sqlx::query(
         "UPDATE gdsm_strategy_experiments SET status = $2, progress = $3, finished_at = now()
          WHERE id = $1 AND status IN ('running', 'cancel_requested', 'queued')",
@@ -303,7 +346,9 @@ async fn finalize_experiment_if_done(pool: &PgPool, exp: &ExperimentRow, variant
 }
 
 async fn any_active_replay_globally(pool: &PgPool) -> Result<bool, String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM gdsm_replay_runs WHERE status IN ('ready', 'running', 'paused')",
     )
@@ -314,14 +359,20 @@ async fn any_active_replay_globally(pool: &PgPool) -> Result<bool, String> {
     Ok(count > 0)
 }
 
-async fn start_next_variant(pool: &PgPool, exp: &ExperimentRow, variants: &[VariantRow]) -> Result<(), String> {
+async fn start_next_variant(
+    pool: &PgPool,
+    exp: &ExperimentRow,
+    variants: &[VariantRow],
+) -> Result<(), String> {
     if exp.status == "cancel_requested" {
         let pending: Vec<_> = variants.iter().filter(|v| v.status == "pending").collect();
         if pending.is_empty() {
             return finalize_experiment_if_done(pool, exp, variants).await;
         }
         for v in pending {
-            let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+            let mut tx = begin_as(pool, None, "worker")
+                .await
+                .map_err(|e| e.to_string())?;
             sqlx::query(
                 "UPDATE gdsm_strategy_experiment_variants SET status = 'skipped' WHERE id = $1 AND status = 'pending'",
             )
@@ -341,7 +392,9 @@ async fn start_next_variant(pool: &PgPool, exp: &ExperimentRow, variants: &[Vari
         return finalize_experiment_if_done(pool, exp, variants).await;
     };
     if next.replay_run_id.is_some() {
-        let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+        let mut tx = begin_as(pool, None, "worker")
+            .await
+            .map_err(|e| e.to_string())?;
         sqlx::query(
             "UPDATE gdsm_strategy_experiment_variants SET status = 'running' WHERE id = $1",
         )
@@ -355,9 +408,14 @@ async fn start_next_variant(pool: &PgPool, exp: &ExperimentRow, variants: &[Vari
     if any_active_replay_globally(pool).await? {
         return Ok(());
     }
-    let config = next.config_snapshot.clone().ok_or_else(|| "missing config snapshot".to_string())?;
+    let config = next
+        .config_snapshot
+        .clone()
+        .ok_or_else(|| "missing config snapshot".to_string())?;
     let run_id = queue_replay_from_config(pool, exp.user_id, &config).await?;
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     sqlx::query(
         "UPDATE gdsm_strategy_experiment_variants SET replay_run_id = $3, status = 'running'
          WHERE id = $1 AND experiment_id = $2 AND replay_run_id IS NULL AND status = 'pending'",
@@ -383,12 +441,17 @@ async fn start_next_variant(pool: &PgPool, exp: &ExperimentRow, variants: &[Vari
 
 async fn tick_one_experiment(pool: &PgPool, exp: &ExperimentRow) -> Result<(), String> {
     let mut variants = list_variants_worker(pool, exp.id).await?;
-    for v in variants.iter().filter(|v| v.replay_run_id.is_some() && v.status == "running") {
+    for v in variants
+        .iter()
+        .filter(|v| v.replay_run_id.is_some() && v.status == "running")
+    {
         let _ = sync_variant_from_replay(pool, exp.user_id, v).await?;
     }
     variants = list_variants_worker(pool, exp.id).await?;
     let progress = compute_progress(&variants);
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     sqlx::query("UPDATE gdsm_strategy_experiments SET progress = $2 WHERE id = $1")
         .bind(exp.id)
         .bind(&progress)
@@ -493,10 +556,7 @@ mod tests {
 
     #[test]
     fn progress_counts() {
-        let p = compute_progress(&[
-            variant("completed", None),
-            variant("pending", None),
-        ]);
+        let p = compute_progress(&[variant("completed", None), variant("pending", None)]);
         assert_eq!(p["total_variants"], 2);
         assert_eq!(p["completed_variants"], 1);
         assert_eq!(p["pending_variants"], 1);

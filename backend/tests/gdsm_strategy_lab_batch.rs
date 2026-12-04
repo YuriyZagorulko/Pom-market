@@ -6,7 +6,8 @@ use pommarket::db::{connect, migrate};
 use pommarket::historical_backtest::write_synthetic_tape;
 use pommarket::historical_replay::tick_replay_runs;
 use pommarket::strategy_lab::{
-    cancel_experiment, get_experiment, list_variants, lock_experiment, start_experiment, tick_strategy_lab_experiments,
+    cancel_experiment, get_experiment, list_variants, lock_experiment, start_experiment,
+    tick_strategy_lab_experiments,
 };
 use serde_json::json;
 use test_support::assert_test_database_url;
@@ -97,18 +98,23 @@ async fn identical_variants_produce_same_fingerprint_and_pnl() {
     assert!(variants[0].replay_run_id.is_some());
     assert!(variants[1].replay_run_id.is_some());
     assert_ne!(variants[0].replay_run_id, variants[1].replay_run_id);
-    let run_a = pommarket::historical_replay::get_run_worker(&pool, variants[0].replay_run_id.unwrap())
-        .await
-        .unwrap()
-        .unwrap();
-    let run_b = pommarket::historical_replay::get_run_worker(&pool, variants[1].replay_run_id.unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+    let run_a =
+        pommarket::historical_replay::get_run_worker(&pool, variants[0].replay_run_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+    let run_b =
+        pommarket::historical_replay::get_run_worker(&pool, variants[1].replay_run_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
     let fp_a = run_a.fingerprint.as_deref().unwrap_or("");
     let fp_b = run_b.fingerprint.as_deref().unwrap_or("");
     assert!(!fp_a.is_empty());
-    assert_eq!(fp_a, fp_b, "report fingerprints must match for identical configs");
+    assert_eq!(
+        fp_a, fp_b,
+        "report fingerprints must match for identical configs"
+    );
     let report_a: serde_json::Value = run_a.report.clone().unwrap();
     let report_b: serde_json::Value = run_b.report.clone().unwrap();
     assert_eq!(report_a.get("fingerprint"), report_b.get("fingerprint"));
@@ -116,7 +122,10 @@ async fn identical_variants_produce_same_fingerprint_and_pnl() {
     eprintln!(
         "determinism ok fingerprint={} pnl={}",
         fp_a,
-        report_a.get("net_pnl").and_then(|v| v.as_str()).unwrap_or("?")
+        report_a
+            .get("net_pnl")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
     );
 }
 
@@ -146,9 +155,16 @@ async fn start_idempotent_and_cancel_queued() {
     )
     .await
     .unwrap();
-    pommarket::strategy_lab::add_variant(&pool, user, exp_id, "A", "", &json!({"max_pair_cost":"0.98"}))
-        .await
-        .unwrap();
+    pommarket::strategy_lab::add_variant(
+        &pool,
+        user,
+        exp_id,
+        "A",
+        "",
+        &json!({"max_pair_cost":"0.98"}),
+    )
+    .await
+    .unwrap();
     let err = start_experiment(&pool, user, exp_id).await.unwrap_err();
     assert!(err.contains("fingerprint") || err.contains("lock"));
     cancel_experiment(&pool, user, exp_id).await.unwrap();

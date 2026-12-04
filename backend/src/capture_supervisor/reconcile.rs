@@ -22,7 +22,11 @@ pub struct ReconcileReport {
     pub stage: Option<String>,
 }
 
-pub async fn reconcile_once(cfg: &SupervisorConfig, pool: &PgPool, docker_guard: &Mutex<()>) -> ReconcileReport {
+pub async fn reconcile_once(
+    cfg: &SupervisorConfig,
+    pool: &PgPool,
+    docker_guard: &Mutex<()>,
+) -> ReconcileReport {
     let state = match db::load_state(pool).await {
         Ok(s) => s,
         Err(err) => {
@@ -65,7 +69,10 @@ pub async fn reconcile_once(cfg: &SupervisorConfig, pool: &PgPool, docker_guard:
             hdd_script,
         );
         if !hdd.ok {
-            let err = hdd.error.clone().unwrap_or_else(|| "hdd preflight failed".into());
+            let err = hdd
+                .error
+                .clone()
+                .unwrap_or_else(|| "hdd preflight failed".into());
             let stage = hdd.stage.clone().unwrap_or_else(|| "hdd_preflight".into());
             let _ = db::insert_recovery_audit(
                 pool,

@@ -8,9 +8,9 @@ use serde_json::{json, Value};
 use crate::gdsm::{paper_10k, GdsmConfig};
 use crate::historical_backtest::refresh_catalog;
 use crate::strategy_lab::{
-    add_variant, build_progress_report, cancel_experiment, clone_variant, create_experiment, get_experiment,
-    list_experiments, list_variants, lock_experiment, patch_experiment_draft, soft_delete_experiment, start_experiment,
-    validate_variant_overrides,
+    add_variant, build_progress_report, cancel_experiment, clone_variant, create_experiment,
+    get_experiment, list_experiments, list_variants, lock_experiment, patch_experiment_draft,
+    soft_delete_experiment, start_experiment, validate_variant_overrides,
 };
 
 use super::{bad, require_user, ApiError, AppState};
@@ -18,12 +18,21 @@ use super::{bad, require_user, ApiError, AppState};
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/strategy-lab/experiments", get(list).post(create))
-        .route("/api/v1/strategy-lab/experiments/{id}", get(one).patch(update).delete(remove))
+        .route(
+            "/api/v1/strategy-lab/experiments/{id}",
+            get(one).patch(update).delete(remove),
+        )
         .route("/api/v1/strategy-lab/experiments/{id}/lock", post(lock))
         .route("/api/v1/strategy-lab/experiments/{id}/start", post(start))
         .route("/api/v1/strategy-lab/experiments/{id}/cancel", post(cancel))
-        .route("/api/v1/strategy-lab/experiments/{id}/progress", get(progress))
-        .route("/api/v1/strategy-lab/experiments/{id}/variants", get(variants).post(add))
+        .route(
+            "/api/v1/strategy-lab/experiments/{id}/progress",
+            get(progress),
+        )
+        .route(
+            "/api/v1/strategy-lab/experiments/{id}/variants",
+            get(variants).post(add),
+        )
         .route("/api/v1/strategy-lab/variants/{id}/clone", post(clone))
         .route("/api/v1/strategy-lab/allowlist", get(allowlist))
 }
@@ -142,7 +151,9 @@ fn fairness_from_create(body: &CreateExperimentBody) -> Result<Value, ApiError> 
 
 fn baseline_gdsm_value(raw: Option<Value>) -> Result<Value, ApiError> {
     let cfg: GdsmConfig = match raw {
-        Some(value) => serde_json::from_value(value).map_err(|e| bad(format!("baseline_gdsm: {e}")))?,
+        Some(value) => {
+            serde_json::from_value(value).map_err(|e| bad(format!("baseline_gdsm: {e}")))?
+        }
         None => paper_10k(),
     };
     serde_json::to_value(cfg).map_err(|e| bad(e.to_string()))
@@ -195,7 +206,9 @@ async fn create(
 
 async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let rows = list_experiments(&state.pool.get(), user.id).await.map_err(bad)?;
+    let rows = list_experiments(&state.pool.get(), user.id)
+        .await
+        .map_err(bad)?;
     Ok(Json(json!({ "experiments": rows })))
 }
 
@@ -205,9 +218,16 @@ async fn one(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let exp = get_experiment(&state.pool.get(), user.id, id).await.map_err(bad)?;
-    let exp = exp.ok_or(ApiError(StatusCode::NOT_FOUND, "experiment not found".into()))?;
-    let variants = list_variants(&state.pool.get(), user.id, id).await.map_err(bad)?;
+    let exp = get_experiment(&state.pool.get(), user.id, id)
+        .await
+        .map_err(bad)?;
+    let exp = exp.ok_or(ApiError(
+        StatusCode::NOT_FOUND,
+        "experiment not found".into(),
+    ))?;
+    let variants = list_variants(&state.pool.get(), user.id, id)
+        .await
+        .map_err(bad)?;
     Ok(Json(json!({ "experiment": exp, "variants": variants })))
 }
 
@@ -234,7 +254,9 @@ async fn update(
     .await
     .map_err(bad)?;
     if !ok {
-        return Err(bad("experiment not found or not editable (draft, unlocked)"));
+        return Err(bad(
+            "experiment not found or not editable (draft, unlocked)",
+        ));
     }
     Ok(Json(json!({ "ok": true })))
 }
@@ -245,9 +267,14 @@ async fn remove(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let ok = soft_delete_experiment(&state.pool.get(), user.id, id).await.map_err(bad)?;
+    let ok = soft_delete_experiment(&state.pool.get(), user.id, id)
+        .await
+        .map_err(bad)?;
     if !ok {
-        return Err(ApiError(StatusCode::NOT_FOUND, "experiment not found".into()));
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "experiment not found".into(),
+        ));
     }
     Ok(Json(json!({ "deleted": true })))
 }
@@ -262,7 +289,9 @@ async fn lock(
     if !dir.join("catalog/index.json").is_file() {
         refresh_catalog(&dir).map_err(bad)?;
     }
-    let fp = lock_experiment(&state.pool.get(), user.id, id, &dir).await.map_err(bad)?;
+    let fp = lock_experiment(&state.pool.get(), user.id, id, &dir)
+        .await
+        .map_err(bad)?;
     Ok(Json(json!({ "dataset_fingerprint": fp, "locked": true })))
 }
 
@@ -272,7 +301,9 @@ async fn variants(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let rows = list_variants(&state.pool.get(), user.id, id).await.map_err(bad)?;
+    let rows = list_variants(&state.pool.get(), user.id, id)
+        .await
+        .map_err(bad)?;
     Ok(Json(json!({ "variants": rows })))
 }
 
@@ -303,7 +334,9 @@ async fn clone(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let new_id = clone_variant(&state.pool.get(), user.id, id).await.map_err(bad)?;
+    let new_id = clone_variant(&state.pool.get(), user.id, id)
+        .await
+        .map_err(bad)?;
     Ok(Json(json!({ "id": new_id })))
 }
 
@@ -328,7 +361,9 @@ async fn cancel(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let exp = cancel_experiment(&state.pool.get(), user.id, id).await.map_err(bad)?;
+    let exp = cancel_experiment(&state.pool.get(), user.id, id)
+        .await
+        .map_err(bad)?;
     Ok(Json(json!({ "id": exp.id, "status": exp.status })))
 }
 
@@ -338,6 +373,8 @@ async fn progress(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let report = build_progress_report(&state.pool.get(), user.id, id).await.map_err(bad)?;
+    let report = build_progress_report(&state.pool.get(), user.id, id)
+        .await
+        .map_err(bad)?;
     Ok(Json(report))
 }

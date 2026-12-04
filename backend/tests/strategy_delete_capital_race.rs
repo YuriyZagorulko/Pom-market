@@ -44,7 +44,13 @@ async fn disable_strategy(api: &TestApi, token: &str, strategy_id: Uuid) {
     .await;
 }
 
-async fn enable_strategy(api: &TestApi, token: &str, user_id: Uuid, account: Uuid, strategy_id: Uuid) {
+async fn enable_strategy(
+    api: &TestApi,
+    token: &str,
+    user_id: Uuid,
+    account: Uuid,
+    strategy_id: Uuid,
+) {
     ensure_paper_account(api, user_id, account).await;
     api.send(
         "POST",
@@ -173,7 +179,7 @@ async fn capital_sync_after_delete_returns_not_found() {
     .fetch_one(&mut *tx)
     .await
     .unwrap();
-  let unalloc_before = unallocated_cash_in_tx(&mut tx, account).await.unwrap();
+    let unalloc_before = unallocated_cash_in_tx(&mut tx, account).await.unwrap();
     tx.commit().await.unwrap();
 
     let (del_status, _) = delete_http(&api, &token, strategy).await;
@@ -230,9 +236,7 @@ async fn double_delete_second_is_conflict_or_not_found() {
     );
 
     let ok = |s: StatusCode| s == StatusCode::OK;
-    let second_ok = |s: StatusCode| {
-        s == StatusCode::CONFLICT || s == StatusCode::NOT_FOUND
-    };
+    let second_ok = |s: StatusCode| s == StatusCode::CONFLICT || s == StatusCode::NOT_FOUND;
     assert!(
         (ok(r1) && second_ok(r2)) || (ok(r2) && second_ok(r1)),
         "r1={r1} r2={r2}"
@@ -286,11 +290,12 @@ async fn delete_vs_allocate_is_consistent() {
     assert_ne!(alloc_s, StatusCode::INTERNAL_SERVER_ERROR);
     let reconcile = reconcile_account(&api.worker, account).await.unwrap();
     assert!(reconcile.reconciled);
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM copy_strategies WHERE id = $1)")
-        .bind(strategy)
-        .fetch_one(&api.worker)
-        .await
-        .unwrap();
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM copy_strategies WHERE id = $1)")
+            .bind(strategy)
+            .fetch_one(&api.worker)
+            .await
+            .unwrap();
     if del_s.is_success() {
         assert!(!exists);
     }
@@ -350,13 +355,12 @@ async fn delete_does_not_affect_sibling_strategy_capital() {
     let strategy_b = strategy_delete_extended_seed_b(&api, &token, user_id, account).await;
     ensure_paper_account(&api, user_id, account).await;
     let mut tx = begin_as(&api.worker, Some(user_id), "user").await.unwrap();
-    let trader_b: Uuid = sqlx::query_scalar(
-        "SELECT source_trader_id FROM copy_strategies WHERE id = $1",
-    )
-    .bind(strategy_b)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
+    let trader_b: Uuid =
+        sqlx::query_scalar("SELECT source_trader_id FROM copy_strategies WHERE id = $1")
+            .bind(strategy_b)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     tx.commit().await.unwrap();
     api.send(
         "PATCH",
@@ -409,45 +413,45 @@ async fn strategy_delete_extended_seed_b(
 ) -> Uuid {
     use pommarket::strategy_accounting::allocate_to_strategy;
     let trader_b: Uuid = Uuid::parse_str(
-        api
-            .send(
-                "POST",
-                "/api/v1/source-traders",
-                token,
-                json!({
-                    "alias": "LeaderRaceB",
-                    "wallet_address": format!("0x{:040x}", Uuid::new_v4().as_u128())
-                }),
-            )
-            .await["id"]
+        api.send(
+            "POST",
+            "/api/v1/source-traders",
+            token,
+            json!({
+                "alias": "LeaderRaceB",
+                "wallet_address": format!("0x{:040x}", Uuid::new_v4().as_u128())
+            }),
+        )
+        .await["id"]
             .as_str()
             .unwrap(),
     )
     .unwrap();
     let strategy_b: Uuid = Uuid::parse_str(
-        api
-            .send(
-                "POST",
-                "/api/v1/strategies",
-                token,
-                json!({
-                    "trading_account_id": account,
-                    "source_trader_id": trader_b,
-                    "display_name": "SiblingB",
-                    "sizing_mode": "proportional",
-                    "proportion": "0.1",
-                    "strategy_budget_usd": "300"
-                }),
-            )
-            .await["id"]
+        api.send(
+            "POST",
+            "/api/v1/strategies",
+            token,
+            json!({
+                "trading_account_id": account,
+                "source_trader_id": trader_b,
+                "display_name": "SiblingB",
+                "sizing_mode": "proportional",
+                "proportion": "0.1",
+                "strategy_budget_usd": "300"
+            }),
+        )
+        .await["id"]
             .as_str()
             .unwrap(),
     )
     .unwrap();
     let mut tx = begin_as(&api.worker, Some(user_id), "user").await.unwrap();
-    pommarket::strategy_accounting::ensure_strategy_capital_row(&mut tx, user_id, account, strategy_b)
-        .await
-        .unwrap();
+    pommarket::strategy_accounting::ensure_strategy_capital_row(
+        &mut tx, user_id, account, strategy_b,
+    )
+    .await
+    .unwrap();
     allocate_to_strategy(
         &mut tx,
         user_id,
@@ -532,8 +536,7 @@ async fn delete_large_history_timing_smoke() {
     assert_eq!(status, StatusCode::OK);
     eprintln!(
         "delete_large_history_timing_smoke: {} decisions, delete took {:?}",
-        400,
-        elapsed
+        400, elapsed
     );
     assert!(elapsed < Duration::from_secs(120));
     let reconcile = reconcile_account(&api.worker, account).await.unwrap();

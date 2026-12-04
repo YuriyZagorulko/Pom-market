@@ -42,12 +42,20 @@ fn event_group_json(gamma_event_id: &str, mut markets: Vec<Value>) -> Value {
     let title = markets
         .iter()
         .find_map(|m| m.get("gamma_event_title").and_then(|v| v.as_str()))
-        .or_else(|| markets.first().and_then(|m| m.get("event_slug").and_then(|v| v.as_str())))
+        .or_else(|| {
+            markets
+                .first()
+                .and_then(|m| m.get("event_slug").and_then(|v| v.as_str()))
+        })
         .unwrap_or(gamma_event_id);
-    let event_slug = markets.first().and_then(|m| m.get("event_slug").and_then(|v| v.as_str()));
-    let icon_url = markets
-        .iter()
-        .find_map(|m| m.get("icon_url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()));
+    let event_slug = markets
+        .first()
+        .and_then(|m| m.get("event_slug").and_then(|v| v.as_str()));
+    let icon_url = markets.iter().find_map(|m| {
+        m.get("icon_url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    });
     let mut recording = 0i64;
     let mut subscribed = 0i64;
     let mut events = 0i64;
@@ -64,11 +72,19 @@ fn event_group_json(gamma_event_id: &str, mut markets: Vec<Value>) -> Value {
         events += row.get("events").and_then(|v| v.as_i64()).unwrap_or(0);
         segments += row.get("segments").and_then(|v| v.as_i64()).unwrap_or(0);
         gaps += row.get("gaps").and_then(|v| v.as_i64()).unwrap_or(0);
-        outcomes += row.get("outcome_count").and_then(|v| v.as_i64()).unwrap_or(0);
+        outcomes += row
+            .get("outcome_count")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
     }
     let actively_recording = markets
         .iter()
-        .filter(|row| row.get("flags").and_then(|f| f.get("recording_active")).and_then(|v| v.as_bool()) == Some(true))
+        .filter(|row| {
+            row.get("flags")
+                .and_then(|f| f.get("recording_active"))
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        })
         .count() as i64;
     json!({
         "kind": "event_group",
@@ -181,7 +197,12 @@ pub fn market_matches_query(row: &Value, needle: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn sample_market(condition: &str, question: &str, gamma: Option<&str>, title: Option<&str>) -> Value {
+    fn sample_market(
+        condition: &str,
+        question: &str,
+        gamma: Option<&str>,
+        title: Option<&str>,
+    ) -> Value {
         json!({
             "kind": "market",
             "condition_id": condition,
@@ -202,7 +223,14 @@ mod tests {
     #[test]
     fn eighteen_markets_form_one_group() {
         let items: Vec<Value> = (0..18)
-            .map(|i| sample_market(&format!("0x{i:02}"), &format!("Date {i}"), Some("gamma-1"), Some("Russia x Ukraine ceasefire agreement")))
+            .map(|i| {
+                sample_market(
+                    &format!("0x{i:02}"),
+                    &format!("Date {i}"),
+                    Some("gamma-1"),
+                    Some("Russia x Ukraine ceasefire agreement"),
+                )
+            })
             .collect();
         let (groups, standalone) = group_market_items(items);
         assert_eq!(groups.len(), 1);
@@ -229,7 +257,10 @@ mod tests {
             .collect();
         let (groups, standalone) = group_market_items(items);
         assert!(standalone.is_empty());
-        let flat: Vec<_> = groups.iter().flat_map(|g| g["markets"].as_array().unwrap().iter().cloned()).collect();
+        let flat: Vec<_> = groups
+            .iter()
+            .flat_map(|g| g["markets"].as_array().unwrap().iter().cloned())
+            .collect();
         assert_eq!(flat.len(), 3);
     }
 }

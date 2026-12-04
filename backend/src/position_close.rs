@@ -336,7 +336,9 @@ pub async fn sell_fill_totals_for_open_cycle(
 
 #[cfg(test)]
 mod tests {
-    use super::{idempotency_key, CloseReason, snapshot_from_cycle, CloseSnapshotMeta, OpenCycleTotals};
+    use super::{
+        idempotency_key, snapshot_from_cycle, CloseReason, CloseSnapshotMeta, OpenCycleTotals,
+    };
     use rust_decimal::Decimal;
     use uuid::Uuid;
 
@@ -399,7 +401,11 @@ mod tests {
             sell_exit_vwap: Some(Decimal::new(55, 2)),
         };
         let snap = snapshot_from_cycle(&meta, &cycle, None);
-        assert_eq!(snap.closed_shares, Decimal::from(100), "uses cycle buy shares");
+        assert_eq!(
+            snap.closed_shares,
+            Decimal::from(100),
+            "uses cycle buy shares"
+        );
         assert_eq!(snap.total_cost_basis_usd, Decimal::from(50));
         assert_eq!(snap.total_proceeds_usd, Decimal::from(55));
         assert_eq!(snap.realized_pnl_usd, Decimal::from(5));

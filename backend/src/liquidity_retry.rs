@@ -142,8 +142,14 @@ async fn tick_one(
     let elapsed = Utc::now().signed_duration_since(started_at).num_seconds();
 
     if elapsed > RETRY_WINDOW_SECS {
-        finalize_rejected(&mut tx, decision_id, RejectReason::RetryTimeout, &retry, attempt)
-            .await?;
+        finalize_rejected(
+            &mut tx,
+            decision_id,
+            RejectReason::RetryTimeout,
+            &retry,
+            attempt,
+        )
+        .await?;
         tx.commit().await?;
         return Ok(());
     }
@@ -163,12 +169,18 @@ async fn tick_one(
 
     let order_state = active_order_for_decision(&mut tx, decision_id).await?;
     if order_state.blocked {
-        schedule_next(&mut tx, decision_id, &mut checks, attempt, json!({
-            "attempt": attempt,
-            "skipped": "active_order",
-            "order_id": order_state.order_id,
-            "order_status": order_state.status,
-        }))
+        schedule_next(
+            &mut tx,
+            decision_id,
+            &mut checks,
+            attempt,
+            json!({
+                "attempt": attempt,
+                "skipped": "active_order",
+                "order_id": order_state.order_id,
+                "order_status": order_state.status,
+            }),
+        )
         .await?;
         tx.commit().await?;
         return Ok(());
@@ -197,7 +209,10 @@ async fn tick_one(
     let fee = books.fee(&event.token_id).await;
     let paper = strategy.operating_mode == "paper_trading";
     let allow_subminimum = paper && strategy.allow_subminimum_paper_trades;
-    let market_min = book.as_ref().map(|b| b.min_order_size).unwrap_or(Decimal::ZERO);
+    let market_min = book
+        .as_ref()
+        .map(|b| b.min_order_size)
+        .unwrap_or(Decimal::ZERO);
 
     let diag = paper_clob_diagnostic(&book, true, event.price, limit);
     let sim_result = simulate_copy_fill(
@@ -232,8 +247,7 @@ async fn tick_one(
             attempt_log["fill_shares"] = json!(sim.fill.shares.to_string());
             if slippage_bps(event.price, sim.fill.vwap) > slip {
                 attempt_log["outcome"] = json!("slippage_exceeded");
-                schedule_next(&mut tx, decision_id, &mut checks, attempt, attempt_log)
-                .await?;
+                schedule_next(&mut tx, decision_id, &mut checks, attempt, attempt_log).await?;
                 tx.commit().await?;
                 return Ok(());
             }
@@ -247,25 +261,22 @@ async fn tick_one(
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
-            fulfill_approved_decision(
-                pool,
-                vault,
-                pipeline,
-                data,
-                app_cfg,
-                decision_id,
-                sim,
-                fee,
-            )
-            .await?;
+            fulfill_approved_decision(pool, vault, pipeline, data, app_cfg, decision_id, sim, fee)
+                .await?;
         }
         Err(reason) => {
             attempt_log["outcome"] = json!(reason.as_str());
             if reason == RejectReason::Slippage {
                 finalize_rejected(&mut tx, decision_id, reason, &retry, attempt).await?;
             } else if elapsed + RETRY_INTERVAL_SECS > RETRY_WINDOW_SECS {
-                finalize_rejected(&mut tx, decision_id, RejectReason::RetryTimeout, &retry, attempt)
-                    .await?;
+                finalize_rejected(
+                    &mut tx,
+                    decision_id,
+                    RejectReason::RetryTimeout,
+                    &retry,
+                    attempt,
+                )
+                .await?;
             } else {
                 schedule_next(&mut tx, decision_id, &mut checks, attempt, attempt_log).await?;
             }

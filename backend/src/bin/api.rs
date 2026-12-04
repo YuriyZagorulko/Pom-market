@@ -11,8 +11,13 @@ use tower_http::trace::TraceLayer;
 
 use pommarket::api::{new_app_state_with_pool, router};
 use pommarket::config::Config;
-use pommarket::db::{connect_with_retry, migrate_with_retry, verify_migration_ledger, embedded_migration_head_version};
-use pommarket::db_resilience::{backoff_delay, is_transient_anyhow, LivePool, PoolConnectOptions, ResilientDbPool};
+use pommarket::db::{
+    connect_with_retry, embedded_migration_head_version, migrate_with_retry,
+    verify_migration_ledger,
+};
+use pommarket::db_resilience::{
+    backoff_delay, is_transient_anyhow, LivePool, PoolConnectOptions, ResilientDbPool,
+};
 use pommarket::polymarket::http::PublicClient;
 use pommarket::security::Vault;
 
@@ -47,7 +52,11 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     if std::env::args().any(|arg| arg == "--rotate-keys") {
-        let pool = connect_with_retry(&cfg.worker_database_url, &PoolConnectOptions::service_from_env("WORKER")).await?;
+        let pool = connect_with_retry(
+            &cfg.worker_database_url,
+            &PoolConnectOptions::service_from_env("WORKER"),
+        )
+        .await?;
         let vault = Vault::new(
             &cfg.encryption_master_key,
             &cfg.encryption_key_id,
@@ -59,9 +68,12 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let db = Arc::new(
-        ResilientDbPool::bootstrap_transient(cfg.app_database_url.clone(), PoolConnectOptions::service_from_env("API"))
-            .await
-            .map_err(anyhow::Error::msg)?,
+        ResilientDbPool::bootstrap_transient(
+            cfg.app_database_url.clone(),
+            PoolConnectOptions::service_from_env("API"),
+        )
+        .await
+        .map_err(anyhow::Error::msg)?,
     );
     db.clone().spawn_watchdog();
     let (activity, _) = broadcast::channel(256);
@@ -129,7 +141,8 @@ async fn listen(url: String, tx: broadcast::Sender<String>) -> anyhow::Result<()
         match listen_once(&url, &tx).await {
             Ok(()) => attempt = 0,
             Err(err) => {
-                let delay = backoff_delay(attempt, Duration::from_millis(500), Duration::from_secs(30));
+                let delay =
+                    backoff_delay(attempt, Duration::from_millis(500), Duration::from_secs(30));
                 attempt = attempt.saturating_add(1);
                 tracing::warn!(
                     error = %pommarket::security::redact(&err.to_string()),

@@ -7,11 +7,13 @@ use uuid::Uuid;
 
 use crate::polymarket::http::PublicClient;
 
-use super::codes;
-use super::revalidate::revalidate_auto_add;
 use super::super::store::{self, ListedMarket};
+use super::codes;
+use super::lifecycle::{
+    auto_add_eligible, decision_idempotency_key, plan_lifecycle, LifecyclePlan,
+};
+use super::revalidate::revalidate_auto_add;
 use super::universe::check_universe_add_listed;
-use super::lifecycle::{auto_add_eligible, decision_idempotency_key, plan_lifecycle, LifecyclePlan};
 use super::{normalize_scan_limits, run_strategy_selection_scan, selection_context_from_persisted};
 
 pub const SELECTION_SCAN_STALE_SECS: i64 = 1_800;
@@ -22,7 +24,9 @@ pub async fn tick_selection(
     gamma_host: &str,
     data_api: &str,
 ) -> Result<(), String> {
-    let mut tx = crate::db::begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+    let mut tx = crate::db::begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     let ids: Vec<Uuid> = sqlx::query_scalar(store::running_ids_sql())
         .fetch_all(&mut *tx)
         .await
@@ -49,7 +53,14 @@ async fn tick_strategy_selection(
         _ => return Ok(()),
     };
 
-    let run_id = match store::try_begin_selection_scan(pool, strategy_id, interval, SELECTION_SCAN_STALE_SECS).await? {
+    let run_id = match store::try_begin_selection_scan(
+        pool,
+        strategy_id,
+        interval,
+        SELECTION_SCAN_STALE_SECS,
+    )
+    .await?
+    {
         Some(id) => id,
         None => return Ok(()),
     };
@@ -192,7 +203,16 @@ async fn apply_lifecycle_plan(
             continue;
         };
         if !store::selection_run_owns_lock(pool, strategy_id, run_id).await? {
-            record_revalidate_skip(pool, run_id, strategy_id, &add.condition_id, ev, codes::APPLY_REVALIDATE_FENCE, "fence lost before capital check").await?;
+            record_revalidate_skip(
+                pool,
+                run_id,
+                strategy_id,
+                &add.condition_id,
+                ev,
+                codes::APPLY_REVALIDATE_FENCE,
+                "fence lost before capital check",
+            )
+            .await?;
             return Err("selection run superseded during auto-add".into());
         }
         let (_, fresh) = store::load_selection_context_worker(pool, strategy_id).await?;
@@ -219,17 +239,44 @@ async fn apply_lifecycle_plan(
             continue;
         }
         if !store::selection_run_owns_lock(pool, strategy_id, run_id).await? {
-            record_revalidate_skip(pool, run_id, strategy_id, &add.condition_id, ev, codes::APPLY_REVALIDATE_FENCE, "fence lost before revalidation").await?;
+            record_revalidate_skip(
+                pool,
+                run_id,
+                strategy_id,
+                &add.condition_id,
+                ev,
+                codes::APPLY_REVALIDATE_FENCE,
+                "fence lost before revalidation",
+            )
+            .await?;
             return Err("selection run superseded before clob revalidation".into());
         }
         let check = revalidate_auto_add(client, data_api, &market, cfg, &fresh.engine, now).await;
         if !check.passed {
             let code = check.reason_code.unwrap_or(codes::APPLY_REVALIDATE_CLOB);
-            record_revalidate_skip(pool, run_id, strategy_id, &add.condition_id, ev, code, &check.detail).await?;
+            record_revalidate_skip(
+                pool,
+                run_id,
+                strategy_id,
+                &add.condition_id,
+                ev,
+                code,
+                &check.detail,
+            )
+            .await?;
             continue;
         }
         if !store::selection_run_owns_lock(pool, strategy_id, run_id).await? {
-            record_revalidate_skip(pool, run_id, strategy_id, &add.condition_id, ev, codes::APPLY_REVALIDATE_FENCE, "fence lost before add").await?;
+            record_revalidate_skip(
+                pool,
+                run_id,
+                strategy_id,
+                &add.condition_id,
+                ev,
+                codes::APPLY_REVALIDATE_FENCE,
+                "fence lost before add",
+            )
+            .await?;
             return Err("selection run superseded after revalidation".into());
         }
         if let Err(err) = store::add_market_worker(pool, strategy_id, market.clone()).await {
@@ -244,7 +291,11 @@ async fn apply_lifecycle_plan(
             run_id,
             strategy_id,
             &rem.condition_id,
-            if rem.execute { "auto_remove" } else { "auto_remove_skipped" },
+            if rem.execute {
+                "auto_remove"
+            } else {
+                "auto_remove_skipped"
+            },
             None,
             None,
             None,
@@ -276,7 +327,12 @@ async fn record_revalidate_skip(
     code: &str,
     detail: &str,
 ) -> Result<(), String> {
-    let key = decision_idempotency_key(strategy_id, run_id, "auto_add_revalidate_skipped", condition_id);
+    let key = decision_idempotency_key(
+        strategy_id,
+        run_id,
+        "auto_add_revalidate_skipped",
+        condition_id,
+    );
     store::insert_selection_decision(
         pool,
         run_id,

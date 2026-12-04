@@ -24,10 +24,11 @@ async fn backtest_run_does_not_touch_live_fills() {
     migrate(&url).await.unwrap();
     migrate(&url).await.unwrap();
     let pool = connect(&url).await.unwrap();
-    let version: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 42 AND success")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let version: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 42 AND success")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(version, 1);
 
     let user_id: Uuid = sqlx::query_scalar(
@@ -74,11 +75,12 @@ async fn backtest_run_does_not_touch_live_fills() {
     .await
     .unwrap();
 
-    let live_fills_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills WHERE user_id = $1")
-        .bind(user_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let live_fills_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM fills WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     let id = create_run(
         &pool,
         user_id,
@@ -150,11 +152,12 @@ async fn backtest_run_does_not_touch_live_fills() {
         .await
         .unwrap();
     assert_eq!(cancelled, "cancelled");
-    let cancelled_fills: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM backtest_fills WHERE run_id = $1")
-        .bind(other)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let cancelled_fills: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM backtest_fills WHERE run_id = $1")
+            .bind(other)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(cancelled_fills, 0);
 
     sqlx::query("UPDATE backtest_runs SET status = 'running', lease_until = now() - interval '1 minute' WHERE id = $1")
@@ -169,10 +172,11 @@ async fn backtest_run_does_not_touch_live_fills() {
         .await
         .unwrap();
     assert_eq!(recovered, "completed");
-    let recovered_fills: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM backtest_fills WHERE run_id = $1")
-        .bind(id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let recovered_fills: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM backtest_fills WHERE run_id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(recovered_fills, fills);
 }

@@ -11,9 +11,8 @@ use uuid::Uuid;
 use crate::db::begin_as;
 
 use super::engine::{
-    normalize_engine_after_load, paper_10k, release_orders, replay, screen_meta, step, EngineState, GdsmConfig,
-    MarketSnap,
-    QuoteMode, SelectionMode, SimMode, StepInput, StepReport,
+    normalize_engine_after_load, paper_10k, release_orders, replay, screen_meta, step, EngineState,
+    GdsmConfig, MarketSnap, QuoteMode, SelectionMode, SimMode, StepInput, StepReport,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -97,22 +96,27 @@ fn dec_10000() -> Decimal {
     Decimal::from(10_000)
 }
 
-pub async fn create_strategy(pool: &PgPool, user_id: Uuid, body: CreateGdsm) -> Result<Uuid, String> {
+pub async fn create_strategy(
+    pool: &PgPool,
+    user_id: Uuid,
+    body: CreateGdsm,
+) -> Result<Uuid, String> {
     if body.name.trim().is_empty() {
         return Err("name is required".into());
     }
     if body.bankroll_usd <= Decimal::ZERO {
         return Err("bankroll must be positive".into());
     }
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
-    let account: Option<(String,)> = sqlx::query_as(
-        "SELECT account_type FROM trading_accounts WHERE id = $1 AND user_id = $2",
-    )
-    .bind(body.trading_account_id)
-    .bind(user_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
+    let account: Option<(String,)> =
+        sqlx::query_as("SELECT account_type FROM trading_accounts WHERE id = $1 AND user_id = $2")
+            .bind(body.trading_account_id)
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
     let Some((account_type,)) = account else {
         return Err("trading account not found".into());
     };
@@ -152,7 +156,9 @@ pub async fn create_strategy(pool: &PgPool, user_id: Uuid, body: CreateGdsm) -> 
 }
 
 pub async fn list_admin(pool: &PgPool) -> Result<Vec<StrategyRow>, String> {
-    let mut tx = begin_as(pool, None, "admin").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, None, "admin")
+        .await
+        .map_err(|e| e.to_string())?;
     let rows = sqlx::query_as(
         "SELECT id, user_id, trading_account_id, name, profile, status, quote_mode, sim_mode, config,
                 bankroll_usd, available_cash_usd, reserved_cash_usd, invested_capital_usd,
@@ -167,7 +173,9 @@ pub async fn list_admin(pool: &PgPool) -> Result<Vec<StrategyRow>, String> {
 }
 
 pub async fn list_strategies(pool: &PgPool, user_id: Uuid) -> Result<Vec<StrategyRow>, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
     let rows = sqlx::query_as(
         "SELECT id, user_id, trading_account_id, name, profile, status, quote_mode, sim_mode, config,
                 bankroll_usd, available_cash_usd, reserved_cash_usd, invested_capital_usd,
@@ -182,8 +190,14 @@ pub async fn list_strategies(pool: &PgPool, user_id: Uuid) -> Result<Vec<Strateg
     Ok(rows)
 }
 
-pub async fn load_selection_context(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<(GdsmConfig, Persisted), String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+pub async fn load_selection_context(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<(GdsmConfig, Persisted), String> {
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
     let row: Option<(Value, Value)> = sqlx::query_as(
         "SELECT config, engine_state FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
     )
@@ -202,7 +216,9 @@ pub async fn load_selection_context(pool: &PgPool, user_id: Uuid, id: Uuid) -> R
 }
 
 pub async fn get_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<Value, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
     let row: Option<StrategyRow> = sqlx::query_as(
         "SELECT id, user_id, trading_account_id, name, profile, status, quote_mode, sim_mode, config,
                 bankroll_usd, available_cash_usd, reserved_cash_usd, invested_capital_usd,
@@ -234,8 +250,15 @@ pub async fn get_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<Valu
     Ok(json!({ "strategy": row, "journal": journal }))
 }
 
-pub async fn patch_strategy(pool: &PgPool, user_id: Uuid, id: Uuid, body: PatchGdsm) -> Result<(), String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+pub async fn patch_strategy(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+    body: PatchGdsm,
+) -> Result<(), String> {
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
     let status: Option<String> = sqlx::query_scalar(
         "SELECT status FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL FOR UPDATE",
     )
@@ -315,8 +338,15 @@ pub(crate) fn paper_stop_transition(current: &str) -> Option<&'static str> {
     None
 }
 
-pub async fn set_status(pool: &PgPool, user_id: Uuid, id: Uuid, running: bool) -> Result<String, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+pub async fn set_status(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+    running: bool,
+) -> Result<String, String> {
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
     let row: Option<(String, Value, Value)> = sqlx::query_as(
         "SELECT status, config, engine_state FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL FOR UPDATE",
     )
@@ -366,7 +396,12 @@ pub async fn set_status(pool: &PgPool, user_id: Uuid, id: Uuid, running: bool) -
     Ok(next.into())
 }
 
-pub async fn add_market(pool: &PgPool, user_id: Uuid, id: Uuid, market: ListedMarket) -> Result<(), String> {
+pub async fn add_market(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+    market: ListedMarket,
+) -> Result<(), String> {
     let cfg = load_config(pool, user_id, id).await?;
     let now = Utc::now().timestamp();
     screen_meta(
@@ -380,12 +415,21 @@ pub async fn add_market(pool: &PgPool, user_id: Uuid, id: Uuid, market: ListedMa
         &cfg,
         now,
     )?;
-    if market.yes_token.is_empty() || market.no_token.is_empty() || market.yes_token == market.no_token {
+    if market.yes_token.is_empty()
+        || market.no_token.is_empty()
+        || market.yes_token == market.no_token
+    {
         return Err("yes and no token ids are required".into());
     }
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
     let mut persisted = lock_state(&mut tx, user_id, id).await?;
-    if persisted.universe.iter().any(|m| m.condition_id == market.condition_id) {
+    if persisted
+        .universe
+        .iter()
+        .any(|m| m.condition_id == market.condition_id)
+    {
         return Err("market already added".into());
     }
     persisted.universe.push(market);
@@ -395,11 +439,20 @@ pub async fn add_market(pool: &PgPool, user_id: Uuid, id: Uuid, market: ListedMa
     Ok(())
 }
 
-pub async fn remove_market(pool: &PgPool, user_id: Uuid, id: Uuid, condition_id: &str) -> Result<(), String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+pub async fn remove_market(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+    condition_id: &str,
+) -> Result<(), String> {
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
     let mut persisted = lock_state(&mut tx, user_id, id).await?;
     let before = persisted.universe.len();
-    persisted.universe.retain(|m| m.condition_id != condition_id);
+    persisted
+        .universe
+        .retain(|m| m.condition_id != condition_id);
     if persisted.universe.len() == before {
         return Err("market not on this strategy".into());
     }
@@ -418,7 +471,9 @@ pub async fn apply_snaps(
     snaps: &[MarketSnap],
     now: i64,
 ) -> Result<StepReport, String> {
-    let mut tx = begin_as(pool, user_id, role).await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, user_id, role)
+        .await
+        .map_err(|e| e.to_string())?;
     let owner = lock_owner(&mut tx, id).await?;
     if user_id.is_some_and(|u| u != owner) {
         return Err("strategy not found".into());
@@ -467,10 +522,22 @@ pub async fn apply_snaps(
     Ok(report)
 }
 
-pub async fn compare_modes(cfg: &GdsmConfig, bankroll: Decimal, frames: &[Vec<MarketSnap>]) -> Value {
-    let start = frames.first().and_then(|f| f.first()).map(|s| s.book_ts).unwrap_or(0);
+pub async fn compare_modes(
+    cfg: &GdsmConfig,
+    bankroll: Decimal,
+    frames: &[Vec<MarketSnap>],
+) -> Value {
+    let start = frames
+        .first()
+        .and_then(|f| f.first())
+        .map(|s| s.book_ts)
+        .unwrap_or(0);
     let mut rows = vec![];
-    for mode in [QuoteMode::Simultaneous, QuoteMode::Sequential, QuoteMode::Hybrid] {
+    for mode in [
+        QuoteMode::Simultaneous,
+        QuoteMode::Sequential,
+        QuoteMode::Hybrid,
+    ] {
         let state = replay(mode, SimMode::Conservative, cfg, bankroll, frames, start);
         rows.push(json!({
             "mode": mode_str(mode),
@@ -493,8 +560,15 @@ pub async fn compare_modes(cfg: &GdsmConfig, bankroll: Decimal, frames: &[Vec<Ma
     })
 }
 
-async fn load_row(pool: &PgPool, user_id: Option<Uuid>, role: &str, id: Uuid) -> Result<StrategyRow, String> {
-    let mut tx = begin_as(pool, user_id, role).await.map_err(|e| e.to_string())?;
+async fn load_row(
+    pool: &PgPool,
+    user_id: Option<Uuid>,
+    role: &str,
+    id: Uuid,
+) -> Result<StrategyRow, String> {
+    let mut tx = begin_as(pool, user_id, role)
+        .await
+        .map_err(|e| e.to_string())?;
     let row: Option<StrategyRow> = sqlx::query_as(
         "SELECT id, user_id, trading_account_id, name, profile, status, quote_mode, sim_mode, config,
                 bankroll_usd, available_cash_usd, reserved_cash_usd, invested_capital_usd,
@@ -523,7 +597,11 @@ async fn lock_owner(tx: &mut crate::db::Tx<'_>, id: Uuid) -> Result<Uuid, String
         .ok_or_else(|| "strategy not found".into())
 }
 
-async fn lock_state(tx: &mut crate::db::Tx<'_>, user_id: Uuid, id: Uuid) -> Result<Persisted, String> {
+async fn lock_state(
+    tx: &mut crate::db::Tx<'_>,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<Persisted, String> {
     let raw: Option<Value> = sqlx::query_scalar(
         "SELECT engine_state FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL FOR UPDATE",
     )
@@ -548,15 +626,21 @@ async fn lock_parts(
     tx: &mut crate::db::Tx<'_>,
     id: Uuid,
 ) -> Result<(String, QuoteMode, SimMode, GdsmConfig, Persisted), String> {
-    let row: Option<(String, String, String, Value, Value, Option<chrono::DateTime<Utc>>)> =
-        sqlx::query_as(
-            "SELECT status, quote_mode, sim_mode, config, engine_state, deleted_at
+    let row: Option<(
+        String,
+        String,
+        String,
+        Value,
+        Value,
+        Option<chrono::DateTime<Utc>>,
+    )> = sqlx::query_as(
+        "SELECT status, quote_mode, sim_mode, config, engine_state, deleted_at
          FROM gdsm_strategies WHERE id = $1 FOR UPDATE",
-        )
-        .bind(id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|e| e.to_string())?;
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
     let Some((status, quote, sim, cfg, state, deleted_at)) = row else {
         return Err("strategy not found".into());
     };
@@ -709,7 +793,9 @@ fn shutdown_paper_engine_for_delete(engine: &mut EngineState) {
 /// Soft-delete a GDSM paper strategy: stop worker ticks, cancel resting paper orders, release reserves.
 /// Idempotent when already deleted. Journal and selection history rows are retained.
 pub async fn delete_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<(), String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
     let acquired: bool = sqlx::query_scalar(
         "SELECT pg_try_advisory_xact_lock(hashtext('gdsm-delete:' || $1::text))",
     )
@@ -752,7 +838,15 @@ pub async fn delete_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<(
     shutdown_paper_engine_for_delete(&mut persisted.engine);
     save_locked(&mut tx, user_id, id, &persisted, "stopped").await?;
     let key = format!("delete:{id}");
-    insert_journal(&mut tx, user_id, id, "deleted", &key, json!({ "soft": true })).await?;
+    insert_journal(
+        &mut tx,
+        user_id,
+        id,
+        "deleted",
+        &key,
+        json!({ "soft": true }),
+    )
+    .await?;
     sqlx::query(
         "UPDATE gdsm_strategies SET deleted_at = now(), updated_at = now() WHERE id = $1 AND user_id = $2",
     )
@@ -779,15 +873,19 @@ pub struct SelectionLifecycleState {
     pub consecutive_failures: u32,
 }
 
-pub async fn peek_selection_interval(pool: &PgPool, strategy_id: Uuid) -> Result<Option<i64>, String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
-    let row: Option<(String, Value)> = sqlx::query_as(
-        "SELECT status, config FROM gdsm_strategies WHERE id = $1",
-    )
-    .bind(strategy_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
+pub async fn peek_selection_interval(
+    pool: &PgPool,
+    strategy_id: Uuid,
+) -> Result<Option<i64>, String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let row: Option<(String, Value)> =
+        sqlx::query_as("SELECT status, config FROM gdsm_strategies WHERE id = $1")
+            .bind(strategy_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
     let Some((status, cfg_json)) = row else {
         return Ok(None);
@@ -806,7 +904,9 @@ pub async fn load_selection_context_worker(
     pool: &PgPool,
     strategy_id: Uuid,
 ) -> Result<(GdsmConfig, Persisted), String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     let row: Option<(Value, Value)> = sqlx::query_as(
         "SELECT config, engine_state FROM gdsm_strategies WHERE id = $1 AND status = 'running' AND deleted_at IS NULL",
     )
@@ -829,7 +929,9 @@ pub async fn try_begin_selection_scan(
     interval_secs: i64,
     stale_secs: i64,
 ) -> Result<Option<Uuid>, String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     let row: Option<(String, Value, Value, Option<chrono::DateTime<Utc>>)> = sqlx::query_as(
         "SELECT status, config, selection_lifecycle, deleted_at FROM gdsm_strategies WHERE id = $1 FOR UPDATE",
     )
@@ -895,12 +997,14 @@ pub async fn try_begin_selection_scan(
     lifecycle.scan_started_at = Some(now);
     lifecycle.last_run_id = Some(run_id);
     let lifecycle_val = serde_json::to_value(&lifecycle).map_err(|e| e.to_string())?;
-    sqlx::query("UPDATE gdsm_strategies SET selection_lifecycle = $2, updated_at = now() WHERE id = $1")
-        .bind(strategy_id)
-        .bind(lifecycle_val)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+    sqlx::query(
+        "UPDATE gdsm_strategies SET selection_lifecycle = $2, updated_at = now() WHERE id = $1",
+    )
+    .bind(strategy_id)
+    .bind(lifecycle_val)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(Some(run_id))
 }
@@ -911,7 +1015,9 @@ pub async fn selection_run_owns_lock(
     strategy_id: Uuid,
     run_id: Uuid,
 ) -> Result<bool, String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     let raw: Option<Value> =
         sqlx::query_scalar("SELECT selection_lifecycle FROM gdsm_strategies WHERE id = $1")
             .bind(strategy_id)
@@ -935,7 +1041,9 @@ pub async fn finish_selection_scan(
     error: Option<String>,
     bump_failures: bool,
 ) -> Result<(), String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     sqlx::query(
         "UPDATE gdsm_selection_runs SET status = $2, finished_at = now(), stats = $3, error = $4
          WHERE id = $1 AND status = 'running'",
@@ -948,11 +1056,13 @@ pub async fn finish_selection_scan(
     .await
     .map_err(|e| e.to_string())?;
 
-    let raw: Value = sqlx::query_scalar("SELECT selection_lifecycle FROM gdsm_strategies WHERE id = $1 FOR UPDATE")
-        .bind(strategy_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+    let raw: Value = sqlx::query_scalar(
+        "SELECT selection_lifecycle FROM gdsm_strategies WHERE id = $1 FOR UPDATE",
+    )
+    .bind(strategy_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
     let mut lifecycle: SelectionLifecycleState = serde_json::from_value(raw).unwrap_or_default();
     if lifecycle.last_run_id != Some(run_id) {
         tx.commit().await.map_err(|e| e.to_string())?;
@@ -968,12 +1078,14 @@ pub async fn finish_selection_scan(
         lifecycle.consecutive_failures = 0;
     }
     let lifecycle_val = serde_json::to_value(&lifecycle).map_err(|e| e.to_string())?;
-    sqlx::query("UPDATE gdsm_strategies SET selection_lifecycle = $2, updated_at = now() WHERE id = $1")
-        .bind(strategy_id)
-        .bind(lifecycle_val)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+    sqlx::query(
+        "UPDATE gdsm_strategies SET selection_lifecycle = $2, updated_at = now() WHERE id = $1",
+    )
+    .bind(strategy_id)
+    .bind(lifecycle_val)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -991,7 +1103,9 @@ pub async fn insert_selection_decision(
     detail: Value,
     idempotency_key: &str,
 ) -> Result<(), String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     let codes = serde_json::to_value(reason_codes).map_err(|e| e.to_string())?;
     sqlx::query(
         "INSERT INTO gdsm_selection_decisions (
@@ -1029,7 +1143,9 @@ pub async fn refresh_universe_metadata_worker(
         .iter()
         .map(|m| (m.condition_id.as_str(), m))
         .collect();
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     let owner = lock_owner(&mut tx, strategy_id).await?;
     let (status, _, _, _, mut persisted) = lock_parts(&mut tx, strategy_id).await?;
     let mut updates = 0u32;
@@ -1049,8 +1165,14 @@ pub async fn refresh_universe_metadata_worker(
     Ok(updates)
 }
 
-pub async fn add_market_worker(pool: &PgPool, id: Uuid, market: ListedMarket) -> Result<(), String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+pub async fn add_market_worker(
+    pool: &PgPool,
+    id: Uuid,
+    market: ListedMarket,
+) -> Result<(), String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     let owner = lock_owner(&mut tx, id).await?;
     let (status, _, _, cfg, mut persisted) = lock_parts(&mut tx, id).await?;
     if status != "running" {
@@ -1068,10 +1190,17 @@ pub async fn add_market_worker(pool: &PgPool, id: Uuid, market: ListedMarket) ->
         &cfg,
         now,
     )?;
-    if market.yes_token.is_empty() || market.no_token.is_empty() || market.yes_token == market.no_token {
+    if market.yes_token.is_empty()
+        || market.no_token.is_empty()
+        || market.yes_token == market.no_token
+    {
         return Err("yes and no token ids are required".into());
     }
-    if persisted.universe.iter().any(|m| m.condition_id == market.condition_id) {
+    if persisted
+        .universe
+        .iter()
+        .any(|m| m.condition_id == market.condition_id)
+    {
         return Err("market already added".into());
     }
     persisted.universe.push(market);
@@ -1080,8 +1209,14 @@ pub async fn add_market_worker(pool: &PgPool, id: Uuid, market: ListedMarket) ->
     Ok(())
 }
 
-pub async fn remove_market_worker(pool: &PgPool, id: Uuid, condition_id: &str) -> Result<(), String> {
-    let mut tx = begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+pub async fn remove_market_worker(
+    pool: &PgPool,
+    id: Uuid,
+    condition_id: &str,
+) -> Result<(), String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     let owner = lock_owner(&mut tx, id).await?;
     let (status, _, _, _, mut persisted) = lock_parts(&mut tx, id).await?;
     let safe = super::selection::check_universe_remove_safe(condition_id, &persisted.engine);
@@ -1089,7 +1224,9 @@ pub async fn remove_market_worker(pool: &PgPool, id: Uuid, condition_id: &str) -
         return Err("market not safe to remove".into());
     }
     let before = persisted.universe.len();
-    persisted.universe.retain(|m| m.condition_id != condition_id);
+    persisted
+        .universe
+        .retain(|m| m.condition_id != condition_id);
     if persisted.universe.len() == before {
         return Err("market not on this strategy".into());
     }
@@ -1104,7 +1241,9 @@ pub async fn get_selection_status(pool: &PgPool, user_id: Uuid, id: Uuid) -> Res
         estimate_next_scan_at, selection_surface_label, selection_surface_status,
     };
 
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
     let row: Option<(String, Value, Value, Value)> = sqlx::query_as(
         "SELECT status, config, engine_state, selection_lifecycle
          FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
@@ -1117,7 +1256,7 @@ pub async fn get_selection_status(pool: &PgPool, user_id: Uuid, id: Uuid) -> Res
     let Some((status, cfg_json, state_json, lifecycle_json)) = row else {
         return Err("strategy not found".into());
     };
-  let cfg: GdsmConfig = serde_json::from_value(cfg_json).map_err(|e| e.to_string())?;
+    let cfg: GdsmConfig = serde_json::from_value(cfg_json).map_err(|e| e.to_string())?;
     let persisted: Persisted = persisted_from_json(state_json)?;
     let lifecycle: SelectionLifecycleState =
         serde_json::from_value(lifecycle_json).unwrap_or_default();
@@ -1133,15 +1272,20 @@ pub async fn get_selection_status(pool: &PgPool, user_id: Uuid, id: Uuid) -> Res
         lifecycle.scan_in_progress,
     );
 
-    let last_run: Option<(Uuid, String, Option<chrono::DateTime<Utc>>, Value, Option<String>)> =
-        sqlx::query_as(
-            "SELECT id, status, finished_at, stats, error FROM gdsm_selection_runs
+    let last_run: Option<(
+        Uuid,
+        String,
+        Option<chrono::DateTime<Utc>>,
+        Value,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT id, status, finished_at, stats, error FROM gdsm_selection_runs
              WHERE strategy_id = $1 ORDER BY started_at DESC LIMIT 1",
-        )
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
 
     let decision_counts: (i64, i64, i64) = sqlx::query_as(
         "SELECT
@@ -1162,27 +1306,32 @@ pub async fn get_selection_status(pool: &PgPool, user_id: Uuid, id: Uuid) -> Res
         Option<Decimal>,
         Value,
         chrono::DateTime<Utc>,
-    )> =
-        sqlx::query_as(
-            "SELECT condition_id, action, tier, score, detail, created_at
+    )> = sqlx::query_as(
+        "SELECT condition_id, action, tier, score, detail, created_at
              FROM gdsm_selection_decisions WHERE strategy_id = $1
              ORDER BY created_at DESC LIMIT 30",
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
 
-    let recent_runs: Vec<(Uuid, String, chrono::DateTime<Utc>, Option<chrono::DateTime<Utc>>, Value, Option<String>)> =
-        sqlx::query_as(
-            "SELECT id, status, started_at, finished_at, stats, error
+    let recent_runs: Vec<(
+        Uuid,
+        String,
+        chrono::DateTime<Utc>,
+        Option<chrono::DateTime<Utc>>,
+        Value,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT id, status, started_at, finished_at, stats, error
              FROM gdsm_selection_runs WHERE strategy_id = $1
              ORDER BY started_at DESC LIMIT 10",
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
 
     tx.commit().await.map_err(|e| e.to_string())?;
 
@@ -1301,6 +1450,7 @@ mod delete_tests {
             id: "o1".into(),
             condition_id: "c1".into(),
             leg: Leg::Yes,
+            side: crate::gdsm::OrderSide::Buy,
             limit: Decimal::new(10, 2),
             original_shares: Decimal::ONE,
             filled_shares: Decimal::ZERO,
@@ -1313,18 +1463,23 @@ mod delete_tests {
         });
         state.capital.reserved = Decimal::ONE;
         state.capital.available = Decimal::from(9_999);
-        state.pending_replaces.push(crate::gdsm::engine::PendingReplace {
-            condition_id: "c1".into(),
-            leg: Leg::Yes,
-            limit: Decimal::new(11, 2),
-            queued_ts: 1,
-            target_shares: Some(Decimal::ONE),
-            replaces_order_id: Some("o1".into()),
-        });
+        state
+            .pending_replaces
+            .push(crate::gdsm::engine::PendingReplace {
+                condition_id: "c1".into(),
+                leg: Leg::Yes,
+                limit: Decimal::new(11, 2),
+                queued_ts: 1,
+                target_shares: Some(Decimal::ONE),
+                replaces_order_id: Some("o1".into()),
+            });
         shutdown_paper_engine_for_delete(&mut state);
         assert_eq!(state.capital.reserved, Decimal::ZERO);
         assert_eq!(state.capital.available, Decimal::from(10_000));
-        assert!(state.orders.iter().all(|o| o.status == OrderStatus::Cancelled));
+        assert!(state
+            .orders
+            .iter()
+            .all(|o| o.status == OrderStatus::Cancelled));
         assert!(state.pending_replaces.is_empty());
         assert!(state.reprice_trackers.is_empty());
         assert!(state.capital.identity_ok());
@@ -1339,7 +1494,9 @@ mod delete_tests {
         assert!(delete_blocked_by_inventory(&state).is_some());
         state.capital.invested = Decimal::ZERO;
 
-        state.markets.insert("c1".into(), Inventory::new("c1", "eg", "t"));
+        state
+            .markets
+            .insert("c1".into(), Inventory::new("c1", "eg", "t"));
         state.markets.get_mut("c1").unwrap().yes_shares = Decimal::ONE;
         assert!(delete_blocked_by_inventory(&state).is_some());
     }

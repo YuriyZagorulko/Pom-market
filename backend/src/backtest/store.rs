@@ -129,14 +129,24 @@ pub async fn cancel_run(pool: &PgPool, user_id: Uuid, id: Uuid) -> anyhow::Resul
 
 pub fn strategy_from_config(config: &Value) -> StrategySnap {
     StrategySnap {
-        strategy_id: config.get("strategy_id").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        strategy_id: config
+            .get("strategy_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
         sizing_mode: json_str(config, "sizing_mode"),
         fixed_amount_usd: json_dec(config, "fixed_amount_usd"),
         proportion: json_dec(config, "proportion"),
         multiplier: json_dec(config, "multiplier"),
         allocated_capital_usd: json_dec(config, "allocated_capital_usd").unwrap_or(Decimal::ZERO),
-        max_slippage_bps: config.get("max_slippage_bps").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-        copy_small_buys_1to1: config.get("copy_small_buys_1to1").and_then(|v| v.as_bool()).unwrap_or(false),
+        max_slippage_bps: config
+            .get("max_slippage_bps")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0) as i32,
+        copy_small_buys_1to1: config
+            .get("copy_small_buys_1to1")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         small_buy_threshold_usd: json_dec(config, "small_buy_threshold_usd"),
         source_trader_equity_usd: None,
         source_open_positions_value_usd: None,
@@ -156,13 +166,18 @@ pub fn sample_coverage(from_ms: i64, to_ms: i64) -> super::provider::Coverage {
 }
 
 fn json_str(v: &Value, key: &str) -> String {
-    v.get(key).and_then(|x| x.as_str()).unwrap_or_default().to_string()
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn json_dec(v: &Value, key: &str) -> Option<Decimal> {
-    v.get(key).and_then(|x| x.as_str().and_then(|s| s.parse().ok()).or_else(|| {
-        x.as_f64().and_then(|n| Decimal::from_f64_retain(n))
-    }))
+    v.get(key).and_then(|x| {
+        x.as_str()
+            .and_then(|s| s.parse().ok())
+            .or_else(|| x.as_f64().and_then(|n| Decimal::from_f64_retain(n)))
+    })
 }
 
 pub fn report_json(report: &RunReport) -> Value {

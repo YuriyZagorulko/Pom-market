@@ -405,10 +405,7 @@ impl PublicClient {
     /// CLOB market metadata including resolution (`tokens[].winner`, `closed`).
     /// `GET /v2/user-stats?user=`
     pub async fn user_stats(&self, wallet: &str) -> Result<Value, String> {
-        let url = format!(
-            "{}/v2/user-stats",
-            self.data_api.trim_end_matches('/')
-        );
+        let url = format!("{}/v2/user-stats", self.data_api.trim_end_matches('/'));
         let response = self
             .send_with_retry(self.http.get(url).query(&[("user", wallet)]))
             .await?;
@@ -419,11 +416,7 @@ impl PublicClient {
     }
 
     /// `GET /v2/user-pnl?user=&interval=`
-    pub async fn user_pnl_series(
-        &self,
-        wallet: &str,
-        interval: &str,
-    ) -> Result<Value, String> {
+    pub async fn user_pnl_series(&self, wallet: &str, interval: &str) -> Result<Value, String> {
         let url = format!("{}/v2/user-pnl", self.data_api.trim_end_matches('/'));
         let response = self
             .send_with_retry(
@@ -440,10 +433,7 @@ impl PublicClient {
 
     /// `GET /v2/user-volume?user=`
     pub async fn user_volume(&self, wallet: &str) -> Result<Value, String> {
-        let url = format!(
-            "{}/v2/user-volume",
-            self.data_api.trim_end_matches('/')
-        );
+        let url = format!("{}/v2/user-volume", self.data_api.trim_end_matches('/'));
         let response = self
             .send_with_retry(self.http.get(url).query(&[("user", wallet)]))
             .await?;
@@ -509,8 +499,15 @@ pub struct MarketResolution {
 }
 
 /// Resolve payout for a held outcome token from CLOB market JSON.
-pub fn resolution_for_token(market: &Value, token_id: &str, held_outcome: Option<&str>) -> MarketResolution {
-    let closed = market.get("closed").and_then(|v| v.as_bool()).unwrap_or(false);
+pub fn resolution_for_token(
+    market: &Value,
+    token_id: &str,
+    held_outcome: Option<&str>,
+) -> MarketResolution {
+    let closed = market
+        .get("closed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let tokens = market
         .get("tokens")
         .and_then(|v| v.as_array())
@@ -533,7 +530,9 @@ pub fn resolution_for_token(market: &Value, token_id: &str, held_outcome: Option
             .map(|id| id == token_id)
             .unwrap_or(false)
     });
-    let winner_set = tokens.iter().any(|t| t.get("winner").and_then(|v| v.as_bool()) == Some(true));
+    let winner_set = tokens
+        .iter()
+        .any(|t| t.get("winner").and_then(|v| v.as_bool()) == Some(true));
     if !closed {
         return MarketResolution {
             kind: MarketResolutionKind::Active,
@@ -561,7 +560,9 @@ pub fn resolution_for_token(market: &Value, token_id: &str, held_outcome: Option
             winning_outcome: None,
         };
     }
-    let win_token = tokens.iter().find(|t| t.get("winner").and_then(|v| v.as_bool()) == Some(true));
+    let win_token = tokens
+        .iter()
+        .find(|t| t.get("winner").and_then(|v| v.as_bool()) == Some(true));
     let winning_outcome = win_token
         .and_then(|t| t.get("outcome").and_then(|v| v.as_str()))
         .map(str::to_string);

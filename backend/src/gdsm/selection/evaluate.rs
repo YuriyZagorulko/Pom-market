@@ -4,14 +4,18 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use super::super::audit::dec_str;
-use super::super::engine::{screen_market_checks, screen_meta, GdsmConfig, EngineState, MarketSnap};
+use super::super::engine::{
+    screen_market_checks, screen_meta, EngineState, GdsmConfig, MarketSnap,
+};
 use super::super::store::ListedMarket;
 use super::codes::{self, meta_code_from_err};
 use super::score::{
-    self, classify_tape, compute_score_factors, economics_for_selection, cap_tier_for_tape, tier_from_score,
-    ScoreFactor, Tier,
+    self, cap_tier_for_tape, classify_tape, compute_score_factors, economics_for_selection,
+    tier_from_score, ScoreFactor, Tier,
 };
-use super::universe::{check_universe_add, check_universe_remove_safe, UniverseAddVerdict, UniverseRemoveVerdict};
+use super::universe::{
+    check_universe_add, check_universe_remove_safe, UniverseAddVerdict, UniverseRemoveVerdict,
+};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CandidateEvaluation {
@@ -102,7 +106,11 @@ pub fn evaluate_candidate(input: EvaluateInput<'_>) -> CandidateEvaluation {
         passed_checks.push("market_metadata".into());
     }
 
-    let horizon_days = input.market.end_ts.checked_sub(input.now).map(|s| s / 86_400);
+    let horizon_days = input
+        .market
+        .end_ts
+        .checked_sub(input.now)
+        .map(|s| s / 86_400);
 
     let empty_verdict = UniverseAddVerdict {
         can_add: false,
@@ -208,7 +216,8 @@ pub fn evaluate_candidate(input: EvaluateInput<'_>) -> CandidateEvaluation {
         );
     }
 
-    let universe_add = check_universe_add(input.market, snap, input.cfg, input.state, input.universe);
+    let universe_add =
+        check_universe_add(input.market, snap, input.cfg, input.state, input.universe);
 
     let econ = economics_for_selection(snap, input.cfg, input.state);
     if econ.yes_bid.is_none() || econ.no_bid.is_none() {
@@ -277,19 +286,21 @@ pub fn evaluate_candidate(input: EvaluateInput<'_>) -> CandidateEvaluation {
         final_score = None;
     }
 
-    let pair_headroom = econ.all_in_resting.map(|all_in| dec_str(input.cfg.max_pair_cost - all_in));
+    let pair_headroom = econ
+        .all_in_resting
+        .map(|all_in| dec_str(input.cfg.max_pair_cost - all_in));
     let summary = match tier {
-            Tier::Excellent => "Excellent dual-sided opportunity at resting bids",
-            Tier::Good => "Good economics; meets pair_ok",
-            Tier::Moderate => "Moderate score; review execution and capital before add",
-            Tier::Rejected => {
-                if !econ.pair_ok {
-                    "Rejected: pair economics fail at resting bids".into()
-                } else {
-                    "Rejected: score or tier thresholds".into()
-                }
+        Tier::Excellent => "Excellent dual-sided opportunity at resting bids",
+        Tier::Good => "Good economics; meets pair_ok",
+        Tier::Moderate => "Moderate score; review execution and capital before add",
+        Tier::Rejected => {
+            if !econ.pair_ok {
+                "Rejected: pair economics fail at resting bids".into()
+            } else {
+                "Rejected: score or tier thresholds".into()
             }
-        };
+        }
+    };
 
     CandidateEvaluation {
         condition_id: input.market.condition_id.clone(),
@@ -428,7 +439,10 @@ mod tests {
             universe: &universe,
             now,
         });
-        assert!(matches!(md.tier, Tier::Moderate | Tier::Rejected | Tier::Good));
+        assert!(matches!(
+            md.tier,
+            Tier::Moderate | Tier::Rejected | Tier::Good
+        ));
 
         let rj = evaluate_candidate(EvaluateInput {
             market: &listed_from_snap(&rejected_thin_snap(now)),

@@ -2,18 +2,32 @@ mod common;
 mod test_support;
 
 use common::TestApi;
-use pommarket::trading_control::{pipeline_blocked_combined, STATE_KILL_SWITCH, STATE_NORMAL, STATE_SOFT_CLOSE};
+use pommarket::trading_control::{
+    pipeline_blocked_combined, STATE_KILL_SWITCH, STATE_NORMAL, STATE_SOFT_CLOSE,
+};
 use serde_json::json;
 use uuid::Uuid;
 
 #[test]
 fn strategy_kill_combined_with_account_normal() {
     assert_eq!(
-        pipeline_blocked_combined(STATE_NORMAL, STATE_KILL_SWITCH, true, false, "paper_trading"),
+        pipeline_blocked_combined(
+            STATE_NORMAL,
+            STATE_KILL_SWITCH,
+            true,
+            false,
+            "paper_trading"
+        ),
         Some("emergency_stop")
     );
     assert_eq!(
-        pipeline_blocked_combined(STATE_NORMAL, STATE_KILL_SWITCH, false, false, "paper_trading"),
+        pipeline_blocked_combined(
+            STATE_NORMAL,
+            STATE_KILL_SWITCH,
+            false,
+            false,
+            "paper_trading"
+        ),
         Some("emergency_stop")
     );
 }
@@ -24,7 +38,14 @@ fn account_soft_close_blocks_strategy_normal_buy() {
         pipeline_blocked_combined(STATE_SOFT_CLOSE, STATE_NORMAL, true, false, "paper_trading"),
         Some("soft_close_no_buy")
     );
-    assert!(pipeline_blocked_combined(STATE_SOFT_CLOSE, STATE_NORMAL, false, false, "paper_trading").is_none());
+    assert!(pipeline_blocked_combined(
+        STATE_SOFT_CLOSE,
+        STATE_NORMAL,
+        false,
+        false,
+        "paper_trading"
+    )
+    .is_none());
 }
 
 #[test]
@@ -33,7 +54,14 @@ fn strategy_soft_close_allows_sell() {
         pipeline_blocked_combined(STATE_NORMAL, STATE_SOFT_CLOSE, true, false, "paper_trading"),
         Some("soft_close_no_buy")
     );
-    assert!(pipeline_blocked_combined(STATE_NORMAL, STATE_SOFT_CLOSE, false, false, "paper_trading").is_none());
+    assert!(pipeline_blocked_combined(
+        STATE_NORMAL,
+        STATE_SOFT_CLOSE,
+        false,
+        false,
+        "paper_trading"
+    )
+    .is_none());
 }
 
 #[tokio::test]
@@ -121,13 +149,12 @@ async fn strategy_trading_control_api_smoke() {
     let mut wtx = pommarket::db::begin_as(&api.worker, None, "worker")
         .await
         .unwrap();
-    let st: String = sqlx::query_scalar(
-        "SELECT trading_control_state FROM copy_strategies WHERE id = $1",
-    )
-    .bind(strategy)
-    .fetch_one(&mut *wtx)
-    .await
-    .unwrap();
+    let st: String =
+        sqlx::query_scalar("SELECT trading_control_state FROM copy_strategies WHERE id = $1")
+            .bind(strategy)
+            .fetch_one(&mut *wtx)
+            .await
+            .unwrap();
     wtx.commit().await.unwrap();
     assert_eq!(st, "kill_switch");
 

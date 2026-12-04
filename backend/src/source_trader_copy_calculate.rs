@@ -84,8 +84,8 @@ pub struct CalculateRequest {
     pub to: Option<String>,
     /// Target trade-count coverage 0–1 (e.g. 0.9). Optional — defaults from `target_coverage_percent`.
     pub target_coverage: Option<Decimal>,
-  #[serde(default)]
-  pub target_coverage_percent: Option<u8>,
+    #[serde(default)]
+    pub target_coverage_percent: Option<u8>,
     #[serde(default)]
     pub slippage_bps: Option<u32>,
     #[serde(default)]
@@ -344,7 +344,9 @@ impl SkipTally {
             "invalid_trade" => self.invalid_trade += 1,
             _ => self.insufficient_shares += 1,
         }
-        let e = reasons_out.entry(reason.into()).or_insert((0, Decimal::ZERO));
+        let e = reasons_out
+            .entry(reason.into())
+            .or_insert((0, Decimal::ZERO));
         e.0 += 1;
         e.1 += leader_notional;
     }
@@ -452,8 +454,7 @@ pub fn probe_capital(
     period_start: DateTime<Utc>,
     period_end: DateTime<Utc>,
 ) -> Decimal {
-    let (p0, p1) =
-        sim_period_bounds_trades_cashflows(trades, cashflows, period_start, period_end);
+    let (p0, p1) = sim_period_bounds_trades_cashflows(trades, cashflows, period_start, period_end);
     let buy_sum: Decimal = trades
         .iter()
         .filter(|t| t.side == "buy")
@@ -494,8 +495,7 @@ pub fn coverage_limits_at_k_one(
             max_copyable_at_k_one_at_k_one: Decimal::ZERO,
         };
     }
-    let (p0, p1) =
-        sim_period_bounds_trades_cashflows(trades, cashflows, period_start, period_end);
+    let (p0, p1) = sim_period_bounds_trades_cashflows(trades, cashflows, period_start, period_end);
     let m = simulate_trades(
         trades,
         cashflows,
@@ -535,8 +535,7 @@ pub fn min_capital_at_k_one(
     period_end: DateTime<Utc>,
 ) -> (Decimal, SimulationMetrics) {
     const K_ONE: Decimal = Decimal::ONE;
-    let (p0, p1) =
-        sim_period_bounds_trades_cashflows(trades, cashflows, period_start, period_end);
+    let (p0, p1) = sim_period_bounds_trades_cashflows(trades, cashflows, period_start, period_end);
     let mut hi = probe_capital(
         trades,
         cashflows,
@@ -549,15 +548,34 @@ pub fn min_capital_at_k_one(
     let mut lo = Decimal::ZERO;
 
     if max_cov_at_k_one + lit("0.000001") < target {
-        let at_hi =
-            simulate_trades(trades, cashflows, hi, K_ONE, slippage_bps, fee_bps, min_order_usd, p0, p1);
+        let at_hi = simulate_trades(
+            trades,
+            cashflows,
+            hi,
+            K_ONE,
+            slippage_bps,
+            fee_bps,
+            min_order_usd,
+            p0,
+            p1,
+        );
         return (Decimal::ZERO, at_hi);
     }
 
     let steps = capital_search_steps(trades.len());
     for _ in 0..steps {
         let mid = ((lo + hi) / Decimal::TWO).round_dp(2);
-        let m = simulate_trades(trades, cashflows, mid, K_ONE, slippage_bps, fee_bps, min_order_usd, p0, p1);
+        let m = simulate_trades(
+            trades,
+            cashflows,
+            mid,
+            K_ONE,
+            slippage_bps,
+            fee_bps,
+            min_order_usd,
+            p0,
+            p1,
+        );
         if coverage_vs_target(&m) + lit("0.000001") >= target {
             hi = mid;
         } else {
@@ -565,8 +583,17 @@ pub fn min_capital_at_k_one(
         }
     }
     let capital = hi.round_dp(2);
-    let metrics =
-        simulate_trades(trades, cashflows, capital, K_ONE, slippage_bps, fee_bps, min_order_usd, p0, p1);
+    let metrics = simulate_trades(
+        trades,
+        cashflows,
+        capital,
+        K_ONE,
+        slippage_bps,
+        fee_bps,
+        min_order_usd,
+        p0,
+        p1,
+    );
     (capital, metrics)
 }
 
@@ -635,8 +662,7 @@ pub fn min_capital_for_coefficient(
     period_end: DateTime<Utc>,
 ) -> Decimal {
     let k = coefficient.max(Decimal::ZERO);
-    let (p0, p1) =
-        sim_period_bounds_trades_cashflows(trades, cashflows, period_start, period_end);
+    let (p0, p1) = sim_period_bounds_trades_cashflows(trades, cashflows, period_start, period_end);
     let mut hi = probe_capital(
         trades,
         cashflows,
@@ -650,7 +676,17 @@ pub fn min_capital_for_coefficient(
     let steps = capital_search_steps(trades.len());
     for _ in 0..steps {
         let mid = ((lo + hi) / Decimal::TWO).round_dp(2);
-        let m = simulate_trades(trades, cashflows, mid, k, slippage_bps, fee_bps, min_order_usd, p0, p1);
+        let m = simulate_trades(
+            trades,
+            cashflows,
+            mid,
+            k,
+            slippage_bps,
+            fee_bps,
+            min_order_usd,
+            p0,
+            p1,
+        );
         if coverage_vs_target(&m) + lit("0.000001") >= target {
             hi = mid;
         } else {
@@ -660,7 +696,10 @@ pub fn min_capital_for_coefficient(
     hi.round_dp(2)
 }
 
-fn build_minimum_order_diagnostics(trades: &[HistTrade], min_order_usd: Decimal) -> MinimumOrderDiagnostics {
+fn build_minimum_order_diagnostics(
+    trades: &[HistTrade],
+    min_order_usd: Decimal,
+) -> MinimumOrderDiagnostics {
     let smallest = trades
         .iter()
         .filter(|t| !is_invalid_trade(t) && t.side == "buy")
@@ -705,8 +744,7 @@ fn at_capital_snapshot(
     period_start: DateTime<Utc>,
     period_end: DateTime<Utc>,
 ) -> AtAvailableCapital {
-    let (p0, p1) =
-        sim_period_bounds_trades_cashflows(trades, cashflows, period_start, period_end);
+    let (p0, p1) = sim_period_bounds_trades_cashflows(trades, cashflows, period_start, period_end);
     let m = simulate_trades(
         trades,
         cashflows,
@@ -738,8 +776,7 @@ pub fn compute_scaling(
     period_start: DateTime<Utc>,
     period_end: DateTime<Utc>,
 ) -> CalculateScaling {
-    let (p0, p1) =
-        sim_period_bounds_trades_cashflows(trades, cashflows, period_start, period_end);
+    let (p0, p1) = sim_period_bounds_trades_cashflows(trades, cashflows, period_start, period_end);
     let exclusions = analyze_trade_universe(trades, min_order_usd);
     let probe_cap = probe_capital(
         trades,
@@ -786,8 +823,8 @@ pub fn compute_scaling(
         };
     }
 
-  if exclusions.copyable_at_k_one == 0 {
-    return CalculateScaling {
+    if exclusions.copyable_at_k_one == 0 {
+        return CalculateScaling {
       status: CalculateStatus::TargetUnreachable,
       capital_divisor: None,
       recommended_copy_coefficient: None,
@@ -804,7 +841,7 @@ pub fn compute_scaling(
       at_available_capital: empty_at_capital(),
       minimum_order_diagnostics: min_diag,
     };
-  }
+    }
 
     let max_cov = probe_metrics.trade_coverage_copyable_at_k_one;
     let tol = lit("0.000001");
@@ -896,9 +933,7 @@ pub fn compute_scaling(
             reference_at_k_one: reference_from_simulation(Decimal::ZERO, &probe_metrics),
             event_breakdown: probe_metrics.event_breakdown.clone(),
             max_achievable_trade_coverage: max_cov.round_dp(6),
-            user_message: Some(
-                "Could not estimate required capital for this target.".into(),
-            ),
+            user_message: Some("Could not estimate required capital for this target.".into()),
             exclusions,
             coverage_limits,
             at_available_capital,
@@ -1029,7 +1064,8 @@ pub fn simulate_trades(
                 let lot = lots.get(&token);
                 plan_exit(
                     lot.map(|l| l.open_shares).unwrap_or(Decimal::ZERO),
-                    lot.map(|l| l.source_observed_shares).unwrap_or(Decimal::ZERO),
+                    lot.map(|l| l.source_observed_shares)
+                        .unwrap_or(Decimal::ZERO),
                     cf.size_shares,
                     lot.map(|l| l.pending_exit_shares).unwrap_or(Decimal::ZERO),
                     Decimal::ONE,
@@ -1063,9 +1099,9 @@ pub fn simulate_trades(
                 };
                 lot.open_shares -= sold;
                 lot.cost_basis_usd = (lot.cost_basis_usd - released).max(Decimal::ZERO);
-                lot.source_observed_shares =
-                    (lot.source_observed_shares - cf.size_shares.min(lot.source_observed_shares))
-                        .max(Decimal::ZERO);
+                lot.source_observed_shares = (lot.source_observed_shares
+                    - cf.size_shares.min(lot.source_observed_shares))
+                .max(Decimal::ZERO);
                 lot.pending_exit_shares = plan.pending_exit_shares;
             }
             cash += proceeds;
@@ -1089,7 +1125,10 @@ pub fn simulate_trades(
         let HistEvent::Trade(t) = ev else {
             continue;
         };
-        if t.notional_usd <= Decimal::ZERO || t.price <= Decimal::ZERO || t.size_shares <= Decimal::ZERO {
+        if t.notional_usd <= Decimal::ZERO
+            || t.price <= Decimal::ZERO
+            || t.size_shares <= Decimal::ZERO
+        {
             skipped += 1;
             skipped_notional += t.notional_usd;
             _tally.record("invalid_trade", t.notional_usd, &mut reason_map);
@@ -1139,7 +1178,8 @@ pub fn simulate_trades(
                 let lot = lots.get(&token);
                 plan_exit(
                     lot.map(|l| l.open_shares).unwrap_or(Decimal::ZERO),
-                    lot.map(|l| l.source_observed_shares).unwrap_or(Decimal::ZERO),
+                    lot.map(|l| l.source_observed_shares)
+                        .unwrap_or(Decimal::ZERO),
                     t.size_shares,
                     lot.map(|l| l.pending_exit_shares).unwrap_or(Decimal::ZERO),
                     t.price,
@@ -1203,7 +1243,9 @@ pub fn simulate_trades(
     } else {
         Decimal::ZERO
     };
-    let valid = universe.source_trades.saturating_sub(universe.invalid_trades);
+    let valid = universe
+        .source_trades
+        .saturating_sub(universe.invalid_trades);
     let trade_cov_valid = if valid > 0 {
         Decimal::from(copied) / Decimal::from(valid)
     } else {
@@ -1219,7 +1261,10 @@ pub fn simulate_trades(
     } else {
         Decimal::ZERO
     };
-    let open_positions_end = lots.values().filter(|l| l.open_shares > Decimal::ZERO).count() as u64;
+    let open_positions_end = lots
+        .values()
+        .filter(|l| l.open_shares > Decimal::ZERO)
+        .count() as u64;
     let open_cost: Decimal = lots.values().map(|l| l.cost_basis_usd).sum();
 
     SimulationMetrics {
@@ -1265,8 +1310,7 @@ pub fn max_coefficient_for_target(
     period_start: DateTime<Utc>,
     period_end: DateTime<Utc>,
 ) -> Decimal {
-    let (p0, p1) =
-        sim_period_bounds_trades_cashflows(trades, cashflows, period_start, period_end);
+    let (p0, p1) = sim_period_bounds_trades_cashflows(trades, cashflows, period_start, period_end);
     let mut lo = Decimal::ZERO;
     let mut hi = Decimal::ONE;
     let steps = k_search_steps(trades.len());
@@ -1302,8 +1346,7 @@ pub fn min_capital_for_target(
     period_start: DateTime<Utc>,
     period_end: DateTime<Utc>,
 ) -> (Decimal, Decimal, SimulationMetrics) {
-    let (p0, p1) =
-        sim_period_bounds_trades_cashflows(trades, cashflows, period_start, period_end);
+    let (p0, p1) = sim_period_bounds_trades_cashflows(trades, cashflows, period_start, period_end);
     let mut hi = probe_capital(
         trades,
         cashflows,
@@ -1463,15 +1506,7 @@ pub fn compute_calculate_response(
     min_order: Decimal,
 ) -> CalculateResponse {
     let scaling = compute_scaling(
-        &trades,
-        &cashflows,
-        capital,
-        target,
-        slip_apply,
-        fee_bps,
-        min_order,
-        start,
-        end,
+        &trades, &cashflows, capital, target, slip_apply, fee_bps, min_order, start, end,
     );
 
     let (buy_count, sell_count) = trades.iter().fold((0u64, 0u64), |(b, s), t| {
@@ -1596,8 +1631,7 @@ pub async fn fetch_calculate_cache_meta(
     from: Option<&str>,
     to: Option<&str>,
 ) -> anyhow::Result<CalculateCacheMeta> {
-    let (start, end, _) =
-        resolve_trader_period(period, from, to)?;
+    let (start, end, _) = resolve_trader_period(period, from, to)?;
 
     let mut tx = begin_as(pool, Some(user_id), "user").await?;
     let exists: bool = sqlx::query_scalar(
@@ -1645,7 +1679,11 @@ pub async fn fetch_calculate_cache_meta(
 
     let trades_in_period = trades_in_period.max(0) as u64;
     Ok(CalculateCacheMeta {
-        cache_fingerprint: build_cache_fingerprint(backfill_complete, cache_newest, trades_in_period),
+        cache_fingerprint: build_cache_fingerprint(
+            backfill_complete,
+            cache_newest,
+            trades_in_period,
+        ),
         backfill_complete,
         cache_newest,
         trades_in_period,
@@ -1658,8 +1696,11 @@ pub async fn run_calculate(
     source_trader_id: Uuid,
     req: &CalculateRequest,
 ) -> anyhow::Result<CalculateResponse> {
-    let (start, end, _label) =
-        resolve_trader_period(req.period.as_deref(), req.from.as_deref(), req.to.as_deref())?;
+    let (start, end, _label) = resolve_trader_period(
+        req.period.as_deref(),
+        req.from.as_deref(),
+        req.to.as_deref(),
+    )?;
     let target = target_from_request(req);
     let slip_apply = req.slippage_bps.unwrap_or(500);
     let fee_bps = if req.use_fee_estimate.unwrap_or(true) {
@@ -1759,7 +1800,7 @@ pub async fn run_calculate(
     tx.commit().await?;
 
     let capital = req.available_capital_usd.max(Decimal::ZERO);
-  let response = tokio::task::spawn_blocking(move || {
+    let response = tokio::task::spawn_blocking(move || {
         compute_calculate_response(
             trades,
             cashflows,
@@ -1788,10 +1829,18 @@ mod tests {
     use chrono::TimeZone;
 
     fn ts(s: &str) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap() + chrono::Duration::seconds(s.parse().unwrap())
+        Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
+            + chrono::Duration::seconds(s.parse().unwrap())
     }
 
-    fn mk(side: &str, token: &str, usd: Decimal, price: Decimal, shares: Decimal, sec: i64) -> HistTrade {
+    fn mk(
+        side: &str,
+        token: &str,
+        usd: Decimal,
+        price: Decimal,
+        shares: Decimal,
+        sec: i64,
+    ) -> HistTrade {
         HistTrade {
             event_ts: ts(&sec.to_string()),
             side: side.into(),
@@ -1867,7 +1916,15 @@ mod tests {
             mk("buy", "t1", lit("50"), lit("0.5"), lit("100"), 2),
             mk("sell", "t1", lit("75"), lit("0.5"), lit("150"), 3),
         ];
-        let m = sim(&trades, NO_CF, lit("1000"), lit("0.1"), 0, Decimal::ZERO, Decimal::ONE);
+        let m = sim(
+            &trades,
+            NO_CF,
+            lit("1000"),
+            lit("0.1"),
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert!(m.copied_trades >= 2);
         assert!(m.peak_capital_utilization_usd > Decimal::ZERO);
         assert!(m.trade_coverage > Decimal::ZERO);
@@ -1876,7 +1933,15 @@ mod tests {
     #[test]
     fn insufficient_capital_skips() {
         let trades = vec![mk("buy", "t1", lit("500"), lit("0.5"), lit("1000"), 1)];
-        let m = sim(&trades, NO_CF, lit("10"), lit("0.5"), 0, Decimal::ZERO, Decimal::ONE);
+        let m = sim(
+            &trades,
+            NO_CF,
+            lit("10"),
+            lit("0.5"),
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert_eq!(m.copied_trades, 0);
         assert_eq!(m.skipped_trades, 1);
         assert!(m
@@ -1891,7 +1956,15 @@ mod tests {
             mk("buy", "t1", lit("10"), lit("0.5"), lit("20"), 1),
             mk("buy", "t2", lit("1000"), lit("0.5"), lit("2000"), 2),
         ];
-        let m = sim(&trades, NO_CF, lit("50"), Decimal::ONE, 0, Decimal::ZERO, Decimal::ONE);
+        let m = sim(
+            &trades,
+            NO_CF,
+            lit("50"),
+            Decimal::ONE,
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert!(m.trade_coverage != m.notional_coverage || m.copied_trades == 1);
     }
 
@@ -1933,15 +2006,39 @@ mod tests {
             mk("buy", "t1", lit("400"), lit("0.5"), lit("800"), 1),
             mk("buy", "t2", lit("400"), lit("0.5"), lit("800"), 2),
         ];
-        let m = sim(&trades, NO_CF, lit("250"), lit("0.5"), 0, Decimal::ZERO, Decimal::ONE);
+        let m = sim(
+            &trades,
+            NO_CF,
+            lit("250"),
+            lit("0.5"),
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert_eq!(m.copied_trades, 1);
     }
 
     #[test]
     fn slippage_reduces_coverage() {
         let trades = vec![mk("buy", "t1", lit("100"), lit("0.5"), lit("200"), 1)];
-        let plain = sim(&trades, NO_CF, lit("100"), lit("0.5"), 0, Decimal::ZERO, Decimal::ONE);
-        let slip = sim(&trades, NO_CF, lit("100"), lit("0.5"), 500, Decimal::ZERO, Decimal::ONE);
+        let plain = sim(
+            &trades,
+            NO_CF,
+            lit("100"),
+            lit("0.5"),
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
+        let slip = sim(
+            &trades,
+            NO_CF,
+            lit("100"),
+            lit("0.5"),
+            500,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert!(slip.estimated_slippage_usd > Decimal::ZERO);
         assert!(slip.copied_trades <= plain.copied_trades);
     }
@@ -1953,7 +2050,15 @@ mod tests {
             mk("buy", "t2", lit("100"), lit("0.5"), lit("200"), 2),
             mk("buy", "t3", lit("100"), lit("0.5"), lit("200"), 3),
         ];
-        let m = sim(&trades, NO_CF, lit("150"), Decimal::ONE, 0, Decimal::ZERO, Decimal::ONE);
+        let m = sim(
+            &trades,
+            NO_CF,
+            lit("150"),
+            Decimal::ONE,
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert_eq!(m.copied_trades, 1);
         assert!(m.max_simultaneous_exposure_usd > Decimal::ZERO);
     }
@@ -1964,42 +2069,57 @@ mod tests {
             mk("buy", "t1", lit("200"), lit("0.5"), lit("400"), 1),
             mk("sell", "t1", lit("100"), lit("0.5"), lit("200"), 2),
         ];
-        let m = sim(&trades, NO_CF, lit("500"), lit("0.5"), 0, Decimal::ZERO, Decimal::ONE);
+        let m = sim(
+            &trades,
+            NO_CF,
+            lit("500"),
+            lit("0.5"),
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert_eq!(m.copied_trades, 2);
         assert!(m.peak_capital_utilization_usd > Decimal::ZERO);
     }
 
     #[test]
-  #[ignore = "local perf smoke — not CI"]
-  fn perf_three_thousand_trades_completes_under_budget() {
-    use std::time::Instant;
-    let mut trades = Vec::new();
-    for i in 0..3000 {
-      let token = if i % 2 == 0 { "t1" } else { "t2" };
-      trades.push(mk("buy", token, lit("50"), lit("0.5"), lit("100"), i as i64));
+    #[ignore = "local perf smoke — not CI"]
+    fn perf_three_thousand_trades_completes_under_budget() {
+        use std::time::Instant;
+        let mut trades = Vec::new();
+        for i in 0..3000 {
+            let token = if i % 2 == 0 { "t1" } else { "t2" };
+            trades.push(mk(
+                "buy",
+                token,
+                lit("50"),
+                lit("0.5"),
+                lit("100"),
+                i as i64,
+            ));
+        }
+        let t0 = Instant::now();
+        let _ = compute_calculate_response(
+            trades,
+            vec![],
+            true,
+            true,
+            None,
+            Utc::now() - chrono::Duration::days(30),
+            Utc::now(),
+            lit("8000"),
+            lit("0.9"),
+            500,
+            Decimal::ZERO,
+            "none".into(),
+            Decimal::ONE,
+        );
+        assert!(
+            t0.elapsed().as_secs() < 30,
+            "calculate should finish within 30s for ~3k trades, took {:?}",
+            t0.elapsed()
+        );
     }
-    let t0 = Instant::now();
-    let _ = compute_calculate_response(
-      trades,
-      vec![],
-      true,
-      true,
-      None,
-      Utc::now() - chrono::Duration::days(30),
-      Utc::now(),
-      lit("8000"),
-      lit("0.9"),
-      500,
-      Decimal::ZERO,
-      "none".into(),
-      Decimal::ONE,
-    );
-    assert!(
-      t0.elapsed().as_secs() < 30,
-      "calculate should finish within 30s for ~3k trades, took {:?}",
-      t0.elapsed()
-    );
-  }
 
     #[test]
     fn min_capital_k_one_hundred_percent() {
@@ -2121,7 +2241,8 @@ mod tests {
         assert_eq!(uni.below_minimum_order, 1);
         assert_eq!(uni.copyable_at_k_one, 1);
         let (p0, p1) = period(&trades, NO_CF);
-        let limits = coverage_limits_at_k_one(&trades, NO_CF, 0, Decimal::ZERO, Decimal::ONE, p0, p1);
+        let limits =
+            coverage_limits_at_k_one(&trades, NO_CF, 0, Decimal::ZERO, Decimal::ONE, p0, p1);
         assert_eq!(limits.max_copyable_at_k_one_at_k_one, Decimal::ONE);
         assert!(limits.max_all_trades_at_k_one < Decimal::ONE);
     }
@@ -2138,8 +2259,10 @@ mod tests {
             s_high.at_available_capital.max_copy_coefficient_for_target
                 >= s_low.at_available_capital.max_copy_coefficient_for_target
         );
-        assert!(s_low.at_available_capital.trade_coverage_copyable_at_k_one
-            <= s_high.at_available_capital.trade_coverage_copyable_at_k_one);
+        assert!(
+            s_low.at_available_capital.trade_coverage_copyable_at_k_one
+                <= s_high.at_available_capital.trade_coverage_copyable_at_k_one
+        );
     }
 
     #[test]
@@ -2162,7 +2285,14 @@ mod tests {
         for i in 0..4 {
             let sec = i * 2;
             trades.push(mk("buy", "t1", lit("4000"), lit("0.5"), lit("8000"), sec));
-            trades.push(mk("sell", "t1", lit("4000"), lit("0.5"), lit("8000"), sec + 1));
+            trades.push(mk(
+                "sell",
+                "t1",
+                lit("4000"),
+                lit("0.5"),
+                lit("8000"),
+                sec + 1,
+            ));
         }
         let (p0, p1) = period(&trades, NO_CF);
         let ref_m = sim(
@@ -2218,7 +2348,15 @@ mod tests {
             mk("buy", "t1", lit("4000"), lit("0.5"), lit("8000"), 1),
             mk("sell", "t1", lit("1000"), lit("0.5"), lit("2000"), 2),
         ];
-        let m = sim(&trades, NO_CF, lit("5000"), Decimal::ONE, 0, Decimal::ZERO, Decimal::ONE);
+        let m = sim(
+            &trades,
+            NO_CF,
+            lit("5000"),
+            Decimal::ONE,
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert_eq!(m.copied_trades, 2);
         assert_eq!(m.open_cost_basis_usd, lit("3000"));
         assert!(m.ending_cash_usd > Decimal::ZERO);
@@ -2227,7 +2365,15 @@ mod tests {
     #[test]
     fn case_f_open_position_end_counts_deployed() {
         let trades = vec![mk("buy", "t1", lit("2500"), lit("0.5"), lit("5000"), 1)];
-        let m = sim(&trades, NO_CF, lit("5000"), Decimal::ONE, 0, Decimal::ZERO, Decimal::ONE);
+        let m = sim(
+            &trades,
+            NO_CF,
+            lit("5000"),
+            Decimal::ONE,
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert_eq!(m.open_cost_basis_usd, lit("2500"));
         assert_eq!(m.open_cost_basis_usd, lit("2500"));
     }
@@ -2235,7 +2381,15 @@ mod tests {
     #[test]
     fn case_g_insufficient_starting_capital_detected() {
         let trades = vec![mk("buy", "t1", lit("500"), lit("0.5"), lit("1000"), 1)];
-        let poor = sim(&trades, NO_CF, lit("50"), Decimal::ONE, 0, Decimal::ZERO, Decimal::ONE);
+        let poor = sim(
+            &trades,
+            NO_CF,
+            lit("50"),
+            Decimal::ONE,
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert_eq!(poor.copied_trades, 0);
         let (p0, p1) = period(&trades, NO_CF);
         let lim = coverage_limits_at_k_one(&trades, NO_CF, 0, Decimal::ZERO, Decimal::ONE, p0, p1);
@@ -2251,7 +2405,15 @@ mod tests {
             p1,
         );
         assert!(need >= lit("500") && need <= lit("520"));
-        let rich = sim(&trades, NO_CF, need, Decimal::ONE, 0, Decimal::ZERO, Decimal::ONE);
+        let rich = sim(
+            &trades,
+            NO_CF,
+            need,
+            Decimal::ONE,
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert_eq!(rich.copied_trades, 1);
     }
 
@@ -2261,7 +2423,15 @@ mod tests {
             mk("buy", "t1", lit("4000"), lit("0.5"), lit("8000"), 1),
             mk("sell", "t1", lit("4000"), lit("0.5"), lit("8000"), 2),
         ];
-        let no_fee = sim(&trades, NO_CF, lit("10000"), Decimal::ONE, 0, Decimal::ZERO, Decimal::ONE);
+        let no_fee = sim(
+            &trades,
+            NO_CF,
+            lit("10000"),
+            Decimal::ONE,
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         let with_fee = sim(
             &trades,
             NO_CF,
@@ -2303,14 +2473,7 @@ mod tests {
 
     #[test]
     fn redeem_a_buy_winning_redeem_releases_capital() {
-        let trades = vec![mk(
-            "buy",
-            "t1",
-            lit("529.15"),
-            lit("0.95"),
-            lit("557"),
-            1,
-        )];
+        let trades = vec![mk("buy", "t1", lit("529.15"), lit("0.95"), lit("557"), 1)];
         let cfs = vec![mk_cf(
             "t1",
             lit("557"),
@@ -2319,7 +2482,15 @@ mod tests {
             2,
             "r1",
         )];
-        let m = sim(&trades, &cfs, lit("600"), Decimal::ONE, 0, Decimal::ZERO, Decimal::ONE);
+        let m = sim(
+            &trades,
+            &cfs,
+            lit("600"),
+            Decimal::ONE,
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert_eq!(m.event_breakdown.winning_redeems, 1);
         assert_eq!(m.open_cost_basis_usd, Decimal::ZERO);
         assert!(m.ending_cash_usd >= lit("557"));
@@ -2328,17 +2499,25 @@ mod tests {
 
     #[test]
     fn redeem_b_buy_losing_redeem_closes_without_credit() {
-        let trades = vec![mk(
-            "buy",
+        let trades = vec![mk("buy", "t1", lit("529.15"), lit("0.95"), lit("557"), 1)];
+        let cfs = vec![mk_cf(
             "t1",
-            lit("529.15"),
-            lit("0.95"),
             lit("557"),
-            1,
+            Some(Decimal::ZERO),
+            "losing",
+            2,
+            "r1",
         )];
-        let cfs = vec![mk_cf("t1", lit("557"), Some(Decimal::ZERO), "losing", 2, "r1")];
         let start = lit("600");
-        let m = sim(&trades, &cfs, start, Decimal::ONE, 0, Decimal::ZERO, Decimal::ONE);
+        let m = sim(
+            &trades,
+            &cfs,
+            start,
+            Decimal::ONE,
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert_eq!(m.event_breakdown.losing_redeems, 1);
         assert_eq!(m.open_cost_basis_usd, Decimal::ZERO);
         assert_eq!(m.ending_cash_usd, start - lit("529.15"));
@@ -2358,7 +2537,15 @@ mod tests {
             3,
             "r1",
         )];
-        let m = sim(&trades, &cfs, lit("1000"), Decimal::ONE, 0, Decimal::ZERO, Decimal::ONE);
+        let m = sim(
+            &trades,
+            &cfs,
+            lit("1000"),
+            Decimal::ONE,
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert_eq!(m.event_breakdown.winning_redeems, 1);
         assert_eq!(m.open_cost_basis_usd, Decimal::ZERO);
     }
@@ -2377,7 +2564,15 @@ mod tests {
             2,
             "r1",
         )];
-        let m = sim(&trades, &cfs, lit("100"), Decimal::ONE, 0, Decimal::ZERO, Decimal::ONE);
+        let m = sim(
+            &trades,
+            &cfs,
+            lit("100"),
+            Decimal::ONE,
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert_eq!(m.event_breakdown.buy_count, 2);
         assert!(m.open_cost_basis_usd > Decimal::ZERO);
     }
@@ -2396,7 +2591,15 @@ mod tests {
             2,
             "r1",
         )];
-        let m = sim(&trades, &cfs, lit("100"), Decimal::ONE, 0, Decimal::ZERO, Decimal::ONE);
+        let m = sim(
+            &trades,
+            &cfs,
+            lit("100"),
+            Decimal::ONE,
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert_eq!(m.event_breakdown.buy_count, 1);
         assert!(m
             .skip_reasons
@@ -2409,7 +2612,15 @@ mod tests {
         let trades = vec![mk("buy", "t1", lit("95"), lit("0.95"), lit("100"), 1)];
         let dup = mk_cf("t1", lit("100"), Some(lit("100")), "winning", 2, "same");
         let cfs = vec![dup.clone(), dup];
-        let m = sim(&trades, &cfs, lit("200"), Decimal::ONE, 0, Decimal::ZERO, Decimal::ONE);
+        let m = sim(
+            &trades,
+            &cfs,
+            lit("200"),
+            Decimal::ONE,
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert_eq!(m.event_breakdown.winning_redeems, 1);
         assert_eq!(m.ending_cash_usd, lit("200") - lit("95") + lit("100"));
     }
@@ -2418,7 +2629,15 @@ mod tests {
     fn redeem_g_unresolved_skips_payout_keeps_position() {
         let trades = vec![mk("buy", "t1", lit("95"), lit("0.95"), lit("100"), 1)];
         let cfs = vec![mk_cf("t1", lit("100"), None, "unresolved", 2, "r1")];
-        let m = sim(&trades, &cfs, lit("200"), Decimal::ONE, 0, Decimal::ZERO, Decimal::ONE);
+        let m = sim(
+            &trades,
+            &cfs,
+            lit("200"),
+            Decimal::ONE,
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert_eq!(m.event_breakdown.unresolved_redeems, 1);
         assert_eq!(m.open_cost_basis_usd, lit("95"));
     }
@@ -2434,7 +2653,15 @@ mod tests {
             mk_cf("l", lit("100"), Some(Decimal::ZERO), "losing", 2, "rl"),
         ];
         let start = lit("200");
-        let m = sim(&trades, &cfs, start, Decimal::ONE, 0, Decimal::ZERO, Decimal::ONE);
+        let m = sim(
+            &trades,
+            &cfs,
+            start,
+            Decimal::ONE,
+            0,
+            Decimal::ZERO,
+            Decimal::ONE,
+        );
         assert_eq!(m.open_cost_basis_usd, Decimal::ZERO);
         assert_eq!(m.ending_cash_usd, start - lit("100") + lit("100"));
     }

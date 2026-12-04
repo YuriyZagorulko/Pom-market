@@ -28,10 +28,9 @@ async fn build_overview_smoke() {
         &std::env::var("OVERVIEW_SMOKE_STRATEGY_ID").expect("OVERVIEW_SMOKE_STRATEGY_ID"),
     )
     .unwrap();
-    let user_id = Uuid::parse_str(
-        &std::env::var("OVERVIEW_SMOKE_USER_ID").expect("OVERVIEW_SMOKE_USER_ID"),
-    )
-    .unwrap();
+    let user_id =
+        Uuid::parse_str(&std::env::var("OVERVIEW_SMOKE_USER_ID").expect("OVERVIEW_SMOKE_USER_ID"))
+            .unwrap();
     let pool = connect(&url).await.unwrap();
     let cfg = Config::from_env().expect("config");
     build_overview(&pool, user_id, strategy_id, &cfg)

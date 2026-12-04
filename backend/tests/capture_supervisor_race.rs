@@ -35,23 +35,21 @@ async fn parallel_start_and_stop_requests() {
     });
     let (a, b) = tokio::join!(s, t);
     let busy = |e: &str| e == "operation_in_progress";
-    let ok = |r: &Result<Result<(i64, _, bool), String>, _>| {
-        match r {
-            Ok(Ok(_)) => true,
-            Ok(Err(msg)) => busy(msg),
-            Err(_) => false,
-        }
+    let ok = |r: &Result<Result<(i64, _, bool), String>, _>| match r {
+        Ok(Ok(_)) => true,
+        Ok(Err(msg)) => busy(msg),
+        Err(_) => false,
     };
-    let ok_stop = |r: &Result<Result<i64, String>, _>| {
-        match r {
-            Ok(Ok(_)) => true,
-            Ok(Err(msg)) => busy(msg),
-            Err(_) => false,
-        }
+    let ok_stop = |r: &Result<Result<i64, String>, _>| match r {
+        Ok(Ok(_)) => true,
+        Ok(Err(msg)) => busy(msg),
+        Err(_) => false,
     };
     assert!(ok(&a) || ok_stop(&b));
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
-    let state = pommarket::clob_capture::supervisor_state(&mut tx).await.unwrap();
+    let state = pommarket::clob_capture::supervisor_state(&mut tx)
+        .await
+        .unwrap();
     let _ = pommarket::clob_capture::finish_supervisor_operation(&mut tx, None, None).await;
     tx.commit().await.unwrap();
     assert!(state.supervisor_desired == "running" || state.supervisor_desired == "stopped");
@@ -66,7 +64,9 @@ async fn stop_version_wins_no_compose_up() {
     let url = std::env::var("WORKER_DATABASE_URL").unwrap();
     let pool = connect(&url).await.unwrap();
     reset_supervisor(&pool).await;
-    let mut tx = pommarket::db::begin_as(&pool, None, "worker").await.unwrap();
+    let mut tx = pommarket::db::begin_as(&pool, None, "worker")
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE clob_capture_settings SET supervisor_desired = 'stopped', supervisor_version = 4, enabled = false WHERE id = 1",
     )

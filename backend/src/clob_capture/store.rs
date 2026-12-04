@@ -207,7 +207,11 @@ pub async fn request_recording_stop(tx: &mut Tx<'_>) -> Result<i64, String> {
     Ok(version)
 }
 
-pub async fn finish_supervisor_operation(tx: &mut Tx<'_>, error: Option<&str>, stage: Option<&str>) -> Result<(), String> {
+pub async fn finish_supervisor_operation(
+    tx: &mut Tx<'_>,
+    error: Option<&str>,
+    stage: Option<&str>,
+) -> Result<(), String> {
     sqlx::query(
         "UPDATE clob_capture_settings SET
             supervisor_operation = 'idle',
@@ -240,7 +244,13 @@ pub async fn record_supervisor_reconcile(
     supervisor_state(tx).await
 }
 
-pub async fn set_settings(tx: &mut Tx<'_>, enabled: bool, warn_bytes: i64, limit_bytes: i64, free_floor_bytes: i64) -> Result<(), String> {
+pub async fn set_settings(
+    tx: &mut Tx<'_>,
+    enabled: bool,
+    warn_bytes: i64,
+    limit_bytes: i64,
+    free_floor_bytes: i64,
+) -> Result<(), String> {
     sqlx::query(
         "UPDATE clob_capture_settings SET enabled = $1, warn_bytes = $2, limit_bytes = $3, free_floor_bytes = $4, updated_at = now() WHERE id = 1",
     )
@@ -478,7 +488,9 @@ pub async fn replace_watch_outcomes(
     Ok(())
 }
 
-pub async fn outcomes_by_watchlist(tx: &mut Tx<'_>) -> Result<BTreeMap<Uuid, Vec<WatchOutcome>>, String> {
+pub async fn outcomes_by_watchlist(
+    tx: &mut Tx<'_>,
+) -> Result<BTreeMap<Uuid, Vec<WatchOutcome>>, String> {
     #[derive(sqlx::FromRow)]
     struct Row {
         watchlist_id: Uuid,
@@ -574,7 +586,11 @@ pub async fn set_watch_retention(
     .map_err(|err| err.to_string())
 }
 
-pub async fn set_watch_recording(tx: &mut Tx<'_>, id: Uuid, record_enabled: bool) -> Result<(), String> {
+pub async fn set_watch_recording(
+    tx: &mut Tx<'_>,
+    id: Uuid,
+    record_enabled: bool,
+) -> Result<(), String> {
     sqlx::query("UPDATE clob_capture_watchlist SET record_enabled = $2 WHERE id = $1 AND removed_at IS NULL")
         .bind(id)
         .bind(record_enabled)
@@ -584,7 +600,11 @@ pub async fn set_watch_recording(tx: &mut Tx<'_>, id: Uuid, record_enabled: bool
         .map_err(|err| err.to_string())
 }
 
-pub async fn set_gamma_event_recording(tx: &mut Tx<'_>, gamma_event_id: &str, record_enabled: bool) -> Result<u64, String> {
+pub async fn set_gamma_event_recording(
+    tx: &mut Tx<'_>,
+    gamma_event_id: &str,
+    record_enabled: bool,
+) -> Result<u64, String> {
     let result = sqlx::query(
         "UPDATE clob_capture_watchlist SET record_enabled = $2 WHERE gamma_event_id = $1 AND removed_at IS NULL",
     )
@@ -602,12 +622,14 @@ pub async fn remove_watch(tx: &mut Tx<'_>, id: Uuid) -> Result<(), String> {
         .execute(&mut **tx)
         .await
         .map_err(|err| err.to_string())?;
-    sqlx::query("UPDATE clob_capture_watchlist SET removed_at = now() WHERE id = $1 AND removed_at IS NULL")
-        .bind(id)
-        .execute(&mut **tx)
-        .await
-        .map(|_| ())
-        .map_err(|err| err.to_string())
+    sqlx::query(
+        "UPDATE clob_capture_watchlist SET removed_at = now() WHERE id = $1 AND removed_at IS NULL",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(|err| err.to_string())
 }
 
 pub async fn watchlist(tx: &mut Tx<'_>) -> Result<Vec<WatchRow>, String> {
@@ -656,7 +678,14 @@ pub async fn open_gap_count(tx: &mut Tx<'_>) -> Result<i64, String> {
         .map_err(|err| err.to_string())
 }
 
-pub async fn insert_gap(tx: &mut Tx<'_>, session_id: Option<Uuid>, condition_id: Option<&str>, token_id: Option<&str>, reason: &str, detail: Option<&str>) -> Result<(), String> {
+pub async fn insert_gap(
+    tx: &mut Tx<'_>,
+    session_id: Option<Uuid>,
+    condition_id: Option<&str>,
+    token_id: Option<&str>,
+    reason: &str,
+    detail: Option<&str>,
+) -> Result<(), String> {
     let normalized = super::gap_reasons::normalize_reason(reason);
     let source = "capture_runtime";
     sqlx::query(
@@ -794,10 +823,11 @@ pub async fn desired_tokens(tx: &mut Tx<'_>) -> Result<Vec<DesiredToken>, String
 
 /// Copy-trading markets used for catalog/strategy metadata. Does not authorize persistent capture.
 pub async fn strategy_market_tokens(tx: &mut Tx<'_>) -> Result<Vec<DesiredToken>, String> {
-    let enabled_strategies: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM copy_strategies WHERE enabled")
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|err| err.to_string())?;
+    let enabled_strategies: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM copy_strategies WHERE enabled")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|err| err.to_string())?;
     if enabled_strategies == 0 {
         return Ok(Vec::new());
     }
@@ -856,7 +886,10 @@ async fn watchlist_desired_tokens(tx: &mut Tx<'_>) -> Result<Vec<DesiredToken>, 
                 });
             }
         } else {
-            for (token, outcome) in [(row.yes_token_id.as_str(), "yes"), (row.no_token_id.as_deref().unwrap_or(""), "no")] {
+            for (token, outcome) in [
+                (row.yes_token_id.as_str(), "yes"),
+                (row.no_token_id.as_deref().unwrap_or(""), "no"),
+            ] {
                 if token.is_empty() {
                     continue;
                 }
@@ -890,11 +923,15 @@ struct StrategyToken {
 }
 
 fn market_allowed(allowed: &Value, condition_id: &str, token_id: &str) -> bool {
-    let Some(items) = allowed.as_array() else { return true };
+    let Some(items) = allowed.as_array() else {
+        return true;
+    };
     if items.is_empty() {
         return true;
     }
-    items.iter().any(|item| item.as_str() == Some(condition_id) || item.as_str() == Some(token_id))
+    items
+        .iter()
+        .any(|item| item.as_str() == Some(condition_id) || item.as_str() == Some(token_id))
 }
 
 pub async fn sync_subscriptions(tx: &mut Tx<'_>, desired: &[DesiredToken]) -> Result<(), String> {

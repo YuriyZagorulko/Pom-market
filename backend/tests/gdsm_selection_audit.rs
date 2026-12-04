@@ -1,18 +1,19 @@
 //! Stage 2.1 audit tests — all scenarios executed via `cargo test --test gdsm_selection_audit`.
 
 use pommarket::gdsm::codes;
+use pommarket::gdsm::fixtures::{
+    invalid_book_snap, moderate_snap, pair_fail_snap, rejected_thin_snap,
+    rejected_wide_spread_snap, rich_snap, rich_snap_no_tape, rich_snap_partial_tape,
+    stale_book_snap,
+};
+use pommarket::gdsm::{
+    assign_tier, cap_tier_for_tape, classify_tape, tier_from_score, Inventory, Leg, OrderStatus,
+    RestingOrder, TapeQuality, Tier,
+};
 use pommarket::gdsm::{check_universe_add, check_universe_remove_safe};
 use pommarket::gdsm::{
-    assign_tier, cap_tier_for_tape, classify_tape, tier_from_score, TapeQuality, Tier, Inventory, Leg, OrderStatus,
-    RestingOrder,
-};
-use pommarket::gdsm::fixtures::{
-    invalid_book_snap, moderate_snap, pair_fail_snap, rejected_thin_snap, rejected_wide_spread_snap,
-    rich_snap, rich_snap_no_tape, rich_snap_partial_tape, stale_book_snap,
-};
-use pommarket::gdsm::{
-    evaluate_candidate, friction, pair_ok, paper_10k, resting_pair_economics, EngineState, EvaluateInput,
-    ListedMarket, Regime,
+    evaluate_candidate, friction, pair_ok, paper_10k, resting_pair_economics, EngineState,
+    EvaluateInput, ListedMarket, Regime,
 };
 use rust_decimal::Decimal;
 
@@ -58,7 +59,15 @@ fn tier_boundaries_45_65_80_with_full_tape() {
     assert_eq!(tier_from_score(64, true, &snap, &cfg), Tier::Moderate);
     assert_eq!(tier_from_score(65, true, &snap, &cfg), Tier::Good);
     assert_eq!(
-        assign_tier(Some(80), false, true, &snap, &cfg, false, TapeQuality::DualConfirmed),
+        assign_tier(
+            Some(80),
+            false,
+            true,
+            &snap,
+            &cfg,
+            false,
+            TapeQuality::DualConfirmed
+        ),
         Tier::Excellent
     );
 }
@@ -87,11 +96,17 @@ fn empty_tape_cannot_reach_good_or_excellent() {
     let snap = rich_snap_no_tape(now);
     let ev = eval(&snap, now, &cfg, &state, &[]);
     assert!(!matches!(ev.tier, Tier::Good | Tier::Excellent));
-    assert!(ev.reason_codes.iter().any(|c| c == codes::DATA_TAPE_MISSING));
+    assert!(ev
+        .reason_codes
+        .iter()
+        .any(|c| c == codes::DATA_TAPE_MISSING));
     assert!(ev.reason_codes.iter().any(|c| c == codes::TIER_CAPPED_DATA));
     let raw = tier_from_score(ev.score.unwrap_or(0), ev.pair_ok, &snap, &cfg);
     if matches!(raw, Tier::Good | Tier::Excellent) {
-        assert_eq!(cap_tier_for_tape(raw, TapeQuality::Absent).0, Tier::Moderate);
+        assert_eq!(
+            cap_tier_for_tape(raw, TapeQuality::Absent).0,
+            Tier::Moderate
+        );
     }
 }
 
@@ -106,7 +121,10 @@ fn partial_tape_cannot_reach_good_or_excellent() {
         &[],
     );
     assert!(!matches!(ev.tier, Tier::Good | Tier::Excellent));
-    assert!(ev.reason_codes.iter().any(|c| c == codes::DATA_TAPE_PARTIAL));
+    assert!(ev
+        .reason_codes
+        .iter()
+        .any(|c| c == codes::DATA_TAPE_PARTIAL));
 }
 
 #[test]
@@ -134,7 +152,10 @@ fn stale_and_invalid_books_hard_reject() {
     let state = EngineState::new(Decimal::from(10_000));
     let stale = eval(&stale_book_snap(now), now, &cfg, &state, &[]);
     assert!(stale.hard_reject);
-    assert!(stale.rejected_checks.iter().any(|c| c.contains("book_freshness") || c.contains("stale")));
+    assert!(stale
+        .rejected_checks
+        .iter()
+        .any(|c| c.contains("book_freshness") || c.contains("stale")));
 
     let invalid = eval(&invalid_book_snap(now), now, &cfg, &state, &[]);
     assert!(invalid.hard_reject);
@@ -190,7 +211,10 @@ fn universe_duplicate_and_concurrent_cap() {
     let universe = vec![listed(&snap)];
     let v = check_universe_add(&listed(&snap), &snap, &cfg, &state, &universe);
     assert!(!v.can_add);
-    assert!(v.reason_codes.iter().any(|c| c == codes::UNIVERSE_DUPLICATE));
+    assert!(v
+        .reason_codes
+        .iter()
+        .any(|c| c == codes::UNIVERSE_DUPLICATE));
 
     let mut cfg2 = paper_10k();
     cfg2.max_concurrent_markets = 1;
@@ -222,6 +246,7 @@ fn universe_event_group_and_deploy_checks() {
         id: "o1".into(),
         condition_id: "x".into(),
         leg: Leg::Yes,
+        side: pommarket::gdsm::OrderSide::Buy,
         limit: Decimal::ONE,
         original_shares: Decimal::from(50),
         filled_shares: Decimal::ZERO,
@@ -248,6 +273,7 @@ fn remove_unsafe_with_orders_or_unpaired() {
         id: "o1".into(),
         condition_id: "c1".into(),
         leg: Leg::Yes,
+        side: pommarket::gdsm::OrderSide::Buy,
         limit: Decimal::ONE,
         original_shares: Decimal::ONE,
         filled_shares: Decimal::ZERO,

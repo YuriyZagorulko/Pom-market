@@ -28,7 +28,8 @@ fn set_supervisor_env(url: &str) {
 }
 
 async fn admin_token(api: &TestApi) -> String {
-    api.login_user("admin@example.com", "admin-password-1").await
+    api.login_user("admin@example.com", "admin-password-1")
+        .await
 }
 
 async fn supervisor_row(api: &TestApi) -> (String, i64, String) {
@@ -49,7 +50,10 @@ async fn mock_start_ok(server: &MockServer) {
     Mock::given(method("POST"))
         .and(path("/start"))
         .and(header("authorization", format!("Bearer {SUP_TOKEN}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(wiremock_report("running", "running", true, None)))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(wiremock_report("running", "running", true, None)),
+        )
         .mount(server)
         .await;
 }
@@ -58,7 +62,10 @@ async fn mock_stop_ok(server: &MockServer) {
     Mock::given(method("POST"))
         .and(path("/stop"))
         .and(header("authorization", format!("Bearer {SUP_TOKEN}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(wiremock_report("stopped", "stopped", true, None)))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(wiremock_report("stopped", "stopped", true, None)),
+        )
         .mount(server)
         .await;
 }
@@ -75,7 +82,12 @@ async fn recording_start_and_stop_wiremock() {
     reset_supervisor(&api.worker).await;
     let token = admin_token(&api).await;
     let (status, body) = api
-        .request_json("POST", "/api/v1/historical-data/recording/start", Some(&token), Some(json!({})))
+        .request_json(
+            "POST",
+            "/api/v1/historical-data/recording/start",
+            Some(&token),
+            Some(json!({})),
+        )
         .await;
     assert_eq!(status, 200, "{body:?}");
     let (desired, _, op) = supervisor_row(&api).await;
@@ -85,7 +97,12 @@ async fn recording_start_and_stop_wiremock() {
     assert!(actions.iter().any(|a| a == "recording_start_requested"));
     assert!(actions.iter().any(|a| a == "recording_started"));
     let (status, _body) = api
-        .request_json("POST", "/api/v1/historical-data/recording/stop", Some(&token), Some(json!({})))
+        .request_json(
+            "POST",
+            "/api/v1/historical-data/recording/stop",
+            Some(&token),
+            Some(json!({})),
+        )
         .await;
     assert_eq!(status, 200);
     let (desired, _, _) = supervisor_row(&api).await;
@@ -103,7 +120,12 @@ async fn recording_supervisor_unreachable_preserves_desired() {
     reset_supervisor(&api.worker).await;
     let token = admin_token(&api).await;
     let (status, _body) = api
-        .request_json("POST", "/api/v1/historical-data/recording/start", Some(&token), Some(json!({})))
+        .request_json(
+            "POST",
+            "/api/v1/historical-data/recording/start",
+            Some(&token),
+            Some(json!({})),
+        )
         .await;
     assert_eq!(status, 503);
     let (desired, version, _) = supervisor_row(&api).await;
@@ -133,7 +155,12 @@ async fn recording_supervisor_timeout() {
     reset_supervisor(&api.worker).await;
     let token = admin_token(&api).await;
     let (status, _) = api
-        .request_json("POST", "/api/v1/historical-data/recording/start", Some(&token), Some(json!({})))
+        .request_json(
+            "POST",
+            "/api/v1/historical-data/recording/start",
+            Some(&token),
+            Some(json!({})),
+        )
         .await;
     assert_eq!(status, 503);
     let (desired, _, _) = supervisor_row(&api).await;
@@ -160,7 +187,12 @@ async fn recording_hdd_preflight_reported() {
     reset_supervisor(&api.worker).await;
     let token = admin_token(&api).await;
     let (status, _) = api
-        .request_json("POST", "/api/v1/historical-data/recording/start", Some(&token), Some(json!({})))
+        .request_json(
+            "POST",
+            "/api/v1/historical-data/recording/start",
+            Some(&token),
+            Some(json!({})),
+        )
         .await;
     assert!(status == 400 || status == 503);
     let (desired, _, _) = supervisor_row(&api).await;
@@ -185,7 +217,12 @@ async fn recording_resume_calls_supervisor_when_desired_already_running() {
     .unwrap();
     let token = admin_token(&api).await;
     let (status, body) = api
-        .request_json("POST", "/api/v1/historical-data/recording/start", Some(&token), Some(json!({})))
+        .request_json(
+            "POST",
+            "/api/v1/historical-data/recording/start",
+            Some(&token),
+            Some(json!({})),
+        )
         .await;
     assert_eq!(status, 200, "{body:?}");
     assert_eq!(
@@ -208,19 +245,45 @@ async fn recording_idempotent_start_stop() {
     reset_supervisor(&api.worker).await;
     let token = admin_token(&api).await;
     let (_, _) = api
-        .request_json("POST", "/api/v1/historical-data/recording/start", Some(&token), Some(json!({})))
+        .request_json(
+            "POST",
+            "/api/v1/historical-data/recording/start",
+            Some(&token),
+            Some(json!({})),
+        )
         .await;
     let (_, body2) = api
-        .request_json("POST", "/api/v1/historical-data/recording/start", Some(&token), Some(json!({})))
+        .request_json(
+            "POST",
+            "/api/v1/historical-data/recording/start",
+            Some(&token),
+            Some(json!({})),
+        )
         .await;
-    assert_eq!(body2.get("supervisor_desired").and_then(|v| v.as_str()), Some("running"));
+    assert_eq!(
+        body2.get("supervisor_desired").and_then(|v| v.as_str()),
+        Some("running")
+    );
     let (_, _) = api
-        .request_json("POST", "/api/v1/historical-data/recording/stop", Some(&token), Some(json!({})))
+        .request_json(
+            "POST",
+            "/api/v1/historical-data/recording/stop",
+            Some(&token),
+            Some(json!({})),
+        )
         .await;
     let (_, body4) = api
-        .request_json("POST", "/api/v1/historical-data/recording/stop", Some(&token), Some(json!({})))
+        .request_json(
+            "POST",
+            "/api/v1/historical-data/recording/stop",
+            Some(&token),
+            Some(json!({})),
+        )
         .await;
-    assert_eq!(body4.get("supervisor_desired").and_then(|v| v.as_str()), Some("stopped"));
+    assert_eq!(
+        body4.get("supervisor_desired").and_then(|v| v.as_str()),
+        Some("stopped")
+    );
 }
 
 #[tokio::test]
@@ -238,7 +301,12 @@ async fn recording_stale_supervisor_response() {
     reset_supervisor(&api.worker).await;
     let token = admin_token(&api).await;
     let (status, _) = api
-        .request_json("POST", "/api/v1/historical-data/recording/start", Some(&token), Some(json!({})))
+        .request_json(
+            "POST",
+            "/api/v1/historical-data/recording/start",
+            Some(&token),
+            Some(json!({})),
+        )
         .await;
     assert_eq!(status, 503);
 }
@@ -329,6 +397,13 @@ async fn status_merges_supervisor_remote() {
     let (_, body) = api
         .request_json("GET", "/api/v1/historical-data/status", Some(&token), None)
         .await;
-    assert_eq!(body.get("supervisor_reachable").and_then(|v| v.as_bool()), Some(true));
-    assert_eq!(body.get("capture_container_reported").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(
+        body.get("supervisor_reachable").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        body.get("capture_container_reported")
+            .and_then(|v| v.as_bool()),
+        Some(false)
+    );
 }

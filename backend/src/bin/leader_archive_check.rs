@@ -4,8 +4,8 @@ use std::env;
 use std::path::PathBuf;
 
 use pommarket::backtest::{
-    archive_leader_trades, inspect_archive, sample_transactions, upsert_archive, verify_fills_against_receipt,
-    ArchiveRequest, DataApiTrades,
+    archive_leader_trades, inspect_archive, sample_transactions, upsert_archive,
+    verify_fills_against_receipt, ArchiveRequest, DataApiTrades,
 };
 use pommarket::db::connect;
 use serde_json::{json, Value};
@@ -57,14 +57,19 @@ async fn main() {
             if let Some(url) = database_url {
                 match connect(&url).await {
                     Ok(pool) => {
-                        if let Err(err) = upsert_archive(&pool, &wallet, start_s, end_s, lag_ms, &outcome).await {
+                        if let Err(err) =
+                            upsert_archive(&pool, &wallet, start_s, end_s, lag_ms, &outcome).await
+                        {
                             eprintln!("manifest not written: {err}");
                         }
                     }
                     Err(err) => eprintln!("manifest database unavailable: {err}"),
                 }
             }
-            println!("{}", serde_json::to_string_pretty(&outcome).unwrap_or_else(|_| "{}".into()));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&outcome).unwrap_or_else(|_| "{}".into())
+            );
         }
         "inspect" => {
             let dir = cache
@@ -76,7 +81,10 @@ async fn main() {
                 .join(format!("end={end_s}"))
                 .join(format!("lag_ms={lag_ms}"));
             match inspect_archive(&dir) {
-                Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())),
+                Ok(report) => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                ),
                 Err(err) => {
                     eprintln!("{err}");
                     std::process::exit(1);
@@ -111,7 +119,10 @@ async fn main() {
                     Err(err) => reports.push(json!({"tx": hash, "error": err})),
                 }
             }
-            println!("{}", serde_json::to_string_pretty(&reports).unwrap_or_else(|_| "[]".into()));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&reports).unwrap_or_else(|_| "[]".into())
+            );
         }
         _ => {
             eprintln!("usage: leader-archive-check archive|inspect|chain --wallet 0x... --start S --end E --lag-ms N --cache DIR");
@@ -121,11 +132,17 @@ async fn main() {
 }
 
 fn receipt_rows_from_arg(args: &[String]) -> Vec<Value> {
-    args.windows(2).find(|pair| pair[0] == "--rows").map(|pair| serde_json::from_str(&pair[1]).unwrap_or_default()).unwrap_or_default()
+    args.windows(2)
+        .find(|pair| pair[0] == "--rows")
+        .map(|pair| serde_json::from_str(&pair[1]).unwrap_or_default())
+        .unwrap_or_default()
 }
 
 async fn fetch_receipt(tx: &str) -> Result<Value, String> {
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().map_err(|err| err.to_string())?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|err| err.to_string())?;
     let body = json!({"jsonrpc":"2.0","id":1,"method":"eth_getTransactionReceipt","params":[tx]});
     let response = client
         .post("https://polygon-bor-rpc.publicnode.com")
@@ -134,5 +151,8 @@ async fn fetch_receipt(tx: &str) -> Result<Value, String> {
         .await
         .map_err(|_| "polygon rpc failed".to_string())?;
     let payload: Value = response.json().await.map_err(|err| err.to_string())?;
-    payload.get("result").cloned().ok_or_else(|| "receipt missing".into())
+    payload
+        .get("result")
+        .cloned()
+        .ok_or_else(|| "receipt missing".into())
 }

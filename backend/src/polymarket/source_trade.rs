@@ -32,7 +32,8 @@ mod tests {
 
     #[test]
     fn prefers_usdc_over_doubled_shares() {
-        let (shares, notional) = canonical_source_trade(d("0.89"), d("2000"), d("1780"), Some(d("890")));
+        let (shares, notional) =
+            canonical_source_trade(d("0.89"), d("2000"), d("1780"), Some(d("890")));
         assert_eq!(shares, d("1000"));
         assert_eq!(notional, d("890"));
     }

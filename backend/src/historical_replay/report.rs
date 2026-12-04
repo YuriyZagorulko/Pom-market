@@ -18,7 +18,9 @@ fn payload_str(payload: &Value, path: &[&str]) -> Option<String> {
     for key in path {
         cur = cur.get(*key)?;
     }
-    cur.as_str().map(|s| s.to_string()).or_else(|| Some(cur.to_string()))
+    cur.as_str()
+        .map(|s| s.to_string())
+        .or_else(|| Some(cur.to_string()))
 }
 
 fn pnl_realized_delta(payload: &Value) -> Option<Decimal> {
@@ -164,23 +166,32 @@ pub fn build_analytics_report(
             .or_else(|| payload.get("execution").and_then(|e| e.get("order_id")))
             .and_then(|v| v.as_str())
         {
-            execution_orders.entry(order_id.to_string()).or_default().push(json!({
-                "decision_id": decision_id,
-                "step_index": step_index,
-                "historical_ts": historical_ts,
-                "action": action,
-                "reason": payload.get("decision_reason"),
-                "execution": payload.get("execution"),
-            }));
+            execution_orders
+                .entry(order_id.to_string())
+                .or_default()
+                .push(json!({
+                    "decision_id": decision_id,
+                    "step_index": step_index,
+                    "historical_ts": historical_ts,
+                    "action": action,
+                    "reason": payload.get("decision_reason"),
+                    "execution": payload.get("execution"),
+                }));
         }
     }
 
     stats["total_decisions"] = json!(decisions.len());
 
     let inventory = report.open_inventory.first();
-    let paired = inventory.map(|v| dec_str(v.paired)).unwrap_or_else(|| "0".into());
-    let residual_yes = inventory.map(|v| dec_str(v.residual_yes)).unwrap_or_else(|| "0".into());
-    let residual_no = inventory.map(|v| dec_str(v.residual_no)).unwrap_or_else(|| "0".into());
+    let paired = inventory
+        .map(|v| dec_str(v.paired))
+        .unwrap_or_else(|| "0".into());
+    let residual_yes = inventory
+        .map(|v| dec_str(v.residual_yes))
+        .unwrap_or_else(|| "0".into());
+    let residual_no = inventory
+        .map(|v| dec_str(v.residual_no))
+        .unwrap_or_else(|| "0".into());
 
     let reconciliation_delta = report.final_capital - report.initial_capital;
     let reconciliation_ok = (reconciliation_delta - report.net_pnl).abs() <= Decimal::new(1, 2);

@@ -30,11 +30,15 @@ async fn supervisor_version_monotonic_and_stale_start_loses() {
     reset_supervisor(&pool).await;
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
     let (v1, _, _) = request_recording_start(&mut tx).await.unwrap();
-    finish_supervisor_operation(&mut tx, None, None).await.unwrap();
+    finish_supervisor_operation(&mut tx, None, None)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
     let v2 = request_recording_stop(&mut tx).await.unwrap();
-    finish_supervisor_operation(&mut tx, None, None).await.unwrap();
+    finish_supervisor_operation(&mut tx, None, None)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     assert!(v2 > v1);
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
@@ -52,7 +56,9 @@ async fn idempotent_start_when_already_running() {
     reset_supervisor(&pool).await;
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
     let (v1, _, _) = request_recording_start(&mut tx).await.unwrap();
-    finish_supervisor_operation(&mut tx, None, None).await.unwrap();
+    finish_supervisor_operation(&mut tx, None, None)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
     let (v2, _, _) = request_recording_start(&mut tx).await.unwrap();
@@ -81,7 +87,9 @@ async fn concurrent_ops_serialize_via_advisory_lock() {
     });
     let (_a, b) = tokio::join!(a, b);
     let stop = b.unwrap();
-    assert!(stop.is_ok() || stop.as_ref().err().map(String::as_str) == Some("operation_in_progress"));
+    assert!(
+        stop.is_ok() || stop.as_ref().err().map(String::as_str) == Some("operation_in_progress")
+    );
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
     let _ = finish_supervisor_operation(&mut tx, None, None).await;
     tx.commit().await.ok();

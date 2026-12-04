@@ -45,7 +45,13 @@ struct Stored {
 }
 
 impl PartWriter {
-    pub fn create(cache: &Path, condition_id: &str, token_id: &str, date: &str, session_id: &str) -> Result<Self, String> {
+    pub fn create(
+        cache: &Path,
+        condition_id: &str,
+        token_id: &str,
+        date: &str,
+        session_id: &str,
+    ) -> Result<Self, String> {
         let dir = cache
             .join("v1")
             .join("provider=polymarket_clob")
@@ -56,18 +62,36 @@ impl PartWriter {
         fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
         let final_path = dir.join(format!("part-{session_id}.parquet"));
         let tmp = dir.join(format!("part-{session_id}.parquet.tmp"));
-        Ok(Self { tmp, final_path, rows: Vec::new(), gaps: 0, closed: false })
+        Ok(Self {
+            tmp,
+            final_path,
+            rows: Vec::new(),
+            gaps: 0,
+            closed: false,
+        })
     }
 
     pub fn push(&mut self, ordinal: i64, received_at_us: i64, session_id: &str, row: CapturedRow) {
-        self.rows.push(Stored { ordinal, received_at_us, session_id: session_id.to_string(), row });
+        self.rows.push(Stored {
+            ordinal,
+            received_at_us,
+            session_id: session_id.to_string(),
+            row,
+        });
     }
 
     pub fn note_gap(&mut self) {
         self.gaps += 1;
     }
 
-    pub fn mark_gap(&mut self, ordinal: i64, received_at_us: i64, session_id: &str, reason: &str, started_ms: i64) {
+    pub fn mark_gap(
+        &mut self,
+        ordinal: i64,
+        received_at_us: i64,
+        session_id: &str,
+        reason: &str,
+        started_ms: i64,
+    ) {
         self.note_gap();
         let payload = serde_json::json!({
             "event_kind": "gap",
@@ -136,17 +160,36 @@ impl PartWriter {
         }
         let bytes = write_rows(&self.tmp, &self.rows)?;
         let sha = sha256_hex(&bytes);
-        let durable = matches!(status.as_str(), "complete" | "partial" | "interrupted" | "insufficient_storage");
+        let durable = matches!(
+            status.as_str(),
+            "complete" | "partial" | "interrupted" | "insufficient_storage"
+        );
         if durable {
             fs::rename(&self.tmp, &self.final_path).map_err(|err| err.to_string())?;
             // The temp file is durable. A failed directory sync must not publish a manifest.
             self.closed = true;
             sync_parent(&self.final_path)?;
         }
-        let snapshots = self.rows.iter().filter(|r| r.row.event_kind == "book").count() as u64;
-        let deltas = self.rows.iter().filter(|r| r.row.event_kind == "price_change").count() as u64;
-        let trades = self.rows.iter().filter(|r| r.row.event_kind == "last_trade_price").count() as u64;
-        let fact_keys = self.rows.iter().filter_map(|row| fact_key(&row.row)).collect::<Vec<_>>();
+        let snapshots = self
+            .rows
+            .iter()
+            .filter(|r| r.row.event_kind == "book")
+            .count() as u64;
+        let deltas = self
+            .rows
+            .iter()
+            .filter(|r| r.row.event_kind == "price_change")
+            .count() as u64;
+        let trades = self
+            .rows
+            .iter()
+            .filter(|r| r.row.event_kind == "last_trade_price")
+            .count() as u64;
+        let fact_keys = self
+            .rows
+            .iter()
+            .filter_map(|row| fact_key(&row.row))
+            .collect::<Vec<_>>();
         let segment_id = self
             .final_path
             .file_stem()
@@ -202,7 +245,9 @@ impl Drop for PartWriter {
 
 pub fn directory_bytes(root: &Path) -> u64 {
     fn walk(path: &Path, total: &mut u64) {
-        let Ok(entries) = fs::read_dir(path) else { return };
+        let Ok(entries) = fs::read_dir(path) else {
+            return;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
@@ -225,7 +270,8 @@ pub fn free_bytes(path: &Path) -> u64 {
             break;
         }
     }
-    let c = std::ffi::CString::new(current.to_string_lossy().as_bytes()).unwrap_or_else(|_| std::ffi::CString::new("/").unwrap());
+    let c = std::ffi::CString::new(current.to_string_lossy().as_bytes())
+        .unwrap_or_else(|_| std::ffi::CString::new("/").unwrap());
     let mut stat = unsafe { std::mem::zeroed::<libc::statvfs>() };
     let rc = unsafe { libc::statvfs(c.as_ptr(), &mut stat) };
     if rc != 0 {
@@ -243,13 +289,29 @@ fn write_rows(path: &Path, rows: &[Stored]) -> Result<Vec<u8>, String> {
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
-            Arc::new(Int64Array::from(rows.iter().map(|r| r.ordinal).collect::<Vec<_>>())),
-            Arc::new(Int64Array::from(rows.iter().map(|r| r.row.exchange_ts_ms).collect::<Vec<_>>())),
-            Arc::new(Int64Array::from(rows.iter().map(|r| r.received_at_us).collect::<Vec<_>>())),
-            Arc::new(StringArray::from(rows.iter().map(|r| r.session_id.clone()).collect::<Vec<_>>())),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|r| r.ordinal).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                rows.iter()
+                    .map(|r| r.row.exchange_ts_ms)
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|r| r.received_at_us).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter()
+                    .map(|r| r.session_id.clone())
+                    .collect::<Vec<_>>(),
+            )),
             opt(rows.iter().map(|r| r.row.condition_id.clone()).collect()),
             opt(rows.iter().map(|r| r.row.token_id.clone()).collect()),
-            Arc::new(StringArray::from(rows.iter().map(|r| r.row.event_kind.clone()).collect::<Vec<_>>())),
+            Arc::new(StringArray::from(
+                rows.iter()
+                    .map(|r| r.row.event_kind.clone())
+                    .collect::<Vec<_>>(),
+            )),
             opt(rows.iter().map(|r| r.row.price_raw.clone()).collect()),
             opt(rows.iter().map(|r| r.row.size_raw.clone()).collect()),
             opt(rows.iter().map(|r| r.row.side.clone()).collect()),
@@ -260,14 +322,24 @@ fn write_rows(path: &Path, rows: &[Stored]) -> Result<Vec<u8>, String> {
             opt(rows.iter().map(|r| r.row.asks_json.clone()).collect()),
             opt(rows.iter().map(|r| r.row.tick_size_raw.clone()).collect()),
             opt(rows.iter().map(|r| r.row.detail_raw.clone()).collect()),
-            Arc::new(StringArray::from(rows.iter().map(|r| r.row.raw_payload.clone()).collect::<Vec<_>>())),
-            Arc::new(StringArray::from(vec![SCHEMA_VERSION.to_string(); rows.len()])),
+            Arc::new(StringArray::from(
+                rows.iter()
+                    .map(|r| r.row.raw_payload.clone())
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(vec![
+                SCHEMA_VERSION.to_string();
+                rows.len()
+            ])),
         ],
     )
     .map_err(|err| err.to_string())?;
     let file = File::create(path).map_err(|err| err.to_string())?;
-    let props = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
-    let mut writer = ArrowWriter::try_new(file, schema, Some(props)).map_err(|err| err.to_string())?;
+    let props = WriterProperties::builder()
+        .set_compression(Compression::SNAPPY)
+        .build();
+    let mut writer =
+        ArrowWriter::try_new(file, schema, Some(props)).map_err(|err| err.to_string())?;
     writer.write(&batch).map_err(|err| err.to_string())?;
     writer.close().map_err(|err| err.to_string())?;
     // fsync before the caller renames this temp file. A power loss can then lose the
@@ -307,8 +379,21 @@ fn schema() -> Arc<Schema> {
 }
 
 fn sanitize(value: &str) -> String {
-    let cleaned: String = value.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    if cleaned.is_empty() { "unknown".into() } else { cleaned }
+    let cleaned: String = value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".into()
+    } else {
+        cleaned
+    }
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -331,16 +416,52 @@ pub struct PartRow {
 pub fn load_part(path: &Path) -> Result<Vec<PartRow>, String> {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     let file = File::open(path).map_err(|err| err.to_string())?;
-    let reader = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|err| err.to_string())?.build().map_err(|err| err.to_string())?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(|err| err.to_string())?
+        .build()
+        .map_err(|err| err.to_string())?;
     let mut rows = Vec::new();
     for batch in reader {
         let batch = batch.map_err(|err| err.to_string())?;
-        let ordinal = batch.column_by_name("receive_ordinal").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
-        let ts = batch.column_by_name("exchange_ts_ms").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
-        let received = batch.column_by_name("received_at_us").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
-        let session = batch.column_by_name("connection_session_id").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
-        let kind = batch.column_by_name("event_kind").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
-        let text = |name: &str| batch.column_by_name(name).unwrap().as_any().downcast_ref::<StringArray>().unwrap().clone();
+        let ordinal = batch
+            .column_by_name("receive_ordinal")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let ts = batch
+            .column_by_name("exchange_ts_ms")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let received = batch
+            .column_by_name("received_at_us")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let session = batch
+            .column_by_name("connection_session_id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let kind = batch
+            .column_by_name("event_kind")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let text = |name: &str| {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .clone()
+        };
         let condition = text("condition_id");
         let token = text("token_id");
         let price = text("price_raw");
@@ -354,7 +475,9 @@ pub fn load_part(path: &Path) -> Result<Vec<PartRow>, String> {
         let tick = text("tick_size_raw");
         let detail = text("detail_raw");
         let raw = text("raw_payload");
-        let cell = |column: &StringArray, i: usize| (!column.is_null(i)).then(|| column.value(i).to_string());
+        let cell = |column: &StringArray, i: usize| {
+            (!column.is_null(i)).then(|| column.value(i).to_string())
+        };
         for i in 0..batch.num_rows() {
             rows.push(PartRow {
                 ordinal: ordinal.value(i),
@@ -384,7 +507,16 @@ pub fn load_part(path: &Path) -> Result<Vec<PartRow>, String> {
 }
 
 pub fn store_part(path: &Path, rows: &[PartRow]) -> Result<(String, u64), String> {
-    let stored: Vec<Stored> = rows.iter().cloned().map(|row| Stored { ordinal: row.ordinal, received_at_us: row.received_at_us, session_id: row.session_id, row: row.row }).collect();
+    let stored: Vec<Stored> = rows
+        .iter()
+        .cloned()
+        .map(|row| Stored {
+            ordinal: row.ordinal,
+            received_at_us: row.received_at_us,
+            session_id: row.session_id,
+            row: row.row,
+        })
+        .collect();
     let tmp = path.with_extension("writing");
     let bytes = write_rows(&tmp, &stored)?;
     let sha = sha256_hex(&bytes);
@@ -396,7 +528,12 @@ pub fn store_part(path: &Path, rows: &[PartRow]) -> Result<(String, u64), String
 }
 
 pub fn sync_parent(path: &Path) -> Result<(), String> {
-    let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) else { return Ok(()) };
+    let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return Ok(());
+    };
     let dir = File::open(parent).map_err(|err| err.to_string())?;
     dir.sync_all().map_err(|err| err.to_string())?;
     Ok(())
@@ -430,20 +567,25 @@ mod tests {
     #[test]
     fn crash_before_close_leaves_an_unpublished_temp_file() {
         let dir = std::env::temp_dir().join(format!("clob-tmp-{}", uuid::Uuid::new_v4()));
-        let mut writer = PartWriter::create(&dir, "0xabc", "yes-token", "2026-11-28", "session").unwrap();
+        let mut writer =
+            PartWriter::create(&dir, "0xabc", "yes-token", "2026-11-28", "session").unwrap();
         writer.push(0, 1, "session", row());
         drop(writer);
         let unpublished = recover_unpublished(&dir);
         assert_eq!(unpublished.len(), 1);
         assert!(unpublished[0].extension().unwrap() == "tmp");
-        assert!(std::fs::read_dir(unpublished[0].parent().unwrap()).unwrap().flatten().all(|e| e.path().extension().unwrap() != "parquet"));
+        assert!(std::fs::read_dir(unpublished[0].parent().unwrap())
+            .unwrap()
+            .flatten()
+            .all(|e| e.path().extension().unwrap() != "parquet"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_gapped_part_is_not_complete() {
         let dir = std::env::temp_dir().join(format!("clob-tmp-{}", uuid::Uuid::new_v4()));
-        let mut writer = PartWriter::create(&dir, "0xabc", "yes-token", "2026-11-28", "session").unwrap();
+        let mut writer =
+            PartWriter::create(&dir, "0xabc", "yes-token", "2026-11-28", "session").unwrap();
         writer.push(0, 1, "session", row());
         writer.note_gap();
         let closed = writer.close("complete").unwrap();
@@ -459,7 +601,8 @@ mod tests {
         use arrow_array::{Array, StringArray};
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
         let dir = std::env::temp_dir().join(format!("clob-replay-{}", uuid::Uuid::new_v4()));
-        let mut writer = PartWriter::create(&dir, "0xabc", "yes-token", "2026-11-28", "segment-a").unwrap();
+        let mut writer =
+            PartWriter::create(&dir, "0xabc", "yes-token", "2026-11-28", "segment-a").unwrap();
         writer.push(0, 1, "session", row());
         let mut delta = row();
         delta.event_kind = "price_change".into();
@@ -473,19 +616,67 @@ mod tests {
         let bytes = std::fs::read(&closed.path).unwrap();
         assert_eq!(sha256_hex(&bytes), closed.sha256);
         let file = std::fs::File::open(&closed.path).unwrap();
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap().build().unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap();
         let mut rows = Vec::new();
         for batch in reader {
             let batch = batch.unwrap();
-            let kind = batch.column_by_name("event_kind").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
-            let token = batch.column_by_name("token_id").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
-            let price = batch.column_by_name("price_raw").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
-            let size = batch.column_by_name("size_raw").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
-            let side = batch.column_by_name("side").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
-            let bids = batch.column_by_name("bids_json").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
-            let asks = batch.column_by_name("asks_json").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
-            let raw = batch.column_by_name("raw_payload").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
-            let ts = batch.column_by_name("exchange_ts_ms").unwrap().as_any().downcast_ref::<arrow_array::Int64Array>().unwrap();
+            let kind = batch
+                .column_by_name("event_kind")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let token = batch
+                .column_by_name("token_id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let price = batch
+                .column_by_name("price_raw")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let size = batch
+                .column_by_name("size_raw")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let side = batch
+                .column_by_name("side")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let bids = batch
+                .column_by_name("bids_json")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let asks = batch
+                .column_by_name("asks_json")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let raw = batch
+                .column_by_name("raw_payload")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let ts = batch
+                .column_by_name("exchange_ts_ms")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap();
             for i in 0..batch.num_rows() {
                 rows.push(CapturedRow {
                     event_kind: kind.value(i).into(),
@@ -515,7 +706,9 @@ mod tests {
 pub fn recover_unpublished(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     fn walk(path: &Path, found: &mut Vec<PathBuf>) {
-        let Ok(entries) = fs::read_dir(path) else { return };
+        let Ok(entries) = fs::read_dir(path) else {
+            return;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
@@ -528,4 +721,3 @@ pub fn recover_unpublished(dir: &Path) -> Vec<PathBuf> {
     walk(dir, &mut found);
     found
 }
-

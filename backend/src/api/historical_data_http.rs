@@ -9,14 +9,15 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::clob_capture::{
-    add_watch, remove_watch, set_gamma_event_recording, set_settings, set_watch_recording, set_watch_retention, settings, supervisor_state,
-    update_watch,
+    add_watch, remove_watch, set_gamma_event_recording, set_settings, set_watch_recording,
+    set_watch_retention, settings, supervisor_state, update_watch,
 };
 use crate::db::begin_as;
 use crate::historical_backtest::{load_catalog, refresh_catalog};
 use crate::historical_data::{
-    apply_polymarket_import, audit_log, backfill_watchlist_icons, execute_archive_purge, insert_audit, list_markets, list_recording_events,
-    market_detail, plan_archive_purge, preview_polymarket_import, quality_overview, recording, status_overview, storage_overview,
+    apply_polymarket_import, audit_log, backfill_watchlist_icons, execute_archive_purge,
+    insert_audit, list_markets, list_recording_events, market_detail, plan_archive_purge,
+    preview_polymarket_import, quality_overview, recording, status_overview, storage_overview,
     supervisor_client::CaptureSupervisorClient, MarketListQuery,
 };
 
@@ -26,19 +27,43 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/historical-data/status", get(status))
         .route("/api/v1/historical-data/storage", get(storage))
-        .route("/api/v1/historical-data/markets", get(markets).post(add_market))
-        .route("/api/v1/historical-data/markets/{condition}", get(one).patch(edit_market).delete(remove_market))
-        .route("/api/v1/historical-data/markets/{condition}/recording", post(recording))
-        .route("/api/v1/historical-data/events/{gamma_event_id}/recording", post(event_recording))
+        .route(
+            "/api/v1/historical-data/markets",
+            get(markets).post(add_market),
+        )
+        .route(
+            "/api/v1/historical-data/markets/{condition}",
+            get(one).patch(edit_market).delete(remove_market),
+        )
+        .route(
+            "/api/v1/historical-data/markets/{condition}/recording",
+            post(recording),
+        )
+        .route(
+            "/api/v1/historical-data/events/{gamma_event_id}/recording",
+            post(event_recording),
+        )
         .route("/api/v1/historical-data/capture", post(capture))
-        .route("/api/v1/historical-data/recording/start", post(recording_start))
-        .route("/api/v1/historical-data/recording/stop", post(recording_stop))
+        .route(
+            "/api/v1/historical-data/recording/start",
+            post(recording_start),
+        )
+        .route(
+            "/api/v1/historical-data/recording/stop",
+            post(recording_stop),
+        )
         .route("/api/v1/historical-data/import", post(import_market))
-        .route("/api/v1/historical-data/import/preview", post(import_preview))
+        .route(
+            "/api/v1/historical-data/import/preview",
+            post(import_preview),
+        )
         .route("/api/v1/historical-data/archive/purge", post(purge))
         .route("/api/v1/historical-data/audit", get(audit))
         .route("/api/v1/historical-data/quality", get(quality))
-        .route("/api/v1/historical-data/recording/events", get(recording_events))
+        .route(
+            "/api/v1/historical-data/recording/events",
+            get(recording_events),
+        )
 }
 
 #[derive(Deserialize)]
@@ -56,7 +81,11 @@ struct ListParams {
     condition: Option<String>,
 }
 
-async fn markets(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<ListParams>) -> Result<Json<Value>, ApiError> {
+async fn markets(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListParams>,
+) -> Result<Json<Value>, ApiError> {
     let user = require_historical_reader(&state, &headers)?;
     let dir = capture_dir()?;
     let catalog = if query.refresh.unwrap_or(false) {
@@ -64,25 +93,36 @@ async fn markets(State(state): State<AppState>, headers: HeaderMap, Query(query)
     } else {
         load_catalog(&dir)
     };
-    let mut tx = begin_as(&state.pool.get(), Some(user.id), user.role()).await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), user.role())
+        .await
+        .map_err(internal)?;
     let _ = backfill_watchlist_icons(&state.polymarket, &mut tx, 3, 8).await;
-    let list = list_markets(&mut tx, &catalog, &MarketListQuery {
-        q: query.q,
-        recording: query.recording,
-        quality: query.quality,
-        backtest_ready: query.backtest_ready,
-        sort: query.sort,
-        limit: query.limit,
-        offset: query.offset,
-        scope: query.scope,
-    })
+    let list = list_markets(
+        &mut tx,
+        &catalog,
+        &MarketListQuery {
+            q: query.q,
+            recording: query.recording,
+            quality: query.quality,
+            backtest_ready: query.backtest_ready,
+            sort: query.sort,
+            limit: query.limit,
+            offset: query.offset,
+            scope: query.scope,
+        },
+    )
     .await
     .map_err(bad)?;
     tx.commit().await.map_err(internal)?;
     Ok(Json(list))
 }
 
-async fn one(State(state): State<AppState>, headers: HeaderMap, Path(condition): Path<String>, Query(query): Query<ListParams>) -> Result<Json<Value>, ApiError> {
+async fn one(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(condition): Path<String>,
+    Query(query): Query<ListParams>,
+) -> Result<Json<Value>, ApiError> {
     let user = require_historical_reader(&state, &headers)?;
     let dir = capture_dir()?;
     let catalog = if query.refresh.unwrap_or(false) {
@@ -90,15 +130,24 @@ async fn one(State(state): State<AppState>, headers: HeaderMap, Path(condition):
     } else {
         load_catalog(&dir)
     };
-    let mut tx = begin_as(&state.pool.get(), Some(user.id), user.role()).await.map_err(internal)?;
-    let detail = market_detail(&mut tx, &catalog, &condition).await.map_err(bad)?;
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), user.role())
+        .await
+        .map_err(internal)?;
+    let detail = market_detail(&mut tx, &catalog, &condition)
+        .await
+        .map_err(bad)?;
     tx.commit().await.map_err(internal)?;
     Ok(Json(detail))
 }
 
-async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+async fn status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
     let user = require_historical_reader(&state, &headers)?;
-    let mut tx = begin_as(&state.pool.get(), Some(user.id), user.role()).await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), user.role())
+        .await
+        .map_err(internal)?;
     let mut row = status_overview(&mut tx).await.map_err(bad)?;
     if user.role() != "admin" {
         row.as_object_mut().map(|o| {
@@ -132,7 +181,10 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
                     row.as_object_mut().map(|o| {
                         o.insert("supervisor_configured".into(), json!(true));
                         o.insert("supervisor_reachable".into(), json!(false));
-                        o.insert("supervisor_setup_hint".into(), json!(format!("supervisor status failed: {err}")));
+                        o.insert(
+                            "supervisor_setup_hint".into(),
+                            json!(format!("supervisor status failed: {err}")),
+                        );
                     });
                 }
             }
@@ -150,12 +202,17 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result<Jso
     Ok(Json(row))
 }
 
-async fn storage(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+async fn storage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
     let user = require_historical_reader(&state, &headers)?;
     let dir = capture_dir()?;
     let catalog = load_catalog(&dir);
     let mut body = storage_overview(&catalog, &dir).map_err(bad)?;
-    let mut tx = begin_as(&state.pool.get(), Some(user.id), user.role()).await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), user.role())
+        .await
+        .map_err(internal)?;
     let prefs = settings(&mut tx).await.map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     if let Some(obj) = body.as_object_mut() {
@@ -186,9 +243,15 @@ struct MarketBody {
     id: Option<Uuid>,
 }
 
-async fn add_market(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<MarketBody>) -> Result<Json<Value>, ApiError> {
+async fn add_market(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<MarketBody>,
+) -> Result<Json<Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
+        .await
+        .map_err(internal)?;
     let id = add_watch(
         &mut tx,
         &body.condition_id,
@@ -203,7 +266,9 @@ async fn add_market(State(state): State<AppState>, headers: HeaderMap, Json(body
     .await
     .map_err(bad)?;
     if let Some(enabled) = body.record_enabled {
-        set_watch_recording(&mut tx, id, enabled).await.map_err(bad)?;
+        set_watch_recording(&mut tx, id, enabled)
+            .await
+            .map_err(bad)?;
     }
     insert_audit(
         &mut tx,
@@ -226,7 +291,9 @@ async fn edit_market(
 ) -> Result<Json<Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
     let id = body.id.ok_or_else(|| bad("id is required"))?;
-    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
+        .await
+        .map_err(internal)?;
     update_watch(
         &mut tx,
         id,
@@ -241,9 +308,14 @@ async fn edit_market(
     .await
     .map_err(bad)?;
     if let Some(enabled) = body.record_enabled {
-        set_watch_recording(&mut tx, id, enabled).await.map_err(bad)?;
+        set_watch_recording(&mut tx, id, enabled)
+            .await
+            .map_err(bad)?;
     }
-    if body.max_storage_bytes.is_some() || body.retention_days.is_some() || body.retention_enabled.is_some() {
+    if body.max_storage_bytes.is_some()
+        || body.retention_days.is_some()
+        || body.retention_enabled.is_some()
+    {
         set_watch_retention(
             &mut tx,
             id,
@@ -254,7 +326,15 @@ async fn edit_market(
         .await
         .map_err(bad)?;
     }
-    insert_audit(&mut tx, Some(admin.id), "catalog_edit", Some(&condition), json!({ "id": id })).await.map_err(internal)?;
+    insert_audit(
+        &mut tx,
+        Some(admin.id),
+        "catalog_edit",
+        Some(&condition),
+        json!({ "id": id }),
+    )
+    .await
+    .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     Ok(Json(json!({ "updated": id })))
 }
@@ -267,7 +347,9 @@ async fn remove_market(
 ) -> Result<Json<Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
     let id = body.id.ok_or_else(|| bad("id is required"))?;
-    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
+        .await
+        .map_err(internal)?;
     remove_watch(&mut tx, id).await.map_err(bad)?;
     insert_audit(
         &mut tx,
@@ -295,19 +377,29 @@ async fn recording(
     Json(body): Json<RecordingBody>,
 ) -> Result<Json<Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
-    set_watch_recording(&mut tx, body.id, body.record_enabled).await.map_err(bad)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
+        .await
+        .map_err(internal)?;
+    set_watch_recording(&mut tx, body.id, body.record_enabled)
+        .await
+        .map_err(bad)?;
     insert_audit(
         &mut tx,
         Some(admin.id),
-        if body.record_enabled { "recording_on" } else { "recording_off" },
+        if body.record_enabled {
+            "recording_on"
+        } else {
+            "recording_off"
+        },
         Some(&condition),
         json!({ "id": body.id }),
     )
     .await
     .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
-    Ok(Json(json!({ "id": body.id, "record_enabled": body.record_enabled })))
+    Ok(Json(
+        json!({ "id": body.id, "record_enabled": body.record_enabled }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -315,7 +407,10 @@ struct CaptureBody {
     enabled: bool,
 }
 
-async fn recording_start(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+async fn recording_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
     let client = CaptureSupervisorClient::from_env().ok_or_else(|| {
         ApiError(
@@ -329,7 +424,10 @@ async fn recording_start(State(state): State<AppState>, headers: HeaderMap) -> R
         .map_err(recording_api_error)
 }
 
-async fn recording_stop(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+async fn recording_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
     let client = CaptureSupervisorClient::from_env().ok_or_else(|| {
         ApiError(
@@ -347,9 +445,15 @@ fn recording_api_error(err: recording::RecordingError) -> ApiError {
     ApiError(err.status, err.message)
 }
 
-async fn capture(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<CaptureBody>) -> Result<Json<Value>, ApiError> {
+async fn capture(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CaptureBody>,
+) -> Result<Json<Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
+        .await
+        .map_err(internal)?;
     let sup = supervisor_state(&mut tx).await.map_err(bad)?;
     if body.enabled {
         tx.rollback().await.ok();
@@ -367,11 +471,19 @@ async fn capture(State(state): State<AppState>, headers: HeaderMap, Json(body): 
     let current = settings(&mut tx).await.map_err(internal)?;
     if !current.enabled {
         tx.rollback().await.ok();
-        return Ok(Json(json!({ "enabled": false, "note": "already disabled" })));
+        return Ok(Json(
+            json!({ "enabled": false, "note": "already disabled" }),
+        ));
     }
-    set_settings(&mut tx, false, current.warn_bytes, current.limit_bytes, current.free_floor_bytes)
-        .await
-        .map_err(bad)?;
+    set_settings(
+        &mut tx,
+        false,
+        current.warn_bytes,
+        current.limit_bytes,
+        current.free_floor_bytes,
+    )
+    .await
+    .map_err(bad)?;
     insert_audit(
         &mut tx,
         Some(admin.id),
@@ -390,7 +502,11 @@ struct ImportBody {
     reference: String,
 }
 
-async fn import_preview(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ImportBody>) -> Result<Json<Value>, ApiError> {
+async fn import_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ImportBody>,
+) -> Result<Json<Value>, ApiError> {
     let _admin = require_user(&state, &headers, Some("admin"))?;
     let preview = preview_polymarket_import(&state.polymarket, &body.reference)
         .await
@@ -398,13 +514,21 @@ async fn import_preview(State(state): State<AppState>, headers: HeaderMap, Json(
     Ok(Json(serde_json::to_value(preview).unwrap_or(json!({}))))
 }
 
-async fn import_market(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ImportBody>) -> Result<Json<Value>, ApiError> {
+async fn import_market(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ImportBody>,
+) -> Result<Json<Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
     let preview = preview_polymarket_import(&state.polymarket, &body.reference)
         .await
         .map_err(bad)?;
-    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
-    let applied = apply_polymarket_import(&mut tx, &preview).await.map_err(bad)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
+        .await
+        .map_err(internal)?;
+    let applied = apply_polymarket_import(&mut tx, &preview)
+        .await
+        .map_err(bad)?;
     insert_audit(
         &mut tx,
         Some(admin.id),
@@ -445,7 +569,9 @@ async fn event_recording(
     Json(body): Json<EventRecordingBody>,
 ) -> Result<Json<Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
+        .await
+        .map_err(internal)?;
     let count = set_gamma_event_recording(&mut tx, &gamma_event_id, body.record_enabled)
         .await
         .map_err(bad)?;
@@ -455,14 +581,20 @@ async fn event_recording(
     insert_audit(
         &mut tx,
         Some(admin.id),
-        if body.record_enabled { "event_recording_on" } else { "event_recording_off" },
+        if body.record_enabled {
+            "event_recording_on"
+        } else {
+            "event_recording_off"
+        },
         None,
         json!({ "gamma_event_id": gamma_event_id, "markets_updated": count }),
     )
     .await
     .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
-    Ok(Json(json!({ "gamma_event_id": gamma_event_id, "record_enabled": body.record_enabled, "markets_updated": count })))
+    Ok(Json(
+        json!({ "gamma_event_id": gamma_event_id, "record_enabled": body.record_enabled, "markets_updated": count }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -473,7 +605,11 @@ struct PurgeBody {
     confirm: Option<String>,
 }
 
-async fn purge(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<PurgeBody>) -> Result<Json<Value>, ApiError> {
+async fn purge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PurgeBody>,
+) -> Result<Json<Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
     let dir = capture_dir()?;
     let catalog = if body.confirm.as_deref() == Some("DELETE") {
@@ -481,11 +617,20 @@ async fn purge(State(state): State<AppState>, headers: HeaderMap, Json(body): Js
     } else {
         crate::historical_backtest::refresh_catalog(&dir).map_err(bad)?
     };
-    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
+        .await
+        .map_err(internal)?;
     let plan = if body.confirm.as_deref() == Some("DELETE") {
-        let result = execute_archive_purge(&mut tx, &dir, &catalog, &body.condition_id, body.from_ms, body.to_ms)
-            .await
-            .map_err(bad)?;
+        let result = execute_archive_purge(
+            &mut tx,
+            &dir,
+            &catalog,
+            &body.condition_id,
+            body.from_ms,
+            body.to_ms,
+        )
+        .await
+        .map_err(bad)?;
         insert_audit(
             &mut tx,
             Some(admin.id),
@@ -497,9 +642,16 @@ async fn purge(State(state): State<AppState>, headers: HeaderMap, Json(body): Js
         .map_err(internal)?;
         result
     } else {
-        let preview = plan_archive_purge(&mut tx, &dir, &catalog, &body.condition_id, body.from_ms, body.to_ms)
-            .await
-            .map_err(bad)?;
+        let preview = plan_archive_purge(
+            &mut tx,
+            &dir,
+            &catalog,
+            &body.condition_id,
+            body.from_ms,
+            body.to_ms,
+        )
+        .await
+        .map_err(bad)?;
         insert_audit(
             &mut tx,
             Some(admin.id),
@@ -515,7 +667,11 @@ async fn purge(State(state): State<AppState>, headers: HeaderMap, Json(body): Js
     Ok(Json(plan))
 }
 
-async fn quality(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<ListParams>) -> Result<Json<Value>, ApiError> {
+async fn quality(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListParams>,
+) -> Result<Json<Value>, ApiError> {
     let user = require_historical_reader(&state, &headers)?;
     let dir = capture_dir()?;
     let catalog = if query.refresh.unwrap_or(false) {
@@ -523,15 +679,23 @@ async fn quality(State(state): State<AppState>, headers: HeaderMap, Query(query)
     } else {
         crate::historical_backtest::load_catalog(&dir)
     };
-    let mut tx = begin_as(&state.pool.get(), Some(user.id), user.role()).await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), user.role())
+        .await
+        .map_err(internal)?;
     let body = quality_overview(&mut tx, &catalog).await.map_err(bad)?;
     tx.commit().await.map_err(internal)?;
     Ok(Json(body))
 }
 
-async fn audit(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<ListParams>) -> Result<Json<Value>, ApiError> {
+async fn audit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListParams>,
+) -> Result<Json<Value>, ApiError> {
     let _admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool.get(), None, "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), None, "admin")
+        .await
+        .map_err(internal)?;
     let rows = audit_log(
         &mut tx,
         query.limit.unwrap_or(50).clamp(1, 200),
@@ -550,7 +714,9 @@ async fn recording_events(
     Query(query): Query<ListParams>,
 ) -> Result<Json<Value>, ApiError> {
     let _admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool.get(), None, "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), None, "admin")
+        .await
+        .map_err(internal)?;
     let rows = list_recording_events(
         &mut tx,
         query.limit.unwrap_or(50).clamp(1, 200),
@@ -577,9 +743,18 @@ impl HistoricalReader {
     }
 }
 
-fn require_historical_reader(state: &AppState, headers: &HeaderMap) -> Result<HistoricalReader, ApiError> {
+fn require_historical_reader(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<HistoricalReader, ApiError> {
     if let Ok(admin) = require_user(state, headers, Some("admin")) {
-        return Ok(HistoricalReader { id: admin.id, role: "admin".into() });
+        return Ok(HistoricalReader {
+            id: admin.id,
+            role: "admin".into(),
+        });
     }
-  require_user(state, headers, Some("user")).map(|user| HistoricalReader { id: user.id, role: "user".into() })
+    require_user(state, headers, Some("user")).map(|user| HistoricalReader {
+        id: user.id,
+        role: "user".into(),
+    })
 }

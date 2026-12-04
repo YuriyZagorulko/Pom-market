@@ -42,17 +42,23 @@ pub fn evaluate(facts: GuardFacts<'_>) -> Result<(), String> {
         Some(other) => return Err(format!("capture filesystem is {other}, ext4 is required")),
         None => return Err("capture filesystem type is unknown".into()),
     }
-    let Some(expected) = facts.expected_uuid else { return Ok(()) };
+    let Some(expected) = facts.expected_uuid else {
+        return Ok(());
+    };
     match facts.uuid {
         Some(uuid) if uuid.eq_ignore_ascii_case(expected) => Ok(()),
-        Some(uuid) => Err(format!("capture disk uuid {uuid} does not match {expected}")),
+        Some(uuid) => Err(format!(
+            "capture disk uuid {uuid} does not match {expected}"
+        )),
         None => Err("capture disk uuid is unknown".into()),
     }
 }
 
 pub fn is_mount_point(mountinfo: &str, data_dir: &Path) -> bool {
     let wanted = normalize(data_dir);
-    mountinfo.lines().any(|line| mount_point(line).is_some_and(|point| normalize(Path::new(point)) == wanted))
+    mountinfo
+        .lines()
+        .any(|line| mount_point(line).is_some_and(|point| normalize(Path::new(point)) == wanted))
 }
 
 pub fn fstype_of(mountinfo: &str, data_dir: &Path) -> Option<String> {
@@ -75,7 +81,11 @@ fn normalize(path: &Path) -> String {
     path.to_string_lossy().trim_end_matches('/').to_string()
 }
 
-pub fn require_data_dir_from(dir: Option<&str>, guard_enabled: bool, mountinfo: &str) -> Result<PathBuf, String> {
+pub fn require_data_dir_from(
+    dir: Option<&str>,
+    guard_enabled: bool,
+    mountinfo: &str,
+) -> Result<PathBuf, String> {
     let Some(raw) = dir.map(str::trim).filter(|value| !value.is_empty()) else {
         return Err("CLOB_CAPTURE_DATA_DIR is required".into());
     };
@@ -123,7 +133,8 @@ pub fn resolve_capture_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
             reject_backtest_collision(path)?;
             return Ok(path.to_path_buf());
         }
-        let raw = std::env::var("CLOB_CAPTURE_DATA_DIR").map_err(|_| "CLOB_CAPTURE_DATA_DIR is required".to_string())?;
+        let raw = std::env::var("CLOB_CAPTURE_DATA_DIR")
+            .map_err(|_| "CLOB_CAPTURE_DATA_DIR is required".to_string())?;
         let data_dir = PathBuf::from(raw.trim());
         if !data_dir.is_dir() {
             return Err("capture data directory is unavailable".into());
@@ -131,7 +142,8 @@ pub fn resolve_capture_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
         reject_backtest_collision(&data_dir)?;
         return Ok(data_dir);
     }
-    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|err| err.to_string())?;
+    let mountinfo =
+        std::fs::read_to_string("/proc/self/mountinfo").map_err(|err| err.to_string())?;
     let configured = match explicit {
         Some(path) => Some(path.to_string_lossy().into_owned()),
         None => std::env::var("CLOB_CAPTURE_DATA_DIR").ok(),
@@ -149,9 +161,14 @@ pub fn resolve_capture_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
 /// so a failure here means uid 65534 cannot write. No other directory is tried.
 pub fn probe_writable(dir: &Path) -> Result<(), String> {
     let probe = dir.join(format!(".pommarket_write_probe-{}", std::process::id()));
-    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe).map_err(|_| "capture data directory is not writable".to_string())?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(|_| "capture data directory is not writable".to_string())?;
     drop(file);
-    std::fs::remove_file(&probe).map_err(|_| "capture write probe could not be removed".to_string())?;
+    std::fs::remove_file(&probe)
+        .map_err(|_| "capture write probe could not be removed".to_string())?;
     if probe.exists() {
         return Err("capture write probe is still present".into());
     }
@@ -159,8 +176,14 @@ pub fn probe_writable(dir: &Path) -> Result<(), String> {
 }
 
 pub fn uuid_source_matches(link_target: &str, mount_source: &str) -> bool {
-    let link_name = Path::new(link_target).file_name().and_then(|name| name.to_str()).unwrap_or("");
-    let source_name = Path::new(mount_source).file_name().and_then(|name| name.to_str()).unwrap_or("");
+    let link_name = Path::new(link_target)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let source_name = Path::new(mount_source)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
     !link_name.is_empty() && link_name == source_name
 }
 
@@ -171,14 +194,21 @@ pub fn mounted_source(mountinfo: &str, data_dir: &Path) -> Option<String> {
         if normalize(Path::new(point)) != wanted {
             return None;
         }
-        line.split(" - ").nth(1)?.split_whitespace().nth(1).map(str::to_string)
+        line.split(" - ")
+            .nth(1)?
+            .split_whitespace()
+            .nth(1)
+            .map(str::to_string)
     })
 }
 
 fn confirm_visible_uuid(data_dir: &Path, mountinfo: &str) -> Result<(), String> {
-    let uuid = std::env::var("CLOB_CAPTURE_DISK_UUID").unwrap_or_else(|_| PRODUCTION_DISK_UUID.to_string());
-    let link = std::fs::read_link(Path::new("/dev/disk/by-uuid").join(&uuid)).map_err(|_| "capture disk uuid is unknown".to_string())?;
-    let source = mounted_source(mountinfo, data_dir).ok_or_else(|| "capture disk uuid is unknown".to_string())?;
+    let uuid = std::env::var("CLOB_CAPTURE_DISK_UUID")
+        .unwrap_or_else(|_| PRODUCTION_DISK_UUID.to_string());
+    let link = std::fs::read_link(Path::new("/dev/disk/by-uuid").join(&uuid))
+        .map_err(|_| "capture disk uuid is unknown".to_string())?;
+    let source = mounted_source(mountinfo, data_dir)
+        .ok_or_else(|| "capture disk uuid is unknown".to_string())?;
     let seen = fstype_of(mountinfo, data_dir);
     let matched = uuid_source_matches(&link.to_string_lossy(), &source);
     evaluate(GuardFacts {
@@ -224,8 +254,15 @@ mod tests {
     fn guard_rejects_ssd_path_without_a_mount_or_marker() {
         let dir = std::env::temp_dir().join(format!("clob-ssd-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let err = require_data_dir_from(Some(dir.to_str().unwrap()), true, "36 35 8:1 / / rw - ext4 /dev/nvme0n1p5 rw\n").unwrap_err();
-        assert!(err.contains("mount point") || err.contains("marker") || err.contains("filesystem"));
+        let err = require_data_dir_from(
+            Some(dir.to_str().unwrap()),
+            true,
+            "36 35 8:1 / / rw - ext4 /dev/nvme0n1p5 rw\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("mount point") || err.contains("marker") || err.contains("filesystem")
+        );
         assert!(!dir.join(MARKER_NAME).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -304,7 +341,10 @@ mod tests {
     #[test]
     fn uuid_link_must_name_the_mounted_device() {
         assert!(uuid_source_matches("../../sda1", PRODUCTION_DISK_SOURCE));
-        assert!(!uuid_source_matches("../../nvme0n1p5", PRODUCTION_DISK_SOURCE));
+        assert!(!uuid_source_matches(
+            "../../nvme0n1p5",
+            PRODUCTION_DISK_SOURCE
+        ));
         assert!(!uuid_source_matches("../../sdc1", PRODUCTION_DISK_SOURCE));
         assert!(!uuid_source_matches("", PRODUCTION_DISK_SOURCE));
     }
@@ -340,7 +380,9 @@ mod tests {
         .unwrap_err();
         assert!(removed.contains("mount point"));
         probe_writable(&dir).unwrap();
-        assert!(!dir.join(format!(".pommarket_write_probe-{}", std::process::id())).exists());
+        assert!(!dir
+            .join(format!(".pommarket_write_probe-{}", std::process::id()))
+            .exists());
         if unsafe { libc::geteuid() } != 0 {
             let readonly = std::env::temp_dir().join(format!("clob-ro-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&readonly).unwrap();
@@ -356,11 +398,19 @@ mod tests {
 
     #[test]
     fn capture_process_checks_the_disk_on_every_start() {
-        let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/clob_capture.rs")).unwrap();
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/bin/clob_capture.rs"
+        ))
+        .unwrap();
         let resolve = source.find("resolve_capture_dir(None)").expect("guard");
         let drive = source.find("run_drive(").expect("socket");
         assert!(resolve < drive);
-        let compose = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../docker-compose.capture.yml")).unwrap();
+        let compose = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../docker-compose.capture.yml"
+        ))
+        .unwrap();
         assert!(compose.contains("restart: \"no\""));
         assert!(compose.contains(&format!("CLOB_CAPTURE_DATA_DIR: {CONTAINER_DATA_DIR}")));
         assert!(compose.contains(&format!("source: {PRODUCTION_HOST_DATA_DIR}")));
@@ -407,7 +457,8 @@ mod tests {
     fn production_compose_keeps_capture_off_the_trading_stack() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
         let prod = std::fs::read_to_string(format!("{root}/docker-compose.prod.yml")).unwrap();
-        let capture = std::fs::read_to_string(format!("{root}/docker-compose.capture.yml")).unwrap();
+        let capture =
+            std::fs::read_to_string(format!("{root}/docker-compose.capture.yml")).unwrap();
         assert!(!prod.contains("clob-capture:"));
         assert!(!prod.contains("pom-clob-capture"));
         assert!(prod.contains("command: [\"pom-api\"]"));

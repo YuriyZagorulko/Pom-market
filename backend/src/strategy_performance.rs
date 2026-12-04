@@ -113,7 +113,8 @@ fn position_matches_search(row: &PositionRow, q: &str) -> bool {
     row.market_title
         .as_ref()
         .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
-        || row.outcome
+        || row
+            .outcome
             .as_ref()
             .is_some_and(|o| o.to_ascii_lowercase().contains(&needle))
         || row.token_id.to_ascii_lowercase().contains(&needle)
@@ -130,7 +131,9 @@ fn position_matches_pnl_filter(row: &PositionRow, filter: &str) -> bool {
 
 fn sort_positions(rows: &mut [PositionRow], sort: &str) {
     match sort {
-        "profit_asc" => rows.sort_by(|a, b| position_row_total_pnl(a).cmp(&position_row_total_pnl(b))),
+        "profit_asc" => {
+            rows.sort_by(|a, b| position_row_total_pnl(a).cmp(&position_row_total_pnl(b)))
+        }
         "roi_desc" => rows.sort_by(|a, b| {
             let roi_a = a.return_percent.unwrap_or(Decimal::ZERO);
             let roi_b = b.return_percent.unwrap_or(Decimal::ZERO);
@@ -140,8 +143,12 @@ fn sort_positions(rows: &mut [PositionRow], sort: &str) {
         }),
         "invested_desc" => rows.sort_by(|a, b| b.cost_basis_usd.cmp(&a.cost_basis_usd)),
         "closed_recent" => rows.sort_by(|a, b| {
-            let ta = a.closed_at.unwrap_or(a.opened_at.unwrap_or(DateTime::<Utc>::MIN_UTC));
-            let tb = b.closed_at.unwrap_or(b.opened_at.unwrap_or(DateTime::<Utc>::MIN_UTC));
+            let ta = a
+                .closed_at
+                .unwrap_or(a.opened_at.unwrap_or(DateTime::<Utc>::MIN_UTC));
+            let tb = b
+                .closed_at
+                .unwrap_or(b.opened_at.unwrap_or(DateTime::<Utc>::MIN_UTC));
             tb.cmp(&ta)
         }),
         _ => rows.sort_by(|a, b| position_row_total_pnl(b).cmp(&position_row_total_pnl(a))),
@@ -201,7 +208,10 @@ pub async fn rank_positions(
     limit: i64,
 ) -> anyhow::Result<Vec<PositionRow>> {
     let mut rows = materialize_positions(pool, user_id, strategy_id, "all").await?;
-    sort_positions(&mut rows, if winners { "profit_desc" } else { "profit_asc" });
+    sort_positions(
+        &mut rows,
+        if winners { "profit_desc" } else { "profit_asc" },
+    );
     if winners {
         rows.retain(|r| position_row_total_pnl(r) > Decimal::ZERO);
     } else {
@@ -221,38 +231,33 @@ pub async fn list_key_events(
 ) -> anyhow::Result<Vec<KeyEventRow>> {
     let (start, end, _) = resolve_period(period, from, to).map_err(anyhow::Error::msg)?;
     let mut tx = begin_as(pool, Some(user_id), "user").await?;
-    let ledger_rows: Vec<(
-        Uuid,
-        DateTime<Utc>,
-        String,
-        Decimal,
-        serde_json::Value,
-    )> = sqlx::query_as(
-        "SELECT id, created_at, entry_type, amount_usd, metadata
+    let ledger_rows: Vec<(Uuid, DateTime<Utc>, String, Decimal, serde_json::Value)> =
+        sqlx::query_as(
+            "SELECT id, created_at, entry_type, amount_usd, metadata
          FROM capital_ledger_entries
          WHERE strategy_id = $1 AND created_at >= $2 AND created_at < $3
            AND entry_type = ANY($4::text[])
          ORDER BY abs(amount_usd) DESC, created_at DESC
          LIMIT $5",
-    )
-    .bind(strategy_id)
-    .bind(start)
-    .bind(end)
-    .bind(
-        &[
-            "resolution_redeem",
-            "resolution_loss",
-            "resolution_refund",
-            "hard_close_sell",
-            "buy_fill",
-            "sell_fill",
-            "strategy_allocation",
-            "trading_fee",
-        ][..],
-    )
-    .bind(limit.clamp(1, 200))
-    .fetch_all(&mut *tx)
-    .await?;
+        )
+        .bind(strategy_id)
+        .bind(start)
+        .bind(end)
+        .bind(
+            &[
+                "resolution_redeem",
+                "resolution_loss",
+                "resolution_refund",
+                "hard_close_sell",
+                "buy_fill",
+                "sell_fill",
+                "strategy_allocation",
+                "trading_fee",
+            ][..],
+        )
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&mut *tx)
+        .await?;
 
     let mut events: Vec<KeyEventRow> = ledger_rows
         .into_iter()
@@ -287,21 +292,27 @@ pub async fn list_key_events(
         })
         .collect();
 
-    let decisions: Vec<(Uuid, DateTime<Utc>, String, String, Option<String>, Option<String>)> =
-        sqlx::query_as(
-            "SELECT d.id, d.decided_at, d.status, d.reason, e.market_title, e.outcome
+    let decisions: Vec<(
+        Uuid,
+        DateTime<Utc>,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT d.id, d.decided_at, d.status, d.reason, e.market_title, e.outcome
              FROM copy_decisions d
              JOIN source_events e ON e.id = d.source_event_id
              WHERE d.strategy_id = $1 AND d.decided_at >= $2 AND d.decided_at < $3
                AND d.status IN ('skipped', 'rejected')
              ORDER BY d.decided_at DESC
              LIMIT 30",
-        )
-        .bind(strategy_id)
-        .bind(start)
-        .bind(end)
-        .fetch_all(&mut *tx)
-        .await?;
+    )
+    .bind(strategy_id)
+    .bind(start)
+    .bind(end)
+    .fetch_all(&mut *tx)
+    .await?;
 
     for (id, at, status, reason, market, outcome) in decisions {
         events.push(KeyEventRow {
@@ -531,12 +542,14 @@ pub async fn position_history(
     )
     .bind(strategy_id)
     .bind(token_id)
-    .bind(&[
-        "resolution_redeem",
-        "resolution_loss",
-        "resolution_refund",
-        "hard_close_sell",
-    ][..])
+    .bind(
+        &[
+            "resolution_redeem",
+            "resolution_loss",
+            "resolution_refund",
+            "hard_close_sell",
+        ][..],
+    )
     .fetch_all(&mut *tx)
     .await?;
 
@@ -557,7 +570,10 @@ pub async fn position_history(
             notional_usd: Some(amount),
             fee_usd: None,
             execution_mode: None,
-            note: meta.get("note").and_then(|v| v.as_str()).map(str::to_string),
+            note: meta
+                .get("note")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
         });
     }
 
@@ -571,7 +587,7 @@ mod tests {
     use super::*;
     use rust_decimal::Decimal;
 
-  fn sample_row(pnl: &str, roi: &str, cost: &str) -> PositionRow {
+    fn sample_row(pnl: &str, roi: &str, cost: &str) -> PositionRow {
         PositionRow {
             id: Uuid::new_v4(),
             token_id: "t".into(),
@@ -599,10 +615,7 @@ mod tests {
 
     #[test]
     fn sort_profit_prefers_dollar_pnl_over_roi() {
-        let mut rows = vec![
-            sample_row("1", "100", "1"),
-            sample_row("100", "10", "1000"),
-        ];
+        let mut rows = vec![sample_row("1", "100", "1"), sample_row("100", "10", "1000")];
         sort_positions(&mut rows, "profit_desc");
         assert_eq!(position_row_total_pnl(&rows[0]), Decimal::from(100));
     }

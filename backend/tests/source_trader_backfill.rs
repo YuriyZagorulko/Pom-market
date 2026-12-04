@@ -23,7 +23,16 @@ fn worker_requeues_ready_but_incomplete() {
 
 #[test]
 fn api_end_and_page_limit_distinct() {
-    assert_eq!(backfill_stop_reason(IngestStopReason::ApiEnd), Some("api_end"));
-    assert_eq!(backfill_stop_reason(IngestStopReason::PageLimit), Some("page_limit"));
-    assert_eq!(backfill_stop_reason(IngestStopReason::EmptyBatch), Some("api_end"));
+    assert_eq!(
+        backfill_stop_reason(IngestStopReason::ApiEnd),
+        Some("api_end")
+    );
+    assert_eq!(
+        backfill_stop_reason(IngestStopReason::PageLimit),
+        Some("page_limit")
+    );
+    assert_eq!(
+        backfill_stop_reason(IngestStopReason::EmptyBatch),
+        Some("api_end")
+    );
 }

@@ -7,8 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use capture_supervisor_mocks::{hdd_script, reset_supervisor, MockDocker};
-use pommarket::capture_supervisor::resilience::{connect_supervisor_pool, is_transient_db_error, ping_database, wait_for_supervisor_pool};
-use pommarket::capture_supervisor::{reconcile_once, recording_phase, RecordingPhase, SupervisorConfig};
+use pommarket::capture_supervisor::resilience::{
+    connect_supervisor_pool, is_transient_db_error, ping_database, wait_for_supervisor_pool,
+};
+use pommarket::capture_supervisor::{
+    reconcile_once, recording_phase, RecordingPhase, SupervisorConfig,
+};
 use pommarket::clob_capture::{reconcile_capture, Health};
 use pommarket::db::{begin_as, connect, migrate};
 use test_support::assert_test_database_url;
@@ -42,8 +46,12 @@ fn supervisor_cfg(mock: &MockDocker, url: String, hdd_ok: bool) -> SupervisorCon
 async fn postgres_pool_ping_after_connect() {
     let url = std::env::var("WORKER_DATABASE_URL").unwrap();
     assert_test_database_url(&url);
-    migrate(&std::env::var("MIGRATION_DATABASE_URL").unwrap()).await.unwrap();
-    let pool = connect_supervisor_pool(&url, Duration::from_secs(10), 3).await.unwrap();
+    migrate(&std::env::var("MIGRATION_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let pool = connect_supervisor_pool(&url, Duration::from_secs(10), 3)
+        .await
+        .unwrap();
     ping_database(&pool).await.unwrap();
     ping_database(&pool).await.unwrap();
 }
@@ -87,7 +95,9 @@ fn closed_port_errors_are_transient() {
 async fn docker_transient_inspect_fails_then_recovers() {
     let url = std::env::var("WORKER_DATABASE_URL").unwrap();
     assert_test_database_url(&url);
-    migrate(&std::env::var("MIGRATION_DATABASE_URL").unwrap()).await.unwrap();
+    migrate(&std::env::var("MIGRATION_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
     let pool = connect(&url).await.unwrap();
     reset_supervisor(&pool).await;
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
@@ -123,7 +133,9 @@ async fn docker_transient_inspect_fails_then_recovers() {
 #[ignore = "requires PostgreSQL pommarket_test"]
 async fn parallel_reconcile_serializes_compose_up() {
     let url = std::env::var("WORKER_DATABASE_URL").unwrap();
-    migrate(&std::env::var("MIGRATION_DATABASE_URL").unwrap()).await.unwrap();
+    migrate(&std::env::var("MIGRATION_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
     let pool = connect(&url).await.unwrap();
     reset_supervisor(&pool).await;
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
@@ -162,7 +174,9 @@ async fn parallel_reconcile_serializes_compose_up() {
 #[ignore = "requires PostgreSQL pommarket_test"]
 async fn hdd_preflight_blocks_compose_up() {
     let url = std::env::var("WORKER_DATABASE_URL").unwrap();
-    migrate(&std::env::var("MIGRATION_DATABASE_URL").unwrap()).await.unwrap();
+    migrate(&std::env::var("MIGRATION_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
     let pool = connect(&url).await.unwrap();
     reset_supervisor(&pool).await;
     let mut tx = begin_as(&pool, None, "admin").await.unwrap();
@@ -184,7 +198,9 @@ async fn hdd_preflight_blocks_compose_up() {
 #[ignore = "requires PostgreSQL pommarket_test"]
 async fn capture_health_readable_while_container_stopped() {
     let url = std::env::var("WORKER_DATABASE_URL").unwrap();
-    migrate(&std::env::var("MIGRATION_DATABASE_URL").unwrap()).await.unwrap();
+    migrate(&std::env::var("MIGRATION_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
     let pool = connect(&url).await.unwrap();
     reset_supervisor(&pool).await;
     let mut tx = begin_as(&pool, None, "worker").await.unwrap();
@@ -201,7 +217,9 @@ async fn capture_health_readable_while_container_stopped() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    let snap = pommarket::capture_supervisor::load_capture_health(&pool).await.unwrap();
+    let snap = pommarket::capture_supervisor::load_capture_health(&pool)
+        .await
+        .unwrap();
     assert_eq!(snap.connection_status, "stopped");
     assert_eq!(snap.subscribed_tokens, 60);
     assert!(snap.last_event_at.is_none());
@@ -210,8 +228,13 @@ async fn capture_health_readable_while_container_stopped() {
     let cfg = supervisor_cfg(&mock, url, true);
     let guard = Arc::new(Mutex::new(()));
     let report = reconcile_once(&cfg, &pool, &guard).await;
-    assert_eq!(report.container, "running", "supervisor should start capture while health row is still stale");
-    let snap_after = pommarket::capture_supervisor::load_capture_health(&pool).await.unwrap();
+    assert_eq!(
+        report.container, "running",
+        "supervisor should start capture while health row is still stale"
+    );
+    let snap_after = pommarket::capture_supervisor::load_capture_health(&pool)
+        .await
+        .unwrap();
     assert_eq!(
         snap_after.connection_status, "stopped",
         "DB health updates only when capture process runs"
@@ -267,7 +290,8 @@ fn stale_heartbeat_with_reconnecting_is_degraded_not_active() {
 #[test]
 fn parquet_crash_tmp_survives_reconcile_restart() {
     let dir = std::env::temp_dir().join(format!("cap-parquet-recover-{}", std::process::id()));
-    let token_dir = dir.join("v1/provider=polymarket_clob/dataset=l2_capture/condition=c/token=t/date=2025-01-01");
+    let token_dir = dir
+        .join("v1/provider=polymarket_clob/dataset=l2_capture/condition=c/token=t/date=2025-01-01");
     std::fs::create_dir_all(&token_dir).unwrap();
     std::fs::write(token_dir.join("part-open.parquet.tmp"), b"partial-bytes").unwrap();
     let first = reconcile_capture(&dir);
@@ -275,7 +299,10 @@ fn parquet_crash_tmp_survives_reconcile_restart() {
     let confirmed_before = first.confirmed_segments;
     let second = reconcile_capture(&dir);
     assert_eq!(second.confirmed_segments, confirmed_before);
-    assert!(second.fresh_gaps.is_empty(), "reconcile must be idempotent for known tmp gaps");
+    assert!(
+        second.fresh_gaps.is_empty(),
+        "reconcile must be idempotent for known tmp gaps"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 

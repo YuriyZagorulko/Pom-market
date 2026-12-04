@@ -73,7 +73,10 @@ pub fn reference_kind(raw: &str) -> ReferenceKind {
     ReferenceKind::BareSlug
 }
 
-pub async fn preview_polymarket_import(client: &PublicClient, raw: &str) -> Result<ImportPreview, String> {
+pub async fn preview_polymarket_import(
+    client: &PublicClient,
+    raw: &str,
+) -> Result<ImportPreview, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("paste a Polymarket market or event URL".into());
@@ -86,7 +89,10 @@ pub async fn preview_polymarket_import(client: &PublicClient, raw: &str) -> Resu
         ReferenceKind::EventUrl => {
             let slug = extract_slug(trimmed)?;
             let (event, markets) = fetch_event_markets(client, &slug).await?;
-            let title = event.get("title").and_then(|v| v.as_str()).map(str::to_string);
+            let title = event
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             Ok(summary(trimmed, "event", title, Some(slug), markets))
         }
         ReferenceKind::MarketUrl => {
@@ -100,13 +106,19 @@ pub async fn preview_polymarket_import(client: &PublicClient, raw: &str) -> Resu
             }
             let slug = extract_slug(trimmed)?;
             let (event, markets) = fetch_event_markets(client, &slug).await?;
-            let title = event.get("title").and_then(|v| v.as_str()).map(str::to_string);
+            let title = event
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             Ok(summary(trimmed, "event", title, Some(slug), markets))
         }
     }
 }
 
-pub async fn apply_polymarket_import(tx: &mut Tx<'_>, preview: &ImportPreview) -> Result<ImportApplyResult, String> {
+pub async fn apply_polymarket_import(
+    tx: &mut Tx<'_>,
+    preview: &ImportPreview,
+) -> Result<ImportApplyResult, String> {
     if preview.markets.is_empty() {
         return Err("nothing to import".into());
     }
@@ -117,7 +129,10 @@ pub async fn apply_polymarket_import(tx: &mut Tx<'_>, preview: &ImportPreview) -
         validate_market_complete(market)?;
         let (yes, no) = legacy_pair_tokens(market);
         if yes.is_empty() {
-            return Err(format!("market {} has no outcome tokens", market.condition_id));
+            return Err(format!(
+                "market {} has no outcome tokens",
+                market.condition_id
+            ));
         }
         let event_title = market
             .gamma_event_id
@@ -166,7 +181,10 @@ pub async fn apply_polymarket_import(tx: &mut Tx<'_>, preview: &ImportPreview) -
 }
 
 /// Backward-compatible single-market resolver (binary-focused errors preserved for old callers).
-pub async fn resolve_polymarket_ref(client: &PublicClient, raw: &str) -> Result<ResolvedMarket, String> {
+pub async fn resolve_polymarket_ref(
+    client: &PublicClient,
+    raw: &str,
+) -> Result<ResolvedMarket, String> {
     let preview = preview_polymarket_import(client, raw).await?;
     if preview.markets.len() != 1 {
         return Err(format!(
@@ -198,7 +216,10 @@ fn summary(
 
 fn validate_market_complete(market: &ResolvedMarket) -> Result<(), String> {
     if !market.condition_id.starts_with("0x") {
-        return Err(format!("market {} missing condition id", market.question.as_deref().unwrap_or("?")));
+        return Err(format!(
+            "market {} missing condition id",
+            market.question.as_deref().unwrap_or("?")
+        ));
     }
     if market.outcomes.is_empty() {
         return Err("market has no outcomes".into());
@@ -226,12 +247,18 @@ pub fn legacy_pair_tokens(market: &ResolvedMarket) -> (String, Option<String>) {
         return (y, Some(n));
     }
     if market.outcomes.len() >= 2 {
-        return (market.outcomes[0].token_id.clone(), Some(market.outcomes[1].token_id.clone()));
+        return (
+            market.outcomes[0].token_id.clone(),
+            Some(market.outcomes[1].token_id.clone()),
+        );
     }
     (market.outcomes[0].token_id.clone(), None)
 }
 
-async fn resolve_condition(client: &PublicClient, condition_id: &str) -> Result<ResolvedMarket, String> {
+async fn resolve_condition(
+    client: &PublicClient,
+    condition_id: &str,
+) -> Result<ResolvedMarket, String> {
     let market = client.market_by_condition_id(condition_id).await?;
     parse_clob_market(&market, None, None)
 }
@@ -254,12 +281,18 @@ async fn fetch_market_by_slug(client: &PublicClient, slug: &str) -> Result<Resol
         return Err(format!("no market found for slug {slug}"));
     }
     if rows.len() > 1 {
-        return Err(format!("slug {slug} matches {} markets; use a full market URL", rows.len()));
+        return Err(format!(
+            "slug {slug} matches {} markets; use a full market URL",
+            rows.len()
+        ));
     }
     parse_gamma_market(&rows[0], None, None)
 }
 
-async fn fetch_event_markets(client: &PublicClient, slug: &str) -> Result<(Value, Vec<ResolvedMarket>), String> {
+async fn fetch_event_markets(
+    client: &PublicClient,
+    slug: &str,
+) -> Result<(Value, Vec<ResolvedMarket>), String> {
     let url = format!("{}/events", client.gamma_host().trim_end_matches('/'));
     let response = client
         .http_client()
@@ -277,7 +310,10 @@ async fn fetch_event_markets(client: &PublicClient, slug: &str) -> Result<(Value
         .first()
         .ok_or_else(|| format!("no event found for slug {slug}"))?
         .clone();
-    let event_slug = event.get("slug").and_then(|v| v.as_str()).map(str::to_string);
+    let event_slug = event
+        .get("slug")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     let event_id = event.get("id").and_then(json_string);
     let nested = event
         .get("markets")
@@ -302,15 +338,25 @@ async fn fetch_event_markets(client: &PublicClient, slug: &str) -> Result<(Value
         }
     }
     if markets.is_empty() {
-        return Err(format!("event {slug}: no valid markets ({})", errors.join("; ")));
+        return Err(format!(
+            "event {slug}: no valid markets ({})",
+            errors.join("; ")
+        ));
     }
     if !errors.is_empty() {
-        return Err(format!("event {slug} has incomplete markets: {}", errors.join("; ")));
+        return Err(format!(
+            "event {slug} has incomplete markets: {}",
+            errors.join("; ")
+        ));
     }
     Ok((event, markets))
 }
 
-fn parse_gamma_market(market: &Value, event_slug: Option<&str>, event_id: Option<&str>) -> Result<ResolvedMarket, String> {
+fn parse_gamma_market(
+    market: &Value,
+    event_slug: Option<&str>,
+    event_id: Option<&str>,
+) -> Result<ResolvedMarket, String> {
     let condition_id = market
         .get("conditionId")
         .and_then(|v| v.as_str())
@@ -323,33 +369,61 @@ fn parse_gamma_market(market: &Value, event_slug: Option<&str>, event_id: Option
         condition_id: condition_id.into(),
         yes_token_id: String::new(),
         no_token_id: None,
-        question: market.get("question").and_then(|v| v.as_str()).map(str::to_string),
-        market_slug: market.get("slug").and_then(|v| v.as_str()).map(str::to_string),
+        question: market
+            .get("question")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        market_slug: market
+            .get("slug")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
         event_slug: event_slug.map(str::to_string),
         gamma_event_id: event_id.map(str::to_string),
         end_ts_ms: parse_end_ts(market),
-        category: market.get("category").and_then(|v| v.as_str()).map(str::to_string),
+        category: market
+            .get("category")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
         icon_url: gamma_icon_url(market),
-        neg_risk: market.get("negRisk").and_then(|v| v.as_bool()).unwrap_or(false),
+        neg_risk: market
+            .get("negRisk")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         outcomes: outcomes.clone(),
     });
     Ok(ResolvedMarket {
         condition_id: condition_id.into(),
         yes_token_id,
         no_token_id,
-        question: market.get("question").and_then(|v| v.as_str()).map(str::to_string),
-        market_slug: market.get("slug").and_then(|v| v.as_str()).map(str::to_string),
+        question: market
+            .get("question")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        market_slug: market
+            .get("slug")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
         event_slug: event_slug.map(str::to_string),
         gamma_event_id: event_id.map(str::to_string),
         end_ts_ms: parse_end_ts(market),
-        category: market.get("category").and_then(|v| v.as_str()).map(str::to_string),
+        category: market
+            .get("category")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
         icon_url: gamma_icon_url(market),
-        neg_risk: market.get("negRisk").and_then(|v| v.as_bool()).unwrap_or(false),
+        neg_risk: market
+            .get("negRisk")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         outcomes,
     })
 }
 
-fn parse_clob_market(market: &Value, event_slug: Option<&str>, event_id: Option<&str>) -> Result<ResolvedMarket, String> {
+fn parse_clob_market(
+    market: &Value,
+    event_slug: Option<&str>,
+    event_id: Option<&str>,
+) -> Result<ResolvedMarket, String> {
     let condition_id = market
         .get("condition_id")
         .or_else(|| market.get("conditionId"))
@@ -373,7 +447,10 @@ fn parse_clob_market(market: &Value, event_slug: Option<&str>, event_id: Option<
     if outcomes.is_empty() {
         return Err("CLOB market response does not list outcome tokens".into());
     }
-    let neg_risk = market.get("neg_risk").and_then(|v| v.as_bool()).unwrap_or(false);
+    let neg_risk = market
+        .get("neg_risk")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let draft = ResolvedMarket {
         condition_id: condition_id.into(),
         yes_token_id: String::new(),
@@ -383,7 +460,11 @@ fn parse_clob_market(market: &Value, event_slug: Option<&str>, event_id: Option<
             .or_else(|| market.get("title"))
             .and_then(|v| v.as_str())
             .map(str::to_string),
-        market_slug: market.get("market_slug").or_else(|| market.get("slug")).and_then(|v| v.as_str()).map(str::to_string),
+        market_slug: market
+            .get("market_slug")
+            .or_else(|| market.get("slug"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
         event_slug: event_slug.map(str::to_string),
         gamma_event_id: event_id.map(str::to_string),
         end_ts_ms: market
@@ -487,7 +568,11 @@ pub async fn backfill_watchlist_icons(
     Ok(updated)
 }
 
-async fn patch_icon_url(tx: &mut Tx<'_>, condition_id: &str, icon_url: &str) -> Result<u32, String> {
+async fn patch_icon_url(
+    tx: &mut Tx<'_>,
+    condition_id: &str,
+    icon_url: &str,
+) -> Result<u32, String> {
     let result = sqlx::query(
         "UPDATE clob_capture_watchlist SET icon_url = $2
          WHERE condition_id = $1 AND removed_at IS NULL AND icon_url IS NULL",
@@ -542,7 +627,10 @@ pub(crate) fn extract_slug(raw: &str) -> Result<String, String> {
 fn json_token_list(value: Option<&Value>) -> Vec<String> {
     let Some(value) = value else { return vec![] };
     if let Some(items) = value.as_array() {
-        return items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+        return items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
     }
     if let Some(raw) = value.as_str() {
         if let Ok(parsed) = serde_json::from_str::<Vec<String>>(raw) {
@@ -561,14 +649,20 @@ mod tests {
     fn slug_from_event_url() {
         let slug = extract_slug("https://polymarket.com/event/fed-decision-in-october").unwrap();
         assert_eq!(slug, "fed-decision-in-october");
-        assert_eq!(reference_kind("https://polymarket.com/event/foo"), ReferenceKind::EventUrl);
+        assert_eq!(
+            reference_kind("https://polymarket.com/event/foo"),
+            ReferenceKind::EventUrl
+        );
     }
 
     #[test]
     fn slug_from_market_url() {
         let slug = extract_slug("https://polymarket.com/market/some-market").unwrap();
         assert_eq!(slug, "some-market");
-        assert_eq!(reference_kind("https://polymarket.com/market/bar"), ReferenceKind::MarketUrl);
+        assert_eq!(
+            reference_kind("https://polymarket.com/market/bar"),
+            ReferenceKind::MarketUrl
+        );
     }
 
     #[test]
@@ -682,9 +776,21 @@ mod tests {
             icon_url: None,
             neg_risk: false,
             outcomes: vec![
-                OutcomeToken { index: 0, name: "A".into(), token_id: "t0".into() },
-                OutcomeToken { index: 1, name: "B".into(), token_id: "t1".into() },
-                OutcomeToken { index: 2, name: "C".into(), token_id: "t2".into() },
+                OutcomeToken {
+                    index: 0,
+                    name: "A".into(),
+                    token_id: "t0".into(),
+                },
+                OutcomeToken {
+                    index: 1,
+                    name: "B".into(),
+                    token_id: "t1".into(),
+                },
+                OutcomeToken {
+                    index: 2,
+                    name: "C".into(),
+                    token_id: "t2".into(),
+                },
             ],
         };
         let (yes, no) = legacy_pair_tokens(&market);

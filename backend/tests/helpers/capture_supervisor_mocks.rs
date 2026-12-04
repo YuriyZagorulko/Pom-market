@@ -226,7 +226,12 @@ pub fn hdd_script(root: &Path, ok: bool, message: &str) -> PathBuf {
     script
 }
 
-pub fn wiremock_report(desired: &str, container: &str, hdd_ok: bool, error: Option<&str>) -> serde_json::Value {
+pub fn wiremock_report(
+    desired: &str,
+    container: &str,
+    hdd_ok: bool,
+    error: Option<&str>,
+) -> serde_json::Value {
     serde_json::json!({
         "desired": desired,
         "version": 1,
@@ -262,18 +267,16 @@ pub async fn reset_supervisor(pool: &sqlx::PgPool) {
 }
 
 pub async fn audit_actions(_pool: &sqlx::PgPool) -> Vec<String> {
-    let pool = pommarket::db::connect(
-        &std::env::var("APP_DATABASE_URL").expect("APP_DATABASE_URL"),
-    )
-    .await
-    .expect("app pool");
+    let pool =
+        pommarket::db::connect(&std::env::var("APP_DATABASE_URL").expect("APP_DATABASE_URL"))
+            .await
+            .expect("app pool");
     let mut tx = pommarket::db::begin_as(&pool, None, "admin").await.unwrap();
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT action FROM historical_data_audit ORDER BY created_at ASC",
-    )
-    .fetch_all(&mut *tx)
-    .await
-    .unwrap_or_default();
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT action FROM historical_data_audit ORDER BY created_at ASC")
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap_or_default();
     tx.commit().await.ok();
     rows
 }
@@ -287,10 +290,25 @@ pub fn assert_no_compose_up(calls: &str) {
 
 pub fn assert_compose_up_exact(calls: &str) {
     assert!(calls.contains("compose"), "expected compose in {calls}");
-    assert!(calls.contains("pom-market-capture"), "expected project name in {calls}");
+    assert!(
+        calls.contains("pom-market-capture"),
+        "expected project name in {calls}"
+    );
     assert!(calls.contains("up"), "expected up in {calls}");
-    assert!(calls.contains("--no-build"), "capture up must not build an image: {calls}");
-    assert!(calls.contains("--pull"), "capture up must set pull policy: {calls}");
-    assert!(calls.contains("never"), "capture up must use --pull never: {calls}");
-    assert!(calls.contains("clob-capture"), "expected service in {calls}");
+    assert!(
+        calls.contains("--no-build"),
+        "capture up must not build an image: {calls}"
+    );
+    assert!(
+        calls.contains("--pull"),
+        "capture up must set pull policy: {calls}"
+    );
+    assert!(
+        calls.contains("never"),
+        "capture up must use --pull never: {calls}"
+    );
+    assert!(
+        calls.contains("clob-capture"),
+        "expected service in {calls}"
+    );
 }

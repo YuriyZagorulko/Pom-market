@@ -135,10 +135,7 @@ async fn closed_filter_lists_close_events_once() {
     assert_eq!(total_closed, 1);
     assert_eq!(closed_only.len(), 1);
     assert_eq!(closed_only[0].activity_kind, "closed");
-    assert_eq!(
-        closed_only[0].close_reason.as_deref(),
-        Some("leader_sell")
-    );
+    assert_eq!(closed_only[0].close_reason.as_deref(), Some("leader_sell"));
     assert_eq!(
         closed_only[0].close_realized_pnl_usd,
         Some(Decimal::from(2))

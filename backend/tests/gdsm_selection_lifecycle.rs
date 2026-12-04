@@ -56,7 +56,10 @@ fn auto_add_excellent_and_good_only() {
         s
     };
     let good = eval(&good_snap, now, &[]);
-    assert!(matches!(good.tier, pommarket::gdsm::Tier::Good | pommarket::gdsm::Tier::Excellent));
+    assert!(matches!(
+        good.tier,
+        pommarket::gdsm::Tier::Good | pommarket::gdsm::Tier::Excellent
+    ));
     if good.tier == pommarket::gdsm::Tier::Good && good.tape_quality == "dual_confirmed" {
         assert!(auto_add_eligible(&good).is_none());
     }
@@ -74,7 +77,10 @@ fn tape_absent_and_partial_block_auto_add() {
     let absent = eval(&rich_snap_no_tape(now), now, &[]);
     assert_eq!(absent.tape_quality, "absent");
     assert!(auto_add_eligible(&absent).is_some());
-    assert!(absent.reason_codes.iter().any(|c| c == codes::DATA_TAPE_MISSING));
+    assert!(absent
+        .reason_codes
+        .iter()
+        .any(|c| c == codes::DATA_TAPE_MISSING));
 
     let partial = eval(&rich_snap_partial_tape(now), now, &[]);
     assert_eq!(partial.tape_quality, "partial");
@@ -126,15 +132,18 @@ fn max_adds_per_scan_cap() {
         s.condition_id = format!("cand-{i}");
         candidates.push(eval(&s, now, &[]));
     }
-    let plan = plan_lifecycle(&candidates, &[], &EngineState::new(Decimal::from(10_000)), 2);
+    let plan = plan_lifecycle(
+        &candidates,
+        &[],
+        &EngineState::new(Decimal::from(10_000)),
+        2,
+    );
     let executed = plan.adds.iter().filter(|a| a.skip_reason.is_none()).count();
     assert_eq!(executed, 2);
-    assert!(
-        plan
-            .adds
-            .iter()
-            .any(|a| a.skip_reason == Some("max_adds_per_scan"))
-    );
+    assert!(plan
+        .adds
+        .iter()
+        .any(|a| a.skip_reason == Some("max_adds_per_scan")));
 }
 
 #[test]
@@ -152,6 +161,7 @@ fn safe_remove_requires_closed_and_flat_inventory() {
         id: "o1".into(),
         condition_id: closed.condition_id.clone(),
         leg: Leg::Yes,
+        side: pommarket::gdsm::OrderSide::Buy,
         limit: Decimal::new(45, 2),
         original_shares: Decimal::from(10),
         filled_shares: Decimal::ZERO,

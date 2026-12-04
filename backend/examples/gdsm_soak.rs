@@ -143,7 +143,10 @@ async fn run() -> i32 {
         "https://clob.polymarket.com".into(),
         "https://gamma-api.polymarket.com".into(),
     );
-    append_event(&dir, json!({"event": "process_up", "restarts": soak.restarts, "status": soak.status}));
+    append_event(
+        &dir,
+        json!({"event": "process_up", "restarts": soak.restarts, "status": soak.status}),
+    );
     let mut sigterm = signal(SignalKind::terminate()).expect("sigterm");
     loop {
         if Path::new(&dir.join("STOP")).exists() || Utc::now().timestamp() >= soak.deadline_unix {
@@ -241,12 +244,20 @@ fn resume(mut soak: Soak) -> Result<Soak, String> {
 async fn refresh_universe(soak: &mut Soak) -> Result<(), String> {
     let scan = scan_gamma_detail("https://gamma-api.polymarket.com", &soak.config).await?;
     for (reason, count) in scan.rejected {
-        *soak.stats.notes.entry(format!("scan reject: {reason}")).or_insert(0) += count;
+        *soak
+            .stats
+            .notes
+            .entry(format!("scan reject: {reason}"))
+            .or_insert(0) += count;
     }
     let mut next = Vec::new();
     for market in scan.listed {
         soak.discovered.insert(market.condition_id.clone());
-        if let Some(existing) = soak.universe.iter().find(|row| row.condition_id == market.condition_id) {
+        if let Some(existing) = soak
+            .universe
+            .iter()
+            .find(|row| row.condition_id == market.condition_id)
+        {
             let mut kept = existing.clone();
             kept.title = market.title;
             kept.tags = market.tags;
@@ -259,8 +270,16 @@ async fn refresh_universe(soak: &mut Soak) -> Result<(), String> {
     }
     for market in &soak.universe {
         let open = soak.engine.markets.contains_key(&market.condition_id)
-            || soak.engine.orders.iter().any(|order| order.live() && order.condition_id == market.condition_id);
-        if open && !next.iter().any(|row| row.condition_id == market.condition_id) {
+            || soak
+                .engine
+                .orders
+                .iter()
+                .any(|order| order.live() && order.condition_id == market.condition_id);
+        if open
+            && !next
+                .iter()
+                .any(|row| row.condition_id == market.condition_id)
+        {
             next.push(market.clone());
         }
     }
@@ -286,7 +305,11 @@ async fn tick(client: &PublicClient, soak: &mut Soak) -> Option<String> {
     soak.stats.books_miss += collected.misses.len() as u64;
     for miss in &collected.misses {
         soak.stats.data_errors += 1;
-        *soak.stats.book_errors.entry(miss.error.clone()).or_insert(0) += 1;
+        *soak
+            .stats
+            .book_errors
+            .entry(miss.error.clone())
+            .or_insert(0) += 1;
     }
     for timing in &collected.timings {
         soak.stats.book_ms_max = soak.stats.book_ms_max.max(timing.book_ms);
@@ -301,8 +324,18 @@ async fn tick(client: &PublicClient, soak: &mut Soak) -> Option<String> {
         soak.stats.no_book_ticks += 1;
         return None;
     }
-    let before_fills: BTreeSet<String> = soak.engine.fills.iter().map(|fill| fill.id.clone()).collect();
-    let before_merges: BTreeSet<String> = soak.engine.merges.iter().map(|merge| merge.id.clone()).collect();
+    let before_fills: BTreeSet<String> = soak
+        .engine
+        .fills
+        .iter()
+        .map(|fill| fill.id.clone())
+        .collect();
+    let before_merges: BTreeSet<String> = soak
+        .engine
+        .merges
+        .iter()
+        .map(|merge| merge.id.clone())
+        .collect();
     let capital_before = soak.engine.capital.clone();
     count_prints(soak, &collected.snaps);
     for snap in &collected.snaps {
@@ -341,17 +374,29 @@ async fn tick(client: &PublicClient, soak: &mut Soak) -> Option<String> {
         }
         match fill.quality {
             FillQuality::ConfirmedThrough => soak.stats.fills_confirmed += 1,
-            FillQuality::EstimatedQueue | FillQuality::EstimatedUnknownSide => soak.stats.fills_estimated += 1,
+            FillQuality::EstimatedQueue | FillQuality::EstimatedUnknownSide => {
+                soak.stats.fills_estimated += 1
+            }
         }
-        let order = soak.engine.orders.iter().find(|order| order.id == fill.order_id);
+        let order = soak
+            .engine
+            .orders
+            .iter()
+            .find(|order| order.id == fill.order_id);
         if order.is_some_and(|order| fill.ts < order.placed_ts) {
             return Some(format!("fill {} is older than its order", fill.id));
         }
         if fill.quality != FillQuality::ConfirmedThrough {
-            return Some(format!("conservative mode produced {}", quality_name(fill.quality)));
+            return Some(format!(
+                "conservative mode produced {}",
+                quality_name(fill.quality)
+            ));
         }
         if !confirmed_by_sell(&collected.snaps, fill, order) {
-            return Some(format!("fill {} has no post-order taker sell through the bid", fill.id));
+            return Some(format!(
+                "fill {} has no post-order taker sell through the bid",
+                fill.id
+            ));
         }
     }
     for merge in &soak.engine.merges {
@@ -396,7 +441,10 @@ fn count_prints(soak: &mut Soak, snaps: &[MarketSnap]) {
                 Aggressor::Unknown => soak.stats.unknown_prints += 1,
             }
             let older = soak.engine.orders.iter().any(|order| {
-                order.live() && order.condition_id == snap.condition_id && order.leg == print.leg && print.ts < order.placed_ts
+                order.live()
+                    && order.condition_id == snap.condition_id
+                    && order.leg == print.leg
+                    && print.ts < order.placed_ts
             });
             if older {
                 soak.stats.prints_before_order += 1;
@@ -405,18 +453,25 @@ fn count_prints(soak: &mut Soak, snaps: &[MarketSnap]) {
     }
 }
 
-fn confirmed_by_sell(snaps: &[MarketSnap], fill: &FillRecord, order: Option<&RestingOrder>) -> bool {
+fn confirmed_by_sell(
+    snaps: &[MarketSnap],
+    fill: &FillRecord,
+    order: Option<&RestingOrder>,
+) -> bool {
     let Some(order) = order else { return false };
-    snaps.iter().filter(|snap| snap.condition_id == fill.condition_id).any(|snap| {
-        snap.trades.iter().any(|print| {
-            print.leg == fill.leg
-                && print.price == fill.price
-                && print.ts == fill.ts
-                && print.aggressor == Aggressor::Sell
-                && print.price < order.limit
-                && print.ts >= order.placed_ts
+    snaps
+        .iter()
+        .filter(|snap| snap.condition_id == fill.condition_id)
+        .any(|snap| {
+            snap.trades.iter().any(|print| {
+                print.leg == fill.leg
+                    && print.price == fill.price
+                    && print.ts == fill.ts
+                    && print.aggressor == Aggressor::Sell
+                    && print.price < order.limit
+                    && print.ts >= order.placed_ts
+            })
         })
-    })
 }
 
 fn bucket(note: &str) -> String {
@@ -504,7 +559,10 @@ fn finish(dir: &Path, soak: &mut Soak, status: &str) -> i32 {
         "merges": soak.engine.merges,
         "inventory": soak.engine.markets,
     });
-    let _ = fs::write(dir.join("report.json"), serde_json::to_vec_pretty(&report).unwrap_or_default());
+    let _ = fs::write(
+        dir.join("report.json"),
+        serde_json::to_vec_pretty(&report).unwrap_or_default(),
+    );
     append_event(dir, json!({"event": "finished", "status": status}));
     eprintln!("gdsm soak finished status={status}");
     0
@@ -527,7 +585,10 @@ fn capital_json(engine: &EngineState) -> serde_json::Value {
 fn top_map(map: &BTreeMap<String, u64>, limit: usize) -> Vec<serde_json::Value> {
     let mut rows: Vec<_> = map.iter().collect();
     rows.sort_by(|a, b| b.1.cmp(a.1));
-    rows.into_iter().take(limit).map(|(k, v)| json!({"reason": k, "count": v})).collect()
+    rows.into_iter()
+        .take(limit)
+        .map(|(k, v)| json!({"reason": k, "count": v}))
+        .collect()
 }
 
 fn load(dir: &Path) -> Option<Soak> {
@@ -563,7 +624,10 @@ fn write_latest(dir: &Path, soak: &Soak, tick_ms: u128) {
         "capital": capital_json(&soak.engine),
         "top_skips": top_map(&soak.stats.skipped, 5),
     });
-    let _ = fs::write(dir.join("latest.json"), serde_json::to_vec_pretty(&body).unwrap_or_default());
+    let _ = fs::write(
+        dir.join("latest.json"),
+        serde_json::to_vec_pretty(&body).unwrap_or_default(),
+    );
 }
 
 fn append_event(dir: &Path, value: serde_json::Value) {
@@ -581,7 +645,10 @@ fn append_jsonl(path: &Path, value: &serde_json::Value) {
 }
 
 fn unix_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn dec(s: &str) -> Decimal {

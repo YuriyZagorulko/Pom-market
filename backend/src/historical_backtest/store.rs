@@ -20,8 +20,14 @@ pub struct HistoricalRunRow {
     pub error: Option<String>,
 }
 
-pub async fn find_by_fingerprint(pool: &PgPool, user_id: Uuid, fingerprint: &str) -> Result<Option<HistoricalRunRow>, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|err| err.to_string())?;
+pub async fn find_by_fingerprint(
+    pool: &PgPool,
+    user_id: Uuid,
+    fingerprint: &str,
+) -> Result<Option<HistoricalRunRow>, String> {
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|err| err.to_string())?;
     let row = sqlx::query_as::<_, HistoricalRunRow>(
         "SELECT id, user_id, strategy_key, strategy_version, status, fingerprint, config, segments, report, error
          FROM historical_backtest_runs WHERE user_id = $1 AND fingerprint = $2",
@@ -35,8 +41,16 @@ pub async fn find_by_fingerprint(pool: &PgPool, user_id: Uuid, fingerprint: &str
     Ok(row)
 }
 
-pub async fn start_run(pool: &PgPool, user_id: Uuid, fingerprint: &str, config: &Value, segments: &Value) -> Result<Uuid, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|err| err.to_string())?;
+pub async fn start_run(
+    pool: &PgPool,
+    user_id: Uuid,
+    fingerprint: &str,
+    config: &Value,
+    segments: &Value,
+) -> Result<Uuid, String> {
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|err| err.to_string())?;
     let id = sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO historical_backtest_runs (user_id, strategy_key, strategy_version, status, fingerprint, config, segments)
          VALUES ($1, 'gdsm', 'gdsm-step-1', 'running', $2, $3, $4)
@@ -54,8 +68,17 @@ pub async fn start_run(pool: &PgPool, user_id: Uuid, fingerprint: &str, config: 
     Ok(id)
 }
 
-pub async fn finish_run(pool: &PgPool, user_id: Uuid, id: Uuid, status: &str, report: Option<&Value>, error: Option<&str>) -> Result<(), String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|err| err.to_string())?;
+pub async fn finish_run(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+    status: &str,
+    report: Option<&Value>,
+    error: Option<&str>,
+) -> Result<(), String> {
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|err| err.to_string())?;
     sqlx::query(
         "UPDATE historical_backtest_runs SET status = $3, report = $4, error = $5, finished_at = now()
          WHERE id = $1 AND user_id = $2",
@@ -72,8 +95,14 @@ pub async fn finish_run(pool: &PgPool, user_id: Uuid, id: Uuid, status: &str, re
     Ok(())
 }
 
-pub async fn get_run(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<Option<HistoricalRunRow>, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|err| err.to_string())?;
+pub async fn get_run(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<Option<HistoricalRunRow>, String> {
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|err| err.to_string())?;
     let row = sqlx::query_as::<_, HistoricalRunRow>(
         "SELECT id, user_id, strategy_key, strategy_version, status, fingerprint, config, segments, report, error
          FROM historical_backtest_runs WHERE id = $1 AND user_id = $2",
@@ -88,7 +117,9 @@ pub async fn get_run(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<Option<Hi
 }
 
 pub async fn list_runs(pool: &PgPool, user_id: Uuid) -> Result<Vec<HistoricalRunRow>, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|err| err.to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|err| err.to_string())?;
     let rows = sqlx::query_as::<_, HistoricalRunRow>(
         "SELECT id, user_id, strategy_key, strategy_version, status, fingerprint, config, segments, report, error
          FROM historical_backtest_runs WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50",

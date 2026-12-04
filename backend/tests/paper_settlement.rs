@@ -155,15 +155,7 @@ async fn resolution_win_credits_available_and_closes_position() {
         .unwrap();
     let server = MockServer::start().await;
     let condition = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    mock_resolved_market(
-        &server,
-        condition,
-        "tok-yes",
-        "tok-no",
-        "Yes",
-        "No",
-    )
-    .await;
+    mock_resolved_market(&server, condition, "tok-yes", "tok-no", "Yes", "No").await;
     let client = client_for(&server.uri());
     let (pool, user, account, strategy) = seed(Decimal::from(500)).await;
     let pos = insert_position(
@@ -178,11 +170,13 @@ async fn resolution_win_credits_available_and_closes_position() {
         Decimal::from(6),
     )
     .await;
-    sqlx::query("UPDATE strategy_capital_accounts SET invested_capital_usd = 6 WHERE strategy_id = $1")
-        .bind(strategy)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE strategy_capital_accounts SET invested_capital_usd = 6 WHERE strategy_id = $1",
+    )
+    .bind(strategy)
+    .execute(&pool)
+    .await
+    .unwrap();
     let avail_before: Decimal = sqlx::query_scalar(
         "SELECT available_cash_usd FROM strategy_capital_accounts WHERE strategy_id = $1",
     )
@@ -231,15 +225,7 @@ async fn resolution_loss_zero_payout_releases_invested() {
         .unwrap();
     let server = MockServer::start().await;
     let condition = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    mock_resolved_market(
-        &server,
-        condition,
-        "tok-yes",
-        "tok-no",
-        "Yes",
-        "No",
-    )
-    .await;
+    mock_resolved_market(&server, condition, "tok-yes", "tok-no", "Yes", "No").await;
     let client = client_for(&server.uri());
     let (pool, user, account, strategy) = seed(Decimal::from(500)).await;
     let pos = insert_position(
@@ -254,11 +240,13 @@ async fn resolution_loss_zero_payout_releases_invested() {
         Decimal::new(25, 1),
     )
     .await;
-    sqlx::query("UPDATE strategy_capital_accounts SET invested_capital_usd = 2.5 WHERE strategy_id = $1")
-        .bind(strategy)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE strategy_capital_accounts SET invested_capital_usd = 2.5 WHERE strategy_id = $1",
+    )
+    .bind(strategy)
+    .execute(&pool)
+    .await
+    .unwrap();
     let avail_before: Decimal = sqlx::query_scalar(
         "SELECT available_cash_usd FROM strategy_capital_accounts WHERE strategy_id = $1",
     )
@@ -305,7 +293,9 @@ async fn active_market_skips_settlement() {
         "tokens": [{"token_id": "tok-a", "outcome": "Yes", "winner": false, "price": 0.5}]
     });
     Mock::given(method("GET"))
-        .and(path("/markets/0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"))
+        .and(path(
+            "/markets/0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(body))
         .mount(&server)
         .await;
@@ -345,15 +335,7 @@ async fn partial_sell_then_resolution_pays_remaining_shares_only() {
         .unwrap();
     let server = MockServer::start().await;
     let condition = "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
-    mock_resolved_market(
-        &server,
-        condition,
-        "tok-yes",
-        "tok-no",
-        "Yes",
-        "No",
-    )
-    .await;
+    mock_resolved_market(&server, condition, "tok-yes", "tok-no", "Yes", "No").await;
     let client = client_for(&server.uri());
     let (pool, user, account, strategy) = seed(Decimal::from(500)).await;
     let pos = insert_position(
@@ -368,18 +350,18 @@ async fn partial_sell_then_resolution_pays_remaining_shares_only() {
         Decimal::from(8),
     )
     .await;
-    sqlx::query(
-        "UPDATE positions SET open_shares = 4, cost_basis_usd = 3.2 WHERE id = $1",
-    )
-    .bind(pos)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query("UPDATE strategy_capital_accounts SET invested_capital_usd = 3.2 WHERE strategy_id = $1")
-        .bind(strategy)
+    sqlx::query("UPDATE positions SET open_shares = 4, cost_basis_usd = 3.2 WHERE id = $1")
+        .bind(pos)
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query(
+        "UPDATE strategy_capital_accounts SET invested_capital_usd = 3.2 WHERE strategy_id = $1",
+    )
+    .bind(strategy)
+    .execute(&pool)
+    .await
+    .unwrap();
     // Remaining 4 shares @ $0.80 cost simulates an earlier partial exit (6 shares sold elsewhere).
 
     let r = paper_settlement::try_settle_position(&pool, &client, pos)
@@ -399,15 +381,7 @@ async fn settlement_idempotent_on_worker_rerun() {
         .unwrap();
     let server = MockServer::start().await;
     let condition = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
-    mock_resolved_market(
-        &server,
-        condition,
-        "win-tok",
-        "lose-tok",
-        "Yes",
-        "No",
-    )
-    .await;
+    mock_resolved_market(&server, condition, "win-tok", "lose-tok", "Yes", "No").await;
     let client = client_for(&server.uri());
     let (pool, user, account, strategy) = seed(Decimal::from(300)).await;
     let pos = insert_position(
@@ -422,11 +396,13 @@ async fn settlement_idempotent_on_worker_rerun() {
         Decimal::from(2),
     )
     .await;
-    sqlx::query("UPDATE strategy_capital_accounts SET invested_capital_usd = 2 WHERE strategy_id = $1")
-        .bind(strategy)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE strategy_capital_accounts SET invested_capital_usd = 2 WHERE strategy_id = $1",
+    )
+    .bind(strategy)
+    .execute(&pool)
+    .await
+    .unwrap();
     paper_settlement::process_open_positions(&pool, &client, 10)
         .await
         .unwrap();
@@ -437,13 +413,12 @@ async fn settlement_idempotent_on_worker_rerun() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    let ledgers1: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM capital_ledger_entries WHERE position_id = $1",
-    )
-    .bind(pos)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let ledgers1: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM capital_ledger_entries WHERE position_id = $1")
+            .bind(pos)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     paper_settlement::process_open_positions(&pool, &client, 10)
         .await
         .unwrap();
@@ -454,13 +429,12 @@ async fn settlement_idempotent_on_worker_rerun() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    let ledgers2: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM capital_ledger_entries WHERE position_id = $1",
-    )
-    .bind(pos)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let ledgers2: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM capital_ledger_entries WHERE position_id = $1")
+            .bind(pos)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(avail1, avail2);
     assert_eq!(ledgers1, ledgers2);
     assert_eq!(ledgers2, 1);
@@ -537,16 +511,20 @@ async fn two_strategies_settle_independently() {
         Decimal::from(4),
     )
     .await;
-    sqlx::query("UPDATE strategy_capital_accounts SET invested_capital_usd = 3 WHERE strategy_id = $1")
-        .bind(strategy_a)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE strategy_capital_accounts SET invested_capital_usd = 4 WHERE strategy_id = $1")
-        .bind(strategy_b)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE strategy_capital_accounts SET invested_capital_usd = 3 WHERE strategy_id = $1",
+    )
+    .bind(strategy_a)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE strategy_capital_accounts SET invested_capital_usd = 4 WHERE strategy_id = $1",
+    )
+    .bind(strategy_b)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     paper_settlement::try_settle_position(&pool, &client, pos_a)
         .await
@@ -583,7 +561,9 @@ async fn polymarket_api_error_does_not_close_position() {
     let server = MockServer::start().await;
     let condition = "0x2222222222222222222222222222222222222222222222222222222222222222";
     Mock::given(method("GET"))
-        .and(path("/markets/0x2222222222222222222222222222222222222222222222222222222222222222"))
+        .and(path(
+            "/markets/0x2222222222222222222222222222222222222222222222222222222222222222",
+        ))
         .respond_with(ResponseTemplate::new(503))
         .mount(&server)
         .await;
@@ -611,13 +591,12 @@ async fn polymarket_api_error_does_not_close_position() {
         .await
         .unwrap();
     assert_eq!(open, Decimal::from(7));
-    let ledger: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM capital_ledger_entries WHERE position_id = $1",
-    )
-    .bind(pos)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let ledger: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM capital_ledger_entries WHERE position_id = $1")
+            .bind(pos)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(ledger, 0);
 }
 
@@ -638,7 +617,9 @@ async fn refund_half_market_settles_at_fifty_cents() {
         ]
     });
     Mock::given(method("GET"))
-        .and(path("/markets/0x3333333333333333333333333333333333333333333333333333333333333333"))
+        .and(path(
+            "/markets/0x3333333333333333333333333333333333333333333333333333333333333333",
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(body))
         .mount(&server)
         .await;
@@ -656,23 +637,24 @@ async fn refund_half_market_settles_at_fifty_cents() {
         Decimal::from(5),
     )
     .await;
-    sqlx::query("UPDATE strategy_capital_accounts SET invested_capital_usd = 5 WHERE strategy_id = $1")
-        .bind(strategy)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE strategy_capital_accounts SET invested_capital_usd = 5 WHERE strategy_id = $1",
+    )
+    .bind(strategy)
+    .execute(&pool)
+    .await
+    .unwrap();
     let r: SettlementResult = paper_settlement::try_settle_position(&pool, &client, pos)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(r.status, "resolved_refund");
     assert_eq!(r.payout_usd, Decimal::from(5));
-    let typ: String = sqlx::query_scalar(
-        "SELECT entry_type FROM capital_ledger_entries WHERE position_id = $1",
-    )
-    .bind(pos)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let typ: String =
+        sqlx::query_scalar("SELECT entry_type FROM capital_ledger_entries WHERE position_id = $1")
+            .bind(pos)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(typ, "resolution_refund");
 }

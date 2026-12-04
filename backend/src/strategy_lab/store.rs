@@ -82,9 +82,16 @@ fn parse_markets_from_fairness(fairness: &Value) -> Result<Vec<MarketSpec>, Stri
                     .get("event_group")
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
-                    .or_else(|| m.get("condition_id").and_then(|v| v.as_str()).map(str::to_string))
+                    .or_else(|| {
+                        m.get("condition_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
                     .unwrap_or_default(),
-                end_ts: m.get("end_ts").and_then(|v| v.as_i64()).ok_or_else(|| "market.end_ts".to_string())?,
+                end_ts: m
+                    .get("end_ts")
+                    .and_then(|v| v.as_i64())
+                    .ok_or_else(|| "market.end_ts".to_string())?,
                 tags: m
                     .get("tags")
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -103,7 +110,9 @@ pub async fn create_experiment(
     fairness_bundle: &Value,
     baseline_gdsm: &Value,
 ) -> Result<Uuid, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
     let id = sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO gdsm_strategy_experiments (user_id, name, description, dataset_condition_id, fairness_bundle, baseline_gdsm_config)
          VALUES ($1, $2, $3, $4, $5, $6)
@@ -123,7 +132,9 @@ pub async fn create_experiment(
 }
 
 pub async fn list_experiments(pool: &PgPool, user_id: Uuid) -> Result<Vec<ExperimentRow>, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
     let rows = sqlx::query_as::<_, ExperimentRow>(
         "SELECT id, user_id, name, description, status, dataset_condition_id, dataset_fingerprint,
                 fairness_bundle, baseline_gdsm_config, progress, experiment_report, locked_at,
@@ -141,8 +152,14 @@ pub async fn list_experiments(pool: &PgPool, user_id: Uuid) -> Result<Vec<Experi
     Ok(rows)
 }
 
-pub async fn get_experiment(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<Option<ExperimentRow>, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+pub async fn get_experiment(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<Option<ExperimentRow>, String> {
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
     let row = sqlx::query_as::<_, ExperimentRow>(
         "SELECT id, user_id, name, description, status, dataset_condition_id, dataset_fingerprint,
                 fairness_bundle, baseline_gdsm_config, progress, experiment_report, locked_at,
@@ -168,7 +185,9 @@ pub async fn patch_experiment_draft(
     fairness_bundle: Option<&Value>,
     baseline_gdsm: Option<&Value>,
 ) -> Result<bool, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
     let updated = sqlx::query(
         "UPDATE gdsm_strategy_experiments SET
             name = COALESCE($3, name),
@@ -190,8 +209,14 @@ pub async fn patch_experiment_draft(
     Ok(updated.rows_affected() > 0)
 }
 
-pub async fn soft_delete_experiment(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<bool, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+pub async fn soft_delete_experiment(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<bool, String> {
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
     let updated = sqlx::query(
         "UPDATE gdsm_strategy_experiments SET deleted_at = now(), cancel_requested_at = COALESCE(cancel_requested_at, now())
          WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
@@ -213,15 +238,20 @@ pub async fn add_variant(
     display_name: &str,
     gdsm_diff: &Value,
 ) -> Result<Uuid, String> {
-    let exp = get_experiment(pool, user_id, experiment_id).await?.ok_or_else(|| "experiment not found".to_string())?;
+    let exp = get_experiment(pool, user_id, experiment_id)
+        .await?
+        .ok_or_else(|| "experiment not found".to_string())?;
     if exp.locked_at.is_some() {
         return Err("experiment is locked".into());
     }
     merge_baseline_with_overrides(
-        &serde_json::from_value(exp.baseline_gdsm_config.clone()).unwrap_or_else(|_| crate::gdsm::paper_10k()),
+        &serde_json::from_value(exp.baseline_gdsm_config.clone())
+            .unwrap_or_else(|_| crate::gdsm::paper_10k()),
         gdsm_diff,
     )?;
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
     let ordinal: i32 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(ordinal), -1) + 1 FROM gdsm_strategy_experiment_variants WHERE experiment_id = $1",
     )
@@ -246,9 +276,17 @@ pub async fn add_variant(
     Ok(id)
 }
 
-pub async fn list_variants(pool: &PgPool, user_id: Uuid, experiment_id: Uuid) -> Result<Vec<VariantRow>, String> {
-    let _exp = get_experiment(pool, user_id, experiment_id).await?.ok_or_else(|| "experiment not found".to_string())?;
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+pub async fn list_variants(
+    pool: &PgPool,
+    user_id: Uuid,
+    experiment_id: Uuid,
+) -> Result<Vec<VariantRow>, String> {
+    let _exp = get_experiment(pool, user_id, experiment_id)
+        .await?
+        .ok_or_else(|| "experiment not found".to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
     let rows = sqlx::query_as::<_, VariantRow>(
         "SELECT id, experiment_id, label, display_name, ordinal, config_snapshot, config_hash, gdsm_diff,
                 baseline_variant_id, replay_run_id, status, error, created_at
@@ -265,7 +303,9 @@ pub async fn list_variants(pool: &PgPool, user_id: Uuid, experiment_id: Uuid) ->
 }
 
 pub async fn clone_variant(pool: &PgPool, user_id: Uuid, variant_id: Uuid) -> Result<Uuid, String> {
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
     let source = sqlx::query_as::<_, VariantRow>(
         "SELECT v.id, v.experiment_id, v.label, v.display_name, v.ordinal, v.config_snapshot, v.config_hash,
                 v.gdsm_diff, v.baseline_variant_id, v.replay_run_id, v.status, v.error, v.created_at
@@ -322,7 +362,9 @@ pub async fn lock_experiment(
     id: Uuid,
     capture_dir: &std::path::Path,
 ) -> Result<String, String> {
-    let exp = get_experiment(pool, user_id, id).await?.ok_or_else(|| "experiment not found".to_string())?;
+    let exp = get_experiment(pool, user_id, id)
+        .await?
+        .ok_or_else(|| "experiment not found".to_string())?;
     if exp.locked_at.is_some() {
         return Err("already locked".into());
     }
@@ -337,18 +379,24 @@ pub async fn lock_experiment(
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_else(|| vec!["polymarket_clob/l2_capture".to_string()]);
     if !sources.is_empty() {
-        filter.providers = sources.iter().filter_map(|s| s.split('/').next().map(str::to_string)).collect();
+        filter.providers = sources
+            .iter()
+            .filter_map(|s| s.split('/').next().map(str::to_string))
+            .collect();
     }
     let fp = dataset_fingerprint(&markets, &filter, &sources, capture_dir)?;
     let baseline: crate::gdsm::GdsmConfig =
-        serde_json::from_value(exp.baseline_gdsm_config.clone()).unwrap_or_else(|_| crate::gdsm::paper_10k());
+        serde_json::from_value(exp.baseline_gdsm_config.clone())
+            .unwrap_or_else(|_| crate::gdsm::paper_10k());
     let variants = list_variants(pool, user_id, id).await?;
     if variants.is_empty() {
         return Err("add at least one variant before lock".into());
     }
 
-    let mut tx = begin_as(pool, Some(user_id), "user").await.map_err(|e| e.to_string())?;
-  sqlx::query(
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query(
         "UPDATE gdsm_strategy_experiments SET dataset_fingerprint = $3, locked_at = now()
          WHERE id = $1 AND user_id = $2 AND locked_at IS NULL",
     )

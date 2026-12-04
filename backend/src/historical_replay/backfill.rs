@@ -10,7 +10,9 @@ use crate::historical_replay::{set_analytics_report, summarize};
 
 /// Worker/admin backfill for completed runs missing `analytics_report`.
 pub async fn rebuild_analytics_for_run(pool: &PgPool, run_id: Uuid) -> Result<Value, String> {
-    let mut tx = crate::db::begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+    let mut tx = crate::db::begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     let row: (Option<Value>, Option<Value>, Value) = sqlx::query_as(
         "SELECT report, audit_summary, progress FROM gdsm_replay_runs WHERE id = $1 AND status = 'completed'",
     )
@@ -47,7 +49,9 @@ pub async fn rebuild_analytics_for_run(pool: &PgPool, run_id: Uuid) -> Result<Va
 
 /// Read-only count for planning backfill (pommarket / pommarket_test).
 pub async fn count_runs_needing_backfill(pool: &PgPool) -> Result<i64, String> {
-    let mut tx = crate::db::begin_as(pool, None, "worker").await.map_err(|e| e.to_string())?;
+    let mut tx = crate::db::begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     let count = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM gdsm_replay_runs
          WHERE status = 'completed' AND report IS NOT NULL AND analytics_report IS NULL",

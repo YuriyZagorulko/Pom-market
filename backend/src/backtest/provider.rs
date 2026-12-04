@@ -25,8 +25,14 @@ pub fn sample_dataset() -> Vec<Event> {
             ts_ms: 0,
             kind: EventKind::Snapshot {
                 token: "yes".into(),
-                bids: vec![Level { price: rust_decimal::Decimal::new(39, 2), size: rust_decimal::Decimal::from(80) }],
-                asks: vec![Level { price: rust_decimal::Decimal::new(40, 2), size: rust_decimal::Decimal::from(80) }],
+                bids: vec![Level {
+                    price: rust_decimal::Decimal::new(39, 2),
+                    size: rust_decimal::Decimal::from(80),
+                }],
+                asks: vec![Level {
+                    price: rust_decimal::Decimal::new(40, 2),
+                    size: rust_decimal::Decimal::from(80),
+                }],
             },
         },
         Event {
@@ -57,16 +63,31 @@ pub fn sample_dataset() -> Vec<Event> {
         Event {
             seq: 3,
             ts_ms: 30_000,
-            kind: EventKind::Resolved { market: "sample-market".into(), winner_token: "yes".into() },
+            kind: EventKind::Resolved {
+                market: "sample-market".into(),
+                winner_token: "yes".into(),
+            },
         },
     ]
 }
 
 pub fn coverage_for(dataset: &str, events: &[Event]) -> Coverage {
-    let book_snapshots = events.iter().filter(|e| matches!(e.kind, EventKind::Snapshot { .. })).count() as u64;
-    let trade_prints = events.iter().filter(|e| matches!(e.kind, EventKind::TradePrint { .. })).count() as u64;
-    let leader_trades = events.iter().filter(|e| matches!(e.kind, EventKind::Leader { .. })).count() as u64;
-    let resolutions = events.iter().filter(|e| matches!(e.kind, EventKind::Resolved { .. })).count() as u64;
+    let book_snapshots = events
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::Snapshot { .. }))
+        .count() as u64;
+    let trade_prints = events
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::TradePrint { .. }))
+        .count() as u64;
+    let leader_trades = events
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::Leader { .. }))
+        .count() as u64;
+    let resolutions = events
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::Resolved { .. }))
+        .count() as u64;
     let confidence = if leader_trades == 0 || book_snapshots == 0 {
         "insufficient"
     } else if resolutions == 0 {
@@ -83,7 +104,8 @@ pub fn coverage_for(dataset: &str, events: &[Event]) -> Coverage {
         leader_trades,
         resolutions,
         confidence: confidence.into(),
-        note: "Public sample uses a synthetic clock in milliseconds, not a wall-clock archive.".into(),
+        note: "Public sample uses a synthetic clock in milliseconds, not a wall-clock archive."
+            .into(),
     }
 }
 
@@ -113,7 +135,10 @@ pub fn marketlens_preflight(key_present: bool) -> Result<Coverage, String> {
     if !key_present {
         return Err("marketlens api key is not configured".into());
     }
-    Err("marketlens archive is not downloaded in this build; select the public sample dataset".into())
+    Err(
+        "marketlens archive is not downloaded in this build; select the public sample dataset"
+            .into(),
+    )
 }
 
 pub fn error_contains_key(message: &str, key: &str) -> bool {

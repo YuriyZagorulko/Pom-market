@@ -14,14 +14,18 @@ use uuid::Uuid;
 
 use crate::gdsm::{paper_10k, GdsmConfig, QuoteMode, SimMode};
 use crate::historical_backtest::{
-    group_seconds, load_events, run_gdsm_with_records, EventFilter, MarketSpec, Resume, RunSpec, StepAuditEnvelope,
+    group_seconds, load_events, run_gdsm_with_records, EventFilter, MarketSpec, Resume, RunSpec,
+    StepAuditEnvelope,
 };
-use crate::historical_replay::{append_decisions, build_analytics_report, set_analytics_report, set_audit_summary, summarize};
 use crate::historical_replay::store::{self, WorkerClaim};
 use crate::historical_replay::BATCH_STEPS_DEFAULT;
+use crate::historical_replay::{
+    append_decisions, build_analytics_report, set_analytics_report, set_audit_summary, summarize,
+};
 
 fn tape_cache() -> &'static Mutex<HashMap<Uuid, Vec<crate::historical_backtest::ReplayEvent>>> {
-    static CACHE: OnceLock<Mutex<HashMap<Uuid, Vec<crate::historical_backtest::ReplayEvent>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<Uuid, Vec<crate::historical_backtest::ReplayEvent>>>> =
+        OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -73,7 +77,8 @@ struct ReplayMarket {
 
 fn parse_config(raw: &Value) -> Result<(ReplayConfig, RunSpec, EventFilter), String> {
     let cfg: ReplayConfig = serde_json::from_value(raw.clone()).map_err(|err| err.to_string())?;
-    let capital = Decimal::from_str(&cfg.capital).map_err(|_| "capital must be a decimal".to_string())?;
+    let capital =
+        Decimal::from_str(&cfg.capital).map_err(|_| "capital must be a decimal".to_string())?;
     if capital <= Decimal::ZERO {
         return Err("capital must be positive".into());
     }
@@ -82,7 +87,11 @@ fn parse_config(raw: &Value) -> Result<(ReplayConfig, RunSpec, EventFilter), Str
     }
     let user_supplied_gdsm = cfg.gdsm_config.is_some();
     let mut config = cfg.gdsm_config.clone().unwrap_or_else(paper_10k);
-    config = crate::historical_replay::apply_replay_gdsm_defaults(config, user_supplied_gdsm, cfg.fee_bps);
+    config = crate::historical_replay::apply_replay_gdsm_defaults(
+        config,
+        user_supplied_gdsm,
+        cfg.fee_bps,
+    );
     let sim_mode = match cfg.sim_mode.as_deref() {
         Some("optimistic") => SimMode::Optimistic,
         _ => SimMode::Conservative,
@@ -100,8 +109,14 @@ fn parse_config(raw: &Value) -> Result<(ReplayConfig, RunSpec, EventFilter), Str
             condition_id: market.condition_id.clone(),
             yes_token: market.yes_token.clone(),
             no_token: market.no_token.clone(),
-            title: market.title.clone().unwrap_or_else(|| market.condition_id.clone()),
-            event_group: market.event_group.clone().unwrap_or_else(|| market.condition_id.clone()),
+            title: market
+                .title
+                .clone()
+                .unwrap_or_else(|| market.condition_id.clone()),
+            event_group: market
+                .event_group
+                .clone()
+                .unwrap_or_else(|| market.condition_id.clone()),
             end_ts: market.end_ts,
             tags: market.tags.clone(),
         })
@@ -115,12 +130,18 @@ fn parse_config(raw: &Value) -> Result<(ReplayConfig, RunSpec, EventFilter), Str
         slippage_bps: cfg.slippage_bps.unwrap_or(0),
         latency_ms: cfg.latency_ms.unwrap_or(0),
         max_steps: None,
-        integrity_mode: crate::historical_backtest::ReplayIntegrityMode::parse(cfg.replay_integrity_mode.as_deref()),
+        integrity_mode: crate::historical_backtest::ReplayIntegrityMode::parse(
+            cfg.replay_integrity_mode.as_deref(),
+        ),
     };
     let mut filter = EventFilter::default();
     filter.from_ms = cfg.from_ms;
     filter.to_ms = cfg.to_ms;
-    filter.conditions = cfg.markets.iter().map(|market| market.condition_id.clone()).collect();
+    filter.conditions = cfg
+        .markets
+        .iter()
+        .map(|market| market.condition_id.clone())
+        .collect();
     if !cfg.sources.is_empty() {
         filter.providers = cfg
             .sources
@@ -135,16 +156,23 @@ fn capture_dir() -> Result<PathBuf, String> {
     crate::clob_capture::resolve_capture_dir(None)
 }
 
-fn tape_for(run_id: Uuid, filter: &EventFilter) -> Result<Vec<crate::historical_backtest::ReplayEvent>, String> {
+fn tape_for(
+    run_id: Uuid,
+    filter: &EventFilter,
+) -> Result<Vec<crate::historical_backtest::ReplayEvent>, String> {
     {
-        let guard = tape_cache().lock().map_err(|_| "tape cache lock poisoned".to_string())?;
+        let guard = tape_cache()
+            .lock()
+            .map_err(|_| "tape cache lock poisoned".to_string())?;
         if let Some(events) = guard.get(&run_id) {
             return Ok(events.clone());
         }
     }
     let dir = capture_dir()?;
     let events = load_events(&dir, filter)?;
-    let mut guard = tape_cache().lock().map_err(|_| "tape cache lock poisoned".to_string())?;
+    let mut guard = tape_cache()
+        .lock()
+        .map_err(|_| "tape cache lock poisoned".to_string())?;
     guard.insert(run_id, events.clone());
     Ok(events)
 }
@@ -203,7 +231,10 @@ async fn process_claim(pool: &PgPool, worker_id: &str, claim: WorkerClaim) -> Re
         .resume
         .as_ref()
         .and_then(|value| serde_json::from_value(value.clone()).ok());
-    let start_step = resume.as_ref().map(|item| item.next_step as i64).unwrap_or(0);
+    let start_step = resume
+        .as_ref()
+        .map(|item| item.next_step as i64)
+        .unwrap_or(0);
     spec.max_steps = Some(batch);
     let mut records = Some(Vec::new());
     let mut audit_envelopes = Some(Vec::new());
@@ -242,20 +273,23 @@ async fn process_claim(pool: &PgPool, worker_id: &str, claim: WorkerClaim) -> Re
     if let Some(fresh) = fresh {
         if fresh.status == "stopped" {
             let resume_value = serde_json::to_value(Resume::carry(&output)).unwrap_or(json!({}));
-            store::save_checkpoint(pool, run_id, worker_id, &progress, &resume_value, "stopped").await?;
+            store::save_checkpoint(pool, run_id, worker_id, &progress, &resume_value, "stopped")
+                .await?;
             drop_tape(run_id);
             return Ok(());
         }
         if fresh.status == "paused" {
             let resume_value = serde_json::to_value(Resume::carry(&output)).unwrap_or(json!({}));
-            store::save_checkpoint(pool, run_id, worker_id, &progress, &resume_value, "paused").await?;
+            store::save_checkpoint(pool, run_id, worker_id, &progress, &resume_value, "paused")
+                .await?;
             return Ok(());
         }
     }
 
     if output.report.stopped && (completed_steps as usize) < total_steps as usize {
         let resume_value = serde_json::to_value(Resume::carry(&output)).unwrap_or(json!({}));
-        store::save_checkpoint(pool, run_id, worker_id, &progress, &resume_value, "running").await?;
+        store::save_checkpoint(pool, run_id, worker_id, &progress, &resume_value, "running")
+            .await?;
         if let (Some(first), Some(last)) = (records.first(), records.last()) {
             let delay = playback_delay(&replay_cfg, records.len(), last.ts, first.ts);
             if !delay.is_zero() {
@@ -291,19 +325,32 @@ async fn process_claim(pool: &PgPool, worker_id: &str, claim: WorkerClaim) -> Re
     Ok(())
 }
 
-async fn persist_decisions(pool: &PgPool, run_id: Uuid, envelopes: &[StepAuditEnvelope]) -> Result<(), String> {
+async fn persist_decisions(
+    pool: &PgPool,
+    run_id: Uuid,
+    envelopes: &[StepAuditEnvelope],
+) -> Result<(), String> {
     let mut rows = Vec::new();
     for envelope in envelopes {
         for decision in &envelope.decisions {
-            let decision_id = format!("{}:{}:{}", envelope.step_index, decision.seq, decision.action);
+            let decision_id = format!(
+                "{}:{}:{}",
+                envelope.step_index, decision.seq, decision.action
+            );
             let mut payload = serde_json::to_value(decision).map_err(|err| err.to_string())?;
             if let Value::Object(ref mut map) = payload {
-                map.insert("triggers".into(), serde_json::to_value(&envelope.triggers).unwrap_or(json!([])));
+                map.insert(
+                    "triggers".into(),
+                    serde_json::to_value(&envelope.triggers).unwrap_or(json!([])),
+                );
                 map.insert(
                     "processing_ts".into(),
                     json!(chrono::Utc::now().to_rfc3339()),
                 );
-                map.insert("algorithm".into(), json!(crate::historical_backtest::STRATEGY_VERSION));
+                map.insert(
+                    "algorithm".into(),
+                    json!(crate::historical_backtest::STRATEGY_VERSION),
+                );
                 map.insert("audit_version".into(), json!(crate::gdsm::AUDIT_VERSION));
             }
             rows.push((

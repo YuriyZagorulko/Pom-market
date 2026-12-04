@@ -3,9 +3,9 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::db::begin_as;
 use super::engine::{run_backtest, QueueModel, RunConfig, RunInput};
 use super::store::{report_json, sample_coverage, sample_events_between, strategy_from_config};
+use crate::db::begin_as;
 
 pub async fn process_backtests(pool: &PgPool) -> anyhow::Result<()> {
     let mut tx = begin_as(pool, None, "worker").await?;
@@ -31,7 +31,10 @@ pub async fn process_backtests(pool: &PgPool) -> anyhow::Result<()> {
         return Ok(());
     };
     let from_ms = config.get("from_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-    let to_ms = config.get("to_ms").and_then(|v| v.as_i64()).unwrap_or(60_000);
+    let to_ms = config
+        .get("to_ms")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(60_000);
     let events = sample_events_between(from_ms, to_ms);
     let coverage = sample_coverage(from_ms, to_ms);
     if coverage.confidence == "insufficient" {
@@ -46,7 +49,11 @@ pub async fn process_backtests(pool: &PgPool) -> anyhow::Result<()> {
         fail.commit().await?;
         return Ok(());
     }
-    let queue = match config.get("queue_model").and_then(|v| v.as_str()).unwrap_or("conservative") {
+    let queue = match config
+        .get("queue_model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("conservative")
+    {
         "optimistic" => QueueModel::Optimistic,
         "probabilistic" => QueueModel::Probabilistic,
         _ => QueueModel::Conservative,
@@ -58,7 +65,10 @@ pub async fn process_backtests(pool: &PgPool) -> anyhow::Result<()> {
     let input = RunInput {
         config: RunConfig {
             initial_capital: capital,
-            latency_ms: config.get("latency_ms").and_then(|v| v.as_i64()).unwrap_or(0),
+            latency_ms: config
+                .get("latency_ms")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
             cancel_latency_ms: 0,
             queue_model: queue,
             allow_fak_partial: false,

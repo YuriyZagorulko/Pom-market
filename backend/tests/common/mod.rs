@@ -207,7 +207,7 @@ impl TestApi {
             .status()
     }
 
-  /// HTTP call that returns status and parsed JSON body (or raw text wrapper).
+    /// HTTP call that returns status and parsed JSON body (or raw text wrapper).
     pub async fn request_json(
         &self,
         method: &str,

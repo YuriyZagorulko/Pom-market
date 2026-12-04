@@ -43,7 +43,8 @@ pub fn parse_frame(text: &str) -> Result<Frame, String> {
     if trimmed.eq_ignore_ascii_case("ping") || trimmed.eq_ignore_ascii_case("pong") {
         return Ok(Frame::Heartbeat);
     }
-    let value: Value = serde_json::from_str(trimmed).map_err(|err| format!("invalid payload: {err}"))?;
+    let value: Value =
+        serde_json::from_str(trimmed).map_err(|err| format!("invalid payload: {err}"))?;
     let mut rows = Vec::new();
     match value {
         Value::Array(items) => {
@@ -96,7 +97,11 @@ fn rows_of(value: &Value, raw: &str) -> Result<Vec<CapturedRow>, String> {
     };
     match kind.as_str() {
         "price_change" => {
-            let changes = value.get("price_changes").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let changes = value
+                .get("price_changes")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
             if changes.is_empty() {
                 let mut row = base(text(value, &["asset_id", "token_id"]));
                 row.price_raw = literal(value.get("price"));
@@ -134,7 +139,8 @@ fn rows_of(value: &Value, raw: &str) -> Result<Vec<CapturedRow>, String> {
         }
         "tick_size_change" => {
             let mut row = base(text(value, &["asset_id", "token_id"]));
-            row.tick_size_raw = literal(value.get("new_tick_size")).or_else(|| literal(value.get("tick_size")));
+            row.tick_size_raw =
+                literal(value.get("new_tick_size")).or_else(|| literal(value.get("tick_size")));
             row.detail_raw = literal(value.get("old_tick_size"));
             Ok(vec![row])
         }
@@ -159,7 +165,13 @@ fn rows_of(value: &Value, raw: &str) -> Result<Vec<CapturedRow>, String> {
 }
 
 fn text(value: &Value, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|key| value.get(*key).and_then(|v| v.as_str()).map(|s| s.to_string()).filter(|s| !s.is_empty()))
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+    })
 }
 
 fn literal(value: Option<&Value>) -> Option<String> {
@@ -169,7 +181,11 @@ fn literal(value: Option<&Value>) -> Option<String> {
         Value::Number(n) => n.to_string(),
         _ => return None,
     };
-    if text.is_empty() { None } else { Some(text) }
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
 }
 
 /// Millisecond timestamps stay milliseconds. Second-sized integers are not multiplied into fake milliseconds.
@@ -179,7 +195,11 @@ fn exchange_millis(value: Option<&Value>) -> Option<i64> {
         return None;
     }
     let n: i64 = raw.parse().ok()?;
-    if raw.len() >= 13 { Some(n) } else { None }
+    if raw.len() >= 13 {
+        Some(n)
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,7 +223,10 @@ pub struct TokenSync {
 
 impl Default for TokenSync {
     fn default() -> Self {
-        Self { state: SyncState::AwaitingSnapshot, book: Book::default() }
+        Self {
+            state: SyncState::AwaitingSnapshot,
+            book: Book::default(),
+        }
     }
 }
 
@@ -233,10 +256,20 @@ pub fn apply_row(sync: &mut TokenSync, row: &CapturedRow) -> Apply {
             if sync.state != SyncState::Synced {
                 return Apply::Ignored;
             }
-            let Some(side_bid) = side_bid(row.side.as_deref()) else { return Apply::Ignored };
-            let Some(price) = dec(row.price_raw.as_deref()) else { return Apply::Ignored };
-            let Some(size) = dec(row.size_raw.as_deref()) else { return Apply::Ignored };
-            let levels = if side_bid { &mut sync.book.bids } else { &mut sync.book.asks };
+            let Some(side_bid) = side_bid(row.side.as_deref()) else {
+                return Apply::Ignored;
+            };
+            let Some(price) = dec(row.price_raw.as_deref()) else {
+                return Apply::Ignored;
+            };
+            let Some(size) = dec(row.size_raw.as_deref()) else {
+                return Apply::Ignored;
+            };
+            let levels = if side_bid {
+                &mut sync.book.bids
+            } else {
+                &mut sync.book.asks
+            };
             if size.is_zero() {
                 levels.remove(&price);
                 Apply::Removed
@@ -269,8 +302,14 @@ fn dec(raw: Option<&str>) -> Option<Decimal> {
     Decimal::from_str(raw?).ok().map(|d| d.normalize())
 }
 
-fn levels(bids: Option<&str>, asks: Option<&str>) -> Option<(BTreeMap<Decimal, Decimal>, BTreeMap<Decimal, Decimal>)> {
-    Some((parse_levels(bids.unwrap_or("[]"))?, parse_levels(asks.unwrap_or("[]"))?))
+fn levels(
+    bids: Option<&str>,
+    asks: Option<&str>,
+) -> Option<(BTreeMap<Decimal, Decimal>, BTreeMap<Decimal, Decimal>)> {
+    Some((
+        parse_levels(bids.unwrap_or("[]"))?,
+        parse_levels(asks.unwrap_or("[]"))?,
+    ))
 }
 
 fn parse_levels(text: &str) -> Option<BTreeMap<Decimal, Decimal>> {
@@ -299,38 +338,78 @@ pub fn adapt_events(rows: &[CapturedRow], gap_count: u64) -> Result<Vec<Event>, 
         if row.event_kind == "gap" {
             return Err("interval has a gap".into());
         }
-        let Some(token) = row.token_id.clone() else { continue };
-        let Some(ts) = row.exchange_ts_ms else { continue };
-        let Ok(seq) = u32::try_from(ordinal) else { continue };
+        let Some(token) = row.token_id.clone() else {
+            continue;
+        };
+        let Some(ts) = row.exchange_ts_ms else {
+            continue;
+        };
+        let Ok(seq) = u32::try_from(ordinal) else {
+            continue;
+        };
         let kind = match row.event_kind.as_str() {
             "book" => {
-                let (bids, asks) = levels(row.bids_json.as_deref(), row.asks_json.as_deref()).ok_or_else(|| "book levels".to_string())?;
+                let (bids, asks) = levels(row.bids_json.as_deref(), row.asks_json.as_deref())
+                    .ok_or_else(|| "book levels".to_string())?;
                 saw_book = true;
-                EventKind::Snapshot { token, bids: to_levels(&bids), asks: to_levels(&asks) }
+                EventKind::Snapshot {
+                    token,
+                    bids: to_levels(&bids),
+                    asks: to_levels(&asks),
+                }
             }
             "price_change" => {
                 if !saw_book {
                     return Err("delta before snapshot".into());
                 }
-                let side_bid = side_bid(row.side.as_deref()).ok_or_else(|| "delta side".to_string())?;
-                let price = dec(row.price_raw.as_deref()).ok_or_else(|| "delta price".to_string())?;
+                let side_bid =
+                    side_bid(row.side.as_deref()).ok_or_else(|| "delta side".to_string())?;
+                let price =
+                    dec(row.price_raw.as_deref()).ok_or_else(|| "delta price".to_string())?;
                 let size = dec(row.size_raw.as_deref()).ok_or_else(|| "delta size".to_string())?;
-                EventKind::Delta { token, side_bid, price, size }
+                EventKind::Delta {
+                    token,
+                    side_bid,
+                    price,
+                    size,
+                }
             }
             "last_trade_price" => {
-                let trade_id = row.source_hash.clone().filter(|s| !s.is_empty()).ok_or_else(|| "trade hash absent".to_string())?;
-                let price = dec(row.price_raw.as_deref()).ok_or_else(|| "trade price".to_string())?;
+                let trade_id = row
+                    .source_hash
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "trade hash absent".to_string())?;
+                let price =
+                    dec(row.price_raw.as_deref()).ok_or_else(|| "trade price".to_string())?;
                 let size = dec(row.size_raw.as_deref()).ok_or_else(|| "trade size".to_string())?;
-                EventKind::TradePrint { trade_id, token, mirror_id: None, price, size }
+                EventKind::TradePrint {
+                    trade_id,
+                    token,
+                    mirror_id: None,
+                    price,
+                    size,
+                }
             }
             "market_resolved" => {
-                let winner = row.detail_raw.clone().filter(|s| !s.is_empty()).ok_or_else(|| "winner absent".to_string())?;
+                let winner = row
+                    .detail_raw
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "winner absent".to_string())?;
                 let market = row.condition_id.clone().unwrap_or(token);
-                EventKind::Resolved { market, winner_token: winner }
+                EventKind::Resolved {
+                    market,
+                    winner_token: winner,
+                }
             }
             _ => continue,
         };
-        events.push(Event { seq, ts_ms: ts, kind });
+        events.push(Event {
+            seq,
+            ts_ms: ts,
+            kind,
+        });
     }
     if !saw_book {
         return Err("initial snapshot absent".into());
@@ -339,7 +418,12 @@ pub fn adapt_events(rows: &[CapturedRow], gap_count: u64) -> Result<Vec<Event>, 
 }
 
 fn to_levels(map: &BTreeMap<Decimal, Decimal>) -> Vec<Level> {
-    map.iter().map(|(price, size)| Level { price: *price, size: *size }).collect()
+    map.iter()
+        .map(|(price, size)| Level {
+            price: *price,
+            size: *size,
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -369,7 +453,10 @@ pub fn merge_targets(parts: Vec<DesiredToken>) -> Vec<DesiredToken> {
     by_token.into_values().collect()
 }
 
-pub fn subscription_diff(active: &BTreeSet<String>, desired: &BTreeSet<String>) -> (Vec<String>, Vec<String>) {
+pub fn subscription_diff(
+    active: &BTreeSet<String>,
+    desired: &BTreeSet<String>,
+) -> (Vec<String>, Vec<String>) {
     let add: Vec<_> = desired.difference(active).cloned().collect();
     let remove: Vec<_> = active.difference(desired).cloned().collect();
     (add, remove)
@@ -410,7 +497,13 @@ pub enum DiskDecision {
     Stop,
 }
 
-pub fn disk_decision(used_bytes: u64, free_bytes: u64, warn_bytes: u64, limit_bytes: u64, free_floor_bytes: u64) -> DiskDecision {
+pub fn disk_decision(
+    used_bytes: u64,
+    free_bytes: u64,
+    warn_bytes: u64,
+    limit_bytes: u64,
+    free_floor_bytes: u64,
+) -> DiskDecision {
     if used_bytes >= limit_bytes || free_bytes < free_floor_bytes {
         DiskDecision::Stop
     } else if used_bytes >= warn_bytes {
@@ -441,7 +534,10 @@ pub fn fact_key(row: &CapturedRow) -> Option<String> {
             ))
         }
         other => {
-            let hash = row.source_hash.as_deref().filter(|value| !value.is_empty())?;
+            let hash = row
+                .source_hash
+                .as_deref()
+                .filter(|value| !value.is_empty())?;
             Some(format!("{other}|{token}|{hash}"))
         }
     }
@@ -458,7 +554,12 @@ pub fn settle_status(requested: &str, gap_count: u64, still_open: bool) -> Strin
         return "unavailable".into();
     }
     if gap_count > 0 {
-        return if requested == "interrupted" { "interrupted" } else { "partial" }.into();
+        return if requested == "interrupted" {
+            "interrupted"
+        } else {
+            "partial"
+        }
+        .into();
     }
     "complete".into()
 }
@@ -470,7 +571,11 @@ pub enum Admit {
 }
 
 pub fn admit(len: usize, capacity: usize) -> Admit {
-    if len >= capacity { Admit::Gap } else { Admit::Stored }
+    if len >= capacity {
+        Admit::Gap
+    } else {
+        Admit::Stored
+    }
 }
 
 #[cfg(test)]
@@ -494,7 +599,9 @@ mod tests {
     #[test]
     fn parses_each_event_and_keeps_the_raw_payload() {
         let raw = book();
-        let Frame::Events(rows) = parse_frame(&raw).unwrap() else { panic!("events") };
+        let Frame::Events(rows) = parse_frame(&raw).unwrap() else {
+            panic!("events")
+        };
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].event_kind, "book");
         assert_eq!(rows[0].exchange_ts_ms, Some(1_780_697_557_998));
@@ -511,7 +618,9 @@ mod tests {
             ]
         })
         .to_string();
-        let Frame::Events(rows) = parse_frame(&changes).unwrap() else { panic!("events") };
+        let Frame::Events(rows) = parse_frame(&changes).unwrap() else {
+            panic!("events")
+        };
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].size_raw.as_deref(), Some("0"));
         assert_eq!(rows[1].token_id.as_deref(), Some("no-token"));
@@ -526,19 +635,38 @@ mod tests {
             ]
         })
         .to_string();
-        let Frame::Events(rows) = parse_frame(&legacy).unwrap() else { panic!("events") };
+        let Frame::Events(rows) = parse_frame(&legacy).unwrap() else {
+            panic!("events")
+        };
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].event_kind, "price_change");
 
         for (kind, body) in [
-            ("last_trade_price", json!({"event_type":"last_trade_price","asset_id":"yes-token","price":"0.42","size":"2","side":"BUY","timestamp":"1780697558001","hash":"t"})),
-            ("tick_size_change", json!({"event_type":"tick_size_change","asset_id":"yes-token","old_tick_size":"0.01","new_tick_size":"0.001","timestamp":"1780697558002"})),
-            ("best_bid_ask", json!({"event_type":"best_bid_ask","asset_id":"yes-token","best_bid":"0.41","best_ask":"0.43","timestamp":"1780697558003"})),
-            ("market_resolved", json!({"event_type":"market_resolved","market":"0xabc","winning_outcome":"Yes","timestamp":"1780697558004"})),
-            ("new_market", json!({"event_type":"new_market","market":"0xabc","question":"Rain?","timestamp":"1780697558005"})),
+            (
+                "last_trade_price",
+                json!({"event_type":"last_trade_price","asset_id":"yes-token","price":"0.42","size":"2","side":"BUY","timestamp":"1780697558001","hash":"t"}),
+            ),
+            (
+                "tick_size_change",
+                json!({"event_type":"tick_size_change","asset_id":"yes-token","old_tick_size":"0.01","new_tick_size":"0.001","timestamp":"1780697558002"}),
+            ),
+            (
+                "best_bid_ask",
+                json!({"event_type":"best_bid_ask","asset_id":"yes-token","best_bid":"0.41","best_ask":"0.43","timestamp":"1780697558003"}),
+            ),
+            (
+                "market_resolved",
+                json!({"event_type":"market_resolved","market":"0xabc","winning_outcome":"Yes","timestamp":"1780697558004"}),
+            ),
+            (
+                "new_market",
+                json!({"event_type":"new_market","market":"0xabc","question":"Rain?","timestamp":"1780697558005"}),
+            ),
         ] {
             let text = body.to_string();
-            let Frame::Events(rows) = parse_frame(&text).unwrap() else { panic!("{kind}") };
+            let Frame::Events(rows) = parse_frame(&text).unwrap() else {
+                panic!("{kind}")
+            };
             assert_eq!(rows[0].event_kind, kind);
             assert_eq!(rows[0].raw_payload, text);
         }
@@ -551,14 +679,26 @@ mod tests {
             {"event_type":"best_bid_ask","asset_id":"b","best_bid":"0.3","best_ask":"0.4","timestamp":"1780697558000"}
         ])
         .to_string();
-        let Frame::Events(rows) = parse_frame(&text).unwrap() else { panic!("events") };
+        let Frame::Events(rows) = parse_frame(&text).unwrap() else {
+            panic!("events")
+        };
         assert_eq!(rows.len(), 2);
-        assert!(parse_frame(r#"{"event_type":"book","asset_id":"a","timestamp":"1780697558","bids":[],"asks":[]}"#).unwrap().events()[0].exchange_ts_ms.is_none());
+        assert!(parse_frame(
+            r#"{"event_type":"book","asset_id":"a","timestamp":"1780697558","bids":[],"asks":[]}"#
+        )
+        .unwrap()
+        .events()[0]
+            .exchange_ts_ms
+            .is_none());
     }
 
     #[test]
     fn unknown_and_invalid_payloads_are_distinct() {
-        let Frame::Events(rows) = parse_frame(r#"{"event_type":"future_thing","asset_id":"a"}"#).unwrap() else { panic!("events") };
+        let Frame::Events(rows) =
+            parse_frame(r#"{"event_type":"future_thing","asset_id":"a"}"#).unwrap()
+        else {
+            panic!("events")
+        };
         assert_eq!(rows[0].event_kind, "future_thing");
         assert!(parse_frame("{").is_err());
         let Frame::Events(rows) = parse_frame(r#"{"event_type":"price_change","timestamp":"1780697558000","price_changes":[{"price":"0.2","size":"1","side":"BUY"}]}"#).unwrap() else { panic!("events") };
@@ -567,7 +707,9 @@ mod tests {
 
     #[test]
     fn size_zero_removes_a_level_and_a_gap_blocks_the_old_book() {
-        let Frame::Events(book_rows) = parse_frame(&book()).unwrap() else { panic!("book") };
+        let Frame::Events(book_rows) = parse_frame(&book()).unwrap() else {
+            panic!("book")
+        };
         let mut sync = TokenSync::default();
         assert_eq!(apply_row(&mut sync, &book_rows[0]), Apply::Synced);
         let remove = CapturedRow {
@@ -584,7 +726,10 @@ mod tests {
         let mut map = BTreeMap::from([("yes-token".into(), sync)]);
         gap_all(&mut map);
         assert_eq!(map["yes-token"].state, SyncState::Gapped);
-        assert_eq!(apply_row(map.get_mut("yes-token").unwrap(), &remove), Apply::Ignored);
+        assert_eq!(
+            apply_row(map.get_mut("yes-token").unwrap(), &remove),
+            Apply::Ignored
+        );
         assert!(adapt_events(&[book_rows[0].clone()], 1).is_err());
         let rebuilt = CapturedRow {
             event_kind: "book".into(),
@@ -595,14 +740,19 @@ mod tests {
             raw_payload: "snapshot".into(),
             ..empty()
         };
-        assert_eq!(apply_row(map.get_mut("yes-token").unwrap(), &rebuilt), Apply::Synced);
+        assert_eq!(
+            apply_row(map.get_mut("yes-token").unwrap(), &rebuilt),
+            Apply::Synced
+        );
         assert_eq!(map["yes-token"].book.bids.len(), 1);
         assert_eq!(map["yes-token"].state, SyncState::Synced);
     }
 
     #[test]
     fn adapter_requires_a_snapshot_and_replays_a_clean_interval() {
-        let Frame::Events(book_rows) = parse_frame(&book()).unwrap() else { panic!("book") };
+        let Frame::Events(book_rows) = parse_frame(&book()).unwrap() else {
+            panic!("book")
+        };
         let delta = CapturedRow {
             event_kind: "price_change".into(),
             token_id: Some("yes-token".into()),
@@ -616,8 +766,14 @@ mod tests {
         assert!(adapt_events(&[delta.clone()], 0).is_err());
         let events = adapt_events(&[book_rows[0].clone(), delta], 0).unwrap();
         assert!(matches!(events[0].kind, EventKind::Snapshot { .. }));
-        assert!(matches!(events[1].kind, EventKind::Delta { side_bid: true, .. }));
-        assert_eq!(events, adapt_events(&[book_rows[0].clone(), events_delta()], 0).unwrap());
+        assert!(matches!(
+            events[1].kind,
+            EventKind::Delta { side_bid: true, .. }
+        ));
+        assert_eq!(
+            events,
+            adapt_events(&[book_rows[0].clone(), events_delta()], 0).unwrap()
+        );
     }
 
     fn events_delta() -> CapturedRow {
@@ -636,9 +792,24 @@ mod tests {
     #[test]
     fn one_token_serves_many_consumers_and_yes_no_stay_distinct() {
         let merged = merge_targets(vec![
-            DesiredToken { condition_id: "0xabc".into(), token_id: "yes".into(), outcome: "yes".into(), consumers: BTreeSet::from(["s1".into()]) },
-            DesiredToken { condition_id: "0xabc".into(), token_id: "yes".into(), outcome: "yes".into(), consumers: BTreeSet::from(["s2".into()]) },
-            DesiredToken { condition_id: "0xabc".into(), token_id: "no".into(), outcome: "no".into(), consumers: BTreeSet::from(["s1".into()]) },
+            DesiredToken {
+                condition_id: "0xabc".into(),
+                token_id: "yes".into(),
+                outcome: "yes".into(),
+                consumers: BTreeSet::from(["s1".into()]),
+            },
+            DesiredToken {
+                condition_id: "0xabc".into(),
+                token_id: "yes".into(),
+                outcome: "yes".into(),
+                consumers: BTreeSet::from(["s2".into()]),
+            },
+            DesiredToken {
+                condition_id: "0xabc".into(),
+                token_id: "no".into(),
+                outcome: "no".into(),
+                consumers: BTreeSet::from(["s1".into()]),
+            },
         ]);
         assert_eq!(merged.len(), 2);
         let yes = merged.iter().find(|row| row.token_id == "yes").unwrap();
@@ -651,11 +822,17 @@ mod tests {
         }]);
         let (add_none, remove_none) = subscription_diff(
             &BTreeSet::from(["yes".into()]),
-            &one_consumer.iter().map(|row| row.token_id.clone()).collect(),
+            &one_consumer
+                .iter()
+                .map(|row| row.token_id.clone())
+                .collect(),
         );
         assert!(add_none.is_empty());
         assert!(remove_none.is_empty());
-        let (add, remove) = subscription_diff(&BTreeSet::from(["yes".into()]), &BTreeSet::from(["yes".into(), "no".into()]));
+        let (add, remove) = subscription_diff(
+            &BTreeSet::from(["yes".into()]),
+            &BTreeSet::from(["yes".into(), "no".into()]),
+        );
         assert_eq!(add, vec!["no".to_string()]);
         assert!(remove.is_empty());
         let message = initial_subscribe(&["yes".into()]);
@@ -667,9 +844,18 @@ mod tests {
 
     #[test]
     fn disk_limit_and_status_and_backpressure() {
-        assert_eq!(disk_decision(10, 5_000, 100, 1_000, 1_000), DiskDecision::Ok);
-        assert_eq!(disk_decision(100, 5_000, 100, 1_000, 1_000), DiskDecision::Warn);
-        assert_eq!(disk_decision(1_000, 5_000, 100, 1_000, 1_000), DiskDecision::Stop);
+        assert_eq!(
+            disk_decision(10, 5_000, 100, 1_000, 1_000),
+            DiskDecision::Ok
+        );
+        assert_eq!(
+            disk_decision(100, 5_000, 100, 1_000, 1_000),
+            DiskDecision::Warn
+        );
+        assert_eq!(
+            disk_decision(1_000, 5_000, 100, 1_000, 1_000),
+            DiskDecision::Stop
+        );
         assert_eq!(disk_decision(10, 10, 100, 1_000, 1_000), DiskDecision::Stop);
         assert_eq!(settle_status("complete", 0, true), "capturing");
         assert_eq!(settle_status("complete", 0, false), "complete");

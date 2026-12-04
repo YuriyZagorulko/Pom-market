@@ -1,16 +1,16 @@
 //! Stage 2.2.2 — selection lock, fencing, crash, remove (pommarket_test only).
 mod test_support;
 
+use chrono::Utc;
 use pommarket::db::{connect, migrate};
 use pommarket::gdsm::fixtures::rich_snap;
 use pommarket::gdsm::{
-    add_market, add_market_worker, create_strategy, finish_selection_scan, insert_selection_decision,
-    merge_listing_metadata, paper_10k, refresh_universe_metadata_worker, remove_market_worker,
-    selection_run_owns_lock, set_status, try_begin_selection_scan, CreateGdsm, ListedMarket,
-    QuoteMode, SelectionMode, SimMode, EngineState, Inventory, Leg, OrderStatus, RestingOrder,
-    SELECTION_SCAN_STALE_SECS,
+    add_market, add_market_worker, create_strategy, finish_selection_scan,
+    insert_selection_decision, merge_listing_metadata, paper_10k, refresh_universe_metadata_worker,
+    remove_market_worker, selection_run_owns_lock, set_status, try_begin_selection_scan,
+    CreateGdsm, EngineState, Inventory, Leg, ListedMarket, OrderStatus, QuoteMode, RestingOrder,
+    SelectionMode, SimMode, SELECTION_SCAN_STALE_SECS,
 };
-use chrono::Utc;
 use rust_decimal::Decimal;
 use serde_json::json;
 use std::env;
@@ -18,12 +18,10 @@ use test_support::assert_all_test_database_urls;
 use uuid::Uuid;
 
 async fn cleanup_gdsm_fixtures(migration: &sqlx::PgPool) {
-    let ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM gdsm_strategies WHERE name = 'sel-db'",
-    )
-    .fetch_all(migration)
-    .await
-    .unwrap_or_default();
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM gdsm_strategies WHERE name = 'sel-db'")
+        .fetch_all(migration)
+        .await
+        .unwrap_or_default();
     if ids.is_empty() {
         return;
     }
@@ -118,7 +116,9 @@ async fn seed_gdsm_running(worker: &sqlx::PgPool, migration: &sqlx::PgPool) -> (
     let mut cfg = paper_10k();
     cfg.selection_mode = SelectionMode::Automatic;
     cfg.selection_scan_interval_secs = 60;
-    let app = connect(&env::var("APP_DATABASE_URL").unwrap()).await.unwrap();
+    let app = connect(&env::var("APP_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
     let id = create_strategy(
         &app,
         user,
@@ -182,8 +182,14 @@ async fn concurrent_begin_only_one_scan_lock() {
         try_begin_selection_scan(&w, sid, 60, SELECTION_SCAN_STALE_SECS),
         try_begin_selection_scan(&w, sid, 60, SELECTION_SCAN_STALE_SECS),
     );
-    let got = [a.unwrap(), b.unwrap()].into_iter().filter(Option::is_some).count();
-    assert_eq!(got, 1, "exactly one worker should acquire the selection lock");
+    let got = [a.unwrap(), b.unwrap()]
+        .into_iter()
+        .filter(Option::is_some)
+        .count();
+    assert_eq!(
+        got, 1,
+        "exactly one worker should acquire the selection lock"
+    );
 }
 
 #[tokio::test]
@@ -212,19 +218,41 @@ async fn stale_scan_cannot_release_superseding_lock() {
         .unwrap()
         .expect("stale recovery run_b");
     assert_ne!(run_a, run_b);
-    assert!(!selection_run_owns_lock(&worker, strategy_id, run_a).await.unwrap());
-    assert!(selection_run_owns_lock(&worker, strategy_id, run_b).await.unwrap());
-
-    finish_selection_scan(&worker, strategy_id, run_a, "completed", json!({}), None, false)
+    assert!(!selection_run_owns_lock(&worker, strategy_id, run_a)
         .await
-        .unwrap();
+        .unwrap());
+    assert!(selection_run_owns_lock(&worker, strategy_id, run_b)
+        .await
+        .unwrap());
+
+    finish_selection_scan(
+        &worker,
+        strategy_id,
+        run_a,
+        "completed",
+        json!({}),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
     assert!(
-        selection_run_owns_lock(&worker, strategy_id, run_b).await.unwrap(),
+        selection_run_owns_lock(&worker, strategy_id, run_b)
+            .await
+            .unwrap(),
         "stale run must not release the superseding lock"
     );
-    finish_selection_scan(&worker, strategy_id, run_b, "completed", json!({}), None, false)
-        .await
-        .unwrap();
+    finish_selection_scan(
+        &worker,
+        strategy_id,
+        run_b,
+        "completed",
+        json!({}),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -311,12 +339,24 @@ async fn crash_duplicate_add_is_rejected() {
         neg_risk: false,
         closed: false,
     };
-    add_market_worker(&worker, strategy_id, market.clone()).await.unwrap();
-    let err = add_market_worker(&worker, strategy_id, market).await.unwrap_err();
-    assert!(err.contains("already added"));
-    finish_selection_scan(&worker, strategy_id, run_id, "completed", json!({}), None, false)
+    add_market_worker(&worker, strategy_id, market.clone())
         .await
         .unwrap();
+    let err = add_market_worker(&worker, strategy_id, market)
+        .await
+        .unwrap_err();
+    assert!(err.contains("already added"));
+    finish_selection_scan(
+        &worker,
+        strategy_id,
+        run_id,
+        "completed",
+        json!({}),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
     let count: i64 = sqlx::query_scalar(
         "SELECT jsonb_array_length(engine_state->'universe')::bigint FROM gdsm_strategies WHERE id = $1",
     )
@@ -339,6 +379,7 @@ async fn remove_market_worker_rejects_open_orders() {
         id: "o1".into(),
         condition_id: snap.condition_id.clone(),
         leg: Leg::Yes,
+        side: pommarket::gdsm::OrderSide::Buy,
         limit: Decimal::ONE,
         original_shares: Decimal::ONE,
         filled_shares: Decimal::ZERO,
@@ -419,7 +460,9 @@ async fn refresh_universe_metadata_updates_end_ts() {
         },
         &fresh,
     );
-    let updates = refresh_universe_metadata_worker(&worker, strategy_id, run_id, &[fresh]).await.unwrap();
+    let updates = refresh_universe_metadata_worker(&worker, strategy_id, run_id, &[fresh])
+        .await
+        .unwrap();
     assert_eq!(updates, 1);
     let after: i64 = sqlx::query_scalar(
         "SELECT (engine_state->'universe'->0->>'end_ts')::bigint FROM gdsm_strategies WHERE id = $1",
@@ -429,9 +472,17 @@ async fn refresh_universe_metadata_updates_end_ts() {
     .await
     .unwrap();
     assert_eq!(after, before + 86_400);
-    finish_selection_scan(&worker, strategy_id, run_id, "completed", json!({}), None, false)
-        .await
-        .unwrap();
+    finish_selection_scan(
+        &worker,
+        strategy_id,
+        run_id,
+        "completed",
+        json!({}),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -443,9 +494,17 @@ async fn finish_owner_conditional_after_interval_allows_next_scan() {
         .await
         .unwrap()
         .unwrap();
-    finish_selection_scan(&worker, strategy_id, run_a, "completed", json!({}), None, false)
-        .await
-        .unwrap();
+    finish_selection_scan(
+        &worker,
+        strategy_id,
+        run_a,
+        "completed",
+        json!({}),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     let run_b = try_begin_selection_scan(&worker, strategy_id, 1, SELECTION_SCAN_STALE_SECS)
         .await
@@ -457,7 +516,9 @@ async fn finish_owner_conditional_after_interval_allows_next_scan() {
 #[ignore = "requires PostgreSQL pointed at pommarket_test"]
 async fn automatic_start_empty_universe_and_immediate_scan() {
     let (_m, worker, _) = boot().await;
-    let app = connect(&std::env::var("APP_DATABASE_URL").unwrap()).await.unwrap();
+    let app = connect(&std::env::var("APP_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
     let (user, strategy_id) = seed_gdsm_automatic_empty(&app, &_m).await;
 
     let len_before: i64 = sqlx::query_scalar(
@@ -472,27 +533,31 @@ async fn automatic_start_empty_universe_and_immediate_scan() {
     let status = set_status(&app, user, strategy_id, true).await.unwrap();
     assert_eq!(status, "running");
 
-    let lifecycle: serde_json::Value = sqlx::query_scalar(
-        "SELECT selection_lifecycle FROM gdsm_strategies WHERE id = $1",
-    )
-    .bind(strategy_id)
-    .fetch_one(&_m)
-    .await
-    .unwrap();
+    let lifecycle: serde_json::Value =
+        sqlx::query_scalar("SELECT selection_lifecycle FROM gdsm_strategies WHERE id = $1")
+            .bind(strategy_id)
+            .fetch_one(&_m)
+            .await
+            .unwrap();
     assert_eq!(lifecycle["last_scan_at"], serde_json::Value::Null);
     assert_eq!(lifecycle["scan_in_progress"], false);
 
     let run = try_begin_selection_scan(&worker, strategy_id, 900, SELECTION_SCAN_STALE_SECS)
         .await
         .unwrap();
-    assert!(run.is_some(), "first scan should begin without waiting interval");
+    assert!(
+        run.is_some(),
+        "first scan should begin without waiting interval"
+    );
 }
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL pointed at pommarket_test"]
 async fn manual_start_rejects_empty_universe() {
     let (_m, _worker, _) = boot().await;
-    let app = connect(&std::env::var("APP_DATABASE_URL").unwrap()).await.unwrap();
+    let app = connect(&std::env::var("APP_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
     let (user, strategy_id) = seed_gdsm_automatic_empty(&app, &_m).await;
     sqlx::query(
         "UPDATE gdsm_strategies SET config = jsonb_set(config, '{selection_mode}', '\"manual\"'::jsonb) WHERE id = $1",
@@ -510,13 +575,12 @@ async fn manual_start_rejects_empty_universe() {
 async fn lifecycle_survives_worker_pool_reconnect() {
     let (_m, worker, worker_url) = boot().await;
     let (_, strategy_id) = seed_gdsm_running(&worker, &_m).await;
-    let lifecycle: serde_json::Value = sqlx::query_scalar(
-        "SELECT selection_lifecycle FROM gdsm_strategies WHERE id = $1",
-    )
-    .bind(strategy_id)
-    .fetch_one(&_m)
-    .await
-    .unwrap();
+    let lifecycle: serde_json::Value =
+        sqlx::query_scalar("SELECT selection_lifecycle FROM gdsm_strategies WHERE id = $1")
+            .bind(strategy_id)
+            .fetch_one(&_m)
+            .await
+            .unwrap();
     drop(worker);
     let worker2 = connect(&worker_url).await.unwrap();
     let status: String = sqlx::query_scalar("SELECT status FROM gdsm_strategies WHERE id = $1")
@@ -525,13 +589,12 @@ async fn lifecycle_survives_worker_pool_reconnect() {
         .await
         .unwrap();
     assert_eq!(status, "running");
-    let lifecycle2: serde_json::Value = sqlx::query_scalar(
-        "SELECT selection_lifecycle FROM gdsm_strategies WHERE id = $1",
-    )
-    .bind(strategy_id)
-    .fetch_one(&_m)
-    .await
-    .unwrap();
+    let lifecycle2: serde_json::Value =
+        sqlx::query_scalar("SELECT selection_lifecycle FROM gdsm_strategies WHERE id = $1")
+            .bind(strategy_id)
+            .fetch_one(&_m)
+            .await
+            .unwrap();
     assert_eq!(lifecycle, lifecycle2);
     let _ = try_begin_selection_scan(&worker2, strategy_id, 60, SELECTION_SCAN_STALE_SECS)
         .await
@@ -542,7 +605,9 @@ async fn lifecycle_survives_worker_pool_reconnect() {
 #[ignore = "requires PostgreSQL pointed at pommarket_test"]
 async fn automatic_scan_does_not_touch_manual_strategy() {
     let (_m, worker, _) = boot().await;
-    let app = connect(&std::env::var("APP_DATABASE_URL").unwrap()).await.unwrap();
+    let app = connect(&std::env::var("APP_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
     let (user_auto, auto_id) = seed_gdsm_automatic_empty(&app, &_m).await;
     set_status(&app, user_auto, auto_id, true).await.unwrap();
 
@@ -591,8 +656,12 @@ async fn automatic_scan_does_not_touch_manual_strategy() {
         neg_risk: snap.neg_risk,
         closed: snap.closed,
     };
-    add_market(&app, user_manual, manual_id, market).await.unwrap();
-    set_status(&app, user_manual, manual_id, true).await.unwrap();
+    add_market(&app, user_manual, manual_id, market)
+        .await
+        .unwrap();
+    set_status(&app, user_manual, manual_id, true)
+        .await
+        .unwrap();
     let manual_universe_before: i64 = sqlx::query_scalar(
         "SELECT jsonb_array_length(engine_state->'universe')::bigint FROM gdsm_strategies WHERE id = $1",
     )
@@ -617,8 +686,10 @@ async fn automatic_scan_does_not_touch_manual_strategy() {
     .await
     .unwrap();
     assert_eq!(manual_universe_before, manual_universe_after);
-    assert!(try_begin_selection_scan(&worker, manual_id, 60, SELECTION_SCAN_STALE_SECS)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        try_begin_selection_scan(&worker, manual_id, 60, SELECTION_SCAN_STALE_SECS)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

@@ -34,12 +34,21 @@ impl NormalizedGapReason {
 pub fn normalize_reason(raw: &str) -> &'static str {
     let key = raw.trim().to_ascii_lowercase();
     let code = match key.as_str() {
-        "websocket_outage" | "peer_closed" | "reconnect" | "ws_closed" | "websocket_disconnected" => {
-            NormalizedGapReason::WebsocketDisconnected
+        "websocket_outage"
+        | "peer_closed"
+        | "reconnect"
+        | "ws_closed"
+        | "websocket_disconnected" => NormalizedGapReason::WebsocketDisconnected,
+        "heartbeat" | "heartbeat_timeout" | "ping_timeout" | "stall" => {
+            NormalizedGapReason::HeartbeatTimeout
         }
-        "heartbeat" | "heartbeat_timeout" | "ping_timeout" | "stall" => NormalizedGapReason::HeartbeatTimeout,
-        "backpressure" | "queue_overflow" | "disk_stall" | "storage_unavailable" | "unfinished_segment"
-        | "mount" | "capture directory is unavailable" => NormalizedGapReason::StorageUnavailable,
+        "backpressure"
+        | "queue_overflow"
+        | "disk_stall"
+        | "storage_unavailable"
+        | "unfinished_segment"
+        | "mount"
+        | "capture directory is unavailable" => NormalizedGapReason::StorageUnavailable,
         "disk_full" | "no space" | "enospc" => NormalizedGapReason::DiskFull,
         _ if key.contains("parquet") || (key.contains("write") && key.contains("segment")) => {
             NormalizedGapReason::ParquetWriteError
@@ -47,9 +56,15 @@ pub fn normalize_reason(raw: &str) -> &'static str {
         "parse" | "decode" => NormalizedGapReason::WebsocketDisconnected,
         "crash" | "sigkill" | "panic" => NormalizedGapReason::CaptureProcessCrash,
         "server_restart" | "startup" | "recovery" => NormalizedGapReason::ServerRestart,
-        "internet" | "dns" | "tcp" | "connection refused" | "network" => NormalizedGapReason::InternetDisconnected,
-        _ if key.contains("enospc") || (key.contains("disk") && key.contains("full")) => NormalizedGapReason::DiskFull,
-        _ if key.contains("websocket") || key == "gap" => NormalizedGapReason::WebsocketDisconnected,
+        "internet" | "dns" | "tcp" | "connection refused" | "network" => {
+            NormalizedGapReason::InternetDisconnected
+        }
+        _ if key.contains("enospc") || (key.contains("disk") && key.contains("full")) => {
+            NormalizedGapReason::DiskFull
+        }
+        _ if key.contains("websocket") || key == "gap" => {
+            NormalizedGapReason::WebsocketDisconnected
+        }
         _ if key.contains("heartbeat") => NormalizedGapReason::HeartbeatTimeout,
         _ if key.contains("storage") || key.contains("mount") || key.contains("hdd") => {
             NormalizedGapReason::StorageUnavailable
@@ -79,12 +94,18 @@ mod tests {
 
     #[test]
     fn websocket_outage_maps_cleanly() {
-        assert_eq!(normalize_reason("websocket_outage"), "WEBSOCKET_DISCONNECTED");
+        assert_eq!(
+            normalize_reason("websocket_outage"),
+            "WEBSOCKET_DISCONNECTED"
+        );
     }
 
     #[test]
     fn unknown_stays_unknown() {
-        assert_eq!(normalize_reason("something_weird_xyz"), "UNKNOWN_INTERRUPTION");
+        assert_eq!(
+            normalize_reason("something_weird_xyz"),
+            "UNKNOWN_INTERRUPTION"
+        );
     }
 
     #[test]

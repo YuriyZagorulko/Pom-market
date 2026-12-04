@@ -129,7 +129,12 @@ pub fn plan_lifecycle(
     LifecyclePlan { adds, removes }
 }
 
-pub fn decision_idempotency_key(strategy_id: Uuid, run_id: Uuid, action: &str, condition: &str) -> String {
+pub fn decision_idempotency_key(
+    strategy_id: Uuid,
+    run_id: Uuid,
+    action: &str,
+    condition: &str,
+) -> String {
     format!("gdsm-sel:{strategy_id}:{run_id}:{action}:{condition}")
 }
 
@@ -137,8 +142,14 @@ pub fn decision_idempotency_key(strategy_id: Uuid, run_id: Uuid, action: &str, c
 mod tests {
     use super::*;
     use crate::gdsm::selection::evaluate::{evaluate_candidate, EvaluateInput};
-    use crate::gdsm::selection::fixtures::{moderate_snap, rejected_thin_snap, rich_snap, rich_snap_no_tape};
-    use crate::gdsm::{paper_10k, EngineState, ListedMarket};
+    use crate::gdsm::selection::fixtures::{
+        moderate_snap, pair_fail_snap, rejected_thin_snap, rich_snap, rich_snap_no_tape,
+        rich_snap_partial_tape,
+    };
+    use crate::gdsm::selection::score::{cap_tier_for_tape, TapeQuality, Tier};
+    use crate::gdsm::{pair_ok, paper_10k, EngineState, ListedMarket};
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
 
     fn listed(snap: &crate::gdsm::MarketSnap) -> ListedMarket {
         ListedMarket {
@@ -199,12 +210,10 @@ mod tests {
         let ev = eval(&rich_snap_no_tape(now), now);
         assert_eq!(ev.tape_quality, "absent");
         assert!(auto_add_eligible(&ev).is_some());
-        assert!(
-            matches!(
-                auto_add_eligible(&ev),
-                Some("tape_not_dual_confirmed") | Some("tier_not_auto")
-            )
-        );
+        assert!(matches!(
+            auto_add_eligible(&ev),
+            Some("tape_not_dual_confirmed") | Some("tier_not_auto")
+        ));
     }
 
     #[test]
@@ -217,6 +226,65 @@ mod tests {
         assert!(auto_add_eligible(&ev).is_none());
         ev.tape_quality = "partial".into();
         assert_eq!(auto_add_eligible(&ev), Some("tape_not_dual_confirmed"));
+    }
+
+    #[test]
+    fn admission_still_requires_good_or_excellent_dual_tape_and_pair_economics() {
+        let now = 1_700_000_000i64;
+        let cfg = paper_10k();
+        assert_eq!(cfg.max_pair_cost, Decimal::from_str("0.98").unwrap());
+        assert_eq!(cfg.min_net_edge, Decimal::from_str("0.01").unwrap());
+        assert!(pair_ok(
+            &cfg,
+            Decimal::from_str("0.40").unwrap(),
+            Decimal::from_str("0.52").unwrap()
+        ));
+        assert!(!pair_ok(
+            &cfg,
+            Decimal::from_str("0.50").unwrap(),
+            Decimal::from_str("0.50").unwrap()
+        ));
+
+        let excellent = eval(&rich_snap(now), now);
+        assert!(matches!(excellent.tier, Tier::Excellent | Tier::Good));
+        assert_eq!(excellent.tape_quality, "dual_confirmed");
+        assert!(excellent.pair_ok);
+        assert!(auto_add_eligible(&excellent).is_none());
+
+        let partial = eval(&rich_snap_partial_tape(now), now);
+        assert_ne!(partial.tape_quality, "dual_confirmed");
+        assert!(auto_add_eligible(&partial).is_some());
+        assert_eq!(
+            cap_tier_for_tape(Tier::Excellent, TapeQuality::Partial).0,
+            Tier::Moderate
+        );
+        assert_eq!(
+            cap_tier_for_tape(Tier::Good, TapeQuality::Absent).0,
+            Tier::Moderate
+        );
+        assert_eq!(
+            cap_tier_for_tape(Tier::Excellent, TapeQuality::DualConfirmed).0,
+            Tier::Excellent
+        );
+
+        let pair = eval(&pair_fail_snap(now), now);
+        assert!(!pair.pair_ok);
+        assert!(auto_add_eligible(&pair).is_some());
+
+        let state = EngineState::new(Decimal::from(10_000));
+        let market = listed(&rich_snap(now));
+        let verdict = crate::gdsm::check_universe_add(
+            &market,
+            &rich_snap(now),
+            &cfg,
+            &state,
+            std::slice::from_ref(&market),
+        );
+        assert!(!verdict.can_add);
+        assert!(verdict
+            .reason_codes
+            .iter()
+            .any(|c| c == super::codes::UNIVERSE_DUPLICATE));
     }
 
     #[test]

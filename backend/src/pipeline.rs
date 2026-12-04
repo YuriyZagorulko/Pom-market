@@ -12,18 +12,17 @@ use crate::copy_sizing::{
 use crate::db::begin_as;
 use crate::engine::{
     accounting_state, available_after_reserve, bookable_from_trade, books_onto_position,
-    confirmed_token_matches, conservative_fee_price,
-    inventory_findings, limit_price, order_reserves, paper_clob_diagnostic,
-    paper_shares_from_notional, plan_exit, reconcile_live_status, reserves_after_execution,
-    simulate_copy_fill, slippage_bps, trace_buy_size, truncate_lot, walk_book, BookableFill,
-    FeeSchedule, OrderBook, RejectReason, RemoteObservation, TradeDisposition,
-    EXCHANGE_MIN_NOTIONAL,
+    confirmed_token_matches, conservative_fee_price, inventory_findings, limit_price,
+    order_reserves, paper_clob_diagnostic, paper_shares_from_notional, plan_exit,
+    reconcile_live_status, reserves_after_execution, simulate_copy_fill, slippage_bps,
+    trace_buy_size, truncate_lot, walk_book, BookableFill, FeeSchedule, OrderBook, RejectReason,
+    RemoteObservation, TradeDisposition, EXCHANGE_MIN_NOTIONAL,
 };
+use crate::liquidity_retry::{initial_retry_blob, merge_retry_checks};
 use crate::polymarket::live::{place_fak, trades_for_token, LiveOrderRequest};
 use crate::polymarket::RawTrade;
 use crate::security::{credential_aad, redact, Vault};
 use crate::strategy_budget::strategy_exposure_with_cap;
-use crate::liquidity_retry::{initial_retry_blob, merge_retry_checks};
 use crate::trading_control;
 use secrecy::SecretString;
 
@@ -581,8 +580,7 @@ async fn decide_one(
             };
             let sizing_rule = sizing_rule_label(&mode_params, leader_notional);
             let paper_mode = strategy.operating_mode == "paper_trading";
-            let allow_subminimum =
-                paper_mode && strategy.allow_subminimum_paper_trades;
+            let allow_subminimum = paper_mode && strategy.allow_subminimum_paper_trades;
             let limits = BuyNotionalLimits {
                 max_order_usd: strategy.max_order_usd,
                 max_position_usd: strategy.max_position_usd,
@@ -600,9 +598,7 @@ async fn decide_one(
                 Ok(notional) => {
                     target_notional_usd = notional;
                     let cap_reason = raw_target
-                        .map(|raw| {
-                            crate::copy_sizing::compute_cap_reason(raw, notional, &limits)
-                        })
+                        .map(|raw| crate::copy_sizing::compute_cap_reason(raw, notional, &limits))
                         .flatten();
                     sizing_audit = Some(json!({
                         "sizing_mode": strategy.sizing_mode,
@@ -670,10 +666,7 @@ async fn decide_one(
                     }
                     if let Some(audit) = sizing_audit.as_mut() {
                         if let Some(obj) = audit.as_object_mut() {
-                            obj.insert(
-                                "estimated_shares".into(),
-                                json!(target_shares.to_string()),
-                            );
+                            obj.insert("estimated_shares".into(), json!(target_shares.to_string()));
                         }
                     }
                     if trace.fee_unknown {
@@ -762,8 +755,8 @@ async fn decide_one(
 
     if reason.is_none() && !side_buy {
         let pos = position.as_ref();
-        let allow_subminimum = strategy.operating_mode == "paper_trading"
-            && strategy.allow_subminimum_paper_trades;
+        let allow_subminimum =
+            strategy.operating_mode == "paper_trading" && strategy.allow_subminimum_paper_trades;
         let open = pos.map(|p| p.open_shares).unwrap_or(Decimal::ZERO);
         let observed = pos
             .map(|p| p.source_observed_shares)
@@ -779,7 +772,9 @@ async fn decide_one(
             allow_subminimum,
         );
         let sell_fraction = if observed > Decimal::ZERO {
-            (leader_shares / observed).min(Decimal::ONE).max(Decimal::ZERO)
+            (leader_shares / observed)
+                .min(Decimal::ONE)
+                .max(Decimal::ZERO)
         } else {
             Decimal::ZERO
         };
@@ -1045,13 +1040,11 @@ async fn fulfill_approved_decision_in_tx(
             _ => RejectReason::EmergencyStop,
         };
         let late_text = late_reason.as_str();
-        sqlx::query(
-            "UPDATE copy_decisions SET status = 'rejected', reason = $2 WHERE id = $1",
-        )
-        .bind(decision_id)
-        .bind(late_text)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("UPDATE copy_decisions SET status = 'rejected', reason = $2 WHERE id = $1")
+            .bind(decision_id)
+            .bind(late_text)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         let _ = notify(pool, strategy.user_id, "decision", decision_id).await;
         return Ok(decision_id);
@@ -1223,7 +1216,7 @@ async fn settle_paper(
     let fee = fill.fee_usd.unwrap_or(Decimal::ZERO);
     let fee_status = fill.fee_status;
     let fill_ctx = serde_json::to_value(&sim.context)?;
-  let contributes = true;
+    let contributes = true;
     let fill_id: Uuid = sqlx::query_scalar(
         "INSERT INTO fills (user_id, trading_account_id, order_id, price, shares, notional_usd, fee_usd, fee_status,
                 slippage_vs_source_bps, slippage_vs_limit_bps, paper_execution_mode, paper_execution_context,
@@ -1337,11 +1330,10 @@ async fn settle_paper(
         .await?;
         crate::strategy_accounting::sync_invested_from_positions(&mut tx, strategy.id).await?;
     }
-    let order_shares: Decimal =
-        sqlx::query_scalar("SELECT size_shares FROM orders WHERE id = $1")
-            .bind(order_id)
-            .fetch_one(&mut *tx)
-            .await?;
+    let order_shares: Decimal = sqlx::query_scalar("SELECT size_shares FROM orders WHERE id = $1")
+        .bind(order_id)
+        .fetch_one(&mut *tx)
+        .await?;
     let status = if fill.complete {
         "filled"
     } else {
@@ -1517,10 +1509,7 @@ async fn submit_live(
         _ => "awaiting_confirmation",
     };
     let _ = (fill, side_buy, limit, leader_shares);
-    let exchange_id = result
-        .exchange_order_id
-        .clone()
-        .filter(|id| !id.is_empty());
+    let exchange_id = result.exchange_order_id.clone().filter(|id| !id.is_empty());
     let mut body = result.response.clone();
     if let Some(id) = exchange_id.as_deref() {
         body["order_id"] = json!(id);
@@ -1549,7 +1538,11 @@ async fn submit_live(
     .await?;
     tx.commit().await?;
     if status != "rejected" && status != "unknown" {
-        if let Some(exchange_id) = result.exchange_order_id.as_deref().filter(|id| !id.is_empty()) {
+        if let Some(exchange_id) = result
+            .exchange_order_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+        {
             let _ = sync_order_trades(
                 pool,
                 vault,
@@ -1821,9 +1814,15 @@ pub async fn paper_sell_position(
         .unwrap_or(pos.avg_price)
         .max(tick);
     let limit = limit_price(false, ref_price, slip, tick);
-    let fill =
-        walk_book(book, false, limit, sell_shares, fee, pos.operating_mode != "paper_trading")
-            .map_err(|r| anyhow::anyhow!(r.as_str()))?;
+    let fill = walk_book(
+        book,
+        false,
+        limit,
+        sell_shares,
+        fee,
+        pos.operating_mode != "paper_trading",
+    )
+    .map_err(|r| anyhow::anyhow!(r.as_str()))?;
     let order_id: Uuid = sqlx::query_scalar(
         "INSERT INTO orders (
             user_id, trading_account_id, client_order_id, operating_mode, order_type, side,
@@ -2134,8 +2133,7 @@ async fn apply_position(
                     fallback_cost_basis: cost_before,
                     fallback_avg_entry: avg_entry,
                 };
-                let _ =
-                    crate::position_close::record_close_if_full_exit(tx, meta, None).await?;
+                let _ = crate::position_close::record_close_if_full_exit(tx, meta, None).await?;
             }
         }
     }
@@ -2375,9 +2373,7 @@ async fn sync_order_trades(
     .bind(confirmed)
     .execute(&mut *tx)
     .await?;
-    if confirmed <= Decimal::ZERO
-        && matches!(row.10.as_str(), "filled" | "partially_filled")
-    {
+    if confirmed <= Decimal::ZERO && matches!(row.10.as_str(), "filled" | "partially_filled") {
         record_finding_tx(
             &mut tx,
             row.0,
@@ -2581,7 +2577,9 @@ async fn load_trades_for_order(
         key_id: cred.key_id,
         aad: cred.aad,
     };
-    let plain = vault.decrypt(&blob).map_err(|err| redact(&err.to_string()))?;
+    let plain = vault
+        .decrypt(&blob)
+        .map_err(|err| redact(&err.to_string()))?;
     let secret: Value = serde_json::from_slice(&plain).map_err(|err| redact(&err.to_string()))?;
     let private_key = secret
         .get("private_key")
@@ -2891,7 +2889,9 @@ pub async fn resolve_unknown_live_post(
         ("deemed_not_sent", None) | ("bind_exchange_order", Some(_))
     );
     if !allowed {
-        anyhow::bail!("unknown post resolution requires deemed_not_sent or an explicit exchange order id");
+        anyhow::bail!(
+            "unknown post resolution requires deemed_not_sent or an explicit exchange order id"
+        );
     }
     let mut tx = begin_as(pool, Some(user_id), "user").await?;
     let state: Option<String> = sqlx::query_scalar(
@@ -2991,7 +2991,11 @@ pub async fn reconcile_live_orders(
             )
             .await?;
         }
-        if exchange_id.as_deref().filter(|value| !value.is_empty()).is_none() {
+        if exchange_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .is_none()
+        {
             record_finding(
                 pool,
                 user_id,

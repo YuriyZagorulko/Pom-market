@@ -5,7 +5,7 @@ use serde::Serialize;
 use crate::polymarket::http::PublicClient;
 
 use super::super::engine::{
-    resting_pair_economics, screen_market_checks, screen_meta, GdsmConfig, EngineState, Regime,
+    resting_pair_economics, screen_market_checks, screen_meta, EngineState, GdsmConfig, Regime,
 };
 use super::super::runtime::collect_snaps;
 use super::super::store::ListedMarket;
@@ -61,7 +61,11 @@ pub async fn revalidate_auto_add(
     revalidate_snap(snap, cfg, state)
 }
 
-pub fn revalidate_snap(snap: &super::super::MarketSnap, cfg: &GdsmConfig, state: &EngineState) -> ApplyRevalidation {
+pub fn revalidate_snap(
+    snap: &super::super::MarketSnap,
+    cfg: &GdsmConfig,
+    state: &EngineState,
+) -> ApplyRevalidation {
     let checks = screen_market_checks(snap, cfg, snap.book_ts);
     if checks.iter().any(|c| !c.passed) {
         let detail = checks
@@ -156,7 +160,14 @@ mod tests {
             "http://127.0.0.1:9".into(),
             "http://127.0.0.1:9".into(),
         );
-        let out = rt.block_on(revalidate_auto_add(&client, "http://127.0.0.1:9", &market, &cfg, &state, now));
+        let out = rt.block_on(revalidate_auto_add(
+            &client,
+            "http://127.0.0.1:9",
+            &market,
+            &cfg,
+            &state,
+            now,
+        ));
         assert!(!out.passed);
         assert_eq!(out.reason_code, Some(codes::META_HORIZON));
     }

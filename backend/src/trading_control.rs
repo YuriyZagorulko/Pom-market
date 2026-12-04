@@ -85,9 +85,8 @@ pub fn pipeline_blocked_combined(
     global_kill: bool,
     operating_mode: &str,
 ) -> Option<&'static str> {
-    pipeline_blocked(account_state, side_buy, global_kill, operating_mode).or_else(|| {
-        pipeline_blocked(strategy_state, side_buy, false, operating_mode)
-    })
+    pipeline_blocked(account_state, side_buy, global_kill, operating_mode)
+        .or_else(|| pipeline_blocked(strategy_state, side_buy, false, operating_mode))
 }
 
 pub fn pipeline_blocked(
@@ -201,7 +200,13 @@ mod tests {
     #[test]
     fn strategy_kill_blocks_while_account_normal() {
         assert_eq!(
-            pipeline_blocked_combined(STATE_NORMAL, STATE_KILL_SWITCH, false, false, "paper_trading"),
+            pipeline_blocked_combined(
+                STATE_NORMAL,
+                STATE_KILL_SWITCH,
+                false,
+                false,
+                "paper_trading"
+            ),
             Some("emergency_stop")
         );
     }

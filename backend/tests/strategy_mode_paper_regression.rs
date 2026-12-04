@@ -5,14 +5,16 @@ mod test_support;
 use async_trait::async_trait;
 use chrono::Utc;
 use pommarket::db::{begin_as, connect, migrate};
-use pommarket::strategy_accounting::{allocate_to_strategy, ensure_strategy_capital_row};
 use pommarket::engine::{BookLevel, OrderBook};
 use pommarket::pipeline::{ingest, process_event, Books, PipelineConfig};
 use pommarket::polymarket::RawTrade;
+use pommarket::strategy_accounting::{allocate_to_strategy, ensure_strategy_capital_row};
 use pommarket::strategy_operating_mode::LIVE_TRADING_NOT_READY_CODE;
 use rust_decimal::Decimal;
 use serde_json::json;
-use test_support::{assert_all_test_database_urls, bootstrap_paper_capital_for_account, truncate_integration_tables};
+use test_support::{
+    assert_all_test_database_urls, bootstrap_paper_capital_for_account, truncate_integration_tables,
+};
 use uuid::Uuid;
 
 struct FixedBook;
@@ -252,9 +254,12 @@ async fn assert_paper_mode_on_chain(h: &Harness, strategy_id: Uuid) {
     let mig = &h.migration;
     for (table, cond) in [
         ("copy_decisions", format!("strategy_id = '{strategy_id}'")),
-        ("orders", format!(
+        (
+            "orders",
+            format!(
             "decision_id IN (SELECT id FROM copy_decisions WHERE strategy_id = '{strategy_id}')"
-        )),
+        ),
+        ),
         ("positions", format!("strategy_id = '{strategy_id}'")),
     ] {
         let n: i64 = sqlx::query_scalar(&format!(
@@ -342,7 +347,13 @@ async fn paper_buy_sell_ledger_and_mode_tags() {
 async fn paper_strategy_on_live_account_and_sibling_independence() {
     assert_all_test_database_urls();
     let h = setup_harness("live_trading").await;
-    let buy = trade("buy", "100", h.wallet, "tok-live-acct", "0xmode-live-acct-buy");
+    let buy = trade(
+        "buy",
+        "100",
+        h.wallet,
+        "tok-live-acct",
+        "0xmode-live-acct-buy",
+    );
     process(&h, &buy).await;
 
     let orders: i64 = sqlx::query_scalar(
@@ -366,7 +377,10 @@ async fn paper_strategy_on_live_account_and_sibling_independence() {
     .fetch_one(&h.migration)
     .await
     .unwrap();
-    assert_eq!(b_filled, 0, "disabled sibling strategy must not fill orders");
+    assert_eq!(
+        b_filled, 0,
+        "disabled sibling strategy must not fill orders"
+    );
 }
 
 #[tokio::test]
@@ -389,13 +403,12 @@ async fn duplicate_source_event_not_double_executed() {
     )
     .await
     .unwrap();
-    let decisions: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM copy_decisions WHERE strategy_id = $1",
-    )
-    .bind(h.strategy_paper)
-    .fetch_one(&h.migration)
-    .await
-    .unwrap();
+    let decisions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM copy_decisions WHERE strategy_id = $1")
+            .bind(h.strategy_paper)
+            .fetch_one(&h.migration)
+            .await
+            .unwrap();
     assert_eq!(decisions, 1);
 }
 
@@ -465,7 +478,10 @@ async fn account_monitoring_blocks_even_paper_strategy() {
     .fetch_one(&h.migration)
     .await
     .unwrap();
-    assert_eq!(filled, 0, "monitoring account must not fill paper strategy orders");
+    assert_eq!(
+        filled, 0,
+        "monitoring account must not fill paper strategy orders"
+    );
 }
 
 #[tokio::test]

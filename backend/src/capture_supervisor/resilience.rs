@@ -6,7 +6,8 @@ use std::time::Duration;
 use sqlx::PgPool;
 
 pub use crate::db_resilience::{
-    backoff_delay, connect_pool, is_transient_db_error, ping_database, wait_for_pool, PoolConnectOptions, ResilientDbPool,
+    backoff_delay, connect_pool, is_transient_db_error, ping_database, wait_for_pool,
+    PoolConnectOptions, ResilientDbPool,
 };
 
 pub fn is_transient_docker_error(err: &str) -> bool {
@@ -19,7 +20,9 @@ pub fn is_transient_docker_error(err: &str) -> bool {
         || key.contains("error during connect")
 }
 
-pub fn supervisor_pool_options(cfg: &crate::capture_supervisor::config::SupervisorConfig) -> PoolConnectOptions {
+pub fn supervisor_pool_options(
+    cfg: &crate::capture_supervisor::config::SupervisorConfig,
+) -> PoolConnectOptions {
     PoolConnectOptions {
         acquire_timeout: cfg.db_acquire_timeout(),
         max_connections: cfg.db_max_connections,
@@ -59,12 +62,11 @@ pub async fn wait_for_supervisor_pool(
     wait_for_pool(database_url, &options).await
 }
 
-pub async fn bootstrap_supervisor_db(cfg: &crate::capture_supervisor::config::SupervisorConfig) -> Arc<ResilientDbPool> {
+pub async fn bootstrap_supervisor_db(
+    cfg: &crate::capture_supervisor::config::SupervisorConfig,
+) -> Arc<ResilientDbPool> {
     let options = supervisor_pool_options(cfg);
-    Arc::new(
-        ResilientDbPool::bootstrap(cfg.database_url.clone(), options)
-            .await,
-    )
+    Arc::new(ResilientDbPool::bootstrap(cfg.database_url.clone(), options).await)
 }
 
 #[cfg(test)]
@@ -73,9 +75,13 @@ mod tests {
 
     #[test]
     fn transient_db_errors_are_classified() {
-        assert!(is_transient_db_error("pool timed out while waiting for an open connection"));
+        assert!(is_transient_db_error(
+            "pool timed out while waiting for an open connection"
+        ));
         assert!(is_transient_db_error("connection refused"));
-        assert!(!is_transient_db_error("password authentication failed for user"));
+        assert!(!is_transient_db_error(
+            "password authentication failed for user"
+        ));
     }
 
     #[test]

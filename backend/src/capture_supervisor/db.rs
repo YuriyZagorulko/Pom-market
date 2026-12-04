@@ -16,7 +16,11 @@ pub async fn load_state(pool: &PgPool) -> Result<SupervisorState, String> {
     Ok(state)
 }
 
-pub async fn note_reconcile(pool: &PgPool, error: Option<&str>, stage: Option<&str>) -> Result<SupervisorState, String> {
+pub async fn note_reconcile(
+    pool: &PgPool,
+    error: Option<&str>,
+    stage: Option<&str>,
+) -> Result<SupervisorState, String> {
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     sqlx::query("SELECT set_config('app.role', 'worker', true)")
         .execute(&mut *tx)
@@ -132,18 +136,24 @@ pub async fn load_capture_health(pool: &PgPool) -> Result<CaptureHealthSnapshot,
     })
 }
 
-pub async fn insert_recovery_audit(pool: &PgPool, action: &str, detail: Value) -> Result<(), String> {
+pub async fn insert_recovery_audit(
+    pool: &PgPool,
+    action: &str,
+    detail: Value,
+) -> Result<(), String> {
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     sqlx::query("SELECT set_config('app.role', 'worker', true)")
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
-    sqlx::query("INSERT INTO historical_data_audit (actor_id, action, detail) VALUES (NULL, $1, $2)")
-        .bind(action)
-        .bind(detail)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+    sqlx::query(
+        "INSERT INTO historical_data_audit (actor_id, action, detail) VALUES (NULL, $1, $2)",
+    )
+    .bind(action)
+    .bind(detail)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(())
 }

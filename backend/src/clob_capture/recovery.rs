@@ -65,7 +65,10 @@ struct RecoveryJournal {
 }
 
 pub fn manifest_path(parquet: &Path) -> PathBuf {
-    let name = parquet.file_name().and_then(|value| value.to_str()).unwrap_or("part");
+    let name = parquet
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("part");
     let stem = name.trim_end_matches(".parquet");
     parquet.with_file_name(format!("{stem}.manifest.json"))
 }
@@ -79,7 +82,10 @@ pub fn seal_segment(parquet: &Path, manifest: &SegmentManifest) -> Result<(), St
 
 /// Manifest for a non-CLOB dataset. The caller has already checked that the file reads back.
 pub fn seal_verified(parquet: &Path, manifest: &SegmentManifest) -> Result<(), String> {
-    if !manifest.confirmed || manifest.status == "capturing" || (manifest.status == "complete" && manifest.gaps > 0) {
+    if !manifest.confirmed
+        || manifest.status == "capturing"
+        || (manifest.status == "complete" && manifest.gaps > 0)
+    {
         return Err("refusing to seal an unconfirmed segment".into());
     }
     if manifest.sha256.len() != 64 {
@@ -118,8 +124,19 @@ pub fn append_lifecycle(dir: &Path, event: &str, detail: &str) -> Result<(), Str
         return Err("capture directory is unavailable".into());
     }
     let path = dir.join("capture-lifecycle.jsonl");
-    let mut file = OpenOptions::new().create(true).append(true).open(&path).map_err(|err| err.to_string())?;
-    writeln!(file, "{{\"at_ms\":{},\"event\":{},\"detail\":{}}}", now_ms(), serde_json::to_string(event).unwrap_or_else(|_| "\"\"".into()), serde_json::to_string(detail).unwrap_or_else(|_| "\"\"".into())).map_err(|err| err.to_string())?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|err| err.to_string())?;
+    writeln!(
+        file,
+        "{{\"at_ms\":{},\"event\":{},\"detail\":{}}}",
+        now_ms(),
+        serde_json::to_string(event).unwrap_or_else(|_| "\"\"".into()),
+        serde_json::to_string(detail).unwrap_or_else(|_| "\"\"".into())
+    )
+    .map_err(|err| err.to_string())?;
     file.sync_all().map_err(|err| err.to_string())?;
     Ok(())
 }
@@ -138,7 +155,10 @@ pub fn unrecoverable_outage(last_end_ms: Option<i64>, now_ms: i64) -> RecoveryGa
 
 pub fn reconcile_capture(dir: &Path) -> RecoveryReport {
     if !dir.exists() {
-        return RecoveryReport { manifest_ok: false, ..RecoveryReport::default() };
+        return RecoveryReport {
+            manifest_ok: false,
+            ..RecoveryReport::default()
+        };
     }
     let mut files = Vec::new();
     walk(dir, &mut files);
@@ -149,16 +169,33 @@ pub fn reconcile_capture(dir: &Path) -> RecoveryReport {
         if !is_clob_dataset(path) {
             continue;
         }
-        let name = path.file_name().and_then(|value| value.to_str()).unwrap_or("");
-        if name.ends_with(".parquet.tmp") || name.ends_with(".writing") || name.ends_with(".json.tmp") || name.ends_with(".manifest.tmp") {
-            gaps.push(gap("unfinished_segment", &path.display().to_string(), None, None));
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("");
+        if name.ends_with(".parquet.tmp")
+            || name.ends_with(".writing")
+            || name.ends_with(".json.tmp")
+            || name.ends_with(".manifest.tmp")
+        {
+            gaps.push(gap(
+                "unfinished_segment",
+                &path.display().to_string(),
+                None,
+                None,
+            ));
             manifest_ok = false;
             continue;
         }
         if name.ends_with(".manifest.json") {
             let parquet = parquet_for_manifest(path);
             if !parquet.is_file() {
-                gaps.push(gap("manifest_without_data", &path.display().to_string(), None, None));
+                gaps.push(gap(
+                    "manifest_without_data",
+                    &path.display().to_string(),
+                    None,
+                    None,
+                ));
                 manifest_ok = false;
             }
             continue;
@@ -174,7 +211,10 @@ pub fn reconcile_capture(dir: &Path) -> RecoveryReport {
             }
         }
     }
-    let fact_keys = confirmed.iter().flat_map(|(_, manifest)| manifest.fact_keys.iter().cloned()).collect();
+    let fact_keys = confirmed
+        .iter()
+        .flat_map(|(_, manifest)| manifest.fact_keys.iter().cloned())
+        .collect();
     let checkpoint = repair_checkpoint(dir, &confirmed, &mut gaps, &mut manifest_ok);
     let journal_path = dir.join("capture-recovery.json");
     let mut journal: RecoveryJournal = read_json(&journal_path).unwrap_or_default();
@@ -205,33 +245,62 @@ pub fn reconcile_capture(dir: &Path) -> RecoveryReport {
 fn classify_parquet(path: &Path) -> Result<SegmentManifest, String> {
     let manifest_file = manifest_path(path);
     if !manifest_file.is_file() {
-        return Err(if load_part(path).is_err() { "corrupt_segment".into() } else { "unconfirmed_segment".into() });
+        return Err(if load_part(path).is_err() {
+            "corrupt_segment".into()
+        } else {
+            "unconfirmed_segment".into()
+        });
     }
-    let manifest: SegmentManifest = read_json(&manifest_file).map_err(|_| "corrupt_segment".to_string())?;
-    if !manifest.confirmed || manifest.status == "capturing" || (manifest.status == "complete" && manifest.gaps > 0) {
+    let manifest: SegmentManifest =
+        read_json(&manifest_file).map_err(|_| "corrupt_segment".to_string())?;
+    if !manifest.confirmed
+        || manifest.status == "capturing"
+        || (manifest.status == "complete" && manifest.gaps > 0)
+    {
         return Err("unconfirmed_segment".into());
     }
     let actual = file_sha256(path).map_err(|_| "corrupt_segment".to_string())?;
     if actual != manifest.sha256 {
         return Err("checksum_mismatch".into());
     }
-  if std::env::var("CLOB_CAPTURE_RECONCILE_DECODE").ok().as_deref() == Some("1") && load_part(path).is_err() {
+    if std::env::var("CLOB_CAPTURE_RECONCILE_DECODE")
+        .ok()
+        .as_deref()
+        == Some("1")
+        && load_part(path).is_err()
+    {
         return Err("corrupt_segment".into());
     }
     Ok(manifest)
 }
 
-fn repair_checkpoint(dir: &Path, confirmed: &[(PathBuf, SegmentManifest)], gaps: &mut Vec<RecoveryGap>, manifest_ok: &mut bool) -> Option<CaptureCheckpoint> {
+fn repair_checkpoint(
+    dir: &Path,
+    confirmed: &[(PathBuf, SegmentManifest)],
+    gaps: &mut Vec<RecoveryGap>,
+    manifest_ok: &mut bool,
+) -> Option<CaptureCheckpoint> {
     let best = confirmed.iter().max_by(|left, right| {
-        left.1.data_end_ms.unwrap_or(0).cmp(&right.1.data_end_ms.unwrap_or(0)).then(left.1.segment_id.cmp(&right.1.segment_id))
+        left.1
+            .data_end_ms
+            .unwrap_or(0)
+            .cmp(&right.1.data_end_ms.unwrap_or(0))
+            .then(left.1.segment_id.cmp(&right.1.segment_id))
     });
     let current: Option<CaptureCheckpoint> = read_json(&dir.join("capture-checkpoint.json")).ok();
     let current_ok = current.as_ref().is_some_and(|checkpoint| {
-        confirmed.iter().any(|(_, manifest)| manifest.segment_id == checkpoint.segment_id && manifest.sha256 == checkpoint.sha256)
+        confirmed.iter().any(|(_, manifest)| {
+            manifest.segment_id == checkpoint.segment_id && manifest.sha256 == checkpoint.sha256
+        })
     });
     if let Some(checkpoint) = current.as_ref() {
         if !current_ok {
-            gaps.push(gap("checkpoint_not_durable", &checkpoint.segment_id, checkpoint.data_end_ms, None));
+            gaps.push(gap(
+                "checkpoint_not_durable",
+                &checkpoint.segment_id,
+                checkpoint.data_end_ms,
+                None,
+            ));
             *manifest_ok = false;
         }
     }
@@ -247,8 +316,19 @@ fn repair_checkpoint(dir: &Path, confirmed: &[(PathBuf, SegmentManifest)], gaps:
         updated_at_ms: now_ms(),
     };
     let should_write = match current.as_ref() {
-        Some(checkpoint) if current_ok && checkpoint.segment_id == candidate.segment_id && checkpoint.sha256 == candidate.sha256 => false,
-        Some(checkpoint) if current_ok && checkpoint.data_end_ms.unwrap_or(0) > candidate.data_end_ms.unwrap_or(0) => false,
+        Some(checkpoint)
+            if current_ok
+                && checkpoint.segment_id == candidate.segment_id
+                && checkpoint.sha256 == candidate.sha256 =>
+        {
+            false
+        }
+        Some(checkpoint)
+            if current_ok
+                && checkpoint.data_end_ms.unwrap_or(0) > candidate.data_end_ms.unwrap_or(0) =>
+        {
+            false
+        }
         _ => true,
     };
     if should_write {
@@ -261,11 +341,15 @@ fn repair_checkpoint(dir: &Path, confirmed: &[(PathBuf, SegmentManifest)], gaps:
 }
 
 fn is_clob_dataset(path: &Path) -> bool {
-    path.components().any(|component| component.as_os_str() == "provider=polymarket_clob")
+    path.components()
+        .any(|component| component.as_os_str() == "provider=polymarket_clob")
 }
 
 fn parquet_for_manifest(path: &Path) -> PathBuf {
-    let name = path.file_name().and_then(|value| value.to_str()).unwrap_or("");
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("");
     let stem = name.trim_end_matches(".manifest.json");
     path.with_file_name(format!("{stem}.parquet"))
 }
@@ -282,7 +366,9 @@ fn gap(reason: &str, path: &str, started_ms: Option<i64>, ended_ms: Option<i64>)
 }
 
 fn walk(path: &Path, found: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(path) else { return };
+    let Ok(entries) = fs::read_dir(path) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
@@ -294,7 +380,9 @@ fn walk(path: &Path, found: &mut Vec<PathBuf>) {
 }
 
 fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    let Some(parent) = path.parent() else { return Err("capture directory is unavailable".into()) };
+    let Some(parent) = path.parent() else {
+        return Err("capture directory is unavailable".into());
+    };
     if !parent.is_dir() {
         return Err("capture directory is unavailable".into());
     }
@@ -316,7 +404,10 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
 }
 
 fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|value| value.as_millis() as i64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -361,36 +452,62 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("clob-recover-{}", uuid::Uuid::new_v4()));
         let confirmed = seal_one(&dir, "segment-a", "trade-a");
         let before = fs::read(&confirmed).unwrap();
-        let mut crashed = PartWriter::create(&dir, "0xabc", "yes-token", "2026-11-29", "segment-open").unwrap();
+        let mut crashed =
+            PartWriter::create(&dir, "0xabc", "yes-token", "2026-11-29", "segment-open").unwrap();
         crashed.push(2, 3, "session", sample("last_trade_price", "trade-b"));
         drop(crashed);
         let first = reconcile_capture(&dir);
         assert_eq!(first.confirmed_segments, 1);
         assert_eq!(first.confirmed_rows, 2);
         assert_eq!(first.checkpoint.as_ref().unwrap().segment_id, "segment-a");
-        assert!(first.fresh_gaps.iter().any(|gap| gap.reason == "unfinished_segment" && gap.backfill == "unavailable" && !gap.recoverable));
-        assert!(fs::read_dir(confirmed.parent().unwrap()).unwrap().flatten().all(|entry| entry.path().extension().and_then(|ext| ext.to_str()) != Some("parquet") || entry.path() == confirmed || entry.path().extension().is_some()));
+        assert!(first
+            .fresh_gaps
+            .iter()
+            .any(|gap| gap.reason == "unfinished_segment"
+                && gap.backfill == "unavailable"
+                && !gap.recoverable));
+        assert!(fs::read_dir(confirmed.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .all(
+                |entry| entry.path().extension().and_then(|ext| ext.to_str()) != Some("parquet")
+                    || entry.path() == confirmed
+                    || entry.path().extension().is_some()
+            ));
         let tmp_count = walk_count(&dir, |name| name.ends_with(".parquet.tmp"));
-        let parquet_count = walk_count(&dir, |name| name.ends_with(".parquet") && !name.ends_with(".parquet.tmp"));
+        let parquet_count = walk_count(&dir, |name| {
+            name.ends_with(".parquet") && !name.ends_with(".parquet.tmp")
+        });
         assert_eq!(tmp_count, 1);
         assert_eq!(parquet_count, 1);
         let second = reconcile_capture(&dir);
-        assert!(second.fresh_gaps.is_empty(), "restart inserted the same gap again");
+        assert!(
+            second.fresh_gaps.is_empty(),
+            "restart inserted the same gap again"
+        );
         assert_eq!(fs::read(&confirmed).unwrap(), before);
-        assert_eq!(second.checkpoint.as_ref().unwrap().sha256, first.checkpoint.unwrap().sha256);
+        assert_eq!(
+            second.checkpoint.as_ref().unwrap().sha256,
+            first.checkpoint.unwrap().sha256
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn sigkill_before_flush_confirms_nothing_and_forget_does_not_create_a_segment() {
         let dir = std::env::temp_dir().join(format!("clob-kill-{}", uuid::Uuid::new_v4()));
-        let mut writer = PartWriter::create(&dir, "0xabc", "yes-token", "2026-11-29", "segment-kill").unwrap();
+        let mut writer =
+            PartWriter::create(&dir, "0xabc", "yes-token", "2026-11-29", "segment-kill").unwrap();
         writer.push(0, 1, "session", sample("book", "book-hash"));
         std::mem::forget(writer);
         let report = reconcile_capture(&dir);
         assert_eq!(report.confirmed_segments, 0);
         assert!(report.checkpoint.is_none());
-        assert_eq!(walk_count(&dir, |name| name.ends_with(".parquet") && !name.contains(".tmp")), 0);
+        assert_eq!(
+            walk_count(&dir, |name| name.ends_with(".parquet")
+                && !name.contains(".tmp")),
+            0
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -400,11 +517,17 @@ mod tests {
         let confirmed = seal_one(&dir, "segment-a", "trade-a");
         let good = reconcile_capture(&dir);
         let sha = good.checkpoint.unwrap().sha256;
-        let broken = confirmed.parent().unwrap().join("part-segment-broken.parquet");
+        let broken = confirmed
+            .parent()
+            .unwrap()
+            .join("part-segment-broken.parquet");
         fs::write(&broken, b"not parquet").unwrap();
         let report = reconcile_capture(&dir);
         assert!(broken.is_file(), "corrupt segment was deleted");
-        assert!(report.gaps.iter().any(|gap| gap.reason == "corrupt_segment"));
+        assert!(report
+            .gaps
+            .iter()
+            .any(|gap| gap.reason == "corrupt_segment"));
         assert_eq!(report.checkpoint.unwrap().sha256, sha);
         assert_eq!(report.confirmed_segments, 1);
         assert!(!report.manifest_ok);
@@ -420,8 +543,13 @@ mod tests {
         fs::write(manifest_path(&path), serde_json::to_vec(&manifest).unwrap()).unwrap();
         let _ = fs::remove_file(dir.join("capture-checkpoint.json"));
         let report = reconcile_capture(&dir);
-        assert!(report.checkpoint.is_none() || report.checkpoint.unwrap().sha256 != manifest.sha256);
-        assert!(report.gaps.iter().any(|gap| gap.reason == "checksum_mismatch"));
+        assert!(
+            report.checkpoint.is_none() || report.checkpoint.unwrap().sha256 != manifest.sha256
+        );
+        assert!(report
+            .gaps
+            .iter()
+            .any(|gap| gap.reason == "checksum_mismatch"));
         assert_eq!(report.confirmed_segments, 0);
         let err = advance_checkpoint(&dir, &path).unwrap_err();
         assert!(err.contains("checksum"));
@@ -432,7 +560,8 @@ mod tests {
     #[test]
     fn a_gapped_segment_is_durable_and_not_complete() {
         let dir = std::env::temp_dir().join(format!("clob-gap-seal-{}", uuid::Uuid::new_v4()));
-        let mut writer = PartWriter::create(&dir, "0xabc", "yes-token", "2026-11-29", "segment-gap").unwrap();
+        let mut writer =
+            PartWriter::create(&dir, "0xabc", "yes-token", "2026-11-29", "segment-gap").unwrap();
         writer.push(0, 1, "session", sample("book", "book-hash"));
         writer.mark_gap(1, 2, "session", "disconnect", 1_780_697_558_000);
         let closed = writer.close("complete").unwrap();
@@ -452,7 +581,8 @@ mod tests {
         let confirmed = seal_one(&dir, "segment-a", "trade-a");
         let before = fs::read(&confirmed).unwrap();
         let nested = dir.join("readonly");
-        let mut writer = PartWriter::create(&nested, "0xabc", "yes-token", "2026-11-29", "segment-b").unwrap();
+        let mut writer =
+            PartWriter::create(&nested, "0xabc", "yes-token", "2026-11-29", "segment-b").unwrap();
         writer.push(0, 1, "session", sample("book", "book-hash"));
         let parent = writer.final_path().parent().unwrap().to_path_buf();
         if unsafe { libc::geteuid() } == 0 {
@@ -464,7 +594,10 @@ mod tests {
         let err = writer.close("complete").unwrap_err();
         assert!(!err.is_empty());
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(walk_count(&nested, |name| name.ends_with(".manifest.json")), 0);
+        assert_eq!(
+            walk_count(&nested, |name| name.ends_with(".manifest.json")),
+            0
+        );
         assert_eq!(fs::read(&confirmed).unwrap(), before);
         let _ = fs::remove_dir_all(dir);
     }
@@ -517,7 +650,10 @@ mod tests {
         let _ = fs::remove_file(dir.join("capture-checkpoint.json"));
         let report = reconcile_capture(&dir);
         assert!(report.checkpoint.is_none());
-        assert!(report.gaps.iter().any(|gap| gap.reason == "unconfirmed_segment"));
+        assert!(report
+            .gaps
+            .iter()
+            .any(|gap| gap.reason == "unconfirmed_segment"));
         assert_eq!(report.confirmed_rows, 0);
         let _ = fs::remove_dir_all(dir);
     }
@@ -532,14 +668,29 @@ mod tests {
         let report = reconcile_capture(&dir);
         assert!(report.manifest_ok, "{:?}", report.gaps);
         assert_eq!(report.confirmed_segments, 1);
-        assert!(report.gaps.iter().all(|gap| !gap.path.contains("polymarket_rtds")));
-        assert_eq!(report.checkpoint.unwrap().sha256, file_sha256(&confirmed).unwrap());
+        assert!(report
+            .gaps
+            .iter()
+            .all(|gap| !gap.path.contains("polymarket_rtds")));
+        assert_eq!(
+            report.checkpoint.unwrap().sha256,
+            file_sha256(&confirmed).unwrap()
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
     fn walk_count(dir: &Path, pred: impl Fn(&str) -> bool) -> usize {
         let mut files = Vec::new();
         walk(dir, &mut files);
-        files.iter().filter(|path| pred(path.file_name().and_then(|value| value.to_str()).unwrap_or(""))).count()
+        files
+            .iter()
+            .filter(|path| {
+                pred(
+                    path.file_name()
+                        .and_then(|value| value.to_str())
+                        .unwrap_or(""),
+                )
+            })
+            .count()
     }
 }

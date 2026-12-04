@@ -48,7 +48,9 @@ pub fn capture_container_image_id(cfg: &DockerConfig) -> Result<Option<String>, 
     }
 }
 
-pub async fn capture_container_image_id_async(cfg: &DockerConfig) -> Result<Option<String>, String> {
+pub async fn capture_container_image_id_async(
+    cfg: &DockerConfig,
+) -> Result<Option<String>, String> {
     let cfg = cfg.clone();
     tokio::task::spawn_blocking(move || capture_container_image_id(&cfg))
         .await
@@ -131,7 +133,10 @@ pub fn compose_stop(cfg: &DockerConfig) -> Result<(), String> {
 
 fn compose(cfg: &DockerConfig, args: &[&str]) -> Result<Output, String> {
     if !cfg.compose_file.is_file() {
-        return Err(format!("compose file missing: {}", cfg.compose_file.display()));
+        return Err(format!(
+            "compose file missing: {}",
+            cfg.compose_file.display()
+        ));
     }
     let mut cmd = Command::new(&cfg.bin);
     cmd.arg("compose");
@@ -216,10 +221,20 @@ fn env_assignment(path: &Path, key: &str) -> Option<String> {
 /// Dev compose still has a `build:` section used by local iteration. Every other capture
 /// compose file must use the image already present on the host.
 fn up_args(compose_file: &Path) -> &'static [&'static str] {
-    if compose_file.file_name().and_then(|name| name.to_str()) == Some("docker-compose.capture.dev.yml") {
+    if compose_file.file_name().and_then(|name| name.to_str())
+        == Some("docker-compose.capture.dev.yml")
+    {
         &["up", "-d", "--no-deps", "clob-capture"]
     } else {
-        &["up", "-d", "--no-deps", "--no-build", "--pull", "never", "clob-capture"]
+        &[
+            "up",
+            "-d",
+            "--no-deps",
+            "--no-build",
+            "--pull",
+            "never",
+            "clob-capture",
+        ]
     }
 }
 
@@ -327,7 +342,10 @@ exit 0
         };
         let err = compose_up(&cfg).unwrap_err();
         assert!(err.contains("POM_BACKEND_IMAGE"), "{err}");
-        assert!(!dir.join("mock-docker.log").exists(), "docker must not run without POM_BACKEND_IMAGE");
+        assert!(
+            !dir.join("mock-docker.log").exists(),
+            "docker must not run without POM_BACKEND_IMAGE"
+        );
         let _ = log;
         let _ = fs::remove_dir_all(&dir);
     }
@@ -361,7 +379,11 @@ exit 0
             "services:\n  clob-capture:\n    image: ${POM_BACKEND_IMAGE:?set POM_BACKEND_IMAGE}\n",
         )
         .unwrap();
-        fs::write(dir.join(".env"), "POM_BACKEND_IMAGE=pom-market-backend:abc123\n").unwrap();
+        fs::write(
+            dir.join(".env"),
+            "POM_BACKEND_IMAGE=pom-market-backend:abc123\n",
+        )
+        .unwrap();
         let cfg = DockerConfig {
             bin: script.to_string_lossy().into(),
             project: "pom-market-capture".into(),
@@ -376,7 +398,10 @@ exit 0
         assert!(calls.contains("--env-file"), "{calls}");
         assert!(calls.contains("--no-build"), "{calls}");
         assert!(calls.contains("never"), "{calls}");
-        assert!(calls.contains("POM_BACKEND_IMAGE=pom-market-backend:abc123"), "{calls}");
+        assert!(
+            calls.contains("POM_BACKEND_IMAGE=pom-market-backend:abc123"),
+            "{calls}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -12,7 +12,9 @@ use pommarket::pipeline::{ingest, process_event, Books, PipelineConfig};
 use pommarket::polymarket::RawTrade;
 use rust_decimal::Decimal;
 use serde_json::json;
-use test_support::{assert_all_test_database_urls, bootstrap_paper_capital_for_account, truncate_integration_tables};
+use test_support::{
+    assert_all_test_database_urls, bootstrap_paper_capital_for_account, truncate_integration_tables,
+};
 use uuid::Uuid;
 
 struct RetryBook {
@@ -139,10 +141,11 @@ async fn retry_eventually_fills_when_book_appears() {
         cfg.gamma_host.clone(),
     );
     let wallet = format!("0xretry{}", Uuid::new_v4().simple());
-    let user_id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = 'admin@example.com'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let user_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM users WHERE email = 'admin@example.com'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     let account_id: Uuid = sqlx::query_scalar(
         "INSERT INTO trading_accounts (user_id, name, operating_mode, account_type, status)
          VALUES ($1, 'Retry acct', 'paper_trading', 'paper', 'active') RETURNING id",
@@ -178,25 +181,29 @@ async fn retry_eventually_fills_when_book_appears() {
         .execute(&pool)
         .await
         .unwrap();
-    let mut tx = pommarket::db::begin_as(&pool, None, "worker").await.unwrap();
-    pommarket::strategy_accounting::ensure_strategy_capital_row(&mut tx, user_id, account_id, strategy_id)
+    let mut tx = pommarket::db::begin_as(&pool, None, "worker")
         .await
         .unwrap();
-    tx.commit().await.unwrap();
-
-    let trade = trade_payload(&wallet, "buy", "tok-retry", &format!("tx-retry-{}", Uuid::new_v4()));
-    let out = ingest(&pool, &trade).await.unwrap();
-    process_event(
-        &pool,
-        &vault,
-        &book,
-        &pipeline,
-        &data,
-        &cfg,
-        out.event_id,
+    pommarket::strategy_accounting::ensure_strategy_capital_row(
+        &mut tx,
+        user_id,
+        account_id,
+        strategy_id,
     )
     .await
     .unwrap();
+    tx.commit().await.unwrap();
+
+    let trade = trade_payload(
+        &wallet,
+        "buy",
+        "tok-retry",
+        &format!("tx-retry-{}", Uuid::new_v4()),
+    );
+    let out = ingest(&pool, &trade).await.unwrap();
+    process_event(&pool, &vault, &book, &pipeline, &data, &cfg, out.event_id)
+        .await
+        .unwrap();
 
     let status: String = sqlx::query_scalar(
         "SELECT status FROM copy_decisions WHERE strategy_id = $1 ORDER BY decided_at DESC LIMIT 1",
@@ -208,12 +215,7 @@ async fn retry_eventually_fills_when_book_appears() {
     assert_eq!(status, "awaiting_liquidity");
 
     pommarket::liquidity_retry::process_liquidity_retries(
-        &pool,
-        &vault,
-        &book,
-        &pipeline,
-        &data,
-        &cfg,
+        &pool, &vault, &book, &pipeline, &data, &cfg,
     )
     .await
     .unwrap();

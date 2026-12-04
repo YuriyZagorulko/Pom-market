@@ -56,11 +56,7 @@ pub fn evaluate_stale_data(
         age_seconds,
         ingestion_lag_seconds,
         max_stale_seconds: max_stale_seconds,
-        reason: if stale {
-            "exceeded_max_stale"
-        } else {
-            reason
-        },
+        reason: if stale { "exceeded_max_stale" } else { reason },
     }
 }
 
@@ -96,7 +92,11 @@ mod tests {
         let event_ts = now - Duration::seconds(120);
         let received = now - Duration::milliseconds(500);
         let ev = evaluate_stale_data(event_ts, received, "data_api", 300, now);
-        assert!(!ev.stale, "lag {:?} age {:?}", ev.ingestion_lag_seconds, ev.age_seconds);
+        assert!(
+            !ev.stale,
+            "lag {:?} age {:?}",
+            ev.ingestion_lag_seconds, ev.age_seconds
+        );
         assert_eq!(ev.reference_field, "received_at");
     }
 

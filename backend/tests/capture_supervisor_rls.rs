@@ -44,7 +44,9 @@ async fn worker_direct_settings_update_still_blocked_when_enabled() {
     tx.rollback().await.ok();
 
     let mut tx = begin_as(&worker_pool, None, "worker").await.unwrap();
-    record_supervisor_reconcile(&mut tx, None, None).await.expect("0058 function");
+    record_supervisor_reconcile(&mut tx, None, None)
+        .await
+        .expect("0058 function");
     tx.commit().await.unwrap();
     let mut read = begin_as(&worker_pool, None, "worker").await.unwrap();
     let after: chrono::DateTime<Utc> = sqlx::query_scalar(

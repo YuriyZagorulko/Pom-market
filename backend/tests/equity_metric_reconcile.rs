@@ -99,11 +99,11 @@ async fn equity_metric_matches_capital_plus_positions_mtm() {
         metrics.positions_market_value_usd,
     );
     assert_eq!(
-        independent,
-        metrics.equity.strategy_equity_usd,
+        independent, metrics.equity.strategy_equity_usd,
         "equity_metric should equal available + reserved + positions MTM"
     );
     assert!(
-        metrics.mark_quality == "cost_basis_estimate" || metrics.positions_market_value_usd > Decimal::ZERO
+        metrics.mark_quality == "cost_basis_estimate"
+            || metrics.positions_market_value_usd > Decimal::ZERO
     );
 }

@@ -8,8 +8,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use pommarket::clob_capture::market_data_store::{run_watchlist_capture_retention, WatchlistRetentionExecutePolicy};
-use pommarket::clob_capture::{add_watch, set_watch_retention, set_settings, settings};
+use pommarket::clob_capture::market_data_store::{
+    run_watchlist_capture_retention, WatchlistRetentionExecutePolicy,
+};
+use pommarket::clob_capture::{add_watch, set_settings, set_watch_retention, settings};
 use pommarket::db::{begin_as, connect, migrate};
 use pommarket::historical_data::retention::run_all_watchlist_retention;
 use test_support::assert_test_database_url;
@@ -28,8 +30,16 @@ fn assert_local_test_db(url: &str) {
 fn refuse_real_capture_storage(root: &Path) {
     let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let s = canon.to_string_lossy().to_lowercase();
-    for needle in ["market_capture", "pommarket-capture", "capture-data-dev", "/mnt/pommarket"] {
-        assert!(!s.contains(needle), "refusing path that looks like live capture storage: {s}");
+    for needle in [
+        "market_capture",
+        "pommarket-capture",
+        "capture-data-dev",
+        "/mnt/pommarket",
+    ] {
+        assert!(
+            !s.contains(needle),
+            "refusing path that looks like live capture storage: {s}"
+        );
     }
 }
 
@@ -48,18 +58,30 @@ async fn boot_pool() -> (sqlx::PgPool, String) {
     assert_local_test_db(&url);
     migrate(&url).await.unwrap();
     let pool = connect(&url).await.unwrap();
-    let v57: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 57 AND success")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(v57, 1, "0057 must be present on pommarket_test only (not dev pommarket)");
+    let v57: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 57 AND success")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        v57, 1,
+        "0057 must be present on pommarket_test only (not dev pommarket)"
+    );
     (pool, url)
 }
 
 async fn seed_watch(pool: &sqlx::PgPool, condition: &str) -> Uuid {
     let mut tx = begin_as(pool, None, "worker").await.unwrap();
     let prefs = settings(&mut tx).await.unwrap();
-    set_settings(&mut tx, prefs.enabled, prefs.warn_bytes, prefs.limit_bytes, 0).await.unwrap();
+    set_settings(
+        &mut tx,
+        prefs.enabled,
+        prefs.warn_bytes,
+        prefs.limit_bytes,
+        0,
+    )
+    .await
+    .unwrap();
     let id = add_watch(
         &mut tx,
         condition,
@@ -117,11 +139,18 @@ async fn set_policy(
     enabled: bool,
 ) {
     let mut tx = begin_as(pool, None, "worker").await.unwrap();
-    set_watch_retention(&mut tx, watch_id, max_bytes, days, enabled).await.unwrap();
+    set_watch_retention(&mut tx, watch_id, max_bytes, days, enabled)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
 }
 
-fn policy(watch_id: Uuid, condition: &str, max_bytes: Option<i64>, days: Option<i32>) -> WatchlistRetentionExecutePolicy {
+fn policy(
+    watch_id: Uuid,
+    condition: &str,
+    max_bytes: Option<i64>,
+    days: Option<i32>,
+) -> WatchlistRetentionExecutePolicy {
     WatchlistRetentionExecutePolicy {
         watchlist_id: watch_id,
         condition_id: condition.to_string(),
@@ -175,24 +204,52 @@ async fn watchlist_dry_run_leaves_files_and_db_rows() {
     write_blob(&p1, 80);
     write_blob(&p2, 80);
     let now = Utc::now().timestamp_millis();
-    insert_complete_segment(&pool, &condition, &p1, now - 3_000, now - 2_000, 80, "complete").await;
-    insert_complete_segment(&pool, &condition, &p2, now - 1_000, now - 500, 80, "complete").await;
+    insert_complete_segment(
+        &pool,
+        &condition,
+        &p1,
+        now - 3_000,
+        now - 2_000,
+        80,
+        "complete",
+    )
+    .await;
+    insert_complete_segment(
+        &pool,
+        &condition,
+        &p2,
+        now - 1_000,
+        now - 500,
+        80,
+        "complete",
+    )
+    .await;
     set_policy(&pool, watch_id, Some(80), None, true).await;
 
-    let outcome = run_watchlist_capture_retention(&pool, &root, &policy(watch_id, &condition, Some(80), None), true)
-        .await
-        .unwrap();
+    let outcome = run_watchlist_capture_retention(
+        &pool,
+        &root,
+        &policy(watch_id, &condition, Some(80), None),
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome["dry_run"], true);
     assert!(outcome["segments_deleted"].as_i64().unwrap() >= 1);
     assert!(p1.exists());
     assert!(p2.exists());
     assert_eq!(sum_segment_bytes(&pool, &condition).await, 160);
-    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clob_capture_retention_runs WHERE condition_id = $1")
-        .bind(&condition)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(runs, 0, "direct dry-run call does not write retention journal");
+    let runs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM clob_capture_retention_runs WHERE condition_id = $1",
+    )
+    .bind(&condition)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        runs, 0,
+        "direct dry-run call does not write retention journal"
+    );
     cleanup(&pool, &condition, &root).await;
 }
 
@@ -206,7 +263,16 @@ async fn watchlist_dry_run_journal_via_orchestrator() {
     let path = root.join("one.parquet");
     write_blob(&path, 50);
     let now = Utc::now().timestamp_millis();
-    insert_complete_segment(&pool, &condition, &path, now - 1_000, now - 500, 50, "complete").await;
+    insert_complete_segment(
+        &pool,
+        &condition,
+        &path,
+        now - 1_000,
+        now - 500,
+        50,
+        "complete",
+    )
+    .await;
     set_policy(&pool, watch_id, Some(10), None, true).await;
 
     std::env::remove_var("HISTORICAL_WATCHLIST_RETENTION_APPLY");
@@ -237,16 +303,33 @@ async fn watchlist_capturing_never_deleted_under_storage_cap() {
     write_blob(&old, 100);
     write_blob(&live, 200);
     let now = Utc::now().timestamp_millis();
-    insert_complete_segment(&pool, &condition, &old, now - 5_000, now - 4_000, 100, "complete").await;
+    insert_complete_segment(
+        &pool,
+        &condition,
+        &old,
+        now - 5_000,
+        now - 4_000,
+        100,
+        "complete",
+    )
+    .await;
     insert_complete_segment(&pool, &condition, &live, now - 1_000, now, 200, "capturing").await;
     set_policy(&pool, watch_id, Some(50), None, true).await;
 
-    let outcome = run_watchlist_capture_retention(&pool, &root, &policy(watch_id, &condition, Some(50), None), false)
-        .await
-        .unwrap();
+    let outcome = run_watchlist_capture_retention(
+        &pool,
+        &root,
+        &policy(watch_id, &condition, Some(50), None),
+        false,
+    )
+    .await
+    .unwrap();
     assert!(outcome.get("error").is_none());
     assert!(live.exists(), "capturing parquet must remain");
-    assert!(!old.exists(), "oldest complete should be removed to approach cap");
+    assert!(
+        !old.exists(),
+        "oldest complete should be removed to approach cap"
+    );
     let live_bytes: i64 =
         sqlx::query_scalar("SELECT byte_size FROM clob_capture_segments WHERE condition_id = $1 AND status = 'capturing'")
             .bind(&condition)
@@ -271,30 +354,62 @@ async fn watchlist_storage_cap_deletes_oldest_complete_first() {
         write_blob(p, n);
     }
     let now = Utc::now().timestamp_millis();
-    let id_a = insert_complete_segment(&pool, &condition, &a, now - 3_000, now - 2_500, 40, "complete").await;
-    let _id_b = insert_complete_segment(&pool, &condition, &b, now - 2_000, now - 1_500, 40, "complete").await;
-    let _id_c = insert_complete_segment(&pool, &condition, &c, now - 1_000, now - 500, 40, "complete").await;
+    let id_a = insert_complete_segment(
+        &pool,
+        &condition,
+        &a,
+        now - 3_000,
+        now - 2_500,
+        40,
+        "complete",
+    )
+    .await;
+    let _id_b = insert_complete_segment(
+        &pool,
+        &condition,
+        &b,
+        now - 2_000,
+        now - 1_500,
+        40,
+        "complete",
+    )
+    .await;
+    let _id_c = insert_complete_segment(
+        &pool,
+        &condition,
+        &c,
+        now - 1_000,
+        now - 500,
+        40,
+        "complete",
+    )
+    .await;
     set_policy(&pool, watch_id, Some(50), None, true).await;
 
-    run_watchlist_capture_retention(&pool, &root, &policy(watch_id, &condition, Some(50), None), false)
-        .await
-        .unwrap();
+    run_watchlist_capture_retention(
+        &pool,
+        &root,
+        &policy(watch_id, &condition, Some(50), None),
+        false,
+    )
+    .await
+    .unwrap();
     assert!(!a.exists());
     assert!(!b.exists());
     assert!(c.exists());
-    let path_a: Option<String> = sqlx::query_scalar("SELECT path FROM clob_capture_segments WHERE id = $1")
-        .bind(id_a)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let path_a: Option<String> =
+        sqlx::query_scalar("SELECT path FROM clob_capture_segments WHERE id = $1")
+            .bind(id_a)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert!(path_a.is_none());
-    let state: String = sqlx::query_scalar(
-        "SELECT state FROM market_data_segment_state WHERE segment_id = $1",
-    )
-    .bind(id_a)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM market_data_segment_state WHERE segment_id = $1")
+            .bind(id_a)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(state, "deleted");
     cleanup(&pool, &condition, &root).await;
 }
@@ -311,13 +426,36 @@ async fn watchlist_age_retention_deletes_only_old_segments() {
     write_blob(&old_p, 30);
     write_blob(&new_p, 30);
     let now = Utc::now().timestamp_millis();
-    insert_complete_segment(&pool, &condition, &old_p, now - 30 * DAY_MS, now - 29 * DAY_MS, 30, "complete").await;
-    insert_complete_segment(&pool, &condition, &new_p, now - DAY_MS, now - 1, 30, "complete").await;
+    insert_complete_segment(
+        &pool,
+        &condition,
+        &old_p,
+        now - 30 * DAY_MS,
+        now - 29 * DAY_MS,
+        30,
+        "complete",
+    )
+    .await;
+    insert_complete_segment(
+        &pool,
+        &condition,
+        &new_p,
+        now - DAY_MS,
+        now - 1,
+        30,
+        "complete",
+    )
+    .await;
     set_policy(&pool, watch_id, None, Some(7), true).await;
 
-    run_watchlist_capture_retention(&pool, &root, &policy(watch_id, &condition, None, Some(7)), false)
-        .await
-        .unwrap();
+    run_watchlist_capture_retention(
+        &pool,
+        &root,
+        &policy(watch_id, &condition, None, Some(7)),
+        false,
+    )
+    .await
+    .unwrap();
     assert!(!old_p.exists());
     assert!(new_p.exists());
     cleanup(&pool, &condition, &root).await;
@@ -363,11 +501,22 @@ async fn watchlist_combined_age_and_storage_no_duplicate_deletes() {
         .iter()
         .filter_map(|v| v.as_str().and_then(|s| Uuid::parse_str(s).ok()))
         .collect();
-    assert_eq!(planned.len(), planned.iter().collect::<std::collections::BTreeSet<_>>().len());
+    assert_eq!(
+        planned.len(),
+        planned
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    );
     assert!(planned.contains(&ids[0]));
-    run_watchlist_capture_retention(&pool, &root, &policy(watch_id, &condition, Some(80), Some(7)), false)
-        .await
-        .unwrap();
+    run_watchlist_capture_retention(
+        &pool,
+        &root,
+        &policy(watch_id, &condition, Some(80), Some(7)),
+        false,
+    )
+    .await
+    .unwrap();
     let remaining: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM clob_capture_segments WHERE condition_id = $1 AND COALESCE(byte_size,0) > 0",
     )
@@ -389,15 +538,28 @@ async fn watchlist_apply_is_idempotent_when_files_already_gone() {
     let path = root.join("once.parquet");
     write_blob(&path, 64);
     let now = Utc::now().timestamp_millis();
-    let seg = insert_complete_segment(&pool, &condition, &path, now - 1_000, now - 500, 64, "complete").await;
+    let seg = insert_complete_segment(
+        &pool,
+        &condition,
+        &path,
+        now - 1_000,
+        now - 500,
+        64,
+        "complete",
+    )
+    .await;
     set_policy(&pool, watch_id, Some(1), None, true).await;
     let pol = policy(watch_id, &condition, Some(1), None);
 
-    run_watchlist_capture_retention(&pool, &root, &pol, false).await.unwrap();
+    run_watchlist_capture_retention(&pool, &root, &pol, false)
+        .await
+        .unwrap();
     assert!(!path.exists());
     let bytes_after = sum_segment_bytes(&pool, &condition).await;
 
-    run_watchlist_capture_retention(&pool, &root, &pol, false).await.unwrap();
+    run_watchlist_capture_retention(&pool, &root, &pol, false)
+        .await
+        .unwrap();
     let bytes_again = sum_segment_bytes(&pool, &condition).await;
     assert_eq!(bytes_after, bytes_again);
     let state_ct: i64 = sqlx::query_scalar(
@@ -423,14 +585,31 @@ async fn watchlist_skips_paths_outside_root_without_db_corruption() {
     let condition = format!("0xwl-outside-{}", Uuid::new_v4());
     let watch_id = seed_watch(&pool, &condition).await;
     let now = Utc::now().timestamp_millis();
-    insert_complete_segment(&pool, &condition, &outside_file, now - 1_000, now - 500, 99, "complete").await;
+    insert_complete_segment(
+        &pool,
+        &condition,
+        &outside_file,
+        now - 1_000,
+        now - 500,
+        99,
+        "complete",
+    )
+    .await;
     set_policy(&pool, watch_id, Some(1), None, true).await;
 
-    let outcome = run_watchlist_capture_retention(&pool, &root, &policy(watch_id, &condition, Some(1), None), false)
-        .await
-        .unwrap();
+    let outcome = run_watchlist_capture_retention(
+        &pool,
+        &root,
+        &policy(watch_id, &condition, Some(1), None),
+        false,
+    )
+    .await
+    .unwrap();
     assert!(outcome.get("error").is_none());
-    assert!(outside_file.exists(), "must not delete paths outside isolated root");
+    assert!(
+        outside_file.exists(),
+        "must not delete paths outside isolated root"
+    );
     assert_eq!(sum_segment_bytes(&pool, &condition).await, 99);
     let _ = fs::remove_dir_all(&outside);
     cleanup(&pool, &condition, &root).await;

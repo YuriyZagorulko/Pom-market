@@ -304,7 +304,7 @@ pub fn target_notional(input: &SizingInput) -> Result<Decimal, RejectReason> {
     } else {
         input.min_order_usd.max(EXCHANGE_MIN_NOTIONAL)
     };
-  if balance_floor > Decimal::ZERO {
+    if balance_floor > Decimal::ZERO {
         if input.available_balance_usd < balance_floor {
             return Err(RejectReason::InsufficientBalance);
         }
@@ -647,7 +647,7 @@ pub struct PaperFillContext {
     pub source_price: Decimal,
     pub copy_limit_price: Decimal,
     pub book_available: bool,
-  /// `clob_only` or `synthetic_experimental` when a fill is produced.
+    /// `clob_only` or `synthetic_experimental` when a fill is produced.
     pub simulation_policy: &'static str,
     /// True for PAPER micro/synthetic fills that are not CLOB-executable on Polymarket.
     #[serde(default)]
@@ -726,11 +726,7 @@ pub fn paper_clob_diagnostic(
         simulation_policy: "clob_only",
         best_clob_price: best_any,
         best_clob_price_within_limit: best_within,
-        clob_liquidity_shares_within_limit: if book_available {
-            Some(liq)
-        } else {
-            None
-        },
+        clob_liquidity_shares_within_limit: if book_available { Some(liq) } else { None },
         execution_price: Decimal::ZERO,
         leader_vs_best_clob_bps: leader_gap,
         deviation_from_best_clob_bps: None,
@@ -757,7 +753,11 @@ fn context_from_fill(
 }
 
 /// Returns true when leader price is too far from the best visible CLOB quote to allow PAPER copy.
-pub fn clob_market_gap_exceeds(source_price: Decimal, best_clob: Decimal, max_gap_bps: i32) -> bool {
+pub fn clob_market_gap_exceeds(
+    source_price: Decimal,
+    best_clob: Decimal,
+    max_gap_bps: i32,
+) -> bool {
     if source_price <= Decimal::ZERO || best_clob <= Decimal::ZERO {
         return false;
     }
@@ -780,7 +780,11 @@ pub fn paper_synthetic_fill_book(
     let size = depth_shares.max(Decimal::from(1_000_000));
     let level = BookLevel { price, size };
     OrderBook {
-        bids: if side_buy { vec![] } else { vec![level.clone()] },
+        bids: if side_buy {
+            vec![]
+        } else {
+            vec![level.clone()]
+        },
         asks: if side_buy { vec![level] } else { vec![] },
         tick: if tick > Decimal::ZERO {
             tick
@@ -931,7 +935,14 @@ pub fn simulate_copy_fill(
         }
         let mode_clob = |fill: SimulatedFill| CopyFillSim {
             paper_execution_mode: PaperExecutionMode::Clob,
-            context: context_from_fill(book, side_buy, source_price, limit, &fill, "paper_clob_strict"),
+            context: context_from_fill(
+                book,
+                side_buy,
+                source_price,
+                limit,
+                &fill,
+                "paper_clob_strict",
+            ),
             fill,
         };
         return match book {
@@ -1462,14 +1473,7 @@ mod tests {
 
     #[test]
     fn equal_copy_exit_respects_open_shares() {
-        let plan = plan_equal_copy_exit(
-            d("100"),
-            Decimal::ZERO,
-            d("20"),
-            d("0.5"),
-            d("1"),
-            false,
-        );
+        let plan = plan_equal_copy_exit(d("100"), Decimal::ZERO, d("20"), d("0.5"), d("1"), false);
         assert!(plan.reject.is_none());
         assert_eq!(plan.shares, d("40"));
         let capped = plan_equal_copy_exit(d("10"), Decimal::ZERO, d("20"), d("0.5"), d("1"), false);
@@ -1516,8 +1520,16 @@ mod tests {
 
     #[test]
     fn exit_leader_fraction_of_follower_open_shares() {
-        let plan = plan_exit(d("60"), d("100"), d("50"), Decimal::ZERO, d("0.50"), d("1"), false)
-            .unwrap_shares();
+        let plan = plan_exit(
+            d("60"),
+            d("100"),
+            d("50"),
+            Decimal::ZERO,
+            d("0.50"),
+            d("1"),
+            false,
+        )
+        .unwrap_shares();
         assert_eq!(plan, d("30"));
     }
 
@@ -1578,7 +1590,8 @@ mod tests {
         let dust = plan_exit(d("10"), d("10"), d("0.1"), d("0"), d("0.40"), d("1"), false);
         assert_eq!(dust.reject, Some(RejectReason::BelowMinimum));
         assert!(dust.pending_exit_shares > Decimal::ZERO);
-        let full = plan_exit(d("10"), d("8"), d("4"), d("0"), d("0.50"), d("1"), false).unwrap_shares();
+        let full =
+            plan_exit(d("10"), d("8"), d("4"), d("0"), d("0.50"), d("1"), false).unwrap_shares();
         assert!(full <= d("10"));
     }
 
@@ -1937,7 +1950,14 @@ mod tests {
             source: "test".into(),
         };
         assert_eq!(
-            walk_book(&book.as_ref().unwrap(), true, d("0.59"), d("17"), Some(&fee), true),
+            walk_book(
+                &book.as_ref().unwrap(),
+                true,
+                d("0.59"),
+                d("17"),
+                Some(&fee),
+                true
+            ),
             Err(RejectReason::Slippage)
         );
         let syn = simulate_copy_fill(
@@ -2053,8 +2073,11 @@ mod tests {
             rebate_rate: None,
             source: "test".into(),
         };
-        for (notional, price) in [(d("0.50"), d("0.08")), (d("0.10"), d("0.05")), (d("0.01"), d("0.01"))]
-        {
+        for (notional, price) in [
+            (d("0.50"), d("0.08")),
+            (d("0.10"), d("0.05")),
+            (d("0.01"), d("0.01")),
+        ] {
             let shares = paper_shares_from_notional(notional, price);
             assert!(shares > Decimal::ZERO);
             let sim = simulate_copy_fill(

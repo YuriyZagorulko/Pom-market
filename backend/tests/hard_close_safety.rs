@@ -787,9 +787,15 @@ async fn hard_close_dust_below_min_order_size() {
     let op = start_hard_close(&worker, user_id, account_id, None, None)
         .await
         .unwrap();
-    process_pending_operations(&worker, &MinSizeBook, &test_public_client(), Decimal::ZERO, 1)
-        .await
-        .unwrap();
+    process_pending_operations(
+        &worker,
+        &MinSizeBook,
+        &test_public_client(),
+        Decimal::ZERO,
+        1,
+    )
+    .await
+    .unwrap();
     let left: Decimal = sqlx::query_scalar(
         "SELECT open_shares FROM positions WHERE trading_account_id = $1 AND token_id = 'tok-dust'",
     )
@@ -830,9 +836,15 @@ async fn hard_close_dust_below_min_order_size() {
     retry_operation(&worker, user_id, account_id, None, op)
         .await
         .unwrap();
-    process_pending_operations(&worker, &MinSizeBook, &test_public_client(), Decimal::ZERO, 1)
-        .await
-        .unwrap();
+    process_pending_operations(
+        &worker,
+        &MinSizeBook,
+        &test_public_client(),
+        Decimal::ZERO,
+        1,
+    )
+    .await
+    .unwrap();
     let fills: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM fills f JOIN orders o ON o.id = f.order_id WHERE o.origin = 'hard_close' AND o.trading_account_id = $1",
     )
@@ -878,9 +890,15 @@ async fn hard_close_partial_leaves_dust_item_blocked() {
     .await
     .unwrap();
     assert_eq!(left, Decimal::from(8));
-    process_pending_operations(&worker, &MinSizeBook, &test_public_client(), Decimal::ZERO, 1)
-        .await
-        .unwrap();
+    process_pending_operations(
+        &worker,
+        &MinSizeBook,
+        &test_public_client(),
+        Decimal::ZERO,
+        1,
+    )
+    .await
+    .unwrap();
     let left2: Decimal = sqlx::query_scalar(
         "SELECT open_shares FROM positions WHERE trading_account_id = $1 AND token_id = 'tok-dust2'",
     )
@@ -1068,11 +1086,12 @@ async fn hard_close_strategy_batch_closes_many_positions_in_one_tick() {
     let op = start_hard_close(&worker, user_id, account_id, Some(strat), None)
         .await
         .unwrap();
-    let items: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hard_close_items WHERE operation_id = $1")
-        .bind(op)
-        .fetch_one(&migration)
-        .await
-        .unwrap();
+    let items: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM hard_close_items WHERE operation_id = $1")
+            .bind(op)
+            .fetch_one(&migration)
+            .await
+            .unwrap();
     assert_eq!(items, 12);
 
     process_pending_operations(&worker, &DeepBook, &test_public_client(), Decimal::ZERO, 1)
@@ -1180,9 +1199,14 @@ async fn hard_close_strategy_cancels_pending_sells_and_closes_in_one_tick() {
 
     let reserved_before = {
         let mut tx = begin_as(&migration, None, "worker").await.unwrap();
-        pommarket::pipeline::reserved_sell_shares(&mut tx, account_id, "tok-strat-sell", "paper_trading")
-            .await
-            .unwrap()
+        pommarket::pipeline::reserved_sell_shares(
+            &mut tx,
+            account_id,
+            "tok-strat-sell",
+            "paper_trading",
+        )
+        .await
+        .unwrap()
     };
     assert_eq!(reserved_before, Decimal::from(40));
 
@@ -1199,7 +1223,10 @@ async fn hard_close_strategy_cancels_pending_sells_and_closes_in_one_tick() {
     .fetch_one(&migration)
     .await
     .unwrap();
-    assert_eq!(strat_sells, 0, "strategy hard close must cancel pending copy sells");
+    assert_eq!(
+        strat_sells, 0,
+        "strategy hard close must cancel pending copy sells"
+    );
 
     process_pending_operations(&worker, &DeepBook, &test_public_client(), Decimal::ZERO, 1)
         .await

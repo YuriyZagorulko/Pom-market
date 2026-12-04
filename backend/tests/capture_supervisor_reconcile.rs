@@ -41,8 +41,14 @@ async fn set_enabled(admin: &sqlx::PgPool, enabled: bool) {
     tx.commit().await.unwrap();
 }
 
-async fn reconcile_worker(worker: &sqlx::PgPool, err: Option<&str>, stage: Option<&str>) -> Result<pommarket::clob_capture::SupervisorState, String> {
-    let mut tx = begin_as(worker, None, "worker").await.map_err(|e| e.to_string())?;
+async fn reconcile_worker(
+    worker: &sqlx::PgPool,
+    err: Option<&str>,
+    stage: Option<&str>,
+) -> Result<pommarket::clob_capture::SupervisorState, String> {
+    let mut tx = begin_as(worker, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
     let out = record_supervisor_reconcile(&mut tx, err, stage).await?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(out)
@@ -60,11 +66,13 @@ async fn reconcile_updates_when_enabled_true() {
     let stale = Utc::now() - Duration::hours(2);
     {
         let mut tx = begin_as(&admin, None, "admin").await.unwrap();
-        sqlx::query("UPDATE clob_capture_settings SET supervisor_last_reconcile_at = $1 WHERE id = 1")
-            .bind(stale)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE clob_capture_settings SET supervisor_last_reconcile_at = $1 WHERE id = 1",
+        )
+        .bind(stale)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
     }
     let before = reconcile_worker(&worker, Some("e1"), Some("docker_inspect"))
@@ -85,7 +93,9 @@ async fn reconcile_updates_when_enabled_false() {
     let admin = admin_pool().await;
     let worker = worker_pool().await;
     set_enabled(&admin, false).await;
-    let state = reconcile_worker(&worker, None, None).await.expect("enabled=false");
+    let state = reconcile_worker(&worker, None, None)
+        .await
+        .expect("enabled=false");
     assert!(state.supervisor_last_reconcile_at.is_some());
 }
 
@@ -137,10 +147,15 @@ async fn app_role_cannot_execute_reconcile_function() {
         .execute(&mut *tx)
         .await
         .unwrap();
-    let res = sqlx::query_scalar::<_, chrono::DateTime<Utc>>("SELECT capture_supervisor_note_reconcile(NULL, NULL)")
-        .fetch_one(&mut *tx)
-        .await;
-    assert!(res.is_err(), "pommarket_app must not execute reconcile function: {res:?}");
+    let res = sqlx::query_scalar::<_, chrono::DateTime<Utc>>(
+        "SELECT capture_supervisor_note_reconcile(NULL, NULL)",
+    )
+    .fetch_one(&mut *tx)
+    .await;
+    assert!(
+        res.is_err(),
+        "pommarket_app must not execute reconcile function: {res:?}"
+    );
     tx.rollback().await.ok();
 }
 
@@ -151,9 +166,11 @@ async fn worker_requires_app_role_worker_for_reconcile() {
     migrate(&url).await.unwrap();
     let worker = worker_pool().await;
     let mut tx = worker.begin().await.unwrap();
-    let res = sqlx::query_scalar::<_, chrono::DateTime<Utc>>("SELECT capture_supervisor_note_reconcile(NULL, NULL)")
-        .fetch_one(&mut *tx)
-        .await;
+    let res = sqlx::query_scalar::<_, chrono::DateTime<Utc>>(
+        "SELECT capture_supervisor_note_reconcile(NULL, NULL)",
+    )
+    .fetch_one(&mut *tx)
+    .await;
     assert!(res.is_err(), "missing app.role=worker must fail: {res:?}");
     tx.rollback().await.ok();
 }
@@ -197,7 +214,9 @@ async fn repeated_reconcile_calls_are_safe() {
     let worker = worker_pool().await;
     set_enabled(&admin, true).await;
     let s1 = reconcile_worker(&worker, None, None).await.unwrap();
-    let s2 = reconcile_worker(&worker, Some("x"), Some("y")).await.unwrap();
+    let s2 = reconcile_worker(&worker, Some("x"), Some("y"))
+        .await
+        .unwrap();
     assert!(s2.supervisor_last_reconcile_at.unwrap() >= s1.supervisor_last_reconcile_at.unwrap());
 }
 

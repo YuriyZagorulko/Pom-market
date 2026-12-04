@@ -4,7 +4,9 @@ mod test_support;
 
 use pommarket::config::Config;
 use pommarket::db::{begin_as, connect, migrate};
-use pommarket::strategy_analytics::{compute_metrics, capital_funding_status, CapitalFundingStatus};
+use pommarket::strategy_analytics::{
+    capital_funding_status, compute_metrics, CapitalFundingStatus,
+};
 use rust_decimal::Decimal;
 use test_support::assert_test_database_url;
 use uuid::Uuid;
@@ -195,7 +197,10 @@ async fn overview_capital_status_from_ledger_not_configured() {
     .unwrap();
     let m = compute_metrics(&pool, user, strategy, &cfg).await.unwrap();
     assert_eq!(m.funded_capital_usd, Decimal::from(400));
-    assert_eq!(m.capital_funding_status, CapitalFundingStatus::PartiallyFunded);
+    assert_eq!(
+        m.capital_funding_status,
+        CapitalFundingStatus::PartiallyFunded
+    );
     assert_eq!(m.available_capital_usd, Decimal::from(400));
 
     sqlx::query(

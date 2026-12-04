@@ -77,12 +77,7 @@ async fn event_metrics(pool: &sqlx::PgPool, event_id: uuid::Uuid) -> (Decimal, D
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    (
-        row.0,
-        row.1.unwrap_or(Decimal::ZERO),
-        row.2,
-        fragments,
-    )
+    (row.0, row.1.unwrap_or(Decimal::ZERO), row.2, fragments)
 }
 
 /// Scenario A — one trade from Data API and RTDS.
@@ -103,8 +98,7 @@ async fn scenario_a_data_api_and_rtds_single_trade() {
     assert!(!second.created);
     assert!(second.duplicate_fragment);
 
-    let (shares, usdc, frag_count, frag_rows) =
-        event_metrics(&worker, first.event_id).await;
+    let (shares, usdc, frag_count, frag_rows) = event_metrics(&worker, first.event_id).await;
     assert_eq!(shares, Decimal::from(1000));
     assert_eq!(usdc, Decimal::new(890, 0));
     assert_eq!(frag_count, 1);
@@ -117,8 +111,14 @@ async fn scenario_a_data_api_and_rtds_single_trade() {
 async fn scenario_b_two_real_trades_same_price_size() {
     let worker = setup_worker().await;
     let ts = 1_700_000_111_i64;
-    let t1 = parse_one(&trade_json("0xbbbb1", "buy", "500", "0.69", "tok-b", ts), "data_api");
-    let t2 = parse_one(&trade_json("0xbbbb2", "buy", "500", "0.69", "tok-b", ts), "data_api");
+    let t1 = parse_one(
+        &trade_json("0xbbbb1", "buy", "500", "0.69", "tok-b", ts),
+        "data_api",
+    );
+    let t2 = parse_one(
+        &trade_json("0xbbbb2", "buy", "500", "0.69", "tok-b", ts),
+        "data_api",
+    );
     assert_ne!(t1.dedup_key, t2.dedup_key);
 
     let o1 = ingest(&worker, &t1).await.unwrap();
@@ -163,8 +163,14 @@ async fn scenario_d_partial_fragments_aggregate() {
     let worker = setup_worker().await;
     let tx = "0xdddd";
     let price = "0.42";
-    let f1 = parse_one(&trade_json(tx, "buy", "10", price, "tok-d", 1_700_000_333), "data_api");
-    let f2 = parse_one(&trade_json(tx, "buy", "3", price, "tok-d", 1_700_000_333), "data_api");
+    let f1 = parse_one(
+        &trade_json(tx, "buy", "10", price, "tok-d", 1_700_000_333),
+        "data_api",
+    );
+    let f2 = parse_one(
+        &trade_json(tx, "buy", "3", price, "tok-d", 1_700_000_333),
+        "data_api",
+    );
     assert_eq!(f1.dedup_key, f2.dedup_key);
     assert_ne!(f1.fragment_key, f2.fragment_key);
 
@@ -191,8 +197,14 @@ async fn scenario_d_partial_fragments_aggregate() {
 async fn scenario_e_buy_and_sell_separate_events() {
     let worker = setup_worker().await;
     let tx = "0xeeee";
-    let buy = parse_one(&trade_json(tx, "buy", "100", "0.55", "tok-e", 1_700_000_444), "data_api");
-    let sell = parse_one(&trade_json(tx, "sell", "100", "0.55", "tok-e", 1_700_000_444), "data_api");
+    let buy = parse_one(
+        &trade_json(tx, "buy", "100", "0.55", "tok-e", 1_700_000_444),
+        "data_api",
+    );
+    let sell = parse_one(
+        &trade_json(tx, "sell", "100", "0.55", "tok-e", 1_700_000_444),
+        "data_api",
+    );
     assert_ne!(buy.dedup_key, sell.dedup_key);
 
     let ob = ingest(&worker, &buy).await.unwrap();

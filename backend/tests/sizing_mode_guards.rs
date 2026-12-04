@@ -1,6 +1,8 @@
 //! API sizing guard logic (no HTTP; complements integration tests).
 
-use pommarket::sizing_mode::{is_user_sizing_mode, is_valid_sizing_mode, reject_retired_on_write, USER_SIZING_MODES};
+use pommarket::sizing_mode::{
+    is_user_sizing_mode, is_valid_sizing_mode, reject_retired_on_write, USER_SIZING_MODES,
+};
 
 #[test]
 fn only_three_user_modes() {

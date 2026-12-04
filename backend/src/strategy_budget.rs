@@ -169,13 +169,15 @@ async fn utilization_in_tx(
         .await?;
         match invested {
             Some(v) => v,
-            None => sqlx::query_scalar(
-                "SELECT COALESCE(SUM(cost_basis_usd), 0) FROM positions
+            None => {
+                sqlx::query_scalar(
+                    "SELECT COALESCE(SUM(cost_basis_usd), 0) FROM positions
                  WHERE strategy_id = $1 AND open_shares > 0",
-            )
-            .bind(strategy_id)
-            .fetch_one(&mut **tx)
-            .await?,
+                )
+                .bind(strategy_id)
+                .fetch_one(&mut **tx)
+                .await?
+            }
         }
     } else {
         sqlx::query_scalar(

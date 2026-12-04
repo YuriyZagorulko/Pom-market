@@ -38,11 +38,10 @@ pub async fn migrate_with_retry(
 /// Every migration recorded in `_sqlx_migrations` must exist in this binary with the same checksum.
 /// Call before event processing when `POM_SKIP_STARTUP_MIGRATION` skips `migrate()`.
 pub async fn verify_migration_ledger(pool: &PgPool) -> anyhow::Result<()> {
-    let applied: Vec<(i64, Vec<u8>)> = sqlx::query_as(
-        "SELECT version, checksum FROM _sqlx_migrations ORDER BY version",
-    )
-    .fetch_all(pool)
-    .await?;
+    let applied: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await?;
     for (version, checksum) in applied {
         let embedded = MIGRATOR
             .iter()
@@ -63,11 +62,7 @@ pub async fn verify_migration_ledger(pool: &PgPool) -> anyhow::Result<()> {
 
 /// Highest embedded migration version (for startup logs / diagnostics).
 pub fn embedded_migration_head_version() -> i64 {
-    MIGRATOR
-        .iter()
-        .map(|m| m.version)
-        .max()
-        .unwrap_or(0)
+    MIGRATOR.iter().map(|m| m.version).max().unwrap_or(0)
 }
 
 #[cfg(test)]

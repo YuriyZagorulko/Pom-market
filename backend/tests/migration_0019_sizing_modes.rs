@@ -125,13 +125,11 @@ async fn insert_with_sizing(
 type Row = (String, Option<Decimal>, Option<Decimal>);
 
 async fn fetch_row(pool: &sqlx::PgPool, id: Uuid) -> Row {
-    sqlx::query_as(
-        "SELECT sizing_mode, proportion, multiplier FROM copy_strategies WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_one(pool)
-    .await
-    .unwrap()
+    sqlx::query_as("SELECT sizing_mode, proportion, multiplier FROM copy_strategies WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -143,16 +141,14 @@ async fn migration_0019_multiplier_and_preserves_other_modes() {
     let pool = connect(&url).await.unwrap();
 
     let mult_only = insert_with_sizing(&pool, "multiplier", None, Some(Decimal::new(15, 1))).await;
-    let mult_with_prop =
-        insert_with_sizing(&pool, "multiplier", Some(Decimal::new(1, 1)), Some(Decimal::new(15, 1)))
-            .await;
-    let prop = insert_with_sizing(
+    let mult_with_prop = insert_with_sizing(
         &pool,
-        "proportional",
-        Some(Decimal::new(2, 1)),
-        None,
+        "multiplier",
+        Some(Decimal::new(1, 1)),
+        Some(Decimal::new(15, 1)),
     )
     .await;
+    let prop = insert_with_sizing(&pool, "proportional", Some(Decimal::new(2, 1)), None).await;
     let fixed = seed_strategy(&pool, "fixed_amount").await;
     let pvr = seed_strategy(&pool, "position_value_ratio").await;
     let portfolio = seed_strategy(&pool, "portfolio_ratio").await;

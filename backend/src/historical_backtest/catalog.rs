@@ -92,11 +92,19 @@ pub fn refresh_catalog(root: &Path) -> Result<Catalog, String> {
     let mut manifests = Vec::new();
     walk(root, &mut manifests);
     for path in manifests {
-        if path.file_name().and_then(|name| name.to_str()).is_none_or(|name| !name.ends_with(".manifest.json")) {
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_none_or(|name| !name.ends_with(".manifest.json"))
+        {
             continue;
         }
         let parquet = parquet_for(&path);
-        let relative = parquet.strip_prefix(root).unwrap_or(&parquet).to_string_lossy().replace('\\', "/");
+        let relative = parquet
+            .strip_prefix(root)
+            .unwrap_or(&parquet)
+            .to_string_lossy()
+            .replace('\\', "/");
         live.insert(relative.clone());
         let meta = fs::metadata(&parquet).ok();
         let bytes = meta.as_ref().map(|meta| meta.len()).unwrap_or(0);
@@ -105,15 +113,22 @@ pub fn refresh_catalog(root: &Path) -> Result<Catalog, String> {
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map(|time| time.as_millis() as i64)
             .unwrap_or(0);
-        let manifest_sha = fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<ManifestFile>(&bytes).ok()).map(|item| item.sha256);
+        let manifest_sha = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ManifestFile>(&bytes).ok())
+            .map(|item| item.sha256);
         if let Some(existing) = catalog.segments.get(&relative) {
             let parquet_unchanged = existing.bytes == bytes && existing.modified_ms == modified_ms;
-            let seal_unchanged = existing.manifest_ok && manifest_sha.as_deref() == Some(existing.sha256.as_str());
+            let seal_unchanged =
+                existing.manifest_ok && manifest_sha.as_deref() == Some(existing.sha256.as_str());
             if parquet_unchanged && seal_unchanged {
                 continue;
             }
         }
-        catalog.segments.insert(relative.clone(), inspect(&path, &parquet, &relative, bytes, modified_ms));
+        catalog.segments.insert(
+            relative.clone(),
+            inspect(&path, &parquet, &relative, bytes, modified_ms),
+        );
     }
     catalog.segments.retain(|path, _| live.contains(path));
     catalog.markets = fold(&catalog.segments);
@@ -123,48 +138,87 @@ pub fn refresh_catalog(root: &Path) -> Result<Catalog, String> {
     Ok(catalog)
 }
 
-fn inspect(manifest_path: &Path, parquet: &Path, relative: &str, bytes: u64, modified_ms: i64) -> SegmentEntry {
-    let manifest = fs::read(manifest_path).ok().and_then(|bytes| serde_json::from_slice::<ManifestFile>(&bytes).ok());
+fn inspect(
+    manifest_path: &Path,
+    parquet: &Path,
+    relative: &str,
+    bytes: u64,
+    modified_ms: i64,
+) -> SegmentEntry {
+    let manifest = fs::read(manifest_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<ManifestFile>(&bytes).ok());
     let sha = crate::clob_capture::parquet::file_sha256(parquet).unwrap_or_default();
     let (provider, dataset) = provider_of(relative);
-    let confirmed = manifest.as_ref().is_some_and(|item| item.confirmed && item.status != "capturing");
-    let manifest_ok = manifest.as_ref().is_some_and(|item| item.sha256 == sha && confirmed);
-    let events = if manifest_ok { load_events(parquet.parent().unwrap_or(parquet), &EventFilter::default()).unwrap_or_default() } else { Vec::new() };
+    let confirmed = manifest
+        .as_ref()
+        .is_some_and(|item| item.confirmed && item.status != "capturing");
+    let manifest_ok = manifest
+        .as_ref()
+        .is_some_and(|item| item.sha256 == sha && confirmed);
+    let events = if manifest_ok {
+        load_events(parquet.parent().unwrap_or(parquet), &EventFilter::default())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut grouped: BTreeMap<(String, String), Contribution> = BTreeMap::new();
     for event in &events {
         if !event.segment_sha.is_empty() && event.segment_sha != sha {
             continue;
         }
-        let entry = grouped.entry((event.condition_id.clone(), event.token_id.clone())).or_insert(Contribution {
-            condition_id: event.condition_id.clone(),
-            token_id: event.token_id.clone(),
-            events: 0,
-            books: 0,
-            trades: 0,
-            gaps: 0,
-            min_ts_ms: None,
-            max_ts_ms: None,
-        });
+        let entry = grouped
+            .entry((event.condition_id.clone(), event.token_id.clone()))
+            .or_insert(Contribution {
+                condition_id: event.condition_id.clone(),
+                token_id: event.token_id.clone(),
+                events: 0,
+                books: 0,
+                trades: 0,
+                gaps: 0,
+                min_ts_ms: None,
+                max_ts_ms: None,
+            });
         entry.events += 1;
         match &event.kind {
             ReplayKind::Book { .. } | ReplayKind::Level { .. } => entry.books += 1,
             ReplayKind::Trade { .. } => entry.trades += 1,
             ReplayKind::Gap { .. } => entry.gaps += 1,
         }
-        entry.min_ts_ms = Some(entry.min_ts_ms.map(|ts| ts.min(event.ts_ms)).unwrap_or(event.ts_ms));
-        entry.max_ts_ms = Some(entry.max_ts_ms.map(|ts| ts.max(event.ts_ms)).unwrap_or(event.ts_ms));
+        entry.min_ts_ms = Some(
+            entry
+                .min_ts_ms
+                .map(|ts| ts.min(event.ts_ms))
+                .unwrap_or(event.ts_ms),
+        );
+        entry.max_ts_ms = Some(
+            entry
+                .max_ts_ms
+                .map(|ts| ts.max(event.ts_ms))
+                .unwrap_or(event.ts_ms),
+        );
     }
     SegmentEntry {
         path: relative.into(),
         provider,
         dataset,
         sha256: sha,
-        rows: manifest.as_ref().map(|item| item.rows).unwrap_or(events.len() as u64),
+        rows: manifest
+            .as_ref()
+            .map(|item| item.rows)
+            .unwrap_or(events.len() as u64),
         gaps: manifest.as_ref().map(|item| item.gaps).unwrap_or(0),
-        status: manifest.as_ref().map(|item| item.status.clone()).unwrap_or_else(|| "missing".into()),
+        status: manifest
+            .as_ref()
+            .map(|item| item.status.clone())
+            .unwrap_or_else(|| "missing".into()),
         confirmed,
         manifest_ok,
-        schema: if relative.contains("dataset=l2_capture") { "clob-capture-1".into() } else { "capture-archive-1".into() },
+        schema: if relative.contains("dataset=l2_capture") {
+            "clob-capture-1".into()
+        } else {
+            "capture-archive-1".into()
+        },
         bytes,
         modified_ms,
         data_start_ms: manifest.as_ref().and_then(|item| item.data_start_ms),
@@ -181,11 +235,13 @@ fn fold(segments: &BTreeMap<String, SegmentEntry>) -> BTreeMap<String, MarketEnt
             if item.condition_id.is_empty() {
                 continue;
             }
-            let market = markets.entry(item.condition_id.clone()).or_insert_with(|| MarketEntry {
-                condition_id: item.condition_id.clone(),
-                manifest_ok: true,
-                ..MarketEntry::default()
-            });
+            let market = markets
+                .entry(item.condition_id.clone())
+                .or_insert_with(|| MarketEntry {
+                    condition_id: item.condition_id.clone(),
+                    manifest_ok: true,
+                    ..MarketEntry::default()
+                });
             if seen.insert(item.condition_id.clone()) {
                 market.segments += 1;
             }
@@ -205,7 +261,11 @@ fn fold(segments: &BTreeMap<String, SegmentEntry>) -> BTreeMap<String, MarketEnt
         }
     }
     for market in markets.values_mut() {
-        let with_books = market.tokens.values().filter(|token| token.books > 0 && !token.token_id.is_empty()).count();
+        let with_books = market
+            .tokens
+            .values()
+            .filter(|token| token.books > 0 && !token.token_id.is_empty())
+            .count();
         market.l2_ready = with_books >= 2 && market.gaps == 0;
         market.trades_present = market.tokens.values().any(|token| token.trades > 0);
         market.manifest_ok = true;
@@ -246,7 +306,10 @@ fn provider_of(path: &str) -> (String, String) {
 }
 
 fn parquet_for(manifest: &Path) -> PathBuf {
-    let name = manifest.file_name().and_then(|value| value.to_str()).unwrap_or("");
+    let name = manifest
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("");
     let stem = name.trim_end_matches(".manifest.json");
     manifest.with_file_name(format!("{stem}.parquet"))
 }
@@ -272,7 +335,9 @@ fn write_index(root: &Path, catalog: &Catalog) -> Result<(), String> {
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.file_name().and_then(|name| name.to_str()) == Some("catalog") {
@@ -287,7 +352,10 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_millis() as i64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|time| time.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 #[derive(Deserialize)]
@@ -330,10 +398,12 @@ mod tests {
     #[test]
     fn the_second_open_does_not_need_a_new_parquet_parse_to_keep_the_market() {
         let dir = std::env::temp_dir().join(format!("hist-cat-{}", uuid::Uuid::new_v4()));
-        let mut yes = PartWriter::create(&dir, "cond-hist", "yes-tok", "2023-11-14", "seg-yes").unwrap();
+        let mut yes =
+            PartWriter::create(&dir, "cond-hist", "yes-tok", "2023-11-14", "seg-yes").unwrap();
         yes.push(1, 1, "seg-yes", book("yes-tok", 1_700_000_000_000));
         yes.close("complete").unwrap();
-        let mut no = PartWriter::create(&dir, "cond-hist", "no-tok", "2023-11-14", "seg-no").unwrap();
+        let mut no =
+            PartWriter::create(&dir, "cond-hist", "no-tok", "2023-11-14", "seg-no").unwrap();
         no.push(1, 1, "seg-no", book("no-tok", 1_700_000_000_000));
         no.close("complete").unwrap();
         let first = refresh_catalog(&dir).unwrap();
@@ -341,28 +411,42 @@ mod tests {
         assert_eq!(first.markets["cond-hist"].tokens.len(), 2);
         let loaded = load_catalog(&dir);
         assert!(loaded.indexed);
-        assert_eq!(loaded.markets["cond-hist"].segments, first.markets["cond-hist"].segments);
+        assert_eq!(
+            loaded.markets["cond-hist"].segments,
+            first.markets["cond-hist"].segments
+        );
         let again = refresh_catalog(&dir).unwrap();
-        assert_eq!(again.markets["cond-hist"].events, first.markets["cond-hist"].events);
+        assert_eq!(
+            again.markets["cond-hist"].events,
+            first.markets["cond-hist"].events
+        );
         let manifests = manifest_paths(&dir);
         let raw = fs::read_to_string(&manifests[0]).unwrap();
         let mut body: serde_json::Value = serde_json::from_str(&raw).unwrap();
         body["sha256"] = serde_json::Value::String("b".repeat(64));
         fs::write(&manifests[0], body.to_string()).unwrap();
         let broken = refresh_catalog(&dir).unwrap();
-        assert!(broken.markets.get("cond-hist").is_none_or(|market| !market.l2_ready));
+        assert!(broken
+            .markets
+            .get("cond-hist")
+            .is_none_or(|market| !market.l2_ready));
         fs::write(&manifests[0], raw).unwrap();
         let restored = refresh_catalog(&dir).unwrap();
         assert!(restored.markets["cond-hist"].l2_ready);
         fs::remove_file(&manifests[0]).unwrap();
         let missing = refresh_catalog(&dir).unwrap();
-        assert!(missing.markets.get("cond-hist").is_none_or(|market| market.tokens.len() < 2));
+        assert!(missing
+            .markets
+            .get("cond-hist")
+            .is_none_or(|market| market.tokens.len() < 2));
         let _ = fs::remove_dir_all(dir);
     }
 
     fn manifest_paths(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         let mut out = Vec::new();
         walk(dir, &mut out);
-        out.into_iter().filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json")).collect()
+        out.into_iter()
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+            .collect()
     }
 }

@@ -61,11 +61,13 @@ async fn seed(pool: &sqlx::PgPool) -> (Uuid, Uuid, Uuid) {
 }
 
 async fn paper(pool: &sqlx::PgPool, account: Uuid) -> Decimal {
-    sqlx::query_scalar("SELECT paper_cash_usd FROM account_risk_limits WHERE trading_account_id = $1")
-        .bind(account)
-        .fetch_one(pool)
-        .await
-        .unwrap()
+    sqlx::query_scalar(
+        "SELECT paper_cash_usd FROM account_risk_limits WHERE trading_account_id = $1",
+    )
+    .bind(account)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]

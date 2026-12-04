@@ -13,7 +13,11 @@ pub fn fmt_usd(d: Decimal) -> String {
         format!("{sign}${int_fmt}")
     } else {
         let frac_trim = frac.trim_end_matches('0');
-        let frac_show = if frac_trim.is_empty() { "00" } else { frac_trim };
+        let frac_show = if frac_trim.is_empty() {
+            "00"
+        } else {
+            frac_trim
+        };
         if abs < Decimal::ONE && !frac_show.is_empty() {
             format!("{sign}${int_fmt}.{frac_show}")
         } else if frac_show.len() <= 2 {

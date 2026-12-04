@@ -15,7 +15,12 @@ pub enum ReplayIntegrityMode {
 
 impl ReplayIntegrityMode {
     pub fn parse(raw: Option<&str>) -> Self {
-        match raw.unwrap_or("gap_aware").trim().to_ascii_lowercase().as_str() {
+        match raw
+            .unwrap_or("gap_aware")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "strict" => Self::Strict,
             "diagnostic" => Self::Diagnostic,
             _ => Self::GapAware,
@@ -34,7 +39,10 @@ pub struct ReplayIntegrityReport {
 }
 
 /// Pre-scan tape for gap statistics and optional strict abort before simulation.
-pub fn assess_tape(events: &[ReplayEvent], mode: ReplayIntegrityMode) -> Result<ReplayIntegrityReport, String> {
+pub fn assess_tape(
+    events: &[ReplayEvent],
+    mode: ReplayIntegrityMode,
+) -> Result<ReplayIntegrityReport, String> {
     let mut report = ReplayIntegrityReport::default();
     for event in events {
         if !matches!(event.kind, ReplayKind::Gap { .. }) {
@@ -42,7 +50,9 @@ pub fn assess_tape(events: &[ReplayEvent], mode: ReplayIntegrityMode) -> Result<
         }
         report.gaps_seen += 1;
         if let ReplayKind::Gap { reason } = &event.kind {
-            report.notes.push(format!("gap at {} ms: {}", event.ts_ms, reason));
+            report
+                .notes
+                .push(format!("gap at {} ms: {}", event.ts_ms, reason));
         }
     }
     if mode == ReplayIntegrityMode::Strict && report.gaps_seen > 0 {
@@ -83,7 +93,9 @@ mod tests {
             token_id: "t".into(),
             provider: "polymarket_clob".into(),
             dataset: "l2_capture".into(),
-            kind: ReplayKind::Gap { reason: "websocket_outage".into() },
+            kind: ReplayKind::Gap {
+                reason: "websocket_outage".into(),
+            },
         }
     }
 
@@ -103,7 +115,13 @@ mod tests {
 
     #[test]
     fn parse_modes() {
-        assert_eq!(ReplayIntegrityMode::parse(Some("strict")), ReplayIntegrityMode::Strict);
-        assert_eq!(ReplayIntegrityMode::parse(None), ReplayIntegrityMode::GapAware);
+        assert_eq!(
+            ReplayIntegrityMode::parse(Some("strict")),
+            ReplayIntegrityMode::Strict
+        );
+        assert_eq!(
+            ReplayIntegrityMode::parse(None),
+            ReplayIntegrityMode::GapAware
+        );
     }
 }

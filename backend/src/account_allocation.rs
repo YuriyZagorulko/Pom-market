@@ -87,7 +87,8 @@ pub async fn paper_account_equity_detail(
     .fetch_one(&mut **tx)
     .await?;
     let bootstrapped =
-        crate::strategy_accounting::account_has_bootstrapped_capital(tx, trading_account_id).await?;
+        crate::strategy_accounting::account_has_bootstrapped_capital(tx, trading_account_id)
+            .await?;
     let unallocated_raw = if bootstrapped {
         crate::strategy_accounting::unallocated_cash_in_tx(tx, trading_account_id).await?
     } else {

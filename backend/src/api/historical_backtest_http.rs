@@ -9,11 +9,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::str::FromStr;
 
-use crate::historical_backtest::{
-    idempotency_key, load_events, preflight, refresh_catalog, run_gdsm, synthetic_spec, write_synthetic_tape, Coverage, EventFilter,
-    MarketSpec, RunSpec, STRATEGY_VERSION,
-};
 use crate::gdsm::{paper_10k, QuoteMode, SimMode};
+use crate::historical_backtest::{
+    idempotency_key, load_events, preflight, refresh_catalog, run_gdsm, synthetic_spec,
+    write_synthetic_tape, Coverage, EventFilter, MarketSpec, RunSpec, STRATEGY_VERSION,
+};
 
 use super::{bad, require_user, ApiError, AppState};
 
@@ -39,14 +39,20 @@ async fn catalog(
     let _user = require_user(&state, &headers, Some("user"))?;
     let dir = match capture_dir() {
         Ok(dir) => dir,
-        Err(err) => return Ok(Json(json!({ "indexed": false, "markets": [], "error": err }))),
+        Err(err) => {
+            return Ok(Json(
+                json!({ "indexed": false, "markets": [], "error": err }),
+            ))
+        }
     };
     let catalog = if query.refresh.unwrap_or(false) || !dir.join("catalog/index.json").is_file() {
         refresh_catalog(&dir).map_err(bad)?
     } else {
         crate::historical_backtest::load_catalog(&dir)
     };
-    Ok(Json(json!({ "indexed": catalog.indexed, "generated_at_ms": catalog.generated_at_ms, "markets": catalog.markets, "segments": catalog.segments.len() })))
+    Ok(Json(
+        json!({ "indexed": catalog.indexed, "generated_at_ms": catalog.generated_at_ms, "markets": catalog.markets, "segments": catalog.segments.len() }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -77,8 +83,16 @@ async fn check(
     let dir = capture_dir().map_err(bad)?;
     let catalog = crate::historical_backtest::load_catalog(&dir);
     let markets = specs(&body.markets)?;
-    let coverage = Coverage { from_ms: body.from_ms, to_ms: body.to_ms };
-    Ok(Json(json!(preflight(&catalog, &markets, &body.sources, &coverage))))
+    let coverage = Coverage {
+        from_ms: body.from_ms,
+        to_ms: body.to_ms,
+    };
+    Ok(Json(json!(preflight(
+        &catalog,
+        &markets,
+        &body.sources,
+        &coverage
+    ))))
 }
 
 #[derive(Deserialize)]
@@ -105,7 +119,10 @@ async fn run(
     let dir = capture_dir().map_err(bad)?;
     let catalog = refresh_catalog(&dir).map_err(bad)?;
     let markets = specs(&body.markets)?;
-    let coverage = Coverage { from_ms: body.from_ms, to_ms: body.to_ms };
+    let coverage = Coverage {
+        from_ms: body.from_ms,
+        to_ms: body.to_ms,
+    };
     let gate = preflight(&catalog, &markets, &body.sources, &coverage);
     if !gate.ready {
         return Err(bad(gate.reasons.join("; ")));
@@ -113,23 +130,41 @@ async fn run(
     let mut filter = EventFilter::default();
     filter.from_ms = body.from_ms;
     filter.to_ms = body.to_ms;
-    filter.conditions = markets.iter().map(|market| market.condition_id.clone()).collect();
+    filter.conditions = markets
+        .iter()
+        .map(|market| market.condition_id.clone())
+        .collect();
     if !body.sources.is_empty() {
-        filter.providers = body.sources.iter().filter_map(|source| source.split('/').next().map(str::to_string)).collect();
+        filter.providers = body
+            .sources
+            .iter()
+            .filter_map(|source| source.split('/').next().map(str::to_string))
+            .collect();
     }
     let events = load_events(&dir, &filter).map_err(bad)?;
     let spec = run_spec(&body, markets)?;
-    let shas: Vec<String> = events.iter().map(|event| event.segment_sha.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    let shas: Vec<String> = events
+        .iter()
+        .map(|event| event.segment_sha.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let key = idempotency_key(&spec, &shas);
-    if let Ok(Some(existing)) = crate::historical_backtest::find_by_fingerprint(&state.pool.get(), user.id, &key).await {
+    if let Ok(Some(existing)) =
+        crate::historical_backtest::find_by_fingerprint(&state.pool.get(), user.id, &key).await
+    {
         if existing.status == "completed" {
-            return Ok(Json(json!({ "id": existing.id, "persisted": true, "report": existing.report })));
+            return Ok(Json(
+                json!({ "id": existing.id, "persisted": true, "report": existing.report }),
+            ));
         }
     }
     let output = run_gdsm(events, &spec, None).map_err(bad)?;
     let report = serde_json::to_value(&output.report).unwrap_or(json!({}));
     let persisted = persist(&state, user.id, &key, &body, &shas, &report).await;
-    Ok(Json(json!({ "persisted": persisted, "report": report, "ledger": "historical_backtest" })))
+    Ok(Json(
+        json!({ "persisted": persisted, "report": report, "ledger": "historical_backtest" }),
+    ))
 }
 
 async fn demo(
@@ -138,7 +173,8 @@ async fn demo(
     Json(body): Json<RunBody>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let capital = Decimal::from_str(&body.capital).map_err(|_| bad("capital must be a decimal".to_string()))?;
+    let capital = Decimal::from_str(&body.capital)
+        .map_err(|_| bad("capital must be a decimal".to_string()))?;
     let dir = std::env::temp_dir().join(format!("hist-demo-{}", uuid::Uuid::new_v4()));
     write_synthetic_tape(&dir).map_err(bad)?;
     let spec = synthetic_spec(capital, body.fee_bps.unwrap_or(0));
@@ -146,9 +182,15 @@ async fn demo(
     let output = run_gdsm(events, &spec, None).map_err(bad)?;
     let _ = std::fs::remove_dir_all(&dir);
     let report = serde_json::to_value(&output.report).unwrap_or(json!({}));
-    let key = format!("synthetic:{STRATEGY_VERSION}:{}:{}", capital, body.fee_bps.unwrap_or(0));
+    let key = format!(
+        "synthetic:{STRATEGY_VERSION}:{}:{}",
+        capital,
+        body.fee_bps.unwrap_or(0)
+    );
     let persisted = persist(&state, user.id, &key, &body, &["synthetic".into()], &report).await;
-    Ok(Json(json!({ "persisted": persisted, "dataset": "synthetic", "report": report, "ledger": "historical_backtest" })))
+    Ok(Json(
+        json!({ "persisted": persisted, "dataset": "synthetic", "report": report, "ledger": "historical_backtest" }),
+    ))
 }
 
 async fn one(
@@ -176,15 +218,26 @@ fn specs(markets: &[MarketBody]) -> Result<Vec<MarketSpec>, ApiError> {
     markets
         .iter()
         .map(|market| {
-            let end_ts = market.end_ts.ok_or_else(|| bad(format!("{} needs an explicit end_ts", market.condition_id)))?;
-            if market.yes_token.is_empty() || market.no_token.is_empty() || market.yes_token == market.no_token {
-                return Err(bad(format!("{} needs two different YES and NO token ids", market.condition_id)));
+            let end_ts = market
+                .end_ts
+                .ok_or_else(|| bad(format!("{} needs an explicit end_ts", market.condition_id)))?;
+            if market.yes_token.is_empty()
+                || market.no_token.is_empty()
+                || market.yes_token == market.no_token
+            {
+                return Err(bad(format!(
+                    "{} needs two different YES and NO token ids",
+                    market.condition_id
+                )));
             }
             Ok(MarketSpec {
                 condition_id: market.condition_id.clone(),
                 yes_token: market.yes_token.clone(),
                 no_token: market.no_token.clone(),
-                title: market.title.clone().unwrap_or_else(|| market.condition_id.clone()),
+                title: market
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| market.condition_id.clone()),
                 event_group: market.condition_id.clone(),
                 end_ts,
                 tags: vec![],
@@ -194,7 +247,8 @@ fn specs(markets: &[MarketBody]) -> Result<Vec<MarketSpec>, ApiError> {
 }
 
 fn run_spec(body: &RunBody, markets: Vec<MarketSpec>) -> Result<RunSpec, ApiError> {
-    let capital = Decimal::from_str(&body.capital).map_err(|_| bad("capital must be a decimal".to_string()))?;
+    let capital = Decimal::from_str(&body.capital)
+        .map_err(|_| bad("capital must be a decimal".to_string()))?;
     if capital <= Decimal::ZERO {
         return Err(bad("capital must be positive".to_string()));
     }
@@ -219,7 +273,14 @@ fn run_spec(body: &RunBody, markets: Vec<MarketSpec>) -> Result<RunSpec, ApiErro
     })
 }
 
-async fn persist(state: &AppState, user: uuid::Uuid, key: &str, body: &RunBody, segments: &[String], report: &Value) -> bool {
+async fn persist(
+    state: &AppState,
+    user: uuid::Uuid,
+    key: &str,
+    body: &RunBody,
+    segments: &[String],
+    report: &Value,
+) -> bool {
     let config = json!({
         "capital": body.capital,
         "fee_bps": body.fee_bps,
@@ -232,10 +293,22 @@ async fn persist(state: &AppState, user: uuid::Uuid, key: &str, body: &RunBody, 
         "markets": body.markets,
     });
     let segments = json!(segments);
-    let Ok(id) = crate::historical_backtest::start_run(&state.pool.get(), user, key, &config, &segments).await else {
+    let Ok(id) =
+        crate::historical_backtest::start_run(&state.pool.get(), user, key, &config, &segments)
+            .await
+    else {
         return false;
     };
-    crate::historical_backtest::finish_run(&state.pool.get(), user, id, "completed", Some(report), None).await.is_ok()
+    crate::historical_backtest::finish_run(
+        &state.pool.get(),
+        user,
+        id,
+        "completed",
+        Some(report),
+        None,
+    )
+    .await
+    .is_ok()
 }
 
 fn capture_dir() -> Result<PathBuf, String> {

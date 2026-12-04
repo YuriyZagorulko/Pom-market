@@ -133,11 +133,13 @@ async fn sync_two_thousand_idempotent_and_insufficient_peer() {
     let pool = connect(&url).await.unwrap();
     truncate_integration_tables(&pool, &url).await;
     let (user, account, strategy_a) = seed_account(&pool).await;
-    sqlx::query("UPDATE account_risk_limits SET paper_cash_usd = 2000 WHERE trading_account_id = $1")
-        .bind(account)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE account_risk_limits SET paper_cash_usd = 2000 WHERE trading_account_id = $1",
+    )
+    .bind(account)
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query(
         "UPDATE copy_strategies SET strategy_budget_usd = 2000, allocation_mode = 'fixed_usd' WHERE id = $1",
     )
@@ -246,13 +248,11 @@ async fn partial_fund_to_configured_cap() {
         "{err}"
     );
 
-    sqlx::query(
-        "UPDATE copy_strategies SET strategy_budget_usd = 1200 WHERE id = $1",
-    )
-    .bind(strategy)
-    .execute(&pool)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE copy_strategies SET strategy_budget_usd = 1200 WHERE id = $1")
+        .bind(strategy)
+        .execute(&pool)
+        .await
+        .unwrap();
     let mut tx = begin_as(&pool, Some(user), "user").await.unwrap();
     let o = sync_strategy_capital_to_configured_cap(&mut tx, user, strategy, "partial-ok")
         .await

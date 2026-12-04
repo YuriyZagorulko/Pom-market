@@ -9,8 +9,8 @@ use rust_decimal::{Decimal, RoundingStrategy};
 
 use crate::display_format::{fmt_coef, fmt_usd};
 use crate::engine::{
-    small_buy_override_applies, small_buy_trade_multiplier, target_notional, RejectReason, SizingInput,
-    SizingMode, EXCHANGE_MIN_NOTIONAL,
+    small_buy_override_applies, small_buy_trade_multiplier, target_notional, RejectReason,
+    SizingInput, SizingMode, EXCHANGE_MIN_NOTIONAL,
 };
 use crate::source_equity::EquityStatus;
 
@@ -94,12 +94,12 @@ pub fn buy_minimum_rejection_audit(
     below_min_shares: bool,
     below_min_notional: bool,
 ) -> serde_json::Value {
-    let minimum_required_notional = if market_min_shares > Decimal::ZERO && limit_price > Decimal::ZERO
-    {
-        Some((market_min_shares * limit_price).round_dp(2))
-    } else {
-        None
-    };
+    let minimum_required_notional =
+        if market_min_shares > Decimal::ZERO && limit_price > Decimal::ZERO {
+            Some((market_min_shares * limit_price).round_dp(2))
+        } else {
+            None
+        };
     let detail = if below_min_shares {
         "below_market_min_shares"
     } else if below_min_notional {
@@ -148,7 +148,9 @@ pub fn sizing_rule_label(params: &StrategyModeParams, source_notional: Decimal) 
 
 /// Coefficient after base PVR notional (`NULL` or absent → 1).
 pub fn pvr_trade_multiplier(multiplier: Option<Decimal>) -> Decimal {
-    multiplier.filter(|m| *m > Decimal::ZERO).unwrap_or(Decimal::ONE)
+    multiplier
+        .filter(|m| *m > Decimal::ZERO)
+        .unwrap_or(Decimal::ONE)
 }
 
 const PVR_MULTIPLIER_MAX: Decimal = Decimal::from_parts(10000, 0, 0, false, 0);
@@ -180,9 +182,7 @@ pub fn raw_copy_notional(
         return Err(RejectReason::MissingSizing);
     }
     if small_buy_1to1_applies(params, source_notional) {
-        return Ok(
-            (source_notional * small_buy_trade_multiplier_params(params)).round_dp(8),
-        );
+        return Ok((source_notional * small_buy_trade_multiplier_params(params)).round_dp(8));
     }
     if mode == SizingMode::PortfolioRatio {
         let status = params
@@ -263,7 +263,9 @@ pub fn cap_equal_copy_sell_notional(
     if raw <= Decimal::ZERO {
         return Err(RejectReason::BelowMinimum);
     }
-    let capped = raw.min(max_order_usd).round_dp_with_strategy(2, RoundingStrategy::ToZero);
+    let capped = raw
+        .min(max_order_usd)
+        .round_dp_with_strategy(2, RoundingStrategy::ToZero);
     let floor = if allow_subminimum_paper_trades {
         min_order_usd.max(Decimal::ZERO)
     } else {
@@ -309,9 +311,7 @@ pub fn explain_sizing_audit(audit: &serde_json::Value) -> Option<String> {
         .get("source_notional_usd")
         .and_then(json_decimal)
         .filter(|d| *d > Decimal::ZERO)?;
-    let raw = audit
-        .get("raw_target_notional_usd")
-        .and_then(json_decimal);
+    let raw = audit.get("raw_target_notional_usd").and_then(json_decimal);
     let capped = audit
         .get("capped_target_notional_usd")
         .and_then(json_decimal);
@@ -320,9 +320,7 @@ pub fn explain_sizing_audit(audit: &serde_json::Value) -> Option<String> {
         .get("cap_reason")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
-    let reject = audit
-        .get("rejection_reason")
-        .and_then(|v| v.as_str());
+    let reject = audit.get("rejection_reason").and_then(|v| v.as_str());
 
     let mut lines = Vec::new();
     let sizing_rule = audit.get("sizing_rule").and_then(|v| v.as_str());
@@ -361,56 +359,56 @@ pub fn explain_sizing_audit(audit: &serde_json::Value) -> Option<String> {
         }
         lines.push(line);
     } else {
-    match mode {
-        "position_value_ratio" => {
-            let alloc = audit
-                .get("strategy_allocated_capital_usd")
-                .and_then(json_decimal)?;
-            let open = audit
-                .get("open_positions_value_usd")
-                .and_then(json_decimal)
-                .filter(|v| *v > Decimal::ZERO)?;
-            let mult = audit
-                .get("pvr_trade_multiplier")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse::<Decimal>().ok())
-                .filter(|m| *m > Decimal::ZERO)
-                .unwrap_or(Decimal::ONE);
-            let base = (source * alloc / open).round_dp(4);
-            let raw_disp = raw.unwrap_or(base * mult);
-            lines.push(format!(
-                "PVR: leader {} × ({} ÷ {} open position value) × {} (PVR mult) ≈ {}",
-                fmt_usd(source),
-                fmt_usd(alloc),
-                fmt_usd(open),
-                fmt_coef(mult),
-                fmt_usd(raw_disp),
-            ));
+        match mode {
+            "position_value_ratio" => {
+                let alloc = audit
+                    .get("strategy_allocated_capital_usd")
+                    .and_then(json_decimal)?;
+                let open = audit
+                    .get("open_positions_value_usd")
+                    .and_then(json_decimal)
+                    .filter(|v| *v > Decimal::ZERO)?;
+                let mult = audit
+                    .get("pvr_trade_multiplier")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<Decimal>().ok())
+                    .filter(|m| *m > Decimal::ZERO)
+                    .unwrap_or(Decimal::ONE);
+                let base = (source * alloc / open).round_dp(4);
+                let raw_disp = raw.unwrap_or(base * mult);
+                lines.push(format!(
+                    "PVR: leader {} × ({} ÷ {} open position value) × {} (PVR mult) ≈ {}",
+                    fmt_usd(source),
+                    fmt_usd(alloc),
+                    fmt_usd(open),
+                    fmt_coef(mult),
+                    fmt_usd(raw_disp),
+                ));
+            }
+            "proportional" | "multiplier" => {
+                let coef = audit
+                    .get("proportion_coefficient")
+                    .and_then(json_decimal)
+                    .or_else(|| audit.get("pvr_trade_multiplier").and_then(json_decimal))
+                    .filter(|c| *c > Decimal::ZERO)?;
+                let raw_disp = raw.unwrap_or(source * coef);
+                let mut line = format!(
+                    "Equal Copy: leader {} × {} = {}",
+                    fmt_usd(source),
+                    fmt_coef(coef),
+                    fmt_usd(raw_disp),
+                );
+                lines.push(line);
+            }
+            "fixed_amount" => {
+                let fixed = audit
+                    .get("fixed_amount_usd")
+                    .and_then(json_decimal)
+                    .or(raw)?;
+                lines.push(format!("Fixed USD: {} per trade", fmt_usd(fixed)));
+            }
+            _ => return None,
         }
-        "proportional" | "multiplier" => {
-            let coef = audit
-                .get("proportion_coefficient")
-                .and_then(json_decimal)
-                .or_else(|| audit.get("pvr_trade_multiplier").and_then(json_decimal))
-                .filter(|c| *c > Decimal::ZERO)?;
-            let raw_disp = raw.unwrap_or(source * coef);
-            let mut line = format!(
-                "Equal Copy: leader {} × {} = {}",
-                fmt_usd(source),
-                fmt_coef(coef),
-                fmt_usd(raw_disp),
-            );
-            lines.push(line);
-        }
-        "fixed_amount" => {
-            let fixed = audit
-                .get("fixed_amount_usd")
-                .and_then(json_decimal)
-                .or(raw)?;
-            lines.push(format!("Fixed USD: {} per trade", fmt_usd(fixed)));
-        }
-        _ => return None,
-    }
         if let Some(capped) = final_target {
             if let Some(raw) = raw {
                 if capped + Decimal::new(1, 2) < raw {
@@ -455,7 +453,11 @@ pub fn compute_cap_reason(
         (limits.available_balance_usd, "available_cash"),
     ];
     for (lim, name) in candidates {
-        if capped == raw.min(lim).round_dp_with_strategy(2, RoundingStrategy::ToZero) {
+        if capped
+            == raw
+                .min(lim)
+                .round_dp_with_strategy(2, RoundingStrategy::ToZero)
+        {
             return Some(name);
         }
     }
@@ -553,7 +555,10 @@ mod tests {
         };
         let capped = capped_copy_notional(&params, d("22"), &limits).unwrap();
         assert_eq!(capped, d("19.99"));
-        assert_eq!(raw_copy_notional(&params, d("22")).unwrap().round_dp(2), d("19.99"));
+        assert_eq!(
+            raw_copy_notional(&params, d("22")).unwrap().round_dp(2),
+            d("19.99")
+        );
     }
 
     #[test]
@@ -579,7 +584,10 @@ mod tests {
             allow_subminimum_paper_trades: false,
         };
         assert!(raw_copy_notional(&params, d("384")).unwrap() > d("50"));
-        assert_eq!(capped_copy_notional(&params, d("384"), &limits).unwrap(), d("50"));
+        assert_eq!(
+            capped_copy_notional(&params, d("384"), &limits).unwrap(),
+            d("50")
+        );
     }
 
     #[test]
@@ -708,7 +716,10 @@ mod tests {
             available_balance_usd: d("2000"),
             allow_subminimum_paper_trades: false,
         };
-        assert_eq!(capped_copy_notional(&params, d("200"), &limits).unwrap(), d("80"));
+        assert_eq!(
+            capped_copy_notional(&params, d("200"), &limits).unwrap(),
+            d("80")
+        );
     }
 
     #[test]
@@ -920,10 +931,7 @@ mod tests {
             small_buy_threshold_usd: Some(d("5")),
         };
         assert_eq!(raw_copy_notional(&prop, d("4")).unwrap(), d("0.4"));
-        assert_eq!(
-            sizing_rule_label(&prop, d("4")),
-            "small_buy_override"
-        );
+        assert_eq!(sizing_rule_label(&prop, d("4")), "small_buy_override");
         assert_eq!(raw_copy_notional(&prop, d("6")).unwrap(), d("0.6"));
         prop.copy_small_buys_1to1 = false;
         assert_eq!(raw_copy_notional(&prop, d("4")).unwrap(), d("0.4"));
@@ -949,13 +957,22 @@ mod tests {
         let params = pvr_params(true, Some("5"));
         let mut limits = std_limits();
         limits.available_balance_usd = d("2");
-        assert_eq!(capped_copy_notional(&params, d("3"), &limits).unwrap(), d("2"));
+        assert_eq!(
+            capped_copy_notional(&params, d("3"), &limits).unwrap(),
+            d("2")
+        );
         limits.available_balance_usd = d("2000");
         limits.strategy_remaining_usd = d("2");
-        assert_eq!(capped_copy_notional(&params, d("3"), &limits).unwrap(), d("2"));
+        assert_eq!(
+            capped_copy_notional(&params, d("3"), &limits).unwrap(),
+            d("2")
+        );
         limits.strategy_remaining_usd = d("2000");
         limits.max_order_usd = d("2");
-        assert_eq!(capped_copy_notional(&params, d("3"), &limits).unwrap(), d("2"));
+        assert_eq!(
+            capped_copy_notional(&params, d("3"), &limits).unwrap(),
+            d("2")
+        );
     }
 
     #[test]
@@ -1080,9 +1097,15 @@ mod tests {
         let params = pvr_params(true, Some("10"));
         let mut limits = std_limits();
         limits.strategy_remaining_usd = d("7");
-        assert_eq!(capped_copy_notional(&params, d("3"), &limits).unwrap(), d("3"));
+        assert_eq!(
+            capped_copy_notional(&params, d("3"), &limits).unwrap(),
+            d("3")
+        );
         limits.strategy_remaining_usd = d("2");
-        assert_eq!(capped_copy_notional(&params, d("4"), &limits).unwrap(), d("2"));
+        assert_eq!(
+            capped_copy_notional(&params, d("4"), &limits).unwrap(),
+            d("2")
+        );
         limits.strategy_remaining_usd = d("0.5");
         assert_eq!(
             capped_copy_notional(&params, d("0.4"), &limits),

@@ -25,12 +25,16 @@ async fn post(http: &Client, base: &str, path: &str, body: Value) -> Value {
     res.json().await.unwrap()
 }
 
-async fn send(http: &Client, base: &str, method: &str, path: &str, token: &str, body: Value) -> Value {
+async fn send(
+    http: &Client,
+    base: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Value,
+) -> Value {
     let res = http
-        .request(
-            method.parse().unwrap(),
-            format!("{base}{path}"),
-        )
+        .request(method.parse().unwrap(), format!("{base}{path}"))
         .bearer_auth(token)
         .json(&body)
         .send()
@@ -296,5 +300,9 @@ async fn admin_user_profile_password_and_rbac() {
         .json()
         .await
         .unwrap();
-    assert!(raw.as_object().unwrap().keys().all(|k| k != "password_hash"));
+    assert!(raw
+        .as_object()
+        .unwrap()
+        .keys()
+        .all(|k| k != "password_hash"));
 }

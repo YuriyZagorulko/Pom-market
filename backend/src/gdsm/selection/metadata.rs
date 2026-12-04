@@ -20,7 +20,7 @@ pub fn merge_listing_metadata(existing: &mut ListedMarket, fresh: &ListedMarket)
 mod tests {
     use super::*;
 
-  fn m(cid: &str, end: i64, closed: bool) -> ListedMarket {
+    fn m(cid: &str, end: i64, closed: bool) -> ListedMarket {
         ListedMarket {
             condition_id: cid.into(),
             event_group: "eg".into(),

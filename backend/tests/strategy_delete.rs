@@ -9,9 +9,9 @@ use common::TestApi;
 use pommarket::db::begin_as;
 use pommarket::strategy_accounting::reconcile_account;
 use pommarket::strategy_delete::delete_strategy_for_user;
-use std::env;
 use rust_decimal::Decimal;
 use serde_json::json;
+use std::env;
 use strategy_delete_harness::seed_user_strategy;
 use uuid::Uuid;
 
@@ -59,29 +59,28 @@ async fn delete_disabled_strategy_returns_capital_and_removes_data() {
     assert_eq!(body["ok"], true);
 
     let mut tx = begin_as(&api.worker, Some(user_id), "user").await.unwrap();
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM copy_strategies WHERE id = $1)")
-        .bind(strategy)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM copy_strategies WHERE id = $1)")
+            .bind(strategy)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     assert!(!exists);
 
-    let decisions: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM copy_decisions WHERE strategy_id = $1",
-    )
-    .bind(strategy)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
+    let decisions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM copy_decisions WHERE strategy_id = $1")
+            .bind(strategy)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     assert_eq!(decisions, 0);
 
-    let ledger: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM capital_ledger_entries WHERE strategy_id = $1",
-    )
-    .bind(strategy)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
+    let ledger: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM capital_ledger_entries WHERE strategy_id = $1")
+            .bind(strategy)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     assert_eq!(ledger, 0);
 
     let paper_after: Decimal = sqlx::query_scalar(
@@ -119,13 +118,12 @@ async fn delete_disabled_strategy_returns_capital_and_removes_data() {
     .unwrap();
     assert_ne!(strategy2, strategy);
     let mut tx = begin_as(&api.worker, Some(user_id), "user").await.unwrap();
-    let old_decisions: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM copy_decisions WHERE strategy_id = $1",
-    )
-    .bind(strategy2)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
+    let old_decisions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM copy_decisions WHERE strategy_id = $1")
+            .bind(strategy2)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(old_decisions, 0);
 }
@@ -156,12 +154,10 @@ async fn delete_rejects_enabled_strategy() {
         )
         .await;
     assert_eq!(status, 400);
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("disable the strategy")
-    );
+    assert!(body["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("disable the strategy"));
 }
 
 #[tokio::test]
@@ -231,7 +227,10 @@ async fn delete_paper_releases_orphan_reserved_after_cancel() {
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    assert!(!enabled, "strategy must be disabled for orphan reserved delete test");
+    assert!(
+        !enabled,
+        "strategy must be disabled for orphan reserved delete test"
+    );
     assert_eq!(mode, "paper_trading");
 
     let (status, body) = api
@@ -245,11 +244,12 @@ async fn delete_paper_releases_orphan_reserved_after_cancel() {
     assert_eq!(status, 200, "{body:?}");
 
     let mut tx = begin_as(&api.worker, Some(user_id), "user").await.unwrap();
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM copy_strategies WHERE id = $1)")
-        .bind(strategy)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM copy_strategies WHERE id = $1)")
+            .bind(strategy)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     assert!(!exists);
     tx.commit().await.unwrap();
 }

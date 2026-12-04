@@ -9,13 +9,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use arrow_array::types::Int32Type;
 use arrow_array::{
-    Array, BooleanArray, DictionaryArray, Float32Array, Float64Array, Int32Array, Int64Array, LargeStringArray,
-    RecordBatch, StringArray,
+    Array, BooleanArray, DictionaryArray, Float32Array, Float64Array, Int32Array, Int64Array,
+    LargeStringArray, RecordBatch, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema};
+use async_trait::async_trait;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
@@ -158,7 +158,12 @@ struct NormRow {
 #[async_trait]
 pub trait L2Source: Send {
     async fn get_json(&mut self, path: &str, query: &[(&str, String)]) -> Result<Value, String>;
-    async fn download_market(&mut self, market_id: &str, coalesce: bool, max_bytes: u64) -> Result<Vec<u8>, String>;
+    async fn download_market(
+        &mut self,
+        market_id: &str,
+        coalesce: bool,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, String>;
 }
 
 pub struct MarketlensHttp {
@@ -169,7 +174,10 @@ pub struct MarketlensHttp {
 
 impl std::fmt::Debug for MarketlensHttp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MarketlensHttp").field("base", &self.base).field("key", &"redacted").finish()
+        f.debug_struct("MarketlensHttp")
+            .field("base", &self.base)
+            .field("key", &"redacted")
+            .finish()
     }
 }
 
@@ -180,7 +188,11 @@ impl MarketlensHttp {
             .timeout(Duration::from_secs(60))
             .build()
             .map_err(|err| err.to_string())?;
-        Ok(Self { base: base.trim_end_matches('/').to_string(), key: key.to_string(), client })
+        Ok(Self {
+            base: base.trim_end_matches('/').to_string(),
+            key: key.to_string(),
+            client,
+        })
     }
 
     fn redact(&self, message: String) -> String {
@@ -191,7 +203,12 @@ impl MarketlensHttp {
         }
     }
 
-    async fn send(&self, path: &str, query: &[(&str, String)], auth: bool) -> Result<reqwest::Response, String> {
+    async fn send(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        auth: bool,
+    ) -> Result<reqwest::Response, String> {
         let url = format!("{}{}", self.base, path);
         for attempt in 1..=5 {
             let mut request = self.client.get(&url);
@@ -239,7 +256,11 @@ impl L2Source for MarketlensHttp {
         if status.as_u16() == 401 {
             return Err("unauthorized".into());
         }
-        if status.as_u16() == 404 || status.as_u16() == 410 || status.as_u16() == 402 || status.as_u16() == 403 || status.as_u16() == 409
+        if status.as_u16() == 404
+            || status.as_u16() == 410
+            || status.as_u16() == 402
+            || status.as_u16() == 403
+            || status.as_u16() == 409
         {
             let body = response.text().await.unwrap_or_default();
             return Err(self.redact(format!("unavailable: {status} {}", clip(&body))));
@@ -247,10 +268,18 @@ impl L2Source for MarketlensHttp {
         if !status.is_success() {
             return Err(self.redact(format!("incomplete: http {status}")));
         }
-        response.json().await.map_err(|err| self.redact(format!("incomplete: json {err}")))
+        response
+            .json()
+            .await
+            .map_err(|err| self.redact(format!("incomplete: json {err}")))
     }
 
-    async fn download_market(&mut self, market_id: &str, coalesce: bool, max_bytes: u64) -> Result<Vec<u8>, String> {
+    async fn download_market(
+        &mut self,
+        market_id: &str,
+        coalesce: bool,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, String> {
         if !safe_id(market_id) {
             return Err("unavailable: market id".into());
         }
@@ -258,7 +287,9 @@ impl L2Source for MarketlensHttp {
         if coalesce {
             query.push(("coalesce", "true".to_string()));
         }
-        let response = self.send(&format!("/markets/{market_id}/export"), &query, true).await?;
+        let response = self
+            .send(&format!("/markets/{market_id}/export"), &query, true)
+            .await?;
         let status = response.status();
         let next = if status.as_u16() == 301 || status.as_u16() == 302 {
             let location = response
@@ -279,7 +310,11 @@ impl L2Source for MarketlensHttp {
             return Err("unauthorized".into());
         } else if status.is_success() {
             response
-        } else if status.as_u16() == 404 || status.as_u16() == 409 || status.as_u16() == 402 || status.as_u16() == 403 {
+        } else if status.as_u16() == 404
+            || status.as_u16() == 409
+            || status.as_u16() == 402
+            || status.as_u16() == 403
+        {
             let body = response.text().await.unwrap_or_default();
             return Err(self.redact(format!("unavailable: {status} {}", clip(&body))));
         } else {
@@ -292,7 +327,10 @@ impl L2Source for MarketlensHttp {
         if expected.is_some_and(|n| n > max_bytes) {
             return Err("incomplete: exceeds max_bytes".into());
         }
-        let bytes = next.bytes().await.map_err(|err| self.redact(format!("incomplete: body {err}")))?;
+        let bytes = next
+            .bytes()
+            .await
+            .map_err(|err| self.redact(format!("incomplete: body {err}")))?;
         if bytes.len() as u64 > max_bytes {
             return Err("incomplete: exceeds max_bytes".into());
         }
@@ -314,17 +352,35 @@ pub struct ScriptedL2 {
 impl L2Source for ScriptedL2 {
     async fn get_json(&mut self, _path: &str, _query: &[(&str, String)]) -> Result<Value, String> {
         self.json_calls += 1;
-        self.json.pop().unwrap_or_else(|| Err("incomplete: no scripted json".into()))
+        self.json
+            .pop()
+            .unwrap_or_else(|| Err("incomplete: no scripted json".into()))
     }
 
-    async fn download_market(&mut self, _market_id: &str, _coalesce: bool, _max_bytes: u64) -> Result<Vec<u8>, String> {
+    async fn download_market(
+        &mut self,
+        _market_id: &str,
+        _coalesce: bool,
+        _max_bytes: u64,
+    ) -> Result<Vec<u8>, String> {
         self.file_calls += 1;
-        self.files.pop().unwrap_or_else(|| Err("incomplete: no scripted file".into()))
+        self.files
+            .pop()
+            .unwrap_or_else(|| Err("incomplete: no scripted file".into()))
     }
 }
 
 pub async fn key_status(source: &mut dyn L2Source) -> String {
-    match source.get_json("/markets", &[("limit", "1".to_string()), ("platform", "polymarket".to_string())]).await {
+    match source
+        .get_json(
+            "/markets",
+            &[
+                ("limit", "1".to_string()),
+                ("platform", "polymarket".to_string()),
+            ],
+        )
+        .await
+    {
         Ok(_) => "configured".into(),
         Err(err) if err == "not_configured" => "missing".into(),
         Err(err) if err == "unauthorized" => "rejected".into(),
@@ -340,9 +396,14 @@ pub async fn dry_run(source: &mut dyn L2Source, request: &DryRequest) -> Result<
         ("after", request.after_ms.to_string()),
         ("before", request.before_ms.to_string()),
         ("dry_run", "true".to_string()),
-        ("coalesce", if request.coalesce { "true" } else { "false" }.to_string()),
+        (
+            "coalesce",
+            if request.coalesce { "true" } else { "false" }.to_string(),
+        ),
     ];
-    let body = source.get_json(&format!("/series/{}/export", request.series_id), &query).await?;
+    let body = source
+        .get_json(&format!("/series/{}/export", request.series_id), &query)
+        .await?;
     Ok(parse_dry_run(request, &body))
 }
 
@@ -356,19 +417,47 @@ pub async fn archive_market(source: &mut dyn L2Source, request: &FetchRequest) -
     }
     let quoted = match request.quoted_rows {
         Some(rows) if rows >= 0 && rows <= request.max_rows => rows,
-        Some(rows) => return failed(request, "unavailable", &format!("quote {rows} exceeds max_rows {}", request.max_rows)),
+        Some(rows) => {
+            return failed(
+                request,
+                "unavailable",
+                &format!("quote {rows} exceeds max_rows {}", request.max_rows),
+            )
+        }
         None => return failed(request, "unavailable", "download requires a dry-run quote"),
     };
-    let meta = match source.get_json(&format!("/markets/{}", request.market_id), &[]).await {
+    let meta = match source
+        .get_json(&format!("/markets/{}", request.market_id), &[])
+        .await
+    {
         Ok(body) => parse_market(&request.market_id, &body),
-        Err(err) if err.starts_with("unavailable") || err == "unauthorized" || err == "not_configured" => {
-            return failed(request, if err == "unauthorized" || err == "not_configured" { "unavailable" } else { "unavailable" }, &err);
+        Err(err)
+            if err.starts_with("unavailable")
+                || err == "unauthorized"
+                || err == "not_configured" =>
+        {
+            return failed(
+                request,
+                if err == "unauthorized" || err == "not_configured" {
+                    "unavailable"
+                } else {
+                    "unavailable"
+                },
+                &err,
+            );
         }
         Err(err) => return failed(request, "incomplete", &err),
     };
-    let bytes = match source.download_market(&request.market_id, request.coalesce, request.max_bytes).await {
+    let bytes = match source
+        .download_market(&request.market_id, request.coalesce, request.max_bytes)
+        .await
+    {
         Ok(bytes) => bytes,
-        Err(err) if err.starts_with("unavailable") || err == "unauthorized" || err == "not_configured" => {
+        Err(err)
+            if err.starts_with("unavailable")
+                || err == "unauthorized"
+                || err == "not_configured" =>
+        {
             return failed(request, "unavailable", &err);
         }
         Err(err) => return failed(request, "incomplete", &err),
@@ -399,7 +488,12 @@ pub fn replay_file(path: &Path) -> Result<ReplayReport, String> {
     Ok(replay_rows(&rows))
 }
 
-fn finish_archive(request: &FetchRequest, meta: &MarketMeta, bytes: &[u8], quoted: Option<i64>) -> L2Outcome {
+fn finish_archive(
+    request: &FetchRequest,
+    meta: &MarketMeta,
+    bytes: &[u8],
+    quoted: Option<i64>,
+) -> L2Outcome {
     let dir = dataset_dir(request);
     if let Err(err) = fs::create_dir_all(&dir) {
         return failed(request, "incomplete", &err.to_string());
@@ -419,7 +513,11 @@ fn finish_archive(request: &FetchRequest, meta: &MarketMeta, bytes: &[u8], quote
     };
     let replay = replay_rows(&normalized);
     let mut outcome = L2Outcome {
-        status: if replay.snapshot_mismatches == 0 && replay.deltas_before_snapshot == 0 && replay.omitted_between_snapshots == 0 && replay.reseeds == 0 {
+        status: if replay.snapshot_mismatches == 0
+            && replay.deltas_before_snapshot == 0
+            && replay.omitted_between_snapshots == 0
+            && replay.reseeds == 0
+        {
             "complete"
         } else {
             "partial"
@@ -445,7 +543,12 @@ fn finish_archive(request: &FetchRequest, meta: &MarketMeta, bytes: &[u8], quote
     if outcome.rows == 0 {
         outcome.status = "complete".into();
     }
-    if let Err(err) = atomic_write(&dir.join(MANIFEST_NAME), serde_json::to_string_pretty(&outcome).unwrap_or_else(|_| "{}".into()).as_bytes()) {
+    if let Err(err) = atomic_write(
+        &dir.join(MANIFEST_NAME),
+        serde_json::to_string_pretty(&outcome)
+            .unwrap_or_else(|_| "{}".into())
+            .as_bytes(),
+    ) {
         outcome.status = "incomplete".into();
         outcome.error = Some(err);
     }
@@ -455,25 +558,46 @@ fn finish_archive(request: &FetchRequest, meta: &MarketMeta, bytes: &[u8], quote
 pub fn parse_market(market_id: &str, body: &Value) -> MarketMeta {
     let outcomes = body.get("outcomes").and_then(|v| v.as_array());
     let yes = outcomes.and_then(|rows| {
-        rows.iter().find(|row| row.get("name").and_then(|v| v.as_str()).unwrap_or("").eq_ignore_ascii_case("yes"))
+        rows.iter().find(|row| {
+            row.get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .eq_ignore_ascii_case("yes")
+        })
     });
     let winner_name = body.get("winning_outcome").and_then(|v| v.as_str());
     let winner = winner_name.and_then(|name| {
         outcomes.and_then(|rows| {
-            rows.iter().find(|row| row.get("name").and_then(|v| v.as_str()) == Some(name))
+            rows.iter()
+                .find(|row| row.get("name").and_then(|v| v.as_str()) == Some(name))
         })
     });
     MarketMeta {
         market_id: market_id.to_string(),
-        question: body.get("question").and_then(|v| v.as_str()).map(str::to_string),
-        condition_id: body.get("platform_market_id").and_then(|v| v.as_str()).map(str::to_string),
-        token_id: yes.and_then(|row| row.get("platform_token_id")).and_then(|v| v.as_str()).map(str::to_string),
-        winner_token: winner.and_then(|row| row.get("platform_token_id")).and_then(|v| v.as_str()).map(str::to_string),
+        question: body
+            .get("question")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        condition_id: body
+            .get("platform_market_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        token_id: yes
+            .and_then(|row| row.get("platform_token_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        winner_token: winner
+            .and_then(|row| row.get("platform_token_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
         winning_outcome: winner_name.map(str::to_string),
         resolved_at_ms: json_i64(body.get("resolved_at")),
         open_time_ms: json_i64(body.get("open_time")),
         close_time_ms: json_i64(body.get("close_time")),
-        tick_size_raw: body.get("tick_size").map(number_literal).filter(|s| !s.is_empty()),
+        tick_size_raw: body
+            .get("tick_size")
+            .map(number_literal)
+            .filter(|s| !s.is_empty()),
     }
 }
 
@@ -490,7 +614,12 @@ fn parse_dry_run(request: &DryRequest, body: &Value) -> DryRun {
                     }
                     let events = json_i64(row.get("events")).unwrap_or(0);
                     let rows_n = json_i64(row.get("rows")).unwrap_or(events);
-                    Some(ReadyQuote { market_id, rows: rows_n, events, url_present: row.get("url").and_then(|v| v.as_str()).is_some() })
+                    Some(ReadyQuote {
+                        market_id,
+                        rows: rows_n,
+                        events,
+                        url_present: row.get("url").and_then(|v| v.as_str()).is_some(),
+                    })
                 })
                 .collect::<Vec<_>>()
         })
@@ -498,8 +627,17 @@ fn parse_dry_run(request: &DryRequest, body: &Value) -> DryRun {
     let smallest = ready.iter().min_by_key(|row| row.rows).cloned();
     let (download_allowed, reason) = match &smallest {
         None => (false, "no ready market in the quoted window".to_string()),
-        Some(row) if row.url_present => (false, "dry-run returned a download url; nothing was fetched".to_string()),
-        Some(row) if row.rows > request.max_rows => (false, format!("smallest market has {} rows, above {}", row.rows, request.max_rows)),
+        Some(row) if row.url_present => (
+            false,
+            "dry-run returned a download url; nothing was fetched".to_string(),
+        ),
+        Some(row) if row.rows > request.max_rows => (
+            false,
+            format!(
+                "smallest market has {} rows, above {}",
+                row.rows, request.max_rows
+            ),
+        ),
         Some(_) => (true, "quote is within the row cap".to_string()),
     };
     DryRun {
@@ -508,8 +646,16 @@ fn parse_dry_run(request: &DryRequest, body: &Value) -> DryRun {
         before_ms: request.before_ms,
         coalesce: request.coalesce,
         rows_charged: json_i64(body.get("rows_charged")).unwrap_or(0),
-        pending: body.get("pending").and_then(|v| v.as_array()).map(|v| v.len()).unwrap_or(0),
-        outside_window: body.get("outside_window").and_then(|v| v.as_array()).map(|v| v.len()).unwrap_or(0),
+        pending: body
+            .get("pending")
+            .and_then(|v| v.as_array())
+            .map(|v| v.len())
+            .unwrap_or(0),
+        outside_window: body
+            .get("outside_window")
+            .and_then(|v| v.as_array())
+            .map(|v| v.len())
+            .unwrap_or(0),
         ready,
         smallest,
         download_allowed,
@@ -535,11 +681,20 @@ fn refused_dry(request: &DryRequest, reason: &str) -> DryRun {
     }
 }
 
-fn normalize_source(bytes: &[u8], meta: &MarketMeta, source_sha: &str) -> Result<(Vec<NormRow>, Vec<String>), String> {
+fn normalize_source(
+    bytes: &[u8],
+    meta: &MarketMeta,
+    source_sha: &str,
+) -> Result<(Vec<NormRow>, Vec<String>), String> {
     let cursor = axum::body::Bytes::from(bytes.to_vec());
-    let builder = ParquetRecordBatchReaderBuilder::try_new(cursor).map_err(|err| err.to_string())?;
+    let builder =
+        ParquetRecordBatchReaderBuilder::try_new(cursor).map_err(|err| err.to_string())?;
     let schema = builder.schema().clone();
-    let names = schema.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>();
+    let names = schema
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .collect::<Vec<_>>();
     let reader = builder.build().map_err(|err| err.to_string())?;
     let mut rows = Vec::new();
     for batch in reader {
@@ -564,13 +719,22 @@ fn normalize_source(bytes: &[u8], meta: &MarketMeta, source_sha: &str) -> Result
                 event_type: event_type.as_ref().and_then(|c| c[i].clone()),
                 exchange_ts_ms: exchange.as_ref().and_then(|c| c[i]),
                 receive_ts_ms: receive.as_ref().and_then(|c| c[i]),
-                condition_id: condition.as_ref().and_then(|c| c[i].clone()).or_else(|| meta.condition_id.clone()),
-                token_id: token.as_ref().and_then(|c| c[i].clone()).or_else(|| meta.token_id.clone()),
+                condition_id: condition
+                    .as_ref()
+                    .and_then(|c| c[i].clone())
+                    .or_else(|| meta.condition_id.clone()),
+                token_id: token
+                    .as_ref()
+                    .and_then(|c| c[i].clone())
+                    .or_else(|| meta.token_id.clone()),
                 price_raw: price.as_ref().and_then(|c| c[i].clone()),
                 size_raw: size.as_ref().and_then(|c| c[i].clone()),
                 side: side.as_ref().and_then(|c| c[i].clone()),
                 sequence: sequence.as_ref().and_then(|c| c[i]),
-                trade_id: trade_id.as_ref().and_then(|c| c[i].clone()).filter(|s| !s.is_empty()),
+                trade_id: trade_id
+                    .as_ref()
+                    .and_then(|c| c[i].clone())
+                    .filter(|s| !s.is_empty()),
                 is_reseed: reseed.as_ref().and_then(|c| c[i]),
                 bids_json: bids.as_ref().and_then(|c| c[i].clone()),
                 asks_json: asks.as_ref().and_then(|c| c[i].clone()),
@@ -644,7 +808,10 @@ fn replay_once(rows: &[NormRow]) -> ReplayReport {
             }
             if previous_ts.is_some_and(|prev| ts < prev) {
                 report.timestamp_regressions += 1;
-                push_gap(&mut report, format!("timestamp regression at {}", row.archive_ordinal));
+                push_gap(
+                    &mut report,
+                    format!("timestamp regression at {}", row.archive_ordinal),
+                );
             }
             previous_ts = Some(ts);
             report.last_ts_ms = Some(ts);
@@ -652,7 +819,10 @@ fn replay_once(rows: &[NormRow]) -> ReplayReport {
         if let Some(seq) = row.sequence {
             if previous_seq.is_some_and(|prev| seq < prev) {
                 report.sequence_regressions += 1;
-                push_gap(&mut report, format!("sequence regression at {}", row.archive_ordinal));
+                push_gap(
+                    &mut report,
+                    format!("sequence regression at {}", row.archive_ordinal),
+                );
             }
             previous_seq = Some(seq);
         }
@@ -662,7 +832,10 @@ fn replay_once(rows: &[NormRow]) -> ReplayReport {
                 report.snapshots += 1;
                 if row.is_reseed == Some(true) {
                     report.reseeds += 1;
-                    push_gap(&mut report, format!("reseed snapshot at {}", row.archive_ordinal));
+                    push_gap(
+                        &mut report,
+                        format!("reseed snapshot at {}", row.archive_ordinal),
+                    );
                 }
                 match levels_of(row.bids_json.as_deref(), row.asks_json.as_deref()) {
                     Ok((bids, asks)) => {
@@ -676,10 +849,19 @@ fn replay_once(rows: &[NormRow]) -> ReplayReport {
                                 if report.mismatch_ordinals.len() < 10 {
                                     report.mismatch_ordinals.push(row.archive_ordinal);
                                 }
-                                push_gap(&mut report, format!("snapshot mismatch at {}", row.archive_ordinal));
+                                push_gap(
+                                    &mut report,
+                                    format!("snapshot mismatch at {}", row.archive_ordinal),
+                                );
                             } else {
                                 report.omitted_between_snapshots += 1;
-                                push_gap(&mut report, format!("snapshot replaced without a delta at {}", row.archive_ordinal));
+                                push_gap(
+                                    &mut report,
+                                    format!(
+                                        "snapshot replaced without a delta at {}",
+                                        row.archive_ordinal
+                                    ),
+                                );
                             }
                         }
                         book.bids = bids;
@@ -688,27 +870,42 @@ fn replay_once(rows: &[NormRow]) -> ReplayReport {
                         dirty = false;
                         hasher.update(book.canonical());
                     }
-                    Err(err) => push_gap(&mut report, format!("snapshot parse {err} at {}", row.archive_ordinal)),
+                    Err(err) => push_gap(
+                        &mut report,
+                        format!("snapshot parse {err} at {}", row.archive_ordinal),
+                    ),
                 }
             }
             "delta" | "price_change" => {
                 report.deltas += 1;
                 if !have_book {
                     report.deltas_before_snapshot += 1;
-                    push_gap(&mut report, format!("delta before snapshot at {}", row.archive_ordinal));
+                    push_gap(
+                        &mut report,
+                        format!("delta before snapshot at {}", row.archive_ordinal),
+                    );
                     continue;
                 }
                 if let Some(level) = delta_of(row) {
                     apply_delta(&mut book, level.0, level.1, level.2);
                     dirty = true;
                 } else {
-                    push_gap(&mut report, format!("delta missing price size or side at {}", row.archive_ordinal));
+                    push_gap(
+                        &mut report,
+                        format!(
+                            "delta missing price size or side at {}",
+                            row.archive_ordinal
+                        ),
+                    );
                 }
             }
             "trade" => report.trades += 1,
             "tick_size" | "tick_size_change" => report.tick_size_changes += 1,
             "resolution" | "resolved" | "market_resolved" => report.resolutions += 1,
-            _ => push_gap(&mut report, format!("unknown event at {}", row.archive_ordinal)),
+            _ => push_gap(
+                &mut report,
+                format!("unknown event at {}", row.archive_ordinal),
+            ),
         }
     }
     report.state_sha256 = hex::encode(hasher.finalize());
@@ -722,40 +919,101 @@ pub fn prepare_engine_events(path: &Path, meta: &MarketMeta) -> Result<Vec<Event
 fn engine_events_from(rows: &[NormRow], meta: &MarketMeta) -> Vec<Event> {
     let mut events = Vec::new();
     for row in rows {
-        let Some(ts) = row.exchange_ts_ms else { continue };
-        let Ok(seq) = u32::try_from(row.archive_ordinal) else { continue };
+        let Some(ts) = row.exchange_ts_ms else {
+            continue;
+        };
+        let Ok(seq) = u32::try_from(row.archive_ordinal) else {
+            continue;
+        };
         // The export is YES-centric. A missing platform token id stays null in Parquet;
         // the engine event uses the label "yes" and does not treat it as an exchange token id.
-        let token = row.token_id.clone().filter(|value| !value.is_empty()).unwrap_or_else(|| "yes".into());
+        let token = row
+            .token_id
+            .clone()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "yes".into());
         let kind_name = row.event_type.as_deref().unwrap_or("");
         let kind = match kind_name.to_ascii_lowercase().as_str() {
             "snapshot" => {
-                let Ok((bids, asks)) = levels_of(row.bids_json.as_deref(), row.asks_json.as_deref()) else { continue };
-                EventKind::Snapshot { token, bids: to_levels(&bids), asks: to_levels(&asks) }
+                let Ok((bids, asks)) =
+                    levels_of(row.bids_json.as_deref(), row.asks_json.as_deref())
+                else {
+                    continue;
+                };
+                EventKind::Snapshot {
+                    token,
+                    bids: to_levels(&bids),
+                    asks: to_levels(&asks),
+                }
             }
             "delta" | "price_change" => {
-                let Some((side_bid, price, size)) = delta_of(row) else { continue };
-                EventKind::Delta { token, side_bid, price, size }
+                let Some((side_bid, price, size)) = delta_of(row) else {
+                    continue;
+                };
+                EventKind::Delta {
+                    token,
+                    side_bid,
+                    price,
+                    size,
+                }
             }
             "trade" => {
-                let Some(trade_id) = row.trade_id.clone() else { continue };
-                let Some(price) = row.price_raw.as_deref().and_then(|v| Decimal::from_str_exact_loose(v)) else { continue };
-                let Some(size) = row.size_raw.as_deref().and_then(|v| Decimal::from_str_exact_loose(v)) else { continue };
-                EventKind::TradePrint { trade_id, token, mirror_id: None, price, size }
+                let Some(trade_id) = row.trade_id.clone() else {
+                    continue;
+                };
+                let Some(price) = row
+                    .price_raw
+                    .as_deref()
+                    .and_then(|v| Decimal::from_str_exact_loose(v))
+                else {
+                    continue;
+                };
+                let Some(size) = row
+                    .size_raw
+                    .as_deref()
+                    .and_then(|v| Decimal::from_str_exact_loose(v))
+                else {
+                    continue;
+                };
+                EventKind::TradePrint {
+                    trade_id,
+                    token,
+                    mirror_id: None,
+                    price,
+                    size,
+                }
             }
             _ => continue,
         };
-        events.push(Event { seq, ts_ms: ts, kind });
+        events.push(Event {
+            seq,
+            ts_ms: ts,
+            kind,
+        });
     }
-    let winner = meta.winner_token.clone().or_else(|| match meta.winning_outcome.as_deref() {
-        Some(name) if name.eq_ignore_ascii_case("yes") => Some("yes".into()),
-        Some(name) if name.eq_ignore_ascii_case("no") => Some("no".into()),
-        _ => None,
-    });
+    let winner = meta
+        .winner_token
+        .clone()
+        .or_else(|| match meta.winning_outcome.as_deref() {
+            Some(name) if name.eq_ignore_ascii_case("yes") => Some("yes".into()),
+            Some(name) if name.eq_ignore_ascii_case("no") => Some("no".into()),
+            _ => None,
+        });
     if let (Some(ts), Some(winner)) = (meta.resolved_at_ms, winner) {
-        if let Some(market) = meta.condition_id.clone().or_else(|| Some(meta.market_id.clone())) {
+        if let Some(market) = meta
+            .condition_id
+            .clone()
+            .or_else(|| Some(meta.market_id.clone()))
+        {
             let seq = events.last().map(|e| e.seq.saturating_add(1)).unwrap_or(0);
-            events.push(Event { seq, ts_ms: ts, kind: EventKind::Resolved { market, winner_token: winner } });
+            events.push(Event {
+                seq,
+                ts_ms: ts,
+                kind: EventKind::Resolved {
+                    market,
+                    winner_token: winner,
+                },
+            });
         }
     }
     events
@@ -782,23 +1040,39 @@ struct Book {
 impl Book {
     fn canonical(&self) -> String {
         let side = |name: &str, levels: &BTreeMap<Decimal, Decimal>| {
-            levels.iter().map(|(p, s)| format!("{name}:{p}:{s}")).collect::<Vec<_>>().join(",")
+            levels
+                .iter()
+                .map(|(p, s)| format!("{name}:{p}:{s}"))
+                .collect::<Vec<_>>()
+                .join(",")
         };
         format!("{}|{}", side("b", &self.bids), side("a", &self.asks))
     }
 }
 
-fn levels_of(bids: Option<&str>, asks: Option<&str>) -> Result<(BTreeMap<Decimal, Decimal>, BTreeMap<Decimal, Decimal>), String> {
-    Ok((parse_levels(bids.unwrap_or("[]"))?, parse_levels(asks.unwrap_or("[]"))?))
+fn levels_of(
+    bids: Option<&str>,
+    asks: Option<&str>,
+) -> Result<(BTreeMap<Decimal, Decimal>, BTreeMap<Decimal, Decimal>), String> {
+    Ok((
+        parse_levels(bids.unwrap_or("[]"))?,
+        parse_levels(asks.unwrap_or("[]"))?,
+    ))
 }
 
 fn parse_levels(text: &str) -> Result<BTreeMap<Decimal, Decimal>, String> {
     let value: Value = serde_json::from_str(text).map_err(|err| err.to_string())?;
-    let rows = value.as_array().ok_or_else(|| "levels are not an array".to_string())?;
+    let rows = value
+        .as_array()
+        .ok_or_else(|| "levels are not an array".to_string())?;
     let mut map = BTreeMap::new();
     for row in rows {
-        let price = Decimal::from_str(&number_literal(row.get("price").unwrap_or(&Value::Null))).map_err(|err| err.to_string())?.normalize();
-        let size = Decimal::from_str(&number_literal(row.get("size").unwrap_or(&Value::Null))).map_err(|err| err.to_string())?.normalize();
+        let price = Decimal::from_str(&number_literal(row.get("price").unwrap_or(&Value::Null)))
+            .map_err(|err| err.to_string())?
+            .normalize();
+        let size = Decimal::from_str(&number_literal(row.get("size").unwrap_or(&Value::Null)))
+            .map_err(|err| err.to_string())?
+            .normalize();
         if size.is_zero() {
             map.remove(&price);
         } else {
@@ -815,13 +1089,21 @@ fn delta_of(row: &NormRow) -> Option<(bool, Decimal, Decimal)> {
         "SELL" | "ASK" => false,
         _ => return None,
     };
-    let price = Decimal::from_str(row.price_raw.as_deref()?).ok()?.normalize();
-    let size = Decimal::from_str(row.size_raw.as_deref()?).ok()?.normalize();
+    let price = Decimal::from_str(row.price_raw.as_deref()?)
+        .ok()?
+        .normalize();
+    let size = Decimal::from_str(row.size_raw.as_deref()?)
+        .ok()?
+        .normalize();
     Some((side_bid, price, size))
 }
 
 fn apply_delta(book: &mut Book, side_bid: bool, price: Decimal, size: Decimal) {
-    let levels = if side_bid { &mut book.bids } else { &mut book.asks };
+    let levels = if side_bid {
+        &mut book.bids
+    } else {
+        &mut book.asks
+    };
     if size.is_zero() {
         levels.remove(&price);
     } else {
@@ -830,7 +1112,12 @@ fn apply_delta(book: &mut Book, side_bid: bool, price: Decimal, size: Decimal) {
 }
 
 fn to_levels(map: &BTreeMap<Decimal, Decimal>) -> Vec<Level> {
-    map.iter().map(|(price, size)| Level { price: *price, size: *size }).collect()
+    map.iter()
+        .map(|(price, size)| Level {
+            price: *price,
+            size: *size,
+        })
+        .collect()
 }
 
 fn push_gap(report: &mut ReplayReport, gap: String) {
@@ -889,7 +1176,9 @@ fn write_normalized(path: &Path, rows: &[NormRow]) -> Result<Vec<u8>, String> {
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
-            Arc::new(Int64Array::from(rows.iter().map(|r| r.archive_ordinal).collect::<Vec<_>>())),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|r| r.archive_ordinal).collect::<Vec<_>>(),
+            )),
             opt_strings(rows.iter().map(|r| r.event_type.clone()).collect()),
             opt_i64(rows.iter().map(|r| r.exchange_ts_ms).collect()),
             opt_i64(rows.iter().map(|r| r.receive_ts_ms).collect()),
@@ -900,16 +1189,25 @@ fn write_normalized(path: &Path, rows: &[NormRow]) -> Result<Vec<u8>, String> {
             opt_strings(rows.iter().map(|r| r.side.clone()).collect()),
             opt_i64(rows.iter().map(|r| r.sequence).collect()),
             opt_strings(rows.iter().map(|r| r.trade_id.clone()).collect()),
-            Arc::new(BooleanArray::from(rows.iter().map(|r| r.is_reseed).collect::<Vec<_>>())),
+            Arc::new(BooleanArray::from(
+                rows.iter().map(|r| r.is_reseed).collect::<Vec<_>>(),
+            )),
             opt_strings(rows.iter().map(|r| r.bids_json.clone()).collect()),
             opt_strings(rows.iter().map(|r| r.asks_json.clone()).collect()),
-            Arc::new(StringArray::from(rows.iter().map(|r| r.source_sha256.clone()).collect::<Vec<_>>())),
+            Arc::new(StringArray::from(
+                rows.iter()
+                    .map(|r| r.source_sha256.clone())
+                    .collect::<Vec<_>>(),
+            )),
         ],
     )
     .map_err(|err| err.to_string())?;
     let mut cursor = std::io::Cursor::new(Vec::new());
-    let props = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
-    let mut writer = ArrowWriter::try_new(&mut cursor, schema, Some(props)).map_err(|err| err.to_string())?;
+    let props = WriterProperties::builder()
+        .set_compression(Compression::SNAPPY)
+        .build();
+    let mut writer =
+        ArrowWriter::try_new(&mut cursor, schema, Some(props)).map_err(|err| err.to_string())?;
     writer.write(&batch).map_err(|err| err.to_string())?;
     writer.close().map_err(|err| err.to_string())?;
     let bytes = cursor.into_inner();
@@ -984,7 +1282,10 @@ fn read_normalized(path: &Path) -> Result<Vec<NormRow>, String> {
     Ok(rows)
 }
 
-fn optional_strings(batch: &RecordBatch, names: &[&str]) -> Result<Option<Vec<Option<String>>>, String> {
+fn optional_strings(
+    batch: &RecordBatch,
+    names: &[&str],
+) -> Result<Option<Vec<Option<String>>>, String> {
     let Some(col) = names.iter().find_map(|n| batch.column_by_name(n)) else {
         return Ok(None);
     };
@@ -992,22 +1293,41 @@ fn optional_strings(batch: &RecordBatch, names: &[&str]) -> Result<Option<Vec<Op
 }
 
 fn required_strings(batch: &RecordBatch, name: &str) -> Result<Vec<String>, String> {
-    let col = batch.column_by_name(name).ok_or_else(|| format!("{name} missing"))?;
-    decode_strings(col)?.into_iter().map(|v| v.ok_or_else(|| format!("{name} null"))).collect()
+    let col = batch
+        .column_by_name(name)
+        .ok_or_else(|| format!("{name} missing"))?;
+    decode_strings(col)?
+        .into_iter()
+        .map(|v| v.ok_or_else(|| format!("{name} null")))
+        .collect()
 }
 
 fn decode_strings(col: &dyn Array) -> Result<Vec<Option<String>>, String> {
     if let Some(a) = col.as_any().downcast_ref::<StringArray>() {
-        return Ok((0..a.len()).map(|i| (!a.is_null(i)).then(|| a.value(i).to_string())).collect());
+        return Ok((0..a.len())
+            .map(|i| (!a.is_null(i)).then(|| a.value(i).to_string()))
+            .collect());
     }
     if let Some(a) = col.as_any().downcast_ref::<LargeStringArray>() {
-        return Ok((0..a.len()).map(|i| (!a.is_null(i)).then(|| a.value(i).to_string())).collect());
+        return Ok((0..a.len())
+            .map(|i| (!a.is_null(i)).then(|| a.value(i).to_string()))
+            .collect());
     }
     if let Some(a) = col.as_any().downcast_ref::<DictionaryArray<Int32Type>>() {
-        let dict = a.values().as_any().downcast_ref::<StringArray>().ok_or_else(|| "dictionary values".to_string())?;
+        let dict = a
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| "dictionary values".to_string())?;
         let keys = a.keys();
         return Ok((0..a.len())
-            .map(|i| if a.is_null(i) { None } else { Some(dict.value(keys.value(i) as usize).to_string()) })
+            .map(|i| {
+                if a.is_null(i) {
+                    None
+                } else {
+                    Some(dict.value(keys.value(i) as usize).to_string())
+                }
+            })
             .collect());
     }
     Err(format!("unsupported string {}", col.data_type()))
@@ -1021,34 +1341,63 @@ fn optional_i64(batch: &RecordBatch, names: &[&str]) -> Result<Option<Vec<Option
 }
 
 fn required_i64(batch: &RecordBatch, name: &str) -> Result<Vec<i64>, String> {
-    let col = batch.column_by_name(name).ok_or_else(|| format!("{name} missing"))?;
-    decode_i64(col)?.into_iter().map(|v| v.ok_or_else(|| format!("{name} null"))).collect()
+    let col = batch
+        .column_by_name(name)
+        .ok_or_else(|| format!("{name} missing"))?;
+    decode_i64(col)?
+        .into_iter()
+        .map(|v| v.ok_or_else(|| format!("{name} null")))
+        .collect()
 }
 
 fn decode_i64(col: &dyn Array) -> Result<Vec<Option<i64>>, String> {
     if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
-        return Ok((0..a.len()).map(|i| (!a.is_null(i)).then(|| a.value(i))).collect());
+        return Ok((0..a.len())
+            .map(|i| (!a.is_null(i)).then(|| a.value(i)))
+            .collect());
     }
     if let Some(a) = col.as_any().downcast_ref::<Int32Array>() {
-        return Ok((0..a.len()).map(|i| (!a.is_null(i)).then(|| i64::from(a.value(i)))).collect());
+        return Ok((0..a.len())
+            .map(|i| (!a.is_null(i)).then(|| i64::from(a.value(i))))
+            .collect());
     }
     Err(format!("unsupported int {}", col.data_type()))
 }
 
-fn optional_numbers(batch: &RecordBatch, names: &[&str]) -> Result<Option<Vec<Option<String>>>, String> {
+fn optional_numbers(
+    batch: &RecordBatch,
+    names: &[&str],
+) -> Result<Option<Vec<Option<String>>>, String> {
     let Some(col) = names.iter().find_map(|n| batch.column_by_name(n)) else {
         return Ok(None);
     };
     if let Some(a) = col.as_any().downcast_ref::<StringArray>() {
-        return Ok(Some((0..a.len()).map(|i| (!a.is_null(i)).then(|| a.value(i).to_string())).collect()));
+        return Ok(Some(
+            (0..a.len())
+                .map(|i| (!a.is_null(i)).then(|| a.value(i).to_string()))
+                .collect(),
+        ));
     }
     if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
-        return Ok(Some((0..a.len()).map(|i| (!a.is_null(i)).then(|| format!("{}", a.value(i)))).collect()));
+        return Ok(Some(
+            (0..a.len())
+                .map(|i| (!a.is_null(i)).then(|| format!("{}", a.value(i))))
+                .collect(),
+        ));
     }
     if let Some(a) = col.as_any().downcast_ref::<Float32Array>() {
-        return Ok(Some((0..a.len()).map(|i| (!a.is_null(i)).then(|| format!("{}", a.value(i)))).collect()));
+        return Ok(Some(
+            (0..a.len())
+                .map(|i| (!a.is_null(i)).then(|| format!("{}", a.value(i))))
+                .collect(),
+        ));
     }
-    Ok(Some(decode_i64(col)?.into_iter().map(|v| v.map(|n| n.to_string())).collect()))
+    Ok(Some(
+        decode_i64(col)?
+            .into_iter()
+            .map(|v| v.map(|n| n.to_string()))
+            .collect(),
+    ))
 }
 
 fn optional_bool(batch: &RecordBatch, names: &[&str]) -> Result<Option<Vec<Option<bool>>>, String> {
@@ -1058,7 +1407,11 @@ fn optional_bool(batch: &RecordBatch, names: &[&str]) -> Result<Option<Vec<Optio
     let Some(a) = col.as_any().downcast_ref::<BooleanArray>() else {
         return Err(format!("unsupported bool {}", col.data_type()));
     };
-    Ok(Some((0..a.len()).map(|i| (!a.is_null(i)).then(|| a.value(i))).collect()))
+    Ok(Some(
+        (0..a.len())
+            .map(|i| (!a.is_null(i)).then(|| a.value(i)))
+            .collect(),
+    ))
 }
 
 fn opt_strings(values: Vec<Option<String>>) -> std::sync::Arc<dyn Array> {
@@ -1089,7 +1442,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn safe_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 80 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    !id.is_empty()
+        && id.len() <= 80
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 fn clip(body: &str) -> String {
@@ -1138,20 +1495,41 @@ fn vendor_bytes(rows: &[VendorRow]) -> Result<Vec<u8>, String> {
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
-            std::sync::Arc::new(StringArray::from(rows.iter().map(|r| r.event_type.clone()).collect::<Vec<_>>())),
-            std::sync::Arc::new(Int64Array::from(rows.iter().map(|r| r.t).collect::<Vec<_>>())),
-            std::sync::Arc::new(Float64Array::from(rows.iter().map(|r| r.price).collect::<Vec<_>>())),
-            std::sync::Arc::new(Float64Array::from(rows.iter().map(|r| r.size).collect::<Vec<_>>())),
-            std::sync::Arc::new(StringArray::from(rows.iter().map(|r| r.side.clone()).collect::<Vec<_>>())),
-            std::sync::Arc::new(StringArray::from(rows.iter().map(|r| r.trade_id.clone()).collect::<Vec<_>>())),
-            std::sync::Arc::new(BooleanArray::from(rows.iter().map(|r| r.is_reseed).collect::<Vec<_>>())),
-            std::sync::Arc::new(StringArray::from(rows.iter().map(|r| r.bids.clone()).collect::<Vec<_>>())),
-            std::sync::Arc::new(StringArray::from(rows.iter().map(|r| r.asks.clone()).collect::<Vec<_>>())),
+            std::sync::Arc::new(StringArray::from(
+                rows.iter()
+                    .map(|r| r.event_type.clone())
+                    .collect::<Vec<_>>(),
+            )),
+            std::sync::Arc::new(Int64Array::from(
+                rows.iter().map(|r| r.t).collect::<Vec<_>>(),
+            )),
+            std::sync::Arc::new(Float64Array::from(
+                rows.iter().map(|r| r.price).collect::<Vec<_>>(),
+            )),
+            std::sync::Arc::new(Float64Array::from(
+                rows.iter().map(|r| r.size).collect::<Vec<_>>(),
+            )),
+            std::sync::Arc::new(StringArray::from(
+                rows.iter().map(|r| r.side.clone()).collect::<Vec<_>>(),
+            )),
+            std::sync::Arc::new(StringArray::from(
+                rows.iter().map(|r| r.trade_id.clone()).collect::<Vec<_>>(),
+            )),
+            std::sync::Arc::new(BooleanArray::from(
+                rows.iter().map(|r| r.is_reseed).collect::<Vec<_>>(),
+            )),
+            std::sync::Arc::new(StringArray::from(
+                rows.iter().map(|r| r.bids.clone()).collect::<Vec<_>>(),
+            )),
+            std::sync::Arc::new(StringArray::from(
+                rows.iter().map(|r| r.asks.clone()).collect::<Vec<_>>(),
+            )),
         ],
     )
     .map_err(|err| err.to_string())?;
     let mut cursor = std::io::Cursor::new(Vec::new());
-    let mut writer = ArrowWriter::try_new(&mut cursor, schema, None).map_err(|err| err.to_string())?;
+    let mut writer =
+        ArrowWriter::try_new(&mut cursor, schema, None).map_err(|err| err.to_string())?;
     writer.write(&batch).map_err(|err| err.to_string())?;
     writer.close().map_err(|err| err.to_string())?;
     Ok(cursor.into_inner())
@@ -1256,8 +1634,14 @@ mod tests {
         assert!(!report.receive_timestamp_present);
         let events = engine_events_from(&rows, &meta());
         assert!(matches!(events[0].kind, EventKind::Snapshot { .. }));
-        assert!(matches!(events[1].kind, EventKind::Delta { side_bid: true, .. }));
-        assert!(matches!(events.last().unwrap().kind, EventKind::Resolved { .. }));
+        assert!(matches!(
+            events[1].kind,
+            EventKind::Delta { side_bid: true, .. }
+        ));
+        assert!(matches!(
+            events.last().unwrap().kind,
+            EventKind::Resolved { .. }
+        ));
         let again = engine_events_from(&rows, &meta());
         assert_eq!(events, again);
     }
@@ -1273,9 +1657,17 @@ mod tests {
         assert_eq!(report.snapshot_mismatches, 0);
         assert_eq!(report.omitted_between_snapshots, 1);
         assert!(report.gaps.iter().any(|g| g.contains("without a delta")));
-        let adopted = levels_of(Some(r#"[{"price":0.62,"size":7}]"#), Some(r#"[{"price":0.63,"size":8}]"#)).unwrap();
+        let adopted = levels_of(
+            Some(r#"[{"price":0.62,"size":7}]"#),
+            Some(r#"[{"price":0.63,"size":8}]"#),
+        )
+        .unwrap();
         let mut book = Book::default();
-        let (bids, asks) = levels_of(Some(r#"[{"price":0.62,"size":10}]"#), Some(r#"[{"price":0.63,"size":8}]"#)).unwrap();
+        let (bids, asks) = levels_of(
+            Some(r#"[{"price":0.62,"size":10}]"#),
+            Some(r#"[{"price":0.63,"size":8}]"#),
+        )
+        .unwrap();
         book.bids = bids;
         book.asks = asks;
         assert_ne!((book.bids, book.asks), adopted);
@@ -1285,7 +1677,8 @@ mod tests {
     fn a_delta_that_misses_the_next_snapshot_is_not_patched() {
         let mut rows = sample_rows();
         rows[1].size = Some(1.0);
-        let (normalized, _) = normalize_source(&vendor_bytes(&rows).unwrap(), &meta(), "abc").unwrap();
+        let (normalized, _) =
+            normalize_source(&vendor_bytes(&rows).unwrap(), &meta(), "abc").unwrap();
         let report = replay_rows(&normalized);
         assert_eq!(report.snapshot_mismatches, 1);
         assert_eq!(report.omitted_between_snapshots, 0);
@@ -1304,7 +1697,8 @@ mod tests {
             bids: None,
             asks: None,
         }];
-        let (normalized, _) = normalize_source(&vendor_bytes(&rows).unwrap(), &MarketMeta::default(), "abc").unwrap();
+        let (normalized, _) =
+            normalize_source(&vendor_bytes(&rows).unwrap(), &MarketMeta::default(), "abc").unwrap();
         let report = replay_rows(&normalized);
         assert_eq!(report.deltas_before_snapshot, 1);
         assert_eq!(report.snapshots, 0);
@@ -1314,17 +1708,33 @@ mod tests {
     #[tokio::test]
     async fn dry_run_does_not_download_and_refuses_a_large_quote() {
         let mut source = ScriptedL2 {
-            json: vec![Ok(json!({"ready": [{"market_id": "m-small", "rows": 10, "events": 10}], "rows_charged": 10, "pending": [], "coverage": {"data_start": 1}}))],
+            json: vec![Ok(
+                json!({"ready": [{"market_id": "m-small", "rows": 10, "events": 10}], "rows_charged": 10, "pending": [], "coverage": {"data_start": 1}}),
+            )],
             files: vec![Ok(vec![1, 2, 3])],
             json_calls: 0,
             file_calls: 0,
         };
-        let request = DryRequest { series_id: "btc-up-or-down-5m".into(), after_ms: 10, before_ms: 20, coalesce: false, max_rows: 100 };
+        let request = DryRequest {
+            series_id: "btc-up-or-down-5m".into(),
+            after_ms: 10,
+            before_ms: 20,
+            coalesce: false,
+            max_rows: 100,
+        };
         let quote = dry_run(&mut source, &request).await.unwrap();
         assert!(quote.download_allowed);
         assert_eq!(source.file_calls, 0);
         source.json.push(Ok(json!({"ready": [{"market_id": "m-big", "rows": 900000, "events": 900000, "url": "https://files.example/secret"}], "rows_charged": 900000})));
-        let large = dry_run(&mut source, &DryRequest { max_rows: 1000, ..request }).await.unwrap();
+        let large = dry_run(
+            &mut source,
+            &DryRequest {
+                max_rows: 1000,
+                ..request
+            },
+        )
+        .await
+        .unwrap();
         assert!(!large.download_allowed);
         assert_eq!(source.file_calls, 0);
     }
@@ -1362,7 +1772,10 @@ mod tests {
         let second = archive_market(&mut source, &request).await;
         assert_eq!(second.source_sha256, sha);
         assert_eq!(source.file_calls, 1);
-        let stored = fs::read(dir.join("v1/provider=marketlens/dataset=l2/market=m1/coalesce=1/source.parquet")).unwrap();
+        let stored = fs::read(
+            dir.join("v1/provider=marketlens/dataset=l2/market=m1/coalesce=1/source.parquet"),
+        )
+        .unwrap();
         assert_eq!(sha256_hex(&stored), sha.unwrap());
         let _ = fs::remove_dir_all(dir);
     }
@@ -1395,14 +1808,21 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/markets/m1/export"))
-            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0").set_body_string("slow"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "0")
+                    .set_body_string("slow"),
+            )
             .up_to_n_times(1)
             .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/markets/m1/export"))
-            .respond_with(ResponseTemplate::new(302).insert_header("location", format!("{}/file.parquet", server.uri())))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/file.parquet", server.uri())),
+            )
             .expect(1)
             .mount(&server)
             .await;

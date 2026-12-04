@@ -240,9 +240,7 @@ pub fn accounting_state(
     exchange_accepted: bool,
 ) -> &'static str {
     if confirmed_shares > Decimal::ZERO {
-        if order_shares > Decimal::ZERO
-            && confirmed_shares + quantity_tolerance() >= order_shares
-        {
+        if order_shares > Decimal::ZERO && confirmed_shares + quantity_tolerance() >= order_shares {
             "fully_confirmed"
         } else {
             "partially_confirmed"
@@ -257,7 +255,11 @@ pub fn accounting_state(
 }
 
 /// A confirmed fill is stored only when the trade's asset id is exactly the order token.
-pub fn confirmed_token_matches(order_token: &str, our_order_id: &str, trade: &ExchangeTrade) -> bool {
+pub fn confirmed_token_matches(
+    order_token: &str,
+    our_order_id: &str,
+    trade: &ExchangeTrade,
+) -> bool {
     let order_token = order_token.trim();
     if order_token.is_empty() {
         return false;
@@ -265,13 +267,19 @@ pub fn confirmed_token_matches(order_token: &str, our_order_id: &str, trade: &Ex
     if trade.taker_order_id == our_order_id {
         return trade.asset_id.trim() == order_token;
     }
-    trade.maker_orders.iter().any(|order| {
-        order.order_id == our_order_id && order.asset_id.trim() == order_token
-    })
+    trade
+        .maker_orders
+        .iter()
+        .any(|order| order.order_id == our_order_id && order.asset_id.trim() == order_token)
 }
 
 /// The same live POST is never sent again. A retry may proceed only after manual resolution.
-pub fn live_retry_blocked(operating_mode: &str, status: &str, accounting: &str, post_resolution: Option<&str>) -> bool {
+pub fn live_retry_blocked(
+    operating_mode: &str,
+    status: &str,
+    accounting: &str,
+    post_resolution: Option<&str>,
+) -> bool {
     let unresolved = operating_mode == "live_trading"
         && (matches!(accounting, "unknown" | "awaiting_confirmation")
             || post_resolution == Some("needs_review"));
@@ -334,7 +342,14 @@ pub fn inventory_findings(
 mod tests {
     use super::*;
 
-    fn trade(id: &str, status: &str, order: &str, side_buy: bool, size: &str, price: &str) -> ExchangeTrade {
+    fn trade(
+        id: &str,
+        status: &str,
+        order: &str,
+        side_buy: bool,
+        size: &str,
+        price: &str,
+    ) -> ExchangeTrade {
         ExchangeTrade {
             trade_id: id.into(),
             status: status.into(),
@@ -372,7 +387,10 @@ mod tests {
     #[test]
     fn full_sell_realizes_pnl_and_closes() {
         let mut ledger = FillLedger::default();
-        ledger.apply("yes", &book(&trade("b", "confirmed", "order-1", true, "10", "0.40")));
+        ledger.apply(
+            "yes",
+            &book(&trade("b", "confirmed", "order-1", true, "10", "0.40")),
+        );
         let sell = book(&trade("s", "confirmed", "order-1", false, "10", "0.55"));
         assert_eq!(ledger.apply("yes", &sell), ApplyEffect::ClosedFlat);
         let lot = ledger.lot("yes");
@@ -384,8 +402,14 @@ mod tests {
     #[test]
     fn partial_buy_and_partial_sell() {
         let mut ledger = FillLedger::default();
-        ledger.apply("yes", &book(&trade("b1", "confirmed", "order-1", true, "4", "0.40")));
-        ledger.apply("yes", &book(&trade("b2", "confirmed", "order-1", true, "6", "0.50")));
+        ledger.apply(
+            "yes",
+            &book(&trade("b1", "confirmed", "order-1", true, "4", "0.40")),
+        );
+        ledger.apply(
+            "yes",
+            &book(&trade("b2", "confirmed", "order-1", true, "6", "0.50")),
+        );
         assert_eq!(ledger.lot("yes").shares.to_string(), "10");
         assert_eq!(ledger.lot("yes").avg().to_string(), "0.46");
         let sell = book(&trade("s", "confirmed", "order-1", false, "4", "0.70"));
@@ -402,17 +426,27 @@ mod tests {
         let first = book(&trade("t", "confirmed", "order-1", true, "5", "0.42"));
         assert_eq!(ledger.apply("yes", &first), ApplyEffect::Booked);
         assert_eq!(ledger.apply("yes", &first), ApplyEffect::Duplicate);
-        ledger.apply("yes", &book(&trade("t2", "confirmed", "order-1", true, "1", "0.43")));
+        ledger.apply(
+            "yes",
+            &book(&trade("t2", "confirmed", "order-1", true, "1", "0.43")),
+        );
         assert_eq!(ledger.lot("yes").shares.to_string(), "6");
     }
 
     #[test]
     fn matched_status_does_not_book_and_failed_does_not_book() {
-        let pending = bookable_from_trade("order-1", &trade("t", "MATCHED", "order-1", true, "5", "0.4"));
+        let pending = bookable_from_trade(
+            "order-1",
+            &trade("t", "MATCHED", "order-1", true, "5", "0.4"),
+        );
         assert!(matches!(pending, TradeDisposition::Pending { .. }));
-        let mined = bookable_from_trade("order-1", &trade("t", "mined", "order-1", true, "5", "0.4"));
+        let mined =
+            bookable_from_trade("order-1", &trade("t", "mined", "order-1", true, "5", "0.4"));
         assert!(matches!(mined, TradeDisposition::Pending { .. }));
-        let failed = bookable_from_trade("order-1", &trade("t", "FAILED", "order-1", true, "5", "0.4"));
+        let failed = bookable_from_trade(
+            "order-1",
+            &trade("t", "FAILED", "order-1", true, "5", "0.4"),
+        );
         assert!(matches!(failed, TradeDisposition::Failed { .. }));
     }
 
@@ -448,7 +482,10 @@ mod tests {
     #[test]
     fn cancel_keeps_partial_fill() {
         let mut ledger = FillLedger::default();
-        ledger.apply("yes", &book(&trade("t", "confirmed", "order-1", true, "2", "0.25")));
+        ledger.apply(
+            "yes",
+            &book(&trade("t", "confirmed", "order-1", true, "2", "0.25")),
+        );
         assert!(books_onto_position("exchange_confirmed"));
         assert!(!books_onto_position("legacy_walk_book"));
         assert_eq!(ledger.lot("yes").shares.to_string(), "2");
@@ -457,8 +494,14 @@ mod tests {
     #[test]
     fn oversell_does_not_invent_a_negative_balance() {
         let mut ledger = FillLedger::default();
-        ledger.apply("yes", &book(&trade("b", "confirmed", "order-1", true, "2", "0.40")));
-        let effect = ledger.apply("yes", &book(&trade("s", "confirmed", "order-1", false, "5", "0.80")));
+        ledger.apply(
+            "yes",
+            &book(&trade("b", "confirmed", "order-1", true, "2", "0.40")),
+        );
+        let effect = ledger.apply(
+            "yes",
+            &book(&trade("s", "confirmed", "order-1", false, "5", "0.80")),
+        );
         assert_eq!(effect, ApplyEffect::RejectedOversell);
         assert_eq!(ledger.lot("yes").shares.to_string(), "2");
         assert!(!ledger.seen("s"));
@@ -466,15 +509,25 @@ mod tests {
 
     #[test]
     fn unrealized_uses_mark_not_average() {
-        let pnl = unrealized_pnl(Decimal::new(10, 0), Decimal::new(40, 2), Decimal::new(55, 2));
+        let pnl = unrealized_pnl(
+            Decimal::new(10, 0),
+            Decimal::new(40, 2),
+            Decimal::new(55, 2),
+        );
         assert_eq!(pnl, Decimal::new(15, 1));
     }
 
     #[test]
     fn yes_and_no_are_separate_lots() {
         let mut ledger = FillLedger::default();
-        ledger.apply("yes", &book(&trade("a", "confirmed", "order-1", true, "3", "0.40")));
-        ledger.apply("no", &book(&trade("b", "confirmed", "order-1", true, "7", "0.60")));
+        ledger.apply(
+            "yes",
+            &book(&trade("a", "confirmed", "order-1", true, "3", "0.40")),
+        );
+        ledger.apply(
+            "no",
+            &book(&trade("b", "confirmed", "order-1", true, "7", "0.60")),
+        );
         assert_eq!(ledger.lot("yes").shares.to_string(), "3");
         assert_eq!(ledger.lot("no").shares.to_string(), "7");
     }
@@ -506,8 +559,14 @@ mod tests {
         let ten = Decimal::new(10, 0);
         let almost = Decimal::new(999, 2);
         let short = Decimal::new(998, 2);
-        assert_eq!(accounting_state(ten, ten, false, false, true), "fully_confirmed");
-        assert_eq!(accounting_state(ten, almost, false, false, true), "fully_confirmed");
+        assert_eq!(
+            accounting_state(ten, ten, false, false, true),
+            "fully_confirmed"
+        );
+        assert_eq!(
+            accounting_state(ten, almost, false, false, true),
+            "fully_confirmed"
+        );
         assert_eq!(
             accounting_state(ten, short, false, false, true),
             "partially_confirmed"
@@ -547,7 +606,12 @@ mod tests {
 
     #[test]
     fn unresolved_live_post_blocks_retry_until_manual_resolution() {
-        assert!(live_retry_blocked("live_trading", "unknown", "unknown", Some("needs_review")));
+        assert!(live_retry_blocked(
+            "live_trading",
+            "unknown",
+            "unknown",
+            Some("needs_review")
+        ));
         assert!(live_retry_blocked(
             "live_trading",
             "filled",
@@ -560,7 +624,12 @@ mod tests {
             "not_confirmed",
             Some("deemed_not_sent")
         ));
-        assert!(!live_retry_blocked("paper_trading", "filled", "fully_confirmed", None));
+        assert!(!live_retry_blocked(
+            "paper_trading",
+            "filled",
+            "fully_confirmed",
+            None
+        ));
     }
 
     #[test]

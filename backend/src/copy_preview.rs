@@ -215,7 +215,8 @@ pub fn simulate_copy_preview(
                     match capped_copy_notional(&mode, event.notional_usd, &limits) {
                         Ok(notional) => {
                             final_notional = Some(notional);
-                            let submin = params.paper_trading && params.allow_subminimum_paper_trades;
+                            let submin =
+                                params.paper_trading && params.allow_subminimum_paper_trades;
                             let exchange_floor = if submin {
                                 if params.min_order_usd > Decimal::ZERO {
                                     params.min_order_usd
@@ -237,8 +238,7 @@ pub fn simulate_copy_preview(
                                     reason = Some("capped_by_budget_or_risk".into());
                                 }
                             }
-                            if notional < exchange_floor || (submin && notional <= Decimal::ZERO)
-                            {
+                            if notional < exchange_floor || (submin && notional <= Decimal::ZERO) {
                                 result = "rejected".into();
                                 reason = Some(RejectReason::BelowMinimum.as_str().into());
                                 final_notional = None;

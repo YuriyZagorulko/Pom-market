@@ -12,8 +12,8 @@ use crate::strategy_analytics::{
     build_overview, equity_series, list_activity, list_positions, resolve_period,
 };
 use crate::strategy_performance::{
-    build_performance_dashboard, compute_execution_stats, list_key_events, list_performance_positions,
-    position_history, PerformancePositionQuery,
+    build_performance_dashboard, compute_execution_stats, list_key_events,
+    list_performance_positions, position_history, PerformancePositionQuery,
 };
 
 #[derive(Deserialize)]
@@ -114,9 +114,7 @@ pub async fn activity(
     let page = q.page.unwrap_or(1).max(1);
     let from = q.parse_from();
     let to = q.parse_to_exclusive();
-    let activity_type = q
-        .filter_activity_type()
-        .or_else(|| q.filter_side());
+    let activity_type = q.filter_activity_type().or_else(|| q.filter_side());
     let search = q.filter_q();
     let status = q.filter_status();
     let (items, total) = list_activity(
@@ -178,7 +176,7 @@ pub async fn performance(
         period.to.as_deref(),
     )
     .await
-        .map_err(map_analytics_error)?;
+    .map_err(map_analytics_error)?;
     Ok(Json(
         serde_json::to_value(body).unwrap_or(serde_json::json!({})),
     ))
@@ -260,7 +258,9 @@ pub async fn performance_key_events(
     )
     .await
     .map_err(map_analytics_error)?;
-    Ok(Json(serde_json::json!({ "items": items, "period": period.period })))
+    Ok(Json(
+        serde_json::json!({ "items": items, "period": period.period }),
+    ))
 }
 
 pub async fn performance_execution(
@@ -280,7 +280,9 @@ pub async fn performance_execution(
     )
     .await
     .map_err(map_analytics_error)?;
-    Ok(Json(serde_json::to_value(body).unwrap_or(serde_json::json!({}))))
+    Ok(Json(
+        serde_json::to_value(body).unwrap_or(serde_json::json!({})),
+    ))
 }
 
 pub async fn performance_position_history(
@@ -292,7 +294,9 @@ pub async fn performance_position_history(
     let items = position_history(&state.pool.get(), user.id, id, &token_id)
         .await
         .map_err(map_analytics_error)?;
-    Ok(Json(serde_json::json!({ "items": items, "token_id": token_id })))
+    Ok(Json(
+        serde_json::json!({ "items": items, "token_id": token_id }),
+    ))
 }
 
 fn map_analytics_error(err: impl std::fmt::Display) -> ApiError {

@@ -1,8 +1,8 @@
 //! Polymarket Data API analytics cache for source traders (profile page).
 
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
-use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -13,8 +13,7 @@ use crate::polymarket::http::PublicClient;
 use crate::security::redact;
 
 pub const PNL_CHART_LABEL: &str = "Economic PnL (Polymarket Data API)";
-pub const MARKETS_TRADED_LABEL: &str =
-    "Unique markets (`user-stats.trades`, not fill count)";
+pub const MARKETS_TRADED_LABEL: &str = "Unique markets (`user-stats.trades`, not fill count)";
 
 pub const REFRESH_TRADE_PAGES: u32 = 8;
 pub const BACKFILL_TRADE_PAGES_PER_TICK: u32 = 25;
@@ -275,12 +274,11 @@ pub async fn sync_trader(
     source_trader_id: Uuid,
 ) -> anyhow::Result<()> {
     let mut tx = begin_as(pool, None, "worker").await?;
-    let row: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT t.user_id, t.wallet_address FROM source_traders t WHERE t.id = $1",
-    )
-    .bind(source_trader_id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let row: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT t.user_id, t.wallet_address FROM source_traders t WHERE t.id = $1")
+            .bind(source_trader_id)
+            .fetch_optional(&mut *tx)
+            .await?;
     let Some((user_id, wallet)) = row else {
         tx.rollback().await?;
         return Ok(());
@@ -317,9 +315,14 @@ pub async fn sync_trader(
 
     let activity_backfill_done = load_activity_backfill_complete(pool, source_trader_id).await?;
     if activity_backfill_done {
-        if let Err(e) =
-            sync_activity_incremental(pool, client, source_trader_id, &wallet, REFRESH_ACTIVITY_PAGES)
-                .await
+        if let Err(e) = sync_activity_incremental(
+            pool,
+            client,
+            source_trader_id,
+            &wallet,
+            REFRESH_ACTIVITY_PAGES,
+        )
+        .await
         {
             err.get_or_insert(redact(&e.to_string()));
         }
@@ -409,7 +412,10 @@ async fn sync_profile_stats(
     user_id: Uuid,
     wallet: &str,
 ) -> anyhow::Result<()> {
-    let body = client.user_stats(wallet).await.map_err(anyhow::Error::msg)?;
+    let body = client
+        .user_stats(wallet)
+        .await
+        .map_err(anyhow::Error::msg)?;
     let mut tx = begin_as(pool, None, "worker").await?;
     sqlx::query(
         "UPDATE source_trader_analytics_sync SET profile_stats = $2, sync_phase = 'trades_incremental', updated_at = now()
@@ -431,7 +437,10 @@ async fn sync_user_volume(
     user_id: Uuid,
     wallet: &str,
 ) -> anyhow::Result<()> {
-    let body = client.user_volume(wallet).await.map_err(anyhow::Error::msg)?;
+    let body = client
+        .user_volume(wallet)
+        .await
+        .map_err(anyhow::Error::msg)?;
     let mut tx = begin_as(pool, None, "worker").await?;
     sqlx::query(
         "UPDATE source_trader_analytics_sync SET volume_stats = $2, updated_at = now()
@@ -476,10 +485,11 @@ async fn upsert_pnl_points(
         .unwrap_or_default();
     let mut tx = begin_as(pool, None, "worker").await?;
     for p in points {
-        let ts = p
-            .get("timestamp")
-            .and_then(|v| v.as_i64())
-            .or_else(|| p.get("timestamp").and_then(|v| v.as_u64()).map(|u| u as i64));
+        let ts = p.get("timestamp").and_then(|v| v.as_i64()).or_else(|| {
+            p.get("timestamp")
+                .and_then(|v| v.as_u64())
+                .map(|u| u as i64)
+        });
         let Some(ts) = ts else {
             continue;
         };
@@ -530,7 +540,10 @@ async fn sync_positions(
     user_id: Uuid,
     wallet: &str,
 ) -> anyhow::Result<()> {
-    let rows = client.positions_v2(wallet).await.map_err(anyhow::Error::msg)?;
+    let rows = client
+        .positions_v2(wallet)
+        .await
+        .map_err(anyhow::Error::msg)?;
     let (open, redeemable): (Vec<Value>, Vec<Value>) = rows.into_iter().partition(|r| {
         !r.get("redeemable")
             .and_then(|v| v.as_bool())
@@ -944,20 +957,27 @@ pub async fn build_dashboard(
     .bind(user_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let trade_cache: Option<(i64, Option<DateTime<Utc>>, Option<DateTime<Utc>>, Option<Decimal>)> =
-        sqlx::query_as(
-            "SELECT COUNT(*)::bigint, MIN(event_ts), MAX(event_ts), SUM(notional_usd)
+    let trade_cache: Option<(
+        i64,
+        Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+        Option<Decimal>,
+    )> = sqlx::query_as(
+        "SELECT COUNT(*)::bigint, MIN(event_ts), MAX(event_ts), SUM(notional_usd)
              FROM source_trader_analytics_trades WHERE source_trader_id = $1",
-        )
-        .bind(source_trader_id)
-        .fetch_optional(&mut *tx)
-        .await?;
+    )
+    .bind(source_trader_id)
+    .fetch_optional(&mut *tx)
+    .await?;
     let metrics = aggregate_period_metrics(&mut tx, source_trader_id, start, end).await?;
     let pnl_interval = pnl_interval_for_period(&label);
     let pnl_points = load_pnl_chart(&mut tx, source_trader_id, pnl_interval, start, end).await?;
     tx.commit().await?;
 
-    let profile = sync.as_ref().map(|s| s.profile_stats.clone()).unwrap_or(json!({}));
+    let profile = sync
+        .as_ref()
+        .map(|s| s.profile_stats.clone())
+        .unwrap_or(json!({}));
     let markets = profile_stats_markets(&profile);
     let join = profile_join_date(&profile);
     let volume = profile_stats_volume(&profile);
@@ -1018,10 +1038,14 @@ struct SyncRow {
 
 fn build_trades_sync(
     sync: Option<&SyncRow>,
-    cache: Option<(i64, Option<DateTime<Utc>>, Option<DateTime<Utc>>, Option<Decimal>)>,
+    cache: Option<(
+        i64,
+        Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+        Option<Decimal>,
+    )>,
 ) -> Value {
-    let (cached_count, oldest, newest, local_notional_sum) =
-        cache.unwrap_or((0, None, None, None));
+    let (cached_count, oldest, newest, local_notional_sum) = cache.unwrap_or((0, None, None, None));
     let backfill_complete = sync.map(|s| s.trades_backfill_complete).unwrap_or(false);
     let has_cursor = sync
         .as_ref()
@@ -1030,7 +1054,10 @@ fn build_trades_sync(
     let mut map = serde_json::Map::new();
     map.insert("cached_trades_count".into(), json!(cached_count));
     map.insert("backfill_complete".into(), json!(backfill_complete));
-    map.insert("has_more_trades".into(), json!(!backfill_complete && has_cursor));
+    map.insert(
+        "has_more_trades".into(),
+        json!(!backfill_complete && has_cursor),
+    );
     map.insert(
         "stop_reason".into(),
         json!(sync.and_then(|s| s.trades_backfill_stop_reason.clone())),
@@ -1247,17 +1274,15 @@ pub async fn list_trades(
         .as_deref()
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|d| d.with_timezone(&Utc));
-    let to_ts = q
-        .to
-        .as_deref()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|d| d.with_timezone(&Utc));
+    let to_ts =
+        q.to.as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc));
     let side = q.side.as_deref().map(|s| s.to_ascii_lowercase());
-    let pattern = q
-        .q
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| format!("%{}%", s.trim()));
+    let pattern =
+        q.q.as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!("%{}%", s.trim()));
 
     let items: Vec<TradeListRow> = sqlx::query_as(
         "SELECT event_ts, side, market_title, outcome, price, size_shares, notional_usd, tx_hash, market_slug, token_id
@@ -1434,9 +1459,7 @@ fn profile_stats_volume(profile: &Value) -> Option<Decimal> {
 }
 
 fn sync_positions_summary(sync: Option<&SyncRow>) -> (Value, Value, Value) {
-    let open = sync
-        .map(|s| s.positions_open.clone())
-        .unwrap_or(json!([]));
+    let open = sync.map(|s| s.positions_open.clone()).unwrap_or(json!([]));
     let redeemable = sync
         .map(|s| s.positions_redeemable.clone())
         .unwrap_or(json!([]));
@@ -1561,7 +1584,13 @@ mod tests {
 
     #[test]
     fn backfill_stop_reason_labels() {
-        assert_eq!(backfill_stop_reason(IngestStopReason::PageLimit), Some("page_limit"));
-        assert_eq!(backfill_stop_reason(IngestStopReason::ApiEnd), Some("api_end"));
+        assert_eq!(
+            backfill_stop_reason(IngestStopReason::PageLimit),
+            Some("page_limit")
+        );
+        assert_eq!(
+            backfill_stop_reason(IngestStopReason::ApiEnd),
+            Some("api_end")
+        );
     }
 }

@@ -3,8 +3,8 @@
 //! `pg_try_advisory_lock` does not wait, so two segments cannot deadlock.
 //! The connection is closed on drop, including after a panic, and PostgreSQL then releases the lock.
 
-use sqlx::{PgPool, Postgres};
 use sqlx::pool::PoolConnection;
+use sqlx::{PgPool, Postgres};
 use uuid::Uuid;
 
 pub fn segment_lock_key(id: Uuid) -> i64 {
@@ -32,19 +32,28 @@ impl SegmentGuard {
                 .map_err(|err| err.to_string())?;
             if !locked {
                 for held in keys.iter().rev() {
-                    let _ = sqlx::query("SELECT pg_advisory_unlock($1)").bind(held).execute(&mut *conn).await;
+                    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+                        .bind(held)
+                        .execute(&mut *conn)
+                        .await;
                 }
                 return Ok(None);
             }
             keys.push(key);
         }
-        Ok(Some(Self { conn: Some(conn), keys }))
+        Ok(Some(Self {
+            conn: Some(conn),
+            keys,
+        }))
     }
 
     pub async fn release(mut self) {
         if let Some(conn) = self.conn.as_mut() {
             for key in self.keys.iter().rev() {
-                let _ = sqlx::query("SELECT pg_advisory_unlock($1)").bind(key).execute(&mut **conn).await;
+                let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+                    .bind(key)
+                    .execute(&mut **conn)
+                    .await;
             }
         }
         self.keys.clear();

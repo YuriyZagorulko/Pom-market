@@ -172,8 +172,12 @@ async fn mode_independent_per_strategy() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body.to_string().contains(ACCOUNT_CREDENTIALS_REQUIRED_CODE));
-    let (_, b1) = api.get_raw(&format!("/api/v1/strategies/{s1}"), &token).await;
-    let (_, b2) = api.get_raw(&format!("/api/v1/strategies/{s2}"), &token).await;
+    let (_, b1) = api
+        .get_raw(&format!("/api/v1/strategies/{s1}"), &token)
+        .await;
+    let (_, b2) = api
+        .get_raw(&format!("/api/v1/strategies/{s2}"), &token)
+        .await;
     assert_eq!(b1["operating_mode"], "paper_trading");
     assert_eq!(b2["operating_mode"], "paper_trading");
 }

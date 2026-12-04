@@ -1,9 +1,9 @@
 //! Read-only universe eligibility checks (no mutations).
 
-use super::super::engine::{GdsmConfig, EngineState, MarketSnap};
+use super::super::engine::{EngineState, GdsmConfig, MarketSnap};
 use super::super::store::ListedMarket;
-use rust_decimal::Decimal;
 use super::codes;
+use rust_decimal::Decimal;
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct UniverseAddVerdict {
@@ -49,7 +49,10 @@ fn check_universe_add_inner(
     let mut reason_codes = Vec::new();
     let mut explanations = Vec::new();
 
-    if universe.iter().any(|m| m.condition_id == market.condition_id) {
+    if universe
+        .iter()
+        .any(|m| m.condition_id == market.condition_id)
+    {
         reason_codes.push(codes::UNIVERSE_DUPLICATE.into());
         explanations.push("Market already in universe".into());
         return UniverseAddVerdict {
@@ -59,12 +62,14 @@ fn check_universe_add_inner(
         };
     }
 
-    let already_here = state.markets.get(&market.condition_id).is_some_and(|m| {
-        m.yes_shares > Decimal::ZERO || m.no_shares > Decimal::ZERO
-    }) || state
-        .orders
-        .iter()
-        .any(|o| o.live() && o.condition_id == market.condition_id);
+    let already_here = state
+        .markets
+        .get(&market.condition_id)
+        .is_some_and(|m| m.yes_shares > Decimal::ZERO || m.no_shares > Decimal::ZERO)
+        || state
+            .orders
+            .iter()
+            .any(|o| o.live() && o.condition_id == market.condition_id);
 
     if cfg.max_concurrent_markets > 0 && !already_here {
         let active = active_market_count(state);
@@ -90,7 +95,12 @@ fn check_universe_add_inner(
         explanations.push("Not enough room for minimum clip".into());
     }
 
-    let pending_all: Decimal = state.orders.iter().filter(|o| o.live()).map(|o| o.reserved_usd).sum();
+    let pending_all: Decimal = state
+        .orders
+        .iter()
+        .filter(|o| o.live())
+        .map(|o| o.reserved_usd)
+        .sum();
     if state.unpaired_total() + pending_all + clip > cfg.max_unpaired_total_usd {
         reason_codes.push(codes::UNIVERSE_UNPAIRED_TOTAL.into());
         explanations.push("Adding would exceed max_unpaired_total_usd".into());
@@ -109,7 +119,10 @@ fn check_universe_add_inner(
     }
 }
 
-pub fn check_universe_remove_safe(condition_id: &str, state: &EngineState) -> UniverseRemoveVerdict {
+pub fn check_universe_remove_safe(
+    condition_id: &str,
+    state: &EngineState,
+) -> UniverseRemoveVerdict {
     let mut reason_codes = Vec::new();
     let mut explanations = Vec::new();
 
@@ -178,7 +191,10 @@ mod tests {
         let snap = crate::gdsm::selection::fixtures::rich_snap(1000);
         let v = check_universe_add(&market("c1"), &snap, &cfg, &state, &universe);
         assert!(!v.can_add);
-        assert!(v.reason_codes.iter().any(|c| c == codes::UNIVERSE_DUPLICATE));
+        assert!(v
+            .reason_codes
+            .iter()
+            .any(|c| c == codes::UNIVERSE_DUPLICATE));
     }
 
     #[test]
@@ -208,6 +224,7 @@ mod tests {
             id: "o1".into(),
             condition_id: "c1".into(),
             leg: crate::gdsm::Leg::Yes,
+            side: crate::gdsm::OrderSide::Buy,
             limit: Decimal::ONE,
             original_shares: Decimal::ONE,
             filled_shares: Decimal::ZERO,
@@ -220,6 +237,9 @@ mod tests {
         });
         let v = check_universe_remove_safe("c1", &state);
         assert!(!v.safe_to_remove);
-        assert!(v.reason_codes.iter().any(|c| c == codes::REMOVE_OPEN_ORDERS));
+        assert!(v
+            .reason_codes
+            .iter()
+            .any(|c| c == codes::REMOVE_OPEN_ORDERS));
     }
 }

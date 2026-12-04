@@ -8,8 +8,9 @@ use chrono::Utc;
 use pommarket::db::{connect, migrate};
 use pommarket::gdsm::fixtures::rich_snap;
 use pommarket::gdsm::{
-    add_market, apply_snaps, create_strategy, delete_strategy, list_strategies, set_status, CreateGdsm, EngineState,
-    Inventory, Leg, ListedMarket, OrderStatus, Persisted, QuoteMode, RestingOrder, SimMode,
+    add_market, apply_snaps, create_strategy, delete_strategy, list_strategies, set_status,
+    CreateGdsm, EngineState, Inventory, Leg, ListedMarket, OrderStatus, Persisted, QuoteMode,
+    RestingOrder, SimMode,
 };
 use rust_decimal::Decimal;
 use test_support::assert_all_test_database_urls;
@@ -21,14 +22,13 @@ async fn cleanup_strategy(migration: &sqlx::PgPool, strategy_id: Uuid) {
         .execute(migration)
         .await
         .ok();
-    let row: Option<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT user_id, trading_account_id FROM gdsm_strategies WHERE id = $1",
-    )
-    .bind(strategy_id)
-    .fetch_optional(migration)
-    .await
-    .ok()
-    .flatten();
+    let row: Option<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT user_id, trading_account_id FROM gdsm_strategies WHERE id = $1")
+            .bind(strategy_id)
+            .fetch_optional(migration)
+            .await
+            .ok()
+            .flatten();
     sqlx::query("DELETE FROM gdsm_strategies WHERE id = $1")
         .bind(strategy_id)
         .execute(migration)
@@ -48,7 +48,11 @@ async fn cleanup_strategy(migration: &sqlx::PgPool, strategy_id: Uuid) {
     }
 }
 
-async fn seed_paper(app: &sqlx::PgPool, migration: &sqlx::PgPool, running: bool) -> (Uuid, Uuid, String) {
+async fn seed_paper(
+    app: &sqlx::PgPool,
+    migration: &sqlx::PgPool,
+    running: bool,
+) -> (Uuid, Uuid, String) {
     let tag = Uuid::new_v4();
     let email = format!("gdsm-del-{tag}@example.com");
     let name = format!("gdsm-del-{tag}");
@@ -114,7 +118,9 @@ async fn boot() -> (sqlx::PgPool, sqlx::PgPool) {
     )
     .await
     .unwrap();
-    let app = connect(&env::var("APP_DATABASE_URL").unwrap()).await.unwrap();
+    let app = connect(&env::var("APP_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
     (app, migration)
 }
 
@@ -148,6 +154,7 @@ async fn delete_running_releases_reserved_capital() {
         id: "ord-y".into(),
         condition_id: snap.condition_id.clone(),
         leg: Leg::Yes,
+        side: pommarket::gdsm::OrderSide::Buy,
         limit: Decimal::ONE,
         original_shares: Decimal::ONE,
         filled_shares: Decimal::ZERO,
@@ -272,10 +279,9 @@ fn engine_with_yes_inventory() -> Persisted {
     let mut engine = EngineState::new(Decimal::from(10_000));
     engine.capital.invested = Decimal::from(5);
     engine.capital.available = Decimal::from(9_995);
-    engine.markets.insert(
-        "c-inv".into(),
-        Inventory::new("c-inv", "eg", "inv"),
-    );
+    engine
+        .markets
+        .insert("c-inv".into(), Inventory::new("c-inv", "eg", "inv"));
     engine.markets.get_mut("c-inv").unwrap().yes_shares = Decimal::from(10);
     engine.markets.get_mut("c-inv").unwrap().yes_cost = Decimal::from(5);
     Persisted {
@@ -316,13 +322,12 @@ async fn delete_allowed_with_only_open_orders_no_inventory() {
     let (app, migration) = boot().await;
     let (user, id, _name) = seed_paper(&app, &migration, true).await;
     delete_strategy(&app, user, id).await.unwrap();
-    let reserved: Decimal = sqlx::query_scalar(
-        "SELECT reserved_cash_usd FROM gdsm_strategies WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_one(&migration)
-    .await
-    .unwrap();
+    let reserved: Decimal =
+        sqlx::query_scalar("SELECT reserved_cash_usd FROM gdsm_strategies WHERE id = $1")
+            .bind(id)
+            .fetch_one(&migration)
+            .await
+            .unwrap();
     assert_eq!(reserved, Decimal::ZERO);
 }
 

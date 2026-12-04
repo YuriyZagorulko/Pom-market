@@ -41,10 +41,12 @@ impl SupervisorConfig {
         let repo_root = std::env::var("CAPTURE_REPO_ROOT")
             .map(PathBuf::from)
             .or_else(|_| std::env::current_dir().map_err(|e| e.to_string()))?;
-        let compose_rel = std::env::var("CAPTURE_COMPOSE_FILE").unwrap_or_else(|_| "docker-compose.capture.yml".into());
+        let compose_rel = std::env::var("CAPTURE_COMPOSE_FILE")
+            .unwrap_or_else(|_| "docker-compose.capture.yml".into());
         let compose_file = repo_root.join(compose_rel);
         Ok(Self {
-            bind: std::env::var("CAPTURE_SUPERVISOR_BIND").unwrap_or_else(|_| "127.0.0.1:9471".into()),
+            bind: std::env::var("CAPTURE_SUPERVISOR_BIND")
+                .unwrap_or_else(|_| "127.0.0.1:9471".into()),
             token: {
                 let token = std::env::var("CAPTURE_SUPERVISOR_TOKEN")
                     .map_err(|_| "CAPTURE_SUPERVISOR_TOKEN is required".to_string())?;
@@ -55,10 +57,13 @@ impl SupervisorConfig {
             },
             database_url: std::env::var("SUPERVISOR_DATABASE_URL")
                 .or_else(|_| std::env::var("WORKER_DATABASE_URL"))
-                .map_err(|_| "SUPERVISOR_DATABASE_URL or WORKER_DATABASE_URL is required".to_string())?,
+                .map_err(|_| {
+                    "SUPERVISOR_DATABASE_URL or WORKER_DATABASE_URL is required".to_string()
+                })?,
             repo_root,
             compose_file,
-            compose_project: std::env::var("CAPTURE_COMPOSE_PROJECT").unwrap_or_else(|_| "pom-market-capture".into()),
+            compose_project: std::env::var("CAPTURE_COMPOSE_PROJECT")
+                .unwrap_or_else(|_| "pom-market-capture".into()),
             reconcile_seconds: std::env::var("CAPTURE_SUPERVISOR_RECONCILE_SECONDS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -67,13 +72,19 @@ impl SupervisorConfig {
             disk_uuid: std::env::var("CLOB_CAPTURE_DISK_UUID")
                 .unwrap_or_else(|_| crate::clob_capture::PRODUCTION_DISK_UUID.into()),
             host_mount: PathBuf::from(
-                std::env::var("CLOB_CAPTURE_HOST_MOUNT").unwrap_or_else(|_| crate::clob_capture::PRODUCTION_HOST_MOUNT.into()),
+                std::env::var("CLOB_CAPTURE_HOST_MOUNT")
+                    .unwrap_or_else(|_| crate::clob_capture::PRODUCTION_HOST_MOUNT.into()),
             ),
             host_data_dir: PathBuf::from(
-                std::env::var("CLOB_CAPTURE_HOST_DATA").unwrap_or_else(|_| crate::clob_capture::PRODUCTION_HOST_DATA_DIR.into()),
+                std::env::var("CLOB_CAPTURE_HOST_DATA")
+                    .unwrap_or_else(|_| crate::clob_capture::PRODUCTION_HOST_DATA_DIR.into()),
             ),
-            disk_source: std::env::var("CLOB_CAPTURE_DISK_SOURCE").ok().filter(|s| !s.is_empty()),
-            hdd_script: std::env::var("CAPTURE_HDD_CHECK_SCRIPT").ok().map(PathBuf::from),
+            disk_source: std::env::var("CLOB_CAPTURE_DISK_SOURCE")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            hdd_script: std::env::var("CAPTURE_HDD_CHECK_SCRIPT")
+                .ok()
+                .map(PathBuf::from),
             db_retry_max_interval_secs: std::env::var("CAPTURE_SUPERVISOR_DB_RETRY_MAX_SECS")
                 .ok()
                 .and_then(|v| v.parse().ok())
