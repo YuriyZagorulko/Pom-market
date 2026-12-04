@@ -17,6 +17,11 @@ ENV_FILE="${ENV_FILE:-.env.production.example}"
 [[ -f "$COMPOSE_MAIN" ]] || fail "missing $COMPOSE_MAIN"
 [[ -f "$COMPOSE_CAPTURE" ]] || fail "missing $COMPOSE_CAPTURE"
 [[ -f "$ENV_FILE" ]] || fail "missing $ENV_FILE"
+
+# Services use env_file path `.env` (required). CI has no secrets file — use the example for config-only validation.
+if [[ ! -f .env ]]; then
+  cp "$ENV_FILE" .env
+fi
 command -v python3 >/dev/null || fail "python3 required"
 
 POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-validate-compose-check}"
