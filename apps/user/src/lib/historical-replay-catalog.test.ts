@@ -5,6 +5,7 @@ import {
   describeReplaySubmissionBlock,
   effectiveMarketPeriodMs,
   intersectPeriod,
+  preflightCoverageReasons,
   resolveTimeRange,
   submissionBlockMessage,
   type ReplayCatalogMarket,
@@ -28,10 +29,16 @@ function row(overrides: Partial<ReplayCatalogMarket> = {}): ReplayCatalogMarket 
 }
 
 describe("effectiveMarketPeriodMs", () => {
-  it("prefers segment timestamps when present", () => {
+  it("prefers catalog timestamps when both catalog and segment are present", () => {
     expect(
       effectiveMarketPeriodMs(row({ first_ms: 100, last_ms: 200, catalog_min_ms: 50, catalog_max_ms: 300 })),
-    ).toEqual({ first_ms: 100, last_ms: 200 });
+    ).toEqual({ first_ms: 50, last_ms: 300 });
+  });
+
+  it("ignores wider segment span than L2 catalog (preflight alignment)", () => {
+    expect(
+      effectiveMarketPeriodMs(row({ first_ms: 50, last_ms: 9_999, catalog_min_ms: 100, catalog_max_ms: 500 })),
+    ).toEqual({ first_ms: 100, last_ms: 500 });
   });
 
   it("falls back to catalog timestamps when segment aggregates are absent", () => {
@@ -93,6 +100,27 @@ describe("resolveTimeRange", () => {
     expect(resolved.blockReason).toBe("custom_outside");
     expect(resolved.from_ms).toBeUndefined();
   });
+
+  it("full overlap ends at catalog max when segment last_ms is later", () => {
+    const markets = [
+      row({ first_ms: 1_000, last_ms: 20_000, catalog_min_ms: 1_000, catalog_max_ms: 4_000 }),
+    ];
+    const resolved = resolveTimeRange(markets, "full", "", "");
+    expect(resolved.to_ms).toBe(4_000);
+    expect(resolved.from_ms).toBe(1_000);
+  });
+});
+
+describe("preflightCoverageReasons", () => {
+  it("matches backend end-of-period rejection when UI used segment bounds", () => {
+    const markets = [
+      row({ condition_id: "wide-seg", first_ms: 1_000, last_ms: 10_000, catalog_min_ms: 1_000, catalog_max_ms: 4_000 }),
+    ];
+    expect(preflightCoverageReasons(markets, 1_000, 10_000)).toEqual([
+      "wide-seg does not cover the end of the requested period",
+    ]);
+    expect(preflightCoverageReasons(markets, 1_000, 4_000)).toEqual([]);
+  });
 });
 
 describe("describeReplaySubmissionBlock", () => {
@@ -123,6 +151,34 @@ describe("describeReplaySubmissionBlock", () => {
     });
     expect(block.kind).toBe("ok");
     expect(intersectPeriod(chosen).first_ms).toBe(1);
+  });
+
+  it("blocks submit when resolved range still fails preflight coverage", () => {
+    const markets = [
+      row({
+        condition_id: "m1",
+        first_ms: 1_000,
+        last_ms: 10_000,
+        catalog_min_ms: 1_000,
+        catalog_max_ms: 4_000,
+      }),
+    ];
+    const chosen = markets.filter(canReplayMarket);
+    const timeRange = {
+      from_ms: 1_000,
+      to_ms: 10_000,
+      label: "forced bad range for test",
+    };
+    const block = describeReplaySubmissionBlock({
+      selectionMode: "pick",
+      catalog: markets,
+      selected: { m1: true },
+      chosenRows: chosen,
+      timeRange,
+      submitting: false,
+    });
+    expect(block.kind).toBe("custom_outside");
+    expect(submissionBlockMessage(block)).toMatch(/does not cover the end/);
   });
 
   it("reports submitting state", () => {

@@ -81,29 +81,84 @@ export function canReplayMarket(row: ReplayCatalogMarket) {
   return metadataBlockers(row).length === 0 && (row.backtest_ready ?? row.l2_ready);
 }
 
-/** Segment DB stats first; fall back to on-disk Parquet catalog bounds when segment aggregates are absent. */
-export function effectiveMarketPeriodMs(row: ReplayCatalogMarket): { first_ms?: number; last_ms?: number } {
-  const segmentOk =
-    row.first_ms != null &&
-    row.last_ms != null &&
-    Number.isFinite(row.first_ms) &&
-    Number.isFinite(row.last_ms) &&
-    row.last_ms >= row.first_ms;
-  if (segmentOk) {
-    return { first_ms: row.first_ms!, last_ms: row.last_ms! };
+function validPeriodBounds(
+  first?: number | null,
+  last?: number | null,
+): { first_ms: number; last_ms: number } | null {
+  if (
+    first == null ||
+    last == null ||
+    !Number.isFinite(first) ||
+    !Number.isFinite(last) ||
+    last < first
+  ) {
+    return null;
   }
-  const catFirst = row.catalog_min_ms;
-  const catLast = row.catalog_max_ms;
-  const catalogOk =
-    catFirst != null &&
-    catLast != null &&
-    Number.isFinite(catFirst) &&
-    Number.isFinite(catLast) &&
-    catLast >= catFirst;
-  if (catalogOk) {
-    return { first_ms: catFirst!, last_ms: catLast! };
+  return { first_ms: first, last_ms: last };
+}
+
+/**
+ * Replayable span for period pickers — matches backend `market_blockers` in
+ * `historical_backtest::execute` (Parquet catalog `min_ts_ms` / `max_ts_ms`).
+ * Postgres `first_ms` / `last_ms` can span non-L2 or stale segment rows and must not
+ * extend the UI period beyond catalog coverage.
+ */
+export function effectiveMarketPeriodMs(row: ReplayCatalogMarket): { first_ms?: number; last_ms?: number } {
+  const catalog = validPeriodBounds(row.catalog_min_ms, row.catalog_max_ms);
+  if (catalog) {
+    return catalog;
+  }
+  const segment = validPeriodBounds(row.first_ms, row.last_ms);
+  if (segment) {
+    return segment;
   }
   return { first_ms: undefined, last_ms: undefined };
+}
+
+/** Mirrors backend preflight period checks (catalog-backed bounds only). */
+export function preflightCoverageReasons(
+  markets: ReplayCatalogMarket[],
+  from_ms?: number,
+  to_ms?: number,
+): string[] {
+  const reasons: string[] = [];
+  for (const row of markets) {
+    const period = effectiveMarketPeriodMs(row);
+    if (from_ms != null) {
+      if (period.first_ms == null || period.first_ms > from_ms) {
+        reasons.push(`${row.condition_id} does not cover the start of the requested period`);
+      }
+    }
+    if (to_ms != null) {
+      if (period.last_ms == null || period.last_ms < to_ms) {
+        reasons.push(`${row.condition_id} does not cover the end of the requested period`);
+      }
+    }
+  }
+  return reasons;
+}
+
+/** Markets that limit the common replay window when there is no overlap. */
+export function overlapLimitingMarkets(rows: ReplayCatalogMarket[]): {
+  latestStart?: string;
+  earliestEnd?: string;
+} {
+  let latestStart: { id: string; first_ms: number } | undefined;
+  let earliestEnd: { id: string; last_ms: number } | undefined;
+  for (const row of rows) {
+    const period = effectiveMarketPeriodMs(row);
+    if (period.first_ms == null || period.last_ms == null) continue;
+    if (!latestStart || period.first_ms > latestStart.first_ms) {
+      latestStart = { id: row.condition_id, first_ms: period.first_ms };
+    }
+    if (!earliestEnd || period.last_ms < earliestEnd.last_ms) {
+      earliestEnd = { id: row.condition_id, last_ms: period.last_ms };
+    }
+  }
+  return {
+    latestStart: latestStart?.id,
+    earliestEnd: earliestEnd?.id,
+  };
 }
 
 export function intersectPeriod(rows: ReplayCatalogMarket[]): { first_ms?: number; last_ms?: number } {
@@ -144,8 +199,13 @@ export function resolveTimeRange(
   }
   const { first_ms, last_ms } = intersectPeriod(rows);
   if (first_ms == null || last_ms == null) {
+    const limits = overlapLimitingMarkets(rows);
+    const detail =
+      limits.latestStart && limits.earliestEnd
+        ? ` (${limits.latestStart} starts latest; ${limits.earliestEnd} ends earliest)`
+        : "";
     return {
-      label: "Selected markets have no overlapping recorded time range",
+      label: `Selected markets have no overlapping L2 catalog period${detail}`,
       blockReason: "no_overlap",
     };
   }
@@ -221,6 +281,17 @@ export function describeReplaySubmissionBlock(input: {
       return { kind: "custom_outside", label: input.timeRange.label };
     }
     return { kind: "no_historical_period", label: input.timeRange.label };
+  }
+  const coverage = preflightCoverageReasons(
+    input.chosenRows,
+    input.timeRange.from_ms,
+    input.timeRange.to_ms,
+  );
+  if (coverage.length > 0) {
+    return {
+      kind: "custom_outside",
+      label: coverage.slice(0, 3).join(" ") + (coverage.length > 3 ? ` (+${coverage.length - 3} more)` : ""),
+    };
   }
   return { kind: "ok" };
 }
