@@ -88,20 +88,26 @@ jobs:
             echo "cache_workspace=backend" >>"$GITHUB_OUTPUT"
           fi
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
       - name: Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: ${{ steps.build_ctx.outputs.cache_workspace }} -> target
 
-      - name: Cargo build (release)
+      - name: Cargo build in bookworm (glibc match for runtime image)
         run: |
           set -euo pipefail
-          cargo build --release --locked --manifest-path "${{ steps.build_ctx.outputs.manifest }}"
+          ROOT="${{ github.workspace }}"
+          CTX="${{ steps.build_ctx.outputs.path }}"
+          BACKEND="${ROOT}/${CTX}/backend"
+          RUST_IMAGE="rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86"
+          docker run --rm \
+            -v "${BACKEND}:/src" \
+            -w /src \
+            -e CARGO_BUILD_JOBS=2 \
+            "$RUST_IMAGE" \
+            cargo build --release --locked
           for b in pom-api pom-worker pom-clob-capture; do
-            test -x "${{ steps.build_ctx.outputs.path }}/backend/target/release/$b"
+            test -x "${BACKEND}/target/release/$b"
           done
 
       - name: Set up Docker Buildx
@@ -115,8 +121,10 @@ jobs:
           POM_BUILD_CONTEXT: ${{ steps.build_ctx.outputs.path }}
           REGISTRY_IMAGE: ${{ env.REGISTRY_IMAGE }}
           PULL_PLATFORM: ${{ env.PULL_PLATFORM }}
+        run: bash scripts/deploy/ci-build-backend-image.sh
+
+      - name: Validate compose image wiring
         run: |
-          bash scripts/deploy/ci-build-backend-image.sh
           set -a
           # shellcheck disable=SC1091
           source .deploy/backend-image.env
