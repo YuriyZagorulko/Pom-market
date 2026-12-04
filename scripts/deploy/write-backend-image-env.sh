@@ -17,7 +17,12 @@ GIT_SHA="${POM_GIT_SHA:-$(docker image inspect "$IMAGE_TAG" --format '{{index .C
 BUILD_TIME="${POM_BUILD_TIME:-$(docker image inspect "$IMAGE_TAG" --format '{{index .Config.Labels "org.opencontainers.image.created"}}')}"
 [[ -n "$GIT_SHA_FULL" && "$GIT_SHA_FULL" != "unknown" ]] || fail "missing revision label on $IMAGE_TAG"
 
-CONFIG_DIGEST="$(docker image inspect "$IMAGE_TAG" --format '{{.Id}}')"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+if CONFIG_DIGEST="$("$SCRIPT_DIR/resolve-image-config-digest.sh" "$IMAGE_TAG" 2>/dev/null)"; then
+  :
+else
+  CONFIG_DIGEST="$(docker image inspect "$IMAGE_TAG" --format '{{.Id}}')"
+fi
 MANIFEST_ENV="${ROOT}/.deploy/backend-image.env"
 mkdir -p "${ROOT}/.deploy"
 

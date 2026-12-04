@@ -16,8 +16,13 @@ source "$ENV_FILE"
 [[ -n "${POM_BACKEND_IMAGE:-}" ]] || fail "POM_BACKEND_IMAGE unset"
 
 IN_IMAGE="$(docker run --rm --entrypoint cat "$POM_BACKEND_IMAGE" /usr/local/share/pom-market/backend-manifest.json)"
-CONFIG="$(docker image inspect "$POM_BACKEND_IMAGE" --format '{{.Id}}')"
-[[ "$CONFIG" == "${POM_BACKEND_IMAGE_CONFIG_DIGEST:-}" ]] || fail "env config digest != image .Id"
+RESOLVE_CONFIG="${ROOT}/scripts/deploy/resolve-image-config-digest.sh"
+if [[ -x "$RESOLVE_CONFIG" ]] && CONFIG="$("$RESOLVE_CONFIG" "$POM_BACKEND_IMAGE" 2>/dev/null)"; then
+  :
+else
+  CONFIG="$(docker image inspect "$POM_BACKEND_IMAGE" --format '{{.Id}}')"
+fi
+[[ "$CONFIG" == "${POM_BACKEND_IMAGE_CONFIG_DIGEST:-}" ]] || fail "env config digest != resolved image config"
 
 python3 - "$ENV_FILE" "$IN_IMAGE" "$CONFIG" "$OUT" <<'PY'
 import json, os, re, sys

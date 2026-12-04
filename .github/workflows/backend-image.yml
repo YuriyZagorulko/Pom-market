@@ -14,6 +14,7 @@ on:
       - "scripts/deploy/build-backend-image.sh"
       - "scripts/deploy/ci-build-backend-image.sh"
       - "scripts/deploy/write-backend-image-env.sh"
+      - "scripts/deploy/resolve-image-config-digest.sh"
       - "scripts/deploy/verify-backend-image.sh"
       - "scripts/deploy/verify-backend-binaries.sh"
       - "scripts/deploy/push-backend-image.sh"

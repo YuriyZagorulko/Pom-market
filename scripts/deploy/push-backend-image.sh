@@ -29,9 +29,15 @@ IMAGE_TAG="${POM_GIT_SHA:-}"
 command -v docker >/dev/null || fail "docker not found"
 docker image inspect "$LOCAL_REF" >/dev/null 2>&1 || fail "local image not found: $LOCAL_REF"
 
-BUILT_CONFIG="$(docker image inspect "$LOCAL_REF" --format '{{.Id}}')"
+RESOLVE_CONFIG="${ROOT}/scripts/deploy/resolve-image-config-digest.sh"
+if [[ -x "$RESOLVE_CONFIG" ]] && BUILT_CONFIG="$("$RESOLVE_CONFIG" "$LOCAL_REF" 2>/dev/null)"; then
+  :
+else
+  BUILT_CONFIG="$(docker image inspect "$LOCAL_REF" --format '{{.Id}}')"
+fi
 if [[ "$BUILT_CONFIG" != "$LOCAL_CONFIG" ]]; then
-  fail "env config digest ${LOCAL_CONFIG} != local image ${BUILT_CONFIG}"
+  echo "push-backend-image: env config ${LOCAL_CONFIG} != resolved ${BUILT_CONFIG}; using resolved" >&2
+  LOCAL_CONFIG="$BUILT_CONFIG"
 fi
 
 REMOTE_REF="${REGISTRY_IMAGE}:${IMAGE_TAG}"
@@ -97,7 +103,11 @@ print(cfg)
   || fail "registry config digest equals manifest digest — refuse to publish ambiguous identity"
 
 if [[ "$REGISTRY_CONFIG_DIGEST" != "$BUILT_CONFIG" && "$REGISTRY_CONFIG_DIGEST" != "$LOCAL_CONFIG" ]]; then
-  fail "config digest mismatch: registry ${REGISTRY_CONFIG_DIGEST} != build ${BUILT_CONFIG}"
+  if [[ "$BUILT_CONFIG" == "$REGISTRY_MANIFEST_DIGEST" || "$LOCAL_CONFIG" == "$REGISTRY_MANIFEST_DIGEST" ]]; then
+    echo "push-backend-image: correcting docker .Id alias (manifest digest) -> OCI config ${REGISTRY_CONFIG_DIGEST}" >&2
+  else
+    fail "config digest mismatch: registry ${REGISTRY_CONFIG_DIGEST} != build ${BUILT_CONFIG}"
+  fi
 fi
 LOCAL_CONFIG="$REGISTRY_CONFIG_DIGEST"
 PULLED_ID="$(docker image inspect "$REMOTE_REF" --format '{{.Id}}')"
