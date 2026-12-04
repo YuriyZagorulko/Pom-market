@@ -4,8 +4,9 @@ description: >-
   Canonical operating policy for POM Market: GitHub main as production source of truth,
   Git workflow, GitHub Actions CI/CD, immutable releases, Coolify boundaries,
   database and capture data safety, automatic recovery after reboot, production
-  verification, and agent role separation. Read before any deploy, recovery, Git sync,
-  CI workflow change, or production operations task.
+  verification, agent role separation, and mandatory frontend lint/build validation for
+  local coding. Read before any deploy, recovery, Git sync, CI workflow change, frontend
+  changes, or production operations task.
 ---
 
 # POM Market — Canonical Operating Policy
@@ -86,9 +87,10 @@ Agents must:
 
 1. Inspect branch/state before editing.
 2. Run appropriate checks (`cargo test`, targeted integration, scripts named in §9).
-3. Synchronize with `origin/main` before push.
-4. Monitor the GitHub Actions run for the pushed SHA.
-5. If deploy ran, confirm production state (digests, health) — not only green CI.
+3. For **any frontend change**, run all checks in **§13** (lint, production build, targeted tests) before reporting the task complete.
+4. Synchronize with `origin/main` before push.
+5. Monitor the GitHub Actions run for the pushed SHA.
+6. If deploy ran, confirm production state (digests, health) — not only green CI.
 
 ---
 
@@ -292,8 +294,87 @@ Own the task end-to-end: fix → test → push (when authorized) → monitor CI 
 
 ---
 
+## 13. Mandatory frontend validation (local coding agents)
+
+**Permanent rule:** Frontend work is **not** done when code “looks right” or TypeScript errors are gone in the editor. **Lint** (when configured), **production build**, and **relevant tests** must run for every affected package before the task is reported complete.
+
+**Applies when** creating, modifying, or refactoring any of:
+
+- `apps/user` (User Dashboard), `apps/admin` (Admin Console)
+- Shared UI packages (`packages/historical-data-ui`, `packages/api-client`, `packages/format`, etc.) when consumed by those apps
+- Next.js pages, layouts, components, hooks, frontend utilities, TS types, frontend config, CSS
+
+**Does not apply** to backend-only tasks unless frontend files are also changed.
+
+Run commands from the **repository root** with `pnpm` (see root `packageManager` / `pnpm-workspace.yaml`). If `pnpm` is unavailable locally, use the equivalent **`docker build -f docker/<app>.Dockerfile .`** step that runs `pnpm --filter … build` inside the image (same as CI/Coolify) and report what was executed — never claim PASS without running a command.
+
+### A. Lint (mandatory attempt)
+
+For **each affected frontend package**, read `package.json` `scripts.lint` and run it, e.g.:
+
+```bash
+pnpm --filter @pom/user lint
+pnpm --filter @pom/admin lint
+pnpm --filter @pom/historical-data-ui lint   # when that package is touched
+```
+
+- If a `lint` script **exists** and fails: fix issues introduced by your change, rerun lint, do not mark complete while failing.
+- If a `lint` script is **missing**: report **Frontend lint: BLOCKED** with the exact package path (`no "lint" script in package.json`). Do not silently skip and do not claim PASS.
+- Do not substitute unrelated tools unless the package documents them in `scripts`.
+
+### B. Production build (mandatory)
+
+Run a **production** build for every affected app:
+
+```bash
+pnpm --filter @pom/user build
+pnpm --filter @pom/admin build
+```
+
+Root shortcuts (equivalent): `pnpm build:user`, `pnpm build:admin`.
+
+- `next build` includes type-checking; a green build is required for completion.
+- If the local build fails due to **infrastructure** (e.g. permission on `apps/*/.next`, `pnpm` not installed) but **Docker** `docker build -f docker/user.Dockerfile .` or `docker/admin.Dockerfile` succeeds with typecheck, report build **PASS** with both commands noted; if Docker also fails on types, **FAIL**.
+- Fixing build failures from your diff is required before completion.
+
+### C. Relevant tests (mandatory when behavior changed)
+
+Run targeted tests for touched code, e.g.:
+
+```bash
+pnpm --filter @pom/user test
+pnpm test:historical-data-ui
+# or from apps/user:
+npx vitest run path/to/changed.test.ts
+```
+
+Add or update tests when behavior changes. Report **FAIL** if new regressions appear; report **BLOCKED** only with an exact reason (missing runner, DB, etc.).
+
+### D. Failure handling
+
+1. Investigate failures caused by the change (not unrelated pre-existing suite noise — note those separately).
+2. Fix and **rerun** all required checks (lint attempt, build, tests).
+3. Do not report the task complete while mandatory checks are **FAIL** for reasons your change introduced.
+
+### E. Required completion table (every frontend task)
+
+Include in the final report:
+
+| Check | Result |
+|-------|--------|
+| Frontend lint | PASS / FAIL / BLOCKED |
+| Frontend production build | PASS / FAIL / BLOCKED |
+| Relevant tests | PASS / FAIL / BLOCKED |
+
+List **exact commands** executed. Never mark PASS for a check that was not run.
+
+**Backend-only tasks:** omit this table unless frontend files were modified.
+
+---
+
 ## Change log
 
 | Date | Change |
 |------|--------|
+| 2026-12-05 | §13 mandatory frontend lint/build/tests for local coding agents. |
 | 2026-12-04 | Initial canonical operating policy (Git, CI/CD, recovery, agent roles). |

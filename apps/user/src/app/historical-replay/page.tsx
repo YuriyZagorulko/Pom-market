@@ -158,7 +158,7 @@ export default function HistoricalReplayPage() {
       canSubmit,
       invalid,
     };
-  }, [capital, capitalMode, chosenRows.length, selectionBlock.kind, timeRange]);
+  }, [capital, capitalMode, chosenRows.length, submissionBlock.kind, timeRange]);
 
   async function queueRun(markets: ReturnType<typeof buildMarketBodies>, label: string) {
     const body = {

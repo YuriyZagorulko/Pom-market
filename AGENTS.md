@@ -41,6 +41,7 @@ Shared packages (e.g. `packages/historical-data-ui`) follow the same API boundar
 2. **Minimal, isolated diffs** — fix the actual requirement, not drive-by refactors.
 3. When behavior changes, **update or add tests** that would fail without the change.
 4. **Preserve user edits** in the workspace; do not revert unrelated local changes.
+5. **Frontend changes:** before marking work complete, follow **`.cursor/skills/pom-market/SKILL.md` §13** (lint attempt, production `pnpm --filter` build, targeted tests, required results table).
 
 ## GDSM strategy
 
