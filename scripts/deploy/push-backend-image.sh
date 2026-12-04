@@ -82,15 +82,27 @@ echo "push-backend-image: registry manifest digest (${PULL_PLATFORM}): ${REGISTR
 # Content integrity: pull back and compare image config digest (OCI config / docker .Id).
 # Tag may not exist after pull-by-digest only — inspect via repo@manifest digest.
 docker pull --platform "$PULL_PLATFORM" "${REGISTRY_IMAGE}@${REGISTRY_MANIFEST_DIGEST}"
-PULLED_CONFIG="$(docker image inspect "${REGISTRY_IMAGE}@${REGISTRY_MANIFEST_DIGEST}" --format '{{.Id}}')"
 docker tag "${REGISTRY_IMAGE}@${REGISTRY_MANIFEST_DIGEST}" "$REMOTE_REF"
-if [[ "$PULLED_CONFIG" != "$LOCAL_CONFIG" ]]; then
-  fail "content mismatch after pull: registry config ${PULLED_CONFIG} != build ${LOCAL_CONFIG}"
+
+# OCI image config digest (fleet / supervisor). Do not use manifest digest or ambiguous docker .Id alone.
+REGISTRY_CONFIG_DIGEST="$(docker buildx imagetools inspect "$REMOTE_REF" --raw | python3 -c "
+import json, sys
+m = json.load(sys.stdin)
+cfg = (m.get('config') or {}).get('digest', '')
+if not cfg.startswith('sha256:'):
+    sys.exit('missing config digest in raw manifest')
+print(cfg)
+")"
+[[ "$REGISTRY_CONFIG_DIGEST" != "$REGISTRY_MANIFEST_DIGEST" ]] \
+  || fail "registry config digest equals manifest digest — refuse to publish ambiguous identity"
+
+if [[ "$REGISTRY_CONFIG_DIGEST" != "$BUILT_CONFIG" && "$REGISTRY_CONFIG_DIGEST" != "$LOCAL_CONFIG" ]]; then
+  fail "config digest mismatch: registry ${REGISTRY_CONFIG_DIGEST} != build ${BUILT_CONFIG}"
 fi
-# Fleet/supervisor identity is always the image config digest (container .Image), never the manifest digest.
-LOCAL_CONFIG="$PULLED_CONFIG"
-if [[ "$LOCAL_CONFIG" == "$REGISTRY_MANIFEST_DIGEST" ]]; then
-  fail "config digest must not equal registry manifest digest (${LOCAL_CONFIG})"
+LOCAL_CONFIG="$REGISTRY_CONFIG_DIGEST"
+PULLED_ID="$(docker image inspect "$REMOTE_REF" --format '{{.Id}}')"
+if [[ "$PULLED_ID" != "$LOCAL_CONFIG" && "$PULLED_ID" == "$REGISTRY_MANIFEST_DIGEST" ]]; then
+  echo "push-backend-image: note: docker .Id matches manifest digest; using OCI config digest ${LOCAL_CONFIG} for fleet" >&2
 fi
 
 if [[ -x "${ROOT}/scripts/deploy/verify-backend-image.sh" ]]; then
