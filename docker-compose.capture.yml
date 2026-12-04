@@ -75,4 +75,4 @@ services:
 networks:
   market:
     external: true
-    name: pom-market_internal
+    name: ${POM_CAPTURE_NETWORK:-pom-market_internal}
