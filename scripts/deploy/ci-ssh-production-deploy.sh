@@ -6,6 +6,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
 fail() {
+  echo "::error::ci-ssh-production-deploy: $*"
   echo "ci-ssh-production-deploy: $*" >&2
   exit 1
 }
@@ -48,10 +49,16 @@ fi
 echo "ci-ssh-production-deploy: host=${SSH_HOST} user=${SSH_USER} port=${SSH_PORT} root=${REMOTE_ROOT} key_file_bytes=$(wc -c <"$KEY_FILE")"
 
 REMOTE_STAGE="${PRODUCTION_REMOTE_STAGE:-/tmp/pom-backend-release}"
+# ssh uses -p; scp uses -P. Sharing -p with scp would preserve times and hit port 22.
 ssh_opts=(-i "$KEY_FILE" -p "$SSH_PORT" -o IdentitiesOnly=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new -o BatchMode=yes)
+scp_opts=(-i "$KEY_FILE" -P "$SSH_PORT" -o IdentitiesOnly=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new -o BatchMode=yes)
 
-ssh "${ssh_opts[@]}" "${SSH_USER}@${SSH_HOST}" "mkdir -p ${REMOTE_STAGE}"
-scp "${ssh_opts[@]}" "$MANIFEST" "$ENV_FILE" "${SSH_USER}@${SSH_HOST}:${REMOTE_STAGE}/"
+if ! ssh_err="$(ssh "${ssh_opts[@]}" "${SSH_USER}@${SSH_HOST}" "mkdir -p ${REMOTE_STAGE}" 2>&1)"; then
+  fail "ssh mkdir failed (port ${SSH_PORT}): ${ssh_err}"
+fi
+if ! scp_err="$(scp "${scp_opts[@]}" "$MANIFEST" "$ENV_FILE" "${SSH_USER}@${SSH_HOST}:${REMOTE_STAGE}/" 2>&1)"; then
+  fail "scp release artifacts failed (port ${SSH_PORT}): ${scp_err}"
+fi
 
 ssh "${ssh_opts[@]}" "${SSH_USER}@${SSH_HOST}" \
   "BACKEND_IMAGE_ENV=${REMOTE_STAGE}/backend-image.env \

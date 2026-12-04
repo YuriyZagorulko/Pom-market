@@ -24,6 +24,7 @@ on:
       - "scripts/deploy/post-deploy-verify.sh"
       - "scripts/deploy/production-remote-cutover.sh"
       - "scripts/deploy/ci-ssh-production-deploy.sh"
+      - "scripts/deploy/diagnose-ci-ssh-inputs.sh"
       - ".github/workflows/backend-image.yml"
   pull_request:
     paths:
@@ -285,6 +286,16 @@ jobs:
 
       - name: Verify manifest before deploy
         run: bash scripts/deploy/verify-release-manifest.sh
+
+      - name: Diagnose SSH deploy inputs
+        env:
+          PRODUCTION_SSH_HOST: ${{ secrets.PRODUCTION_SSH_HOST }}
+          PRODUCTION_SSH_USER: ${{ secrets.PRODUCTION_SSH_USER }}
+          PRODUCTION_SSH_PRIVATE_KEY: ${{ secrets.PRODUCTION_SSH_PRIVATE_KEY }}
+          PRODUCTION_SSH_PORT: ${{ secrets.PRODUCTION_SSH_PORT }}
+          PRODUCTION_DEPLOY_ROOT: ${{ secrets.PRODUCTION_DEPLOY_ROOT }}
+          COOLIFY_DEPLOY_WEBHOOK_URL: ${{ secrets.COOLIFY_DEPLOY_WEBHOOK_URL }}
+        run: bash scripts/deploy/diagnose-ci-ssh-inputs.sh
 
       - name: Deploy over SSH
         env:
