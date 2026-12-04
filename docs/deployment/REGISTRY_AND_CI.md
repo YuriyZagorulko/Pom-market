@@ -114,10 +114,12 @@ scripts/deploy/verify-backend-binaries.sh
 |--------|---------|
 | `PRODUCTION_SSH_HOST` | VPS IP or hostname |
 | `PRODUCTION_SSH_USER` | SSH user |
-| `PRODUCTION_SSH_PRIVATE_KEY` | Private key (ed25519) |
-| `PRODUCTION_SSH_PORT` | Optional (default 22) |
-| `PRODUCTION_DEPLOY_ROOT` | Path to git checkout with `docker-compose.prod.yml` |
+| `PRODUCTION_SSH_PRIVATE_KEY` | OpenSSH private key (`github_actions`), real newlines |
+| `PRODUCTION_SSH_PORT` | WAN SSH port (**22602** on this host; script default 22602, never 22) |
+| `PRODUCTION_DEPLOY_ROOT` | Path to git checkout with compose files |
 | `COOLIFY_DEPLOY_WEBHOOK_URL` | Optional Coolify redeploy webhook after env merge |
+
+Empty Environment secrets override same-named repository secrets. Set these on Environment **`production-deploy`**, not as blank environment placeholders.
 
 Post-deploy gate: `scripts/deploy/post-deploy-verify.sh` (fleet digest + API `/health` + optional capture supervisor).
 

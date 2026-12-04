@@ -267,6 +267,8 @@ jobs:
         )
       )
     runs-on: ubuntu-latest
+    # SSH secrets must be Environment secrets on production-deploy.
+    # Empty environment secrets override repository secrets and fail diagnose-ci-ssh-inputs.
     environment: production-deploy
     permissions:
       contents: read
