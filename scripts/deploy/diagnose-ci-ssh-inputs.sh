@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Emit GitHub annotations for empty production-deploy secrets and TCP reachability.
-# Never prints private key material.
+# Emit GitHub annotations for empty production-deploy Environment secrets and TCP reachability.
+# Required: PRODUCTION_SSH_HOST, PRODUCTION_SSH_USER, PRODUCTION_SSH_PRIVATE_KEY,
+# PRODUCTION_DEPLOY_ROOT; PRODUCTION_SSH_PORT defaults to 22602. Never prints key material.
 set -euo pipefail
 
 fail() {
