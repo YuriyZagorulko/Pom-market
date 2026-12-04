@@ -143,6 +143,27 @@ compose_backend() {
   docker compose "${args[@]}" "$@"
 }
 
+# Coolify compose can retain stale container IDs when api+worker are recreated together.
+recreate_backend_service() {
+  local svc="$1"
+  local err_file
+  err_file="$(mktemp)"
+  if compose_backend up -d --no-deps --no-build --pull never "$svc" 2>"$err_file"; then
+    rm -f "$err_file"
+    return 0
+  fi
+  if grep -qE 'No such container|container [0-9a-f]+ is not running' "$err_file"; then
+    echo "production-remote-cutover: stale compose ref for ${svc}; remove and force-recreate" >&2
+    rm -f "$err_file"
+    compose_backend rm -sf "$svc" 2>/dev/null || true
+    compose_backend up -d --no-deps --no-build --pull never --force-recreate "$svc"
+    return 0
+  fi
+  cat "$err_file" >&2
+  rm -f "$err_file"
+  return 1
+}
+
 if [[ -n "$COOLIFY_APP_UUID" ]]; then
   COOLIFY_COMPOSE_DIR="${COOLIFY_COMPOSE_DIR:-$SNAP/coolify-compose}"
   mkdir -p "$COOLIFY_COMPOSE_DIR"
@@ -166,7 +187,8 @@ if [[ "$SKIP_MIGRATE" != "1" ]]; then
   echo "production-remote-cutover: migrate OK"
 fi
 
-compose_backend up -d --no-deps --no-build --pull never api worker
+recreate_backend_service api
+recreate_backend_service worker
 
 if [[ "$RECREATE_CAPTURE" == "1" && -f "$CAPTURE_COMPOSE" ]]; then
   docker compose -p "$CAPTURE_PROJECT" -f "$CAPTURE_COMPOSE" --env-file "$ENV_FILE" \

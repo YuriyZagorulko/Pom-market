@@ -67,8 +67,8 @@ ssh "${ssh_opts[@]}" "${SSH_USER}@${SSH_HOST}" \
    bash -s" <<'REMOTE'
 set -euo pipefail
 cd "$POM_DEPLOY_ROOT"
-git fetch origin main --depth=1 2>/dev/null || true
-git checkout main 2>/dev/null || true
+git fetch origin main --depth=50
+git checkout -B main origin/main
 bash scripts/deploy/production-remote-cutover.sh
 REMOTE
 
