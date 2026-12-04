@@ -105,7 +105,7 @@ scripts/deploy/verify-backend-binaries.sh
 1. Merge approved code to `main` (app + CI paths).  
 2. **Qualified build** workflow runs on push (`Backend image` → job **Qualified build**).  
 3. **Publish to GHCR** runs on the same push (environment `registry-publish` if protected).  
-4. **Deploy production** runs when GitHub Environment `production-deploy` has SSH secrets (see below).  
+4. **Deploy production** runs when repository variable `PRODUCTION_DEPLOY_ENABLED=true` **and** Environment `production-deploy` has SSH secrets (see below). Until then, publish completes and the workflow stays green; deploy is skipped.  
 5. Manual fallback: download `pom-backend-release-published-*` artifact → `production-remote-cutover.sh` on VPS.
 
 **Deploy secrets (Environment `production-deploy`):**

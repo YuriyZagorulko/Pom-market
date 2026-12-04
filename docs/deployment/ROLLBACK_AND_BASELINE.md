@@ -16,9 +16,10 @@
 | Production API IP (DNS) | `146.158.30.138` (`pommarket-api.pomvix.com`) |
 | Known DB migration head (operator) | **67** |
 | API startup | `POM_SKIP_STARTUP_MIGRATION=true` |
-| Published qualified release (GHCR) | `ghcr.io/yuriyzagorulko/pom-market-backend:bf2d4a9c8a20` |
-| Config digest | `sha256:195cd464240586b1d247489654ca6fba52efe0f84426ef52092acd6678981d59` |
-| Git (image build) | `bf2d4a9c8a2012f17b00cf032434e900765f4fb1` |
+| Current qualified release (GHCR) | `ghcr.io/yuriyzagorulko/pom-market-backend:ba775d8cb8b2` |
+| Config digest | `sha256:26b34324f394a07466795c6d84f21eb7b92bd3dd4c4018882df03de0140c3a86` |
+| Git (image build) | `ba775d8cb8b24df1b1808906bd20f90f3c47adb2` |
+| Prior publish | `bf2d4a9c8a20` / `sha256:195cd464…` (same binary SHA256s) |
 | App backend last change | `a9e4d8afc9c6d4dc4d8ad7801afe5c56fe98cbf6` (commits after are CI/docs only) |
 | Qualified build workflow | `.github/workflows/backend-image.yml` job **Qualified build** |
 | Publish run (example) | https://github.com/YuriyZagorulko/Pom-market/actions/runs/47324297185 |
