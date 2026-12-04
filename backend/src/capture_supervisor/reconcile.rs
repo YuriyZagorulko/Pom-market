@@ -119,6 +119,7 @@ pub async fn reconcile_once(cfg: &SupervisorConfig, pool: &PgPool, docker_guard:
                 json!({ "container_before": container, "version": fresh.supervisor_version }),
             )
             .await;
+            // HDD preflight already passed. compose_up uses --no-build --pull never on production files.
             if let Err(err) = docker::compose_up_async(&docker_cfg).await {
                 let _ = db::insert_recovery_audit(
                     pool,

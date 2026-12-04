@@ -24,7 +24,7 @@ pub fn routes() -> Router<AppState> {
 
 async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<impl axum::response::IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let rows = list_runs(&state.pool, user.id).await.map_err(internal)?;
+    let rows = list_runs(&state.pool.get(), user.id).await.map_err(internal)?;
     Ok(Json(rows))
 }
 
@@ -34,7 +34,7 @@ async fn create(
     Json(body): Json<CreateRun>,
 ) -> Result<impl axum::response::IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let id = create_run(&state.pool, user.id, body)
+    let id = create_run(&state.pool.get(), user.id, body)
         .await
         .map_err(|err| bad(err.to_string()))?;
     Ok(Json(json!({ "id": id, "status": "queued", "ledger": "backtest" })))
@@ -46,7 +46,7 @@ async fn one(
     Path(id): Path<Uuid>,
 ) -> Result<impl axum::response::IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let row = get_run(&state.pool, user.id, id).await.map_err(internal)?;
+    let row = get_run(&state.pool.get(), user.id, id).await.map_err(internal)?;
     row.map(Json).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "backtest not found".into()))
 }
 
@@ -56,7 +56,7 @@ async fn cancel(
     Path(id): Path<Uuid>,
 ) -> Result<impl axum::response::IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let ok = cancel_run(&state.pool, user.id, id).await.map_err(internal)?;
+    let ok = cancel_run(&state.pool.get(), user.id, id).await.map_err(internal)?;
     Ok(Json(json!({ "cancelled": ok })))
 }
 
@@ -104,8 +104,8 @@ async fn compare(
     Query(q): Query<CompareQuery>,
 ) -> Result<impl axum::response::IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let left = get_run(&state.pool, user.id, q.a).await.map_err(internal)?;
-    let right = get_run(&state.pool, user.id, q.b).await.map_err(internal)?;
+    let left = get_run(&state.pool.get(), user.id, q.a).await.map_err(internal)?;
+    let right = get_run(&state.pool.get(), user.id, q.b).await.map_err(internal)?;
     Ok(Json(json!({
         "a": left,
         "b": right,

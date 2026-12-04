@@ -28,6 +28,7 @@ use crate::copy_preview::{
 };
 use crate::copy_sizing::scaling_ratio;
 use crate::db::begin_as;
+use crate::db_resilience::LivePool;
 use crate::email::{Email, MailError};
 use crate::engine::{is_eth_address, normalize_address};
 use crate::polymarket::http::PublicClient;
@@ -63,7 +64,7 @@ type PageQuery = ListQuery;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub pool: PgPool,
+    pub pool: LivePool,
     pub cfg: Config,
     pub vault: Vault,
     pub polymarket: PublicClient,
@@ -89,6 +90,17 @@ const VERIFY_WINDOW_SECS: u64 = 60;
 
 pub fn new_app_state(
     pool: PgPool,
+    cfg: Config,
+    vault: Vault,
+    polymarket: PublicClient,
+    activity: broadcast::Sender<String>,
+    mail: Email,
+) -> AppState {
+    new_app_state_with_pool(LivePool::fixed(pool), cfg, vault, polymarket, activity, mail)
+}
+
+pub fn new_app_state_with_pool(
+    pool: LivePool,
     cfg: Config,
     vault: Vault,
     polymarket: PublicClient,
@@ -457,7 +469,11 @@ fn database_name_from_url(url: &str) -> String {
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    let db = sqlx::query("SELECT 1").execute(&state.pool).await.is_ok();
+    let pool = state.pool.get();
+    let db = sqlx::query("SELECT 1").execute(&pool).await.is_ok();
+    if !db {
+        state.pool.kick_reconnect();
+    }
     let db_name = database_name_from_url(&state.cfg.app_database_url);
     Json(json!({
         "status": if db { "ok" } else { "degraded" },
@@ -502,7 +518,7 @@ async fn login(
     }
     let stored_ip = ip.parse::<std::net::IpAddr>().ok().map(|_| ip.clone());
     let attempt = auth::login(
-        &state.pool,
+        &state.pool.get(),
         &state.cfg.jwt_secret,
         &body.email,
         &body.password,
@@ -567,7 +583,7 @@ async fn refresh(
         .map(|c| c.value().to_string())
         .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "missing refresh session".into()))?;
     let result = auth::refresh(
-        &state.pool,
+        &state.pool.get(),
         &state.cfg.jwt_secret,
         &token,
         state.cfg.access_ttl_seconds,
@@ -591,7 +607,7 @@ async fn logout(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     if let Some(user) = bearer_user(&state, &headers) {
-        let _ = auth::logout(&state.pool, user.sid).await;
+        let _ = auth::logout(&state.pool.get(), user.sid).await;
     }
     Ok((
         jar.remove(Cookie::from("pom_refresh")),
@@ -617,7 +633,7 @@ async fn password_setup(
     State(state): State<AppState>,
     Json(body): Json<PasswordBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    auth::consume_invitation(&state.pool, &body.token, &body.password)
+    auth::consume_invitation(&state.pool.get(), &body.token, &body.password)
         .await
         .map_err(|e| bad(e.to_string()))?;
     Ok(Json(json!({"ok": true})))
@@ -635,7 +651,7 @@ async fn password_change(
     Json(body): Json<ChangePassword>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, None)?;
-    let mut tx = begin_as(&state.pool, Some(user.id), &user.role)
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), &user.role)
         .await
         .map_err(internal)?;
     let profile: UserProfileRow =
@@ -678,7 +694,7 @@ async fn reset_request(
     Json(body): Json<ResetRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin")
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
         .await
         .map_err(internal)?;
     let user_id: Option<Uuid> =
@@ -763,7 +779,7 @@ async fn forgot_password(
             .bind(body.email.trim())
             .bind(sha256_hex(&token))
             .bind(state.cfg.password_reset_ttl_minutes as i32)
-            .fetch_optional(&state.pool)
+            .fetch_optional(&state.pool.get())
             .await
             .map_err(internal)?;
     if let Some(profile) = issued {
@@ -798,7 +814,7 @@ async fn reset_password(
     if body.token.trim().is_empty() {
         return Err(bad("reset token is required"));
     }
-    let email = auth::consume_password_reset(&state.pool, body.token.trim(), &body.new_password)
+    let email = auth::consume_password_reset(&state.pool.get(), body.token.trim(), &body.new_password)
         .await
         .map_err(reset_password_error)?;
     dispatch_password_changed_email(state.mail.clone(), email.clone(), email);
@@ -838,7 +854,7 @@ async fn verify_email_request(
     state
         .verify_limits
         .record_attempt(&key, VERIFY_MAX, VERIFY_WINDOW_SECS);
-    let mut tx = begin_as(&state.pool, Some(user.id), &user.role)
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), &user.role)
         .await
         .map_err(internal)?;
     let profile: VerifyUserRow =
@@ -874,7 +890,7 @@ async fn verify_email_confirm(
     State(state): State<AppState>,
     Json(body): Json<TokenOnly>,
 ) -> Result<impl IntoResponse, ApiError> {
-    auth::consume_verification(&state.pool, &body.token)
+    auth::consume_verification(&state.pool.get(), &body.token)
         .await
         .map_err(|e| bad(e.to_string()))?;
     Ok(Json(json!({"ok": true, "status": "verified"})))
@@ -885,7 +901,7 @@ async fn admin_overview(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin")
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
         .await
         .map_err(internal)?;
     let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
@@ -952,7 +968,7 @@ async fn admin_create_user(
     if display_name.is_empty() {
         return Err(bad("display name is required"));
     }
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin")
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
         .await
         .map_err(internal)?;
     if let Some(existing) = sqlx::query_as::<_, UserByEmail>(
@@ -1045,7 +1061,7 @@ async fn admin_users(
     Query(query): Query<AdminUsersQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin")
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
         .await
         .map_err(internal)?;
     let search = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -1070,7 +1086,7 @@ async fn admin_user(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin")
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
         .await
         .map_err(internal)?;
     let row = sqlx::query_as::<_, UserList>(
@@ -1127,7 +1143,7 @@ async fn admin_update_user(
             return Err(bad("email is invalid"));
         }
     }
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin")
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
         .await
         .map_err(internal)?;
     let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE id = $1")
@@ -1191,7 +1207,7 @@ async fn admin_set_user_password(
 ) -> Result<impl IntoResponse, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
     let new_hash = hash_password(body.new_password.trim()).map_err(|e| bad(e.to_string()))?;
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin")
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
         .await
         .map_err(internal)?;
     let updated = sqlx::query(
@@ -1246,7 +1262,7 @@ async fn set_status(
     status: &str,
 ) -> Result<Json<Value>, ApiError> {
     let admin = require_user(state, headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin")
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
         .await
         .map_err(internal)?;
     let updated = sqlx::query("UPDATE users SET status = $2, updated_at = now() WHERE id = $1 AND password_hash IS NOT NULL")
@@ -1272,7 +1288,7 @@ async fn admin_invite(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin")
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
         .await
         .map_err(internal)?;
     let profile: UserProfileRow =
@@ -1305,7 +1321,7 @@ async fn admin_health(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin")
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
         .await
         .map_err(internal)?;
     let settings = sqlx::query_as::<_, SettingRow>(
@@ -1323,7 +1339,7 @@ async fn admin_events(
     Query(q): Query<PageQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin")
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
         .await
         .map_err(internal)?;
     let rows = sqlx::query_as::<_, SystemEventRow>(
@@ -1355,7 +1371,7 @@ async fn admin_kill(
     Json(body): Json<KillBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin")
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
         .await
         .map_err(internal)?;
     sqlx::query("UPDATE system_settings SET value = $1, updated_at = now() WHERE key = 'global_kill_switch'")
@@ -1379,7 +1395,7 @@ async fn dashboard(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let accounts: i64 =
@@ -1484,7 +1500,7 @@ async fn create_account(
     }
     let account_type = crate::trading_account::parse_account_type(body.account_type.as_deref())
         .map_err(|e| bad(e))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let id: Uuid = if account_type == crate::trading_account::ACCOUNT_TYPE_PAPER {
@@ -1597,7 +1613,7 @@ async fn list_accounts(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let rows = sqlx::query_as::<_, AccountCard>(
@@ -1617,7 +1633,7 @@ async fn get_account(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let row = load_account(&mut tx, user.id, id).await?;
@@ -1645,7 +1661,7 @@ async fn patch_account(
     Json(body): Json<PatchAccount>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let updated = sqlx::query("UPDATE trading_accounts SET name = COALESCE($3, name), updated_at = now() WHERE id = $1 AND user_id = $2")
@@ -1668,7 +1684,7 @@ async fn delete_account(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let updated = sqlx::query("DELETE FROM trading_accounts WHERE id = $1 AND user_id = $2")
@@ -1692,7 +1708,7 @@ async fn test_account(
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
     let clob_ok = state.polymarket.clob_ok().await.unwrap_or(false);
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let account = load_account(&mut tx, user.id, id).await?;
@@ -1747,7 +1763,7 @@ async fn test_account(
         if let Some(error) = &probed.error {
             report["error"] = json!(error);
         }
-        let mut tx = begin_as(&state.pool, Some(user.id), "user")
+        let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
             .await
             .map_err(internal)?;
         sqlx::query(
@@ -1763,7 +1779,7 @@ async fn test_account(
         .map_err(internal)?;
         tx.commit().await.map_err(internal)?;
     } else if clob_ok {
-        let mut tx = begin_as(&state.pool, Some(user.id), "user")
+        let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
             .await
             .map_err(internal)?;
         sqlx::query("UPDATE trading_accounts SET status = 'connected', last_connection_error = NULL, updated_at = now() WHERE id = $1 AND user_id = $2")
@@ -1785,7 +1801,7 @@ async fn account_balance(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let account = load_account(&mut tx, user.id, id).await?;
@@ -1810,7 +1826,7 @@ async fn account_positions(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let _ = load_account(&mut tx, user.id, id).await?;
@@ -1846,7 +1862,7 @@ async fn set_mode(
     ) {
         return Err(bad("unknown mode"));
     }
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let account = load_account(&mut tx, user.id, id).await?;
@@ -1906,7 +1922,7 @@ async fn disconnect_account(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     sqlx::query("UPDATE trading_accounts SET status = 'disconnected', operating_mode = 'monitoring', emergency_stop = true, trading_control_state = 'kill_switch', updated_at = now() WHERE id = $1 AND user_id = $2")
@@ -1954,7 +1970,7 @@ async fn patch_risk(
             "paper_cash_usd cannot be changed here; use POST /api/v1/accounts/{id}/capital/paper-funding",
         ));
     }
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let _ = load_account(&mut tx, user.id, id).await?;
@@ -2006,7 +2022,7 @@ async fn rotate_credentials(
         return Err(bad("private_key is required"));
     };
     let derived = crate::polymarket::credentials::derived_signer_address(key).map_err(bad)?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let account = load_account(&mut tx, user.id, id).await?;
@@ -2080,7 +2096,7 @@ async fn create_trader(
     }
     let wallet = normalize_address(&body.wallet_address);
     let profile = state.polymarket.profile_for_registration(&wallet).await;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let id: Uuid = sqlx::query_scalar(
@@ -2098,7 +2114,7 @@ async fn create_trader(
     .await
     .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
-    let _ = crate::source_trader_analytics::ensure_sync_row(&state.pool, user.id, id).await;
+    let _ = crate::source_trader_analytics::ensure_sync_row(&state.pool.get(), user.id, id).await;
     Ok((
         StatusCode::CREATED,
         Json(json!({"id": id, "profile": profile})),
@@ -2110,7 +2126,7 @@ async fn list_traders(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let rows = sqlx::query_as::<_, TraderRow>(
@@ -2140,7 +2156,7 @@ async fn get_trader(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let row = sqlx::query_as::<_, TraderRow>(
@@ -2179,7 +2195,7 @@ async fn patch_trader(
     Json(body): Json<PatchTrader>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let updated = sqlx::query(
@@ -2205,7 +2221,7 @@ async fn delete_trader(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let updated = sqlx::query("DELETE FROM source_traders WHERE id = $1 AND user_id = $2")
@@ -2325,7 +2341,7 @@ async fn create_strategy(
             ));
         }
     }
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let _ = load_account(&mut tx, user.id, trading_account_id).await?;
@@ -2412,7 +2428,7 @@ async fn list_strategies(
     Query(q): Query<StrategyFilter>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let rows = sqlx::query_as::<_, StrategyView>(
@@ -2447,7 +2463,7 @@ async fn get_strategy(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let row = one_strategy(&mut tx, user.id, id).await?;
@@ -2468,7 +2484,7 @@ async fn patch_strategy(
     Json(body): Json<StrategyBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let _ = one_strategy(&mut tx, user.id, id).await?;
@@ -2678,7 +2694,7 @@ async fn strategy_readiness(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let body = crate::strategy_readiness::readiness_for_user(&state.pool, user.id, id, &state.cfg)
+    let body = crate::strategy_readiness::readiness_for_user(&state.pool.get(), user.id, id, &state.cfg)
         .await
         .map_err(|e| {
             if e.to_string().contains("not found") {
@@ -2696,7 +2712,7 @@ async fn strategy_delete_preview(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    match crate::strategy_delete::delete_preview_for_user(&state.pool, user.id, id).await {
+    match crate::strategy_delete::delete_preview_for_user(&state.pool.get(), user.id, id).await {
         Ok(body) => Ok(Json(serde_json::to_value(body).unwrap_or(json!({})))),
         Err(crate::strategy_delete::DeleteStrategyReject::NotFound) => {
             Err(ApiError(StatusCode::NOT_FOUND, "strategy not found".into()))
@@ -2711,10 +2727,10 @@ async fn strategy_utilization(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let report = utilization_report_for_user(&state.pool, user.id, id, &state.cfg)
+    let report = utilization_report_for_user(&state.pool.get(), user.id, id, &state.cfg)
         .await
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "strategy not found".into()))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let summary: StrategyActivitySummary = sqlx::query_as(
@@ -2823,7 +2839,7 @@ async fn copy_preview(
         return Err(bad("strategy budget must be at most 10000000 USD"));
     }
     let limit = body.limit.unwrap_or(20).clamp(1, 50) as i64;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let wallet: String = sqlx::query_scalar(
@@ -2894,7 +2910,7 @@ async fn copy_preview(
     .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
 
-    let mut equity_snap = source_equity::load_snapshot(&state.pool, id, &state.cfg)
+    let mut equity_snap = source_equity::load_snapshot(&state.pool.get(), id, &state.cfg)
         .await
         .map_err(internal)?;
     let refresh_default = matches!(
@@ -2918,7 +2934,7 @@ async fn copy_preview(
         if stale_portfolio || stale_positions {
             let live =
                 source_equity::fetch_live_equity(&state.polymarket, &state.cfg, &wallet).await;
-            source_equity::upsert_snapshot(&state.pool, id, &live)
+            source_equity::upsert_snapshot(&state.pool.get(), id, &live)
                 .await
                 .map_err(internal)?;
             equity_snap = Some(live);
@@ -3016,7 +3032,7 @@ async fn source_trader_equity(
     Query(q): Query<EquityQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let row: Option<(String,)> =
@@ -3033,12 +3049,12 @@ async fn source_trader_equity(
 
     let snap = if q.refresh.unwrap_or(false) {
         let live = source_equity::fetch_live_equity(&state.polymarket, &state.cfg, &wallet).await;
-        source_equity::upsert_snapshot(&state.pool, id, &live)
+        source_equity::upsert_snapshot(&state.pool.get(), id, &live)
             .await
             .map_err(internal)?;
         live
     } else {
-        match source_equity::load_snapshot(&state.pool, id, &state.cfg)
+        match source_equity::load_snapshot(&state.pool.get(), id, &state.cfg)
             .await
             .map_err(internal)?
         {
@@ -3046,7 +3062,7 @@ async fn source_trader_equity(
             None => {
                 let live =
                     source_equity::fetch_live_equity(&state.polymarket, &state.cfg, &wallet).await;
-                source_equity::upsert_snapshot(&state.pool, id, &live)
+                source_equity::upsert_snapshot(&state.pool.get(), id, &live)
                     .await
                     .map_err(internal)?;
                 live
@@ -3085,12 +3101,12 @@ async fn capital_reconciliation(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let _ = load_account(&mut tx, user.id, id).await?;
     tx.commit().await.map_err(internal)?;
-    let report = reconcile_account(&state.pool, id).await.map_err(internal)?;
+    let report = reconcile_account(&state.pool.get(), id).await.map_err(internal)?;
     Ok(Json(serde_json::to_value(report).unwrap_or(json!({}))))
 }
 
@@ -3114,7 +3130,7 @@ async fn capital_paper_funding(
     Json(body): Json<PaperFundingBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let _ = load_account(&mut tx, user.id, id).await?;
@@ -3138,12 +3154,12 @@ async fn capital_bootstrap(
     Json(body): Json<CapitalBootstrapBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let _ = load_account(&mut tx, user.id, id).await?;
     tx.commit().await.map_err(internal)?;
-    let report = bootstrap_account_strategies(&state.pool, id, body.apply)
+    let report = bootstrap_account_strategies(&state.pool.get(), id, body.apply)
         .await
         .map_err(internal)?;
     Ok(Json(serde_json::to_value(report).unwrap_or(json!({}))))
@@ -3162,7 +3178,7 @@ async fn capital_allocate(
     Json(body): Json<CapitalTransferBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let row: (Uuid,) = sqlx::query_as(
@@ -3191,7 +3207,7 @@ async fn capital_withdraw(
     Json(body): Json<CapitalTransferBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let row: (Uuid,) = sqlx::query_as(
@@ -3219,7 +3235,7 @@ async fn account_allocation_summary(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let _ = load_account(&mut tx, user.id, id).await?;
@@ -3310,7 +3326,7 @@ async fn set_strategy_operating_mode(
     Json(body): Json<StrategyOperatingModeBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let result = crate::strategy_operating_mode::change_operating_mode(
@@ -3355,7 +3371,7 @@ async fn enable_strategy(
     Json(body): Json<EnableBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     if body.enabled {
@@ -3458,7 +3474,7 @@ async fn capital_sync_configured(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let enabled: bool = sqlx::query_scalar(
@@ -3492,7 +3508,7 @@ async fn delete_strategy(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let outcome = crate::strategy_delete::delete_strategy_for_user(&mut tx, user.id, id).await;
@@ -3526,7 +3542,7 @@ async fn list_activity(
     Query(q): Query<PageQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let total: i64 = sqlx::query_scalar(
@@ -3586,7 +3602,7 @@ async fn list_source_trades(
     } else {
         Some(wallet_ids)
     };
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let total: i64 = sqlx::query_scalar(
@@ -3692,7 +3708,7 @@ async fn list_decisions(
     Query(q): Query<PageQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let rows = sqlx::query_as::<_, DecisionRow>(
@@ -3753,7 +3769,7 @@ async fn resolve_unknown_order(
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
     let state_name = crate::pipeline::resolve_unknown_live_post(
-        &state.pool,
+        &state.pool.get(),
         user.id,
         id,
         body.action.trim(),
@@ -3774,7 +3790,7 @@ async fn list_orders(
     Query(q): Query<PageQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let total: i64 = sqlx::query_scalar(
@@ -3855,7 +3871,7 @@ async fn list_fills(
     Query(q): Query<PageQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let total: i64 = sqlx::query_scalar(
@@ -3934,7 +3950,7 @@ async fn list_positions(
     Query(q): Query<PageQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let total: i64 = sqlx::query_scalar(
@@ -3979,7 +3995,7 @@ async fn list_closed(
     Query(q): Query<PageQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM closed_positions WHERE user_id = $1")
@@ -4011,7 +4027,7 @@ async fn trade_detail(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let trade = sqlx::query_as::<_, TradeRow>(

@@ -181,7 +181,7 @@ curl -s -H "Authorization: Bearer $CAPTURE_SUPERVISOR_TOKEN" \
 
 **STOP** if HDD preflight fails, mount guard errors, or digest mismatch persists after recreate.
 
-Supervisor reconcile runs `up -d --no-deps clob-capture` **without** `--pull`; image must already be on disk.
+Supervisor reconcile runs `up -d --no-deps --no-build --pull never clob-capture` after HDD preflight. The image must already be on disk. `POM_BACKEND_IMAGE` is read from repo `.env` or the supervisor environment.
 
 ---
 

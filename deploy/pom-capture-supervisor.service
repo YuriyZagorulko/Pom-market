@@ -7,6 +7,9 @@ Wants=docker.service network-online.target
 Type=simple
 Restart=always
 RestartSec=5
+# Required in this file: CAPTURE_SUPERVISOR_TOKEN and SUPERVISOR_DATABASE_URL (or WORKER_DATABASE_URL).
+# Use 127.0.0.1 for Postgres. Do not load the capture container .env here: that file uses host `postgres`.
+# Compose reads POM_BACKEND_IMAGE from ${CAPTURE_REPO_ROOT}/.env via --env-file. A stale PID lock is reclaimed on restart.
 EnvironmentFile=-/etc/pommarket/capture-supervisor.env
 ExecStart=/usr/local/bin/pom-capture-supervisor
 WorkingDirectory=/opt/pom-market

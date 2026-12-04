@@ -45,8 +45,14 @@ impl SupervisorConfig {
         let compose_file = repo_root.join(compose_rel);
         Ok(Self {
             bind: std::env::var("CAPTURE_SUPERVISOR_BIND").unwrap_or_else(|_| "127.0.0.1:9471".into()),
-            token: std::env::var("CAPTURE_SUPERVISOR_TOKEN")
-                .map_err(|_| "CAPTURE_SUPERVISOR_TOKEN is required".to_string())?,
+            token: {
+                let token = std::env::var("CAPTURE_SUPERVISOR_TOKEN")
+                    .map_err(|_| "CAPTURE_SUPERVISOR_TOKEN is required".to_string())?;
+                if token.trim().is_empty() {
+                    return Err("CAPTURE_SUPERVISOR_TOKEN is empty".into());
+                }
+                token
+            },
             database_url: std::env::var("SUPERVISOR_DATABASE_URL")
                 .or_else(|_| std::env::var("WORKER_DATABASE_URL"))
                 .map_err(|_| "SUPERVISOR_DATABASE_URL or WORKER_DATABASE_URL is required".to_string())?,

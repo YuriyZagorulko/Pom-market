@@ -285,7 +285,9 @@ Use temp dirs for Parquet corruption tests — **never** prod mount paths.
 - **`GET /status`**: supervisor DB fields, container state, HDD check, **`clob_capture_health` snapshot** (connection, subscriptions, events, detail JSON).
 - **systemd** `Restart=always` on supervisor; capture container `restart: no` — only supervisor starts capture when HDD ok and `supervisor_desired=running`.
 - **Database URL**: capture container → `@postgres:5432` on `pom-market_internal`; supervisor on host → stable host (`127.0.0.1` published Postgres or proxy), **never** `docker inspect` IP. See [docs/deployment/CAPTURE_POSTGRES_CONNECTIVITY.md](../../../docs/deployment/CAPTURE_POSTGRES_CONNECTIVITY.md). Optional `SUPERVISOR_DATABASE_URL` overrides `WORKER_DATABASE_URL`.
-- **`ResilientDbPool`** (`db_resilience.rs`): supervisor + capture replace the sqlx pool on outage (fresh DNS/TCP); supervisor exposes `database.reconnects` on `/status` and `/health`.
+- **`ResilientDbPool`** (`db_resilience.rs`): supervisor, capture, API, and worker replace the sqlx pool on outage (fresh DNS/TCP). API/worker retry transient connect errors and return on authentication failures. Supervisor exposes `database.reconnects` on `/status` and `/health`.
+- **Singleton lock**: `flock` plus PID. A dead PID (SIGKILL, no `Drop`) does not block the next supervisor start. A live supervisor still does.
+- **Compose up**: production capture uses `--no-build --pull never`, `--project-directory`, and `--env-file` so `POM_BACKEND_IMAGE` is visible. HDD preflight still gates `up`. The dev compose file (`docker-compose.capture.dev.yml`) keeps its build path.
 
 ### CLOB capture process (`pom-clob-capture`)
 
@@ -328,3 +330,4 @@ When implementing new fault-tolerance features, update this table and the Change
 | 2025-12-01 | Initial skill | Agent source of truth for Historical Data Recording architecture and rules |
 | 2025-12-02 | Self-healing supervisor + fast reconcile | PG retry, status health, single drive reconcile, disk cache |
 | 2025-12-03 | Capture scope vs copy strategies | `desired_tokens()` is watchlist-only; `strategy_market_tokens()` for catalog; `sync_subscriptions` filters out of scope; Historical Markets API `scope=watchlist\|archive\|all` (default watchlist) |
+| 2026-12-04 | Production reliability | Stale supervisor PID lock is reclaimed. Production `compose up` is `--no-build --pull never` and forwards `POM_BACKEND_IMAGE`. API and worker use `ResilientDbPool`. HDD preflight still blocks capture start. |

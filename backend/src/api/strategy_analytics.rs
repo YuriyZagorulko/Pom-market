@@ -39,7 +39,7 @@ pub async fn overview(
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let body = build_overview(&state.pool, user.id, id, &state.cfg)
+    let body = build_overview(&state.pool.get(), user.id, id, &state.cfg)
         .await
         .map_err(|e| map_analytics_error(e))?;
     Ok(Json(
@@ -57,7 +57,7 @@ pub async fn equity(
     let (start, end, label) =
         resolve_period(q.period.as_deref(), q.from.as_deref(), q.to.as_deref()).map_err(bad)?;
     let series = equity_series(
-        &state.pool,
+        &state.pool.get(),
         user.id,
         id,
         q.period.as_deref(),
@@ -91,7 +91,7 @@ pub async fn positions(
     let status = q.status.as_deref().unwrap_or("open");
     let limit = q.limit.unwrap_or(25).clamp(1, 100);
     let offset = q.offset.unwrap_or(0).max(0);
-    let (items, total) = list_positions(&state.pool, user.id, id, status, limit, offset)
+    let (items, total) = list_positions(&state.pool.get(), user.id, id, status, limit, offset)
         .await
         .map_err(map_analytics_error)?;
     Ok(Json(serde_json::json!({
@@ -120,7 +120,7 @@ pub async fn activity(
     let search = q.filter_q();
     let status = q.filter_status();
     let (items, total) = list_activity(
-        &state.pool,
+        &state.pool.get(),
         user.id,
         id,
         crate::strategy_analytics::ActivityListParams {
@@ -169,7 +169,7 @@ pub async fn performance(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
     let body = build_performance_dashboard(
-        &state.pool,
+        &state.pool.get(),
         user.id,
         id,
         &state.cfg,
@@ -201,7 +201,7 @@ pub async fn performance_positions(
     let limit = q.list.limit();
     let offset = q.list.offset();
     let (items, total, truncated) = list_performance_positions(
-        &state.pool,
+        &state.pool.get(),
         user.id,
         id,
         PerformancePositionQuery {
@@ -250,7 +250,7 @@ pub async fn performance_key_events(
     let user = require_user(&state, &headers, Some("user"))?;
     let limit = 80i64;
     let items = list_key_events(
-        &state.pool,
+        &state.pool.get(),
         user.id,
         id,
         period.period.as_deref(),
@@ -271,7 +271,7 @@ pub async fn performance_execution(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
     let body = compute_execution_stats(
-        &state.pool,
+        &state.pool.get(),
         user.id,
         id,
         period.period.as_deref(),
@@ -289,7 +289,7 @@ pub async fn performance_position_history(
     Path((id, token_id)): Path<(Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let items = position_history(&state.pool, user.id, id, &token_id)
+    let items = position_history(&state.pool.get(), user.id, id, &token_id)
         .await
         .map_err(map_analytics_error)?;
     Ok(Json(serde_json::json!({ "items": items, "token_id": token_id })))

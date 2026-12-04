@@ -6,7 +6,7 @@ The capture supervisor (`pom-capture-supervisor`) is the only component allowed 
 
 - **API** — `POST /api/v1/historical-data/recording/start|stop`, audit, monotonic `supervisor_version`.
 - **Supervisor** — HTTP on host, `Bearer CAPTURE_SUPERVISOR_TOKEN`, reconcile every 30s.
-- **Docker** — `docker compose -p pom-market-capture -f <repo>/docker-compose.capture.yml up|stop clob-capture` only.
+- **Docker** — `docker compose --project-directory <repo> --env-file <repo>/.env -p pom-market-capture -f <repo>/docker-compose.capture.yml up -d --no-deps --no-build --pull never clob-capture` (or `stop`). HDD preflight runs before every `up`. `POM_BACKEND_IMAGE` comes from the process environment or that `.env`.
 
 ## systemd
 

@@ -25,7 +25,7 @@ pub async fn dashboard(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
     let body = build_dashboard(
-        &state.pool,
+        &state.pool.get(),
         user.id,
         id,
         q.period.as_deref(),
@@ -50,7 +50,7 @@ pub async fn trades(
     Query(q): Query<TradesListQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let (items, total) = list_trades(&state.pool, user.id, id, &q)
+    let (items, total) = list_trades(&state.pool.get(), user.id, id, &q)
         .await
         .map_err(|e| {
             if e.to_string().contains("not found") {
@@ -75,7 +75,7 @@ pub async fn refresh(
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    request_refresh(&state.pool, user.id, id)
+    request_refresh(&state.pool.get(), user.id, id)
         .await
         .map_err(|e| {
             if e.to_string().contains("not found") {
@@ -94,7 +94,7 @@ pub async fn calculate(
     Json(body): Json<CalculateRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let out = run_calculate(&state.pool, user.id, id, &body)
+    let out = run_calculate(&state.pool.get(), user.id, id, &body)
         .await
         .map_err(|e| {
             let msg = e.to_string();
@@ -118,7 +118,7 @@ pub async fn calculate_cache_meta(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
     let out = fetch_calculate_cache_meta(
-        &state.pool,
+        &state.pool.get(),
         user.id,
         id,
         q.period.as_deref(),

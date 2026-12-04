@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 
 use crate::capture_supervisor::config::SupervisorConfig;
 use crate::capture_supervisor::db;
-use crate::capture_supervisor::docker::{self, docker_from, ContainerState};
+use crate::capture_supervisor::docker::{self, compose_requires_backend_image, docker_from, resolve_pom_backend_image, ContainerState};
 use crate::capture_supervisor::hdd;
 use crate::capture_supervisor::reconcile::{reconcile_once, ReconcileReport};
 use crate::capture_supervisor::resilience::{self, bootstrap_supervisor_db};
@@ -45,6 +45,20 @@ struct VersionBody {
 }
 
 pub async fn run_server(cfg: SupervisorConfig) -> Result<(), String> {
+    let docker_cfg = docker_from(&cfg);
+    match resolve_pom_backend_image(&docker_cfg) {
+        Ok(image) => tracing::info!(%image, compose = %cfg.compose_file.display(), "capture image for compose"),
+        Err(err) if compose_requires_backend_image(&cfg.compose_file) => {
+            tracing::warn!(error = %err, "capture compose is missing POM_BACKEND_IMAGE");
+        }
+        Err(_) => {}
+    }
+    tracing::info!(
+        bind = %cfg.bind,
+        repo = %cfg.repo_root.display(),
+        hdd = %cfg.host_mount.display(),
+        "capture supervisor starting"
+    );
     let db = bootstrap_supervisor_db(&cfg).await;
     db.clone().spawn_watchdog();
     let state = AppState {

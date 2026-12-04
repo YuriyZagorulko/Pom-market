@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{Timelike, Utc};
@@ -12,7 +13,8 @@ use pommarket::data_api_ingest::{
     PaginationStopReason, StreamTickCounters, WalletIngestDiagnostics, DATA_API_PAGE_SIZE,
     DEFAULT_MAX_PAGES_PER_TICK,
 };
-use pommarket::db::{begin_as, connect, migrate, verify_migration_ledger, embedded_migration_head_version};
+use pommarket::db::{begin_as, connect_with_retry, migrate_with_retry, verify_migration_ledger, embedded_migration_head_version};
+use pommarket::db_resilience::{is_transient_db_error, PoolConnectOptions, ResilientDbPool};
 use pommarket::pipeline::{ingest, process_event, Books, PipelineConfig};
 use pommarket::polymarket::http::PublicClient;
 use pommarket::polymarket::rtds;
@@ -36,10 +38,11 @@ impl Books for HttpBooks {
 async fn main() -> anyhow::Result<()> {
     let cfg = Config::from_env()?;
     pommarket::init_tracing(&cfg.log_format);
+    let migration_options = PoolConnectOptions::service_from_env("MIGRATION");
     if std::env::var("POM_SKIP_STARTUP_MIGRATION").unwrap_or_default() != "true" {
-        migrate(&cfg.migration_database_url).await?;
+        migrate_with_retry(&cfg.migration_database_url, &migration_options).await?;
     }
-    let migration = connect(&cfg.migration_database_url).await?;
+    let migration = connect_with_retry(&cfg.migration_database_url, &migration_options).await?;
     verify_migration_ledger(&migration).await.map_err(|e| {
         anyhow::anyhow!(
             "migration ledger incompatible with worker binary (head v{}): {e}",
@@ -56,7 +59,15 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("missing required environment variable WORKER_DB_PASSWORD"))?;
     pommarket::ensure_login_roles(&migration, &app_password, &worker_password).await?;
     drop(migration);
-    let pool = connect(&cfg.worker_database_url).await?;
+    let db = Arc::new(
+        ResilientDbPool::bootstrap_transient(
+            cfg.worker_database_url.clone(),
+            PoolConnectOptions::service_from_env("WORKER"),
+        )
+        .await
+        .map_err(anyhow::Error::msg)?,
+    );
+    db.clone().spawn_watchdog();
     let client = PublicClient::new(
         cfg.data_api_host.clone(),
         cfg.clob_host.clone(),
@@ -76,7 +87,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.previous_encryption_key.as_deref(),
         cfg.previous_encryption_key_id.as_deref(),
     )?;
-    let rtds_pool = pool.clone();
+    let rtds_db = db.clone();
     let rtds_books = HttpBooks(client.clone());
     let rtds_pipeline = pipeline.clone();
     let rtds_vault = vault.clone();
@@ -85,13 +96,14 @@ async fn main() -> anyhow::Result<()> {
     let rtds_app_cfg = cfg.clone();
     tokio::spawn(async move {
         rtds::run_rtds(rtds_url, move |trades| {
-            let pool = rtds_pool.clone();
+            let db = rtds_db.clone();
             let books = rtds_books.clone();
             let vault = rtds_vault.clone();
             let rtds_client = rtds_client.clone();
             let rtds_app_cfg = rtds_app_cfg.clone();
             let pipe = rtds_pipeline.clone();
             async move {
+                let pool = db.pool().await;
                 for trade in trades {
                     if let Err(err) = handle_trade(
                         &pool,
@@ -104,6 +116,7 @@ async fn main() -> anyhow::Result<()> {
                     )
                     .await
                     {
+                        refresh_if_transient(&db, &err.to_string()).await;
                         tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "rtds trade failed");
                     }
                 }
@@ -116,24 +129,27 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(0);
     // Paper GDSM ticks on their own clock. Copy-wallet ingest and the RTDS
     // capital-identity errors stay on the main loop and the RTDS task.
-    let gdsm_pool = pool.clone();
+    let gdsm_db = db.clone();
     let gdsm_client = client.clone();
     let gdsm_data_api = cfg.data_api_host.clone();
     let gdsm_every = Duration::from_secs(cfg.worker_poll_seconds.max(1));
-    let gdsm_selection_pool = pool.clone();
+    let gdsm_selection_db = db.clone();
     let gdsm_selection_client = client.clone();
     let gdsm_selection_gamma = cfg.gamma_host.clone();
     let gdsm_selection_data = cfg.data_api_host.clone();
     let gdsm_selection_every =
         Duration::from_secs(cfg.gdsm_selection_poll_seconds.max(15));
-    let replay_pool = pool.clone();
+    let replay_db = db.clone();
     tokio::spawn(async move {
         loop {
-            if let Err(err) = pommarket::historical_replay::tick_replay_runs(&replay_pool).await {
-                tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "gdsm historical replay tick failed");
+            let pool = replay_db.pool().await;
+            if let Err(err) = pommarket::historical_replay::tick_replay_runs(&pool).await {
+                refresh_if_transient(&replay_db, &err).await;
+                tracing::warn!(error = %pommarket::security::redact(&err), "gdsm historical replay tick failed");
             }
-            if let Err(err) = pommarket::strategy_lab::tick_strategy_lab_experiments(&replay_pool).await {
-                tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "strategy lab orchestration tick failed");
+            if let Err(err) = pommarket::strategy_lab::tick_strategy_lab_experiments(&pool).await {
+                refresh_if_transient(&replay_db, &err).await;
+                tracing::warn!(error = %pommarket::security::redact(&err), "strategy lab orchestration tick failed");
             }
             sleep(Duration::from_secs(2)).await;
         }
@@ -141,11 +157,13 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(async move {
         let mut last_log = Instant::now() - Duration::from_secs(60);
         loop {
+            let pool = gdsm_db.pool().await;
             let started = Instant::now();
-            let result = pommarket::gdsm::tick_running(&gdsm_pool, &gdsm_client, &gdsm_data_api).await;
+            let result = pommarket::gdsm::tick_running(&pool, &gdsm_client, &gdsm_data_api).await;
             let elapsed = started.elapsed();
             if let Err(err) = &result {
-                tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "gdsm paper tick failed");
+                refresh_if_transient(&gdsm_db, err).await;
+                tracing::warn!(error = %pommarket::security::redact(err), "gdsm paper tick failed");
             }
             // Once a minute, and on any slow pass, so a stalled copy ingest is visible
             // without a log line on every idle poll.
@@ -162,17 +180,19 @@ async fn main() -> anyhow::Result<()> {
     });
     tokio::spawn(async move {
         loop {
+            let pool = gdsm_selection_db.pool().await;
             if let Err(err) =
                 pommarket::gdsm::tick_selection(
-                    &gdsm_selection_pool,
+                    &pool,
                     &gdsm_selection_client,
                     &gdsm_selection_gamma,
                     &gdsm_selection_data,
                 )
                 .await
             {
+                refresh_if_transient(&gdsm_selection_db, &err).await;
                 tracing::warn!(
-                    error = %pommarket::security::redact(&err.to_string()),
+                    error = %pommarket::security::redact(&err),
                     "gdsm selection loop tick failed"
                 );
             }
@@ -181,13 +201,16 @@ async fn main() -> anyhow::Result<()> {
     });
     let mut last_watchlist_retention = Instant::now() - Duration::from_secs(3_600);
     loop {
+        let pool = db.pool().await;
         heartbeat(&pool).await;
         if let Err(err) = pommarket::source_trader_analytics::run_pending_syncs(&pool, &client).await {
+            refresh_if_transient(&db, &err.to_string()).await;
             tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "source trader analytics sync failed");
         }
         match poll_data_api(&pool, &client, &vault, &books, &pipeline, &cfg).await {
             Ok(()) => set_collector(&pool, "data_api", "ok").await,
             Err(err) => {
+                refresh_if_transient(&db, &err.to_string()).await;
                 tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "data api poll failed");
                 set_collector(&pool, "data_api", "error").await;
             }
@@ -208,6 +231,7 @@ async fn main() -> anyhow::Result<()> {
                 {
                     Ok(()) => set_collector(&pool, "polygon", "ok").await,
                     Err(err) => {
+                        refresh_if_transient(&db, &err.to_string()).await;
                         tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "polygon poll failed");
                         set_collector(&pool, "polygon", "error").await;
                     }
@@ -223,11 +247,13 @@ async fn main() -> anyhow::Result<()> {
         )
         .await
         {
+            refresh_if_transient(&db, &err.to_string()).await;
             tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "hard close tick failed");
         }
         if let Err(err) =
             pommarket::paper_settlement::process_open_positions(&pool, &client, 40).await
         {
+            refresh_if_transient(&db, &err.to_string()).await;
             tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "paper settlement tick failed");
         }
         if let Err(err) = pommarket::liquidity_retry::process_liquidity_retries(
@@ -240,6 +266,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .await
         {
+            refresh_if_transient(&db, &err.to_string()).await;
             tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "liquidity retry tick failed");
         }
         if let Err(err) = pommarket::pipeline::reconcile_live_orders(
@@ -250,21 +277,26 @@ async fn main() -> anyhow::Result<()> {
         )
         .await
         {
+            refresh_if_transient(&db, &err.to_string()).await;
             tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "reconciliation failed");
         }
         if let Err(err) = pommarket::pipeline::refresh_confirmed_marks(&pool, &books).await {
+            refresh_if_transient(&db, &err.to_string()).await;
             tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "live mark refresh failed");
         }
         if let Err(err) = pommarket::backtest::process_backtests(&pool).await {
+            refresh_if_transient(&db, &err.to_string()).await;
             tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "backtest tick failed");
         }
         if let Err(err) = pommarket::pipeline::reconcile_wallet_positions(&pool, &client).await {
+            refresh_if_transient(&db, &err.to_string()).await;
             tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "wallet position reconcile failed");
         }
         if let Err(err) =
             pommarket::strategy_analytics::record_snapshots_for_enabled_strategies(&pool, &cfg)
                 .await
         {
+            refresh_if_transient(&db, &err.to_string()).await;
             tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "strategy analytics snapshot failed");
         }
         if pommarket::historical_data::retention::retention_env_enabled() {
@@ -280,7 +312,10 @@ async fn main() -> anyhow::Result<()> {
                     Ok(root) => {
                         match pommarket::historical_data::retention::run_all_watchlist_retention(&pool, &root).await {
                             Ok(summary) => tracing::info!(?summary, "historical watchlist retention tick"),
-                            Err(err) => tracing::warn!(error = %err, "historical watchlist retention tick failed"),
+                            Err(err) => {
+                                refresh_if_transient(&db, &err).await;
+                                tracing::warn!(error = %err, "historical watchlist retention tick failed");
+                            }
                         }
                     }
                     Err(err) => tracing::warn!(error = %err, "historical watchlist retention: bad capture dir"),
@@ -289,6 +324,22 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         sleep(Duration::from_secs(cfg.worker_poll_seconds)).await;
+    }
+}
+
+async fn refresh_if_transient(db: &ResilientDbPool, err: &str) {
+    if !is_transient_db_error(err) {
+        return;
+    }
+    tracing::warn!(
+        error = %pommarket::security::redact(err),
+        "worker postgres connection failed; refreshing pool"
+    );
+    if let Err(refresh) = db.ensure_healthy().await {
+        tracing::warn!(
+            error = %pommarket::security::redact(&refresh),
+            "worker postgres refresh failed"
+        );
     }
 }
 

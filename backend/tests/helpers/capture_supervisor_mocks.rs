@@ -289,5 +289,8 @@ pub fn assert_compose_up_exact(calls: &str) {
     assert!(calls.contains("compose"), "expected compose in {calls}");
     assert!(calls.contains("pom-market-capture"), "expected project name in {calls}");
     assert!(calls.contains("up"), "expected up in {calls}");
+    assert!(calls.contains("--no-build"), "capture up must not build an image: {calls}");
+    assert!(calls.contains("--pull"), "capture up must set pull policy: {calls}");
+    assert!(calls.contains("never"), "capture up must use --pull never: {calls}");
     assert!(calls.contains("clob-capture"), "expected service in {calls}");
 }

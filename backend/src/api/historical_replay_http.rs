@@ -152,13 +152,13 @@ async fn create(
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
   let config = build_config(&body)?;
-  let id = create_run(&state.pool, user.id, &config).await.map_err(bad)?;
+  let id = create_run(&state.pool.get(), user.id, &config).await.map_err(bad)?;
     Ok(Json(json!({ "id": id, "status": "draft" })))
 }
 
 async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let rows = list_runs(&state.pool, user.id).await.map_err(bad)?;
+    let rows = list_runs(&state.pool.get(), user.id).await.map_err(bad)?;
     Ok(Json(json!({ "runs": rows })))
 }
 
@@ -168,7 +168,7 @@ async fn one(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    match get_run(&state.pool, user.id, id).await {
+    match get_run(&state.pool.get(), user.id, id).await {
         Ok(Some(row)) => Ok(Json(json!(row))),
         Ok(None) => Err(ApiError(StatusCode::NOT_FOUND, "replay not found".into())),
         Err(err) => Err(bad(err)),
@@ -183,7 +183,7 @@ async fn update(
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
     let config = build_config(&body)?;
-    patch_run(&state.pool, user.id, id, None, Some(&config), None)
+    patch_run(&state.pool.get(), user.id, id, None, Some(&config), None)
         .await
         .map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
@@ -195,13 +195,13 @@ async fn ready(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let row = get_run(&state.pool, user.id, id)
+    let row = get_run(&state.pool.get(), user.id, id)
         .await
         .map_err(bad)?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "replay not found".into()))?;
     preflight_run(&row.config)?;
     let fingerprint = fingerprint_for_config(&row.config)?;
-    patch_run(&state.pool, user.id, id, Some("ready"), None, Some(&fingerprint))
+    patch_run(&state.pool.get(), user.id, id, Some("ready"), None, Some(&fingerprint))
         .await
         .map_err(bad)?;
     Ok(Json(json!({ "status": "ready", "fingerprint": fingerprint })))
@@ -213,7 +213,7 @@ async fn run(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let ok = set_user_status(&state.pool, user.id, id, &["draft", "ready", "paused"], "ready").await.map_err(bad)?;
+    let ok = set_user_status(&state.pool.get(), user.id, id, &["draft", "ready", "paused"], "ready").await.map_err(bad)?;
     if !ok {
         return Err(bad("run is not in a startable state"));
     }
@@ -226,7 +226,7 @@ async fn pause(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let ok = set_user_status(&state.pool, user.id, id, &["running"], "paused").await.map_err(bad)?;
+    let ok = set_user_status(&state.pool.get(), user.id, id, &["running"], "paused").await.map_err(bad)?;
     if !ok {
         return Err(bad("only a running replay can pause"));
     }
@@ -239,7 +239,7 @@ async fn resume(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let ok = set_user_status(&state.pool, user.id, id, &["paused"], "ready").await.map_err(bad)?;
+    let ok = set_user_status(&state.pool.get(), user.id, id, &["paused"], "ready").await.map_err(bad)?;
     if !ok {
         return Err(bad("only a paused replay can resume"));
     }
@@ -253,7 +253,7 @@ async fn stop(
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
     let ok = set_user_status(
-        &state.pool,
+        &state.pool.get(),
         user.id,
         id,
         &["running", "paused", "ready"],
@@ -283,7 +283,7 @@ async fn journal(
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
     let rows = list_journal(
-        &state.pool,
+        &state.pool.get(),
         user.id,
         id,
         query.after.unwrap_or(-1),
@@ -433,7 +433,7 @@ async fn decisions(
     let user = require_user(&state, &headers, Some("user"))?;
     let limit = query.limit.unwrap_or(200).min(500);
     let rows = list_decisions(
-        &state.pool,
+        &state.pool.get(),
         user.id,
         id,
         query.action.as_deref(),
@@ -444,7 +444,7 @@ async fn decisions(
     )
     .await
     .map_err(bad)?;
-    let total = count_decisions(&state.pool, user.id, id).await.map_err(bad)?;
+    let total = count_decisions(&state.pool.get(), user.id, id).await.map_err(bad)?;
     Ok(Json(json!({
         "items": rows.iter().map(|(decision_id, action, step_index, historical_ts, payload)| json!({
             "decision_id": decision_id,
@@ -465,7 +465,7 @@ async fn analytics(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let row = get_run(&state.pool, user.id, id).await.map_err(bad)?.ok_or_else(|| bad("replay not found"))?;
+    let row = get_run(&state.pool.get(), user.id, id).await.map_err(bad)?.ok_or_else(|| bad("replay not found"))?;
     if let Some(snapshot) = row.analytics_report {
         return Ok(Json(snapshot));
     }
@@ -506,7 +506,7 @@ async fn analytics_timeline(
     let filter = query.action_prefix.as_deref().unwrap_or("all");
     let limit = query.limit.unwrap_or(100).min(500);
     let rows = list_decisions(
-        &state.pool,
+        &state.pool.get(),
         user.id,
         id,
         query.action.as_deref(),
@@ -552,7 +552,7 @@ async fn export_decisions(
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
     let rows = list_decisions(
-        &state.pool,
+        &state.pool.get(),
         user.id,
         id,
         query.action.as_deref(),

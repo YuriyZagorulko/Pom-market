@@ -38,7 +38,7 @@ struct ListQuery {
 
 async fn markets(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<ListQuery>) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user").await.map_err(internal)?;
     let body = list_markets(&mut tx, user.id, query.q.as_deref().unwrap_or(""), query.category.as_deref().unwrap_or(""), query.capture.as_deref().unwrap_or(""), query.limit.unwrap_or(50), query.offset.unwrap_or(0))
         .await
         .map_err(bad)?;
@@ -86,14 +86,14 @@ async fn capture(State(state): State<AppState>, headers: HeaderMap, Json(_body):
 
 async fn detail(State(state): State<AppState>, headers: HeaderMap, Path(condition): Path<String>) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user").await.map_err(internal)?;
     let body = market_detail(&mut tx, user.id, &condition).await.map_err(bad)?;
     Ok(Json(body))
 }
 
 async fn storage(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user").await.map_err(internal)?;
     Ok(Json(storage_view(&mut tx, user.id).await.map_err(internal)?))
 }
 
@@ -104,7 +104,7 @@ struct AnalyticsQuery {
 
 async fn analytics(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<AnalyticsQuery>) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user").await.map_err(internal)?;
     let condition = query.condition.unwrap_or_default();
     if condition.is_empty() {
         return Ok(Json(json!({
@@ -118,7 +118,7 @@ async fn analytics(State(state): State<AppState>, headers: HeaderMap, Query(quer
 
 async fn quality(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user").await.map_err(internal)?;
     Ok(Json(quality_view(&mut tx, user.id).await.map_err(internal)?))
 }
 
@@ -130,7 +130,7 @@ struct CleanupBody {
 
 async fn cleanup(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<CleanupBody>) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user").await.map_err(internal)?;
     let plan = record_cleanup(&mut tx, user.id, &body.condition_id, body.dry_run.unwrap_or(true)).await.map_err(bad)?;
     tx.commit().await.map_err(internal)?;
     Ok(Json(plan))
@@ -138,6 +138,6 @@ async fn cleanup(State(state): State<AppState>, headers: HeaderMap, Json(body): 
 
 async fn history(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user").await.map_err(internal)?;
     Ok(Json(json!(cleanup_history(&mut tx, user.id).await.map_err(internal)?)))
 }

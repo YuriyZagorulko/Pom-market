@@ -38,13 +38,13 @@ async fn profile() -> Json<GdsmConfig> {
 
 async fn admin_list(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Vec<crate::gdsm::StrategyRow>>, ApiError> {
     let _admin = require_user(&state, &headers, Some("admin"))?;
-    let rows = list_admin(&state.pool).await.map_err(internal)?;
+    let rows = list_admin(&state.pool.get()).await.map_err(internal)?;
     Ok(Json(rows))
 }
 
 async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Vec<crate::gdsm::StrategyRow>>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let rows = list_strategies(&state.pool, user.id).await.map_err(bad)?;
+    let rows = list_strategies(&state.pool.get(), user.id).await.map_err(bad)?;
     Ok(Json(rows))
 }
 
@@ -54,7 +54,7 @@ async fn create(
     Json(body): Json<CreateGdsm>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let id = create_strategy(&state.pool, user.id, body).await.map_err(bad)?;
+    let id = create_strategy(&state.pool.get(), user.id, body).await.map_err(bad)?;
     Ok(Json(json!({ "id": id, "status": "draft", "execution": "paper" })))
 }
 
@@ -64,7 +64,7 @@ async fn one(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let row = get_strategy(&state.pool, user.id, id).await.map_err(bad)?;
+    let row = get_strategy(&state.pool.get(), user.id, id).await.map_err(bad)?;
     Ok(Json(row))
 }
 
@@ -75,7 +75,7 @@ async fn patch(
     Json(body): Json<PatchGdsm>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    patch_strategy(&state.pool, user.id, id, body).await.map_err(bad)?;
+    patch_strategy(&state.pool.get(), user.id, id, body).await.map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -85,7 +85,7 @@ async fn start(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let status = set_status(&state.pool, user.id, id, true).await.map_err(bad)?;
+    let status = set_status(&state.pool.get(), user.id, id, true).await.map_err(bad)?;
     Ok(Json(json!({ "status": status, "execution": "paper" })))
 }
 
@@ -95,7 +95,7 @@ async fn stop(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let status = set_status(&state.pool, user.id, id, false).await.map_err(bad)?;
+    let status = set_status(&state.pool.get(), user.id, id, false).await.map_err(bad)?;
     Ok(Json(json!({ "status": status })))
 }
 
@@ -105,7 +105,7 @@ async fn destroy(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    delete_strategy(&state.pool, user.id, id).await.map_err(bad)?;
+    delete_strategy(&state.pool.get(), user.id, id).await.map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -116,7 +116,7 @@ async fn add(
     Json(body): Json<ListedMarket>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    add_market(&state.pool, user.id, id, body).await.map_err(bad)?;
+    add_market(&state.pool.get(), user.id, id, body).await.map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -126,7 +126,7 @@ async fn remove(
     Path((id, condition)): Path<(Uuid, String)>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    remove_market(&state.pool, user.id, id, &condition).await.map_err(bad)?;
+    remove_market(&state.pool.get(), user.id, id, &condition).await.map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -146,7 +146,7 @@ async fn selection_status(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let body = get_selection_status(&state.pool, user.id, id).await.map_err(bad)?;
+    let body = get_selection_status(&state.pool.get(), user.id, id).await.map_err(bad)?;
     Ok(Json(body))
 }
 
@@ -157,7 +157,7 @@ async fn selection_scan(
     Json(body): Json<SelectionScanBody>,
 ) -> Result<Json<SelectionScanReport>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let (cfg, persisted) = load_selection_context(&state.pool, user.id, id)
+    let (cfg, persisted) = load_selection_context(&state.pool.get(), user.id, id)
         .await
         .map_err(bad)?;
     let ctx = selection_context_from_persisted(cfg, persisted);

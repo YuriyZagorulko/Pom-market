@@ -64,7 +64,7 @@ async fn markets(State(state): State<AppState>, headers: HeaderMap, Query(query)
     } else {
         load_catalog(&dir)
     };
-    let mut tx = begin_as(&state.pool, Some(user.id), user.role()).await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), user.role()).await.map_err(internal)?;
     let _ = backfill_watchlist_icons(&state.polymarket, &mut tx, 3, 8).await;
     let list = list_markets(&mut tx, &catalog, &MarketListQuery {
         q: query.q,
@@ -90,7 +90,7 @@ async fn one(State(state): State<AppState>, headers: HeaderMap, Path(condition):
     } else {
         load_catalog(&dir)
     };
-    let mut tx = begin_as(&state.pool, Some(user.id), user.role()).await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), user.role()).await.map_err(internal)?;
     let detail = market_detail(&mut tx, &catalog, &condition).await.map_err(bad)?;
     tx.commit().await.map_err(internal)?;
     Ok(Json(detail))
@@ -98,7 +98,7 @@ async fn one(State(state): State<AppState>, headers: HeaderMap, Path(condition):
 
 async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let user = require_historical_reader(&state, &headers)?;
-    let mut tx = begin_as(&state.pool, Some(user.id), user.role()).await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), user.role()).await.map_err(internal)?;
     let mut row = status_overview(&mut tx).await.map_err(bad)?;
     if user.role() != "admin" {
         row.as_object_mut().map(|o| {
@@ -155,7 +155,7 @@ async fn storage(State(state): State<AppState>, headers: HeaderMap) -> Result<Js
     let dir = capture_dir()?;
     let catalog = load_catalog(&dir);
     let mut body = storage_overview(&catalog, &dir).map_err(bad)?;
-    let mut tx = begin_as(&state.pool, Some(user.id), user.role()).await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), user.role()).await.map_err(internal)?;
     let prefs = settings(&mut tx).await.map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     if let Some(obj) = body.as_object_mut() {
@@ -188,7 +188,7 @@ struct MarketBody {
 
 async fn add_market(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<MarketBody>) -> Result<Json<Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
     let id = add_watch(
         &mut tx,
         &body.condition_id,
@@ -226,7 +226,7 @@ async fn edit_market(
 ) -> Result<Json<Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
     let id = body.id.ok_or_else(|| bad("id is required"))?;
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
     update_watch(
         &mut tx,
         id,
@@ -267,7 +267,7 @@ async fn remove_market(
 ) -> Result<Json<Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
     let id = body.id.ok_or_else(|| bad("id is required"))?;
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
     remove_watch(&mut tx, id).await.map_err(bad)?;
     insert_audit(
         &mut tx,
@@ -295,7 +295,7 @@ async fn recording(
     Json(body): Json<RecordingBody>,
 ) -> Result<Json<Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
     set_watch_recording(&mut tx, body.id, body.record_enabled).await.map_err(bad)?;
     insert_audit(
         &mut tx,
@@ -323,7 +323,7 @@ async fn recording_start(State(state): State<AppState>, headers: HeaderMap) -> R
             "capture supervisor is not configured (set CAPTURE_SUPERVISOR_URL and CAPTURE_SUPERVISOR_TOKEN)".into(),
         )
     })?;
-    recording::start_recording(&state.pool, admin.id, &client)
+    recording::start_recording(&state.pool.get(), admin.id, &client)
         .await
         .map(Json)
         .map_err(recording_api_error)
@@ -337,7 +337,7 @@ async fn recording_stop(State(state): State<AppState>, headers: HeaderMap) -> Re
             "capture supervisor is not configured (set CAPTURE_SUPERVISOR_URL and CAPTURE_SUPERVISOR_TOKEN)".into(),
         )
     })?;
-    recording::stop_recording(&state.pool, admin.id, &client)
+    recording::stop_recording(&state.pool.get(), admin.id, &client)
         .await
         .map(Json)
         .map_err(recording_api_error)
@@ -349,7 +349,7 @@ fn recording_api_error(err: recording::RecordingError) -> ApiError {
 
 async fn capture(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<CaptureBody>) -> Result<Json<Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
     let sup = supervisor_state(&mut tx).await.map_err(bad)?;
     if body.enabled {
         tx.rollback().await.ok();
@@ -403,7 +403,7 @@ async fn import_market(State(state): State<AppState>, headers: HeaderMap, Json(b
     let preview = preview_polymarket_import(&state.polymarket, &body.reference)
         .await
         .map_err(bad)?;
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
     let applied = apply_polymarket_import(&mut tx, &preview).await.map_err(bad)?;
     insert_audit(
         &mut tx,
@@ -445,7 +445,7 @@ async fn event_recording(
     Json(body): Json<EventRecordingBody>,
 ) -> Result<Json<Value>, ApiError> {
     let admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
     let count = set_gamma_event_recording(&mut tx, &gamma_event_id, body.record_enabled)
         .await
         .map_err(bad)?;
@@ -481,7 +481,7 @@ async fn purge(State(state): State<AppState>, headers: HeaderMap, Json(body): Js
     } else {
         crate::historical_backtest::refresh_catalog(&dir).map_err(bad)?
     };
-    let mut tx = begin_as(&state.pool, Some(admin.id), "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin").await.map_err(internal)?;
     let plan = if body.confirm.as_deref() == Some("DELETE") {
         let result = execute_archive_purge(&mut tx, &dir, &catalog, &body.condition_id, body.from_ms, body.to_ms)
             .await
@@ -523,7 +523,7 @@ async fn quality(State(state): State<AppState>, headers: HeaderMap, Query(query)
     } else {
         crate::historical_backtest::load_catalog(&dir)
     };
-    let mut tx = begin_as(&state.pool, Some(user.id), user.role()).await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), user.role()).await.map_err(internal)?;
     let body = quality_overview(&mut tx, &catalog).await.map_err(bad)?;
     tx.commit().await.map_err(internal)?;
     Ok(Json(body))
@@ -531,7 +531,7 @@ async fn quality(State(state): State<AppState>, headers: HeaderMap, Query(query)
 
 async fn audit(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<ListParams>) -> Result<Json<Value>, ApiError> {
     let _admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool, None, "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), None, "admin").await.map_err(internal)?;
     let rows = audit_log(
         &mut tx,
         query.limit.unwrap_or(50).clamp(1, 200),
@@ -550,7 +550,7 @@ async fn recording_events(
     Query(query): Query<ListParams>,
 ) -> Result<Json<Value>, ApiError> {
     let _admin = require_user(&state, &headers, Some("admin"))?;
-    let mut tx = begin_as(&state.pool, None, "admin").await.map_err(internal)?;
+    let mut tx = begin_as(&state.pool.get(), None, "admin").await.map_err(internal)?;
     let rows = list_recording_events(
         &mut tx,
         query.limit.unwrap_or(50).clamp(1, 200),

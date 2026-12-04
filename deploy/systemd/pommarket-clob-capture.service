@@ -10,7 +10,9 @@ Type=simple
 WorkingDirectory=/opt/pommarket/app
 Environment=POM_ROOT=/opt/pommarket/app
 ExecStartPre=/opt/pommarket/app/scripts/clob-capture-hdd-check.sh
-ExecStart=/usr/bin/docker compose -f /opt/pommarket/app/docker-compose.capture.yml up --no-deps --abort-on-container-exit clob-capture
+# HDD preflight above is mandatory. --no-build --pull never uses the image already on the host.
+# POM_BACKEND_IMAGE must be in ${POM_ROOT}/.env (compose interpolation), not only in the process environment of other units.
+ExecStart=/usr/bin/docker compose --project-directory ${POM_ROOT} --env-file ${POM_ROOT}/.env -f ${POM_ROOT}/docker-compose.capture.yml up --no-deps --no-build --pull never --abort-on-container-exit clob-capture
 ExecStop=/usr/bin/docker compose -f /opt/pommarket/app/docker-compose.capture.yml stop clob-capture
 Restart=on-failure
 RestartSec=15

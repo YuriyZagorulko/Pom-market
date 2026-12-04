@@ -261,12 +261,14 @@ Optional: copy other `POM_*` for documentation; supervisor reconcile does **not*
 Supervisor runs:
 
 ```text
-docker compose -p pom-market-capture -f docker-compose.capture.yml up -d --no-deps clob-capture
+docker compose --project-directory "$CAPTURE_REPO_ROOT" --env-file "$CAPTURE_REPO_ROOT/.env" \
+  -p pom-market-capture -f docker-compose.capture.yml \
+  up -d --no-deps --no-build --pull never clob-capture
 ```
 
-- **No** `--build`, **no** `--pull` in supervisor code.
-- Reconcile does **not** download a new image from the registry by itself.
-- If the image is missing locally, Compose may attempt a **local build** because `build:` is present in `docker-compose.capture.yml` — **avoid** by pre-pulling the registry image before reconcile.
+- `--no-build --pull never` is fixed in supervisor code for production compose files. Reconcile does **not** build or pull.
+- `POM_BACKEND_IMAGE` is taken from the supervisor process environment, otherwise from repo `.env`, and forwarded into the compose process. If it is missing, compose is not invoked.
+- The image must already be on the capture host (`docker pull` / `docker load` during the deploy window). HDD preflight still runs before `up`.
 - **`digest_mismatch`** on `GET /status` compares `POM_BACKEND_IMAGE_DIGEST` to the **running container’s** image ID — informational; reconcile does **not** auto-upgrade to an unknown image. Operator must pull + recreate during a maintenance window.
 
 ### Capture update sequence (operator — maintenance window)

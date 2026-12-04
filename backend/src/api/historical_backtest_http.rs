@@ -121,7 +121,7 @@ async fn run(
     let spec = run_spec(&body, markets)?;
     let shas: Vec<String> = events.iter().map(|event| event.segment_sha.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     let key = idempotency_key(&spec, &shas);
-    if let Ok(Some(existing)) = crate::historical_backtest::find_by_fingerprint(&state.pool, user.id, &key).await {
+    if let Ok(Some(existing)) = crate::historical_backtest::find_by_fingerprint(&state.pool.get(), user.id, &key).await {
         if existing.status == "completed" {
             return Ok(Json(json!({ "id": existing.id, "persisted": true, "report": existing.report })));
         }
@@ -157,7 +157,7 @@ async fn one(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    match crate::historical_backtest::get_run(&state.pool, user.id, id).await {
+    match crate::historical_backtest::get_run(&state.pool.get(), user.id, id).await {
         Ok(Some(row)) => Ok(Json(json!(row))),
         Ok(None) => Err(ApiError(StatusCode::NOT_FOUND, "backtest not found".into())),
         Err(err) => Err(bad(err)),
@@ -166,7 +166,7 @@ async fn one(
 
 async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    match crate::historical_backtest::list_runs(&state.pool, user.id).await {
+    match crate::historical_backtest::list_runs(&state.pool.get(), user.id).await {
         Ok(rows) => Ok(Json(json!(rows))),
         Err(err) => Ok(Json(json!({ "runs": [], "error": err }))),
     }
@@ -232,10 +232,10 @@ async fn persist(state: &AppState, user: uuid::Uuid, key: &str, body: &RunBody, 
         "markets": body.markets,
     });
     let segments = json!(segments);
-    let Ok(id) = crate::historical_backtest::start_run(&state.pool, user, key, &config, &segments).await else {
+    let Ok(id) = crate::historical_backtest::start_run(&state.pool.get(), user, key, &config, &segments).await else {
         return false;
     };
-    crate::historical_backtest::finish_run(&state.pool, user, id, "completed", Some(report), None).await.is_ok()
+    crate::historical_backtest::finish_run(&state.pool.get(), user, id, "completed", Some(report), None).await.is_ok()
 }
 
 fn capture_dir() -> Result<PathBuf, String> {

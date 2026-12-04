@@ -10,8 +10,27 @@ pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
     Ok(PgPool::connect(url).await?)
 }
 
+/// Startup connect for API and worker. Transient outages retry; bad credentials return.
+pub async fn connect_with_retry(
+    url: &str,
+    options: &crate::db_resilience::PoolConnectOptions,
+) -> anyhow::Result<PgPool> {
+    crate::db_resilience::wait_for_pool_transient(url, options)
+        .await
+        .map_err(anyhow::Error::msg)
+}
+
 pub async fn migrate(url: &str) -> anyhow::Result<()> {
     let pool = connect(url).await?;
+    MIGRATOR.run(&pool).await?;
+    Ok(())
+}
+
+pub async fn migrate_with_retry(
+    url: &str,
+    options: &crate::db_resilience::PoolConnectOptions,
+) -> anyhow::Result<()> {
+    let pool = connect_with_retry(url, options).await?;
     MIGRATOR.run(&pool).await?;
     Ok(())
 }
@@ -70,11 +89,13 @@ mod migration_source_tests {
     }
 }
 
-pub async fn begin_as<'a>(
-    pool: &'a PgPool,
+pub async fn begin_as(
+    pool: &PgPool,
     user_id: Option<Uuid>,
     role: &str,
-) -> anyhow::Result<Tx<'a>> {
+) -> anyhow::Result<Tx<'static>> {
+    // sqlx checks the connection out of the pool, so the transaction does not borrow `pool`.
+    // Callers can pass a temporary `LivePool::get()` and keep using the transaction.
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT set_config('app.user_id', $1, true), set_config('app.role', $2, true)")
         .bind(user_id.map(|id| id.to_string()).unwrap_or_default())

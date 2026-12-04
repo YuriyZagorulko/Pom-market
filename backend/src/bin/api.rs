@@ -1,4 +1,6 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::http::{HeaderValue, Method};
 use sqlx::postgres::PgListener;
@@ -7,9 +9,10 @@ use tower_http::cors::CorsLayer;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::TraceLayer;
 
-use pommarket::api::{new_app_state, router};
+use pommarket::api::{new_app_state_with_pool, router};
 use pommarket::config::Config;
-use pommarket::db::{connect, migrate, verify_migration_ledger, embedded_migration_head_version};
+use pommarket::db::{connect_with_retry, migrate_with_retry, verify_migration_ledger, embedded_migration_head_version};
+use pommarket::db_resilience::{backoff_delay, is_transient_anyhow, LivePool, PoolConnectOptions, ResilientDbPool};
 use pommarket::polymarket::http::PublicClient;
 use pommarket::security::Vault;
 
@@ -17,10 +20,11 @@ use pommarket::security::Vault;
 async fn main() -> anyhow::Result<()> {
     let cfg = Config::from_env()?;
     pommarket::init_tracing(&cfg.log_format);
+    let migration_options = PoolConnectOptions::service_from_env("MIGRATION");
     if std::env::var("POM_SKIP_STARTUP_MIGRATION").unwrap_or_default() != "true" {
-        migrate(&cfg.migration_database_url).await?;
+        migrate_with_retry(&cfg.migration_database_url, &migration_options).await?;
     }
-    let migration = connect(&cfg.migration_database_url).await?;
+    let migration = connect_with_retry(&cfg.migration_database_url, &migration_options).await?;
     verify_migration_ledger(&migration).await.map_err(|e| {
         anyhow::anyhow!(
             "migration ledger incompatible with api binary (head v{}): {e}",
@@ -43,7 +47,7 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     if std::env::args().any(|arg| arg == "--rotate-keys") {
-        let pool = connect(&cfg.worker_database_url).await?;
+        let pool = connect_with_retry(&cfg.worker_database_url, &PoolConnectOptions::service_from_env("WORKER")).await?;
         let vault = Vault::new(
             &cfg.encryption_master_key,
             &cfg.encryption_key_id,
@@ -54,7 +58,12 @@ async fn main() -> anyhow::Result<()> {
         println!("rotated {count} credential records to {}", vault.key_id());
         return Ok(());
     }
-    let pool = connect(&cfg.app_database_url).await?;
+    let db = Arc::new(
+        ResilientDbPool::bootstrap_transient(cfg.app_database_url.clone(), PoolConnectOptions::service_from_env("API"))
+            .await
+            .map_err(anyhow::Error::msg)?,
+    );
+    db.clone().spawn_watchdog();
     let (activity, _) = broadcast::channel(256);
     let listener_url = cfg.app_database_url.clone();
     let activity_tx = activity.clone();
@@ -64,8 +73,8 @@ async fn main() -> anyhow::Result<()> {
         }
     });
     let mail = pommarket::email::Email::from_config(&cfg)?;
-    let state = new_app_state(
-        pool,
+    let state = new_app_state_with_pool(
+        LivePool::resilient(db),
         cfg.clone(),
         Vault::new(
             &cfg.encryption_master_key,
@@ -115,7 +124,27 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn listen(url: String, tx: broadcast::Sender<String>) -> anyhow::Result<()> {
-    let mut listener = PgListener::connect(&url).await?;
+    let mut attempt = 0u32;
+    loop {
+        match listen_once(&url, &tx).await {
+            Ok(()) => attempt = 0,
+            Err(err) => {
+                let delay = backoff_delay(attempt, Duration::from_millis(500), Duration::from_secs(30));
+                attempt = attempt.saturating_add(1);
+                tracing::warn!(
+                    error = %pommarket::security::redact(&err.to_string()),
+                    transient = is_transient_anyhow(&err),
+                    wait_secs = delay.as_secs(),
+                    "activity listener disconnected; retrying"
+                );
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
+async fn listen_once(url: &str, tx: &broadcast::Sender<String>) -> anyhow::Result<()> {
+    let mut listener = PgListener::connect(url).await?;
     listener.listen("pom_activity").await?;
     loop {
         let note = listener.recv().await?;

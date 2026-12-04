@@ -4,6 +4,7 @@ mod config;
 mod db;
 mod docker;
 mod gate;
+mod singleton;
 pub mod hdd;
 pub mod reconcile;
 pub mod resilience;
@@ -17,3 +18,4 @@ pub use gate::{
 pub use db::load_capture_health;
 pub use reconcile::reconcile_once;
 pub use server::run_server;
+pub use singleton::acquire_singleton_lock;

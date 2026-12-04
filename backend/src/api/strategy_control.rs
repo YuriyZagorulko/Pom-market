@@ -45,7 +45,7 @@ pub async fn get_trading_control(
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let control_state: String = sqlx::query_scalar(
@@ -95,7 +95,7 @@ async fn set_strategy_state(
     action: &str,
     cancel_buys: bool,
 ) -> Result<(Uuid, String), ApiError> {
-    let mut tx = begin_as(&state.pool, Some(user_id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user_id), "user")
         .await
         .map_err(internal)?;
     let prev: String = sqlx::query_scalar(
@@ -153,7 +153,7 @@ pub async fn activate_kill_switch(
     if body.confirm != Some(true) {
         return Err(bad("confirmation required"));
     }
-    pause_operations_for_strategy_kill_switch(&state.pool, id)
+    pause_operations_for_strategy_kill_switch(&state.pool.get(), id)
         .await
         .map_err(internal)?;
     set_strategy_state(
@@ -244,7 +244,7 @@ pub async fn resume_trading(
     if body.confirm != Some(true) {
         return Err(bad("confirmation required"));
     }
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let current: String = sqlx::query_scalar(
@@ -282,12 +282,12 @@ pub async fn hard_close_preview(
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let (account_id, _) = load_strategy_account(&mut tx, user.id, id).await?;
     tx.commit().await.map_err(internal)?;
-    let preview = preview_hard_close(&state.pool, user.id, account_id, Some(id), &state.polymarket)
+    let preview = preview_hard_close(&state.pool.get(), user.id, account_id, Some(id), &state.polymarket)
         .await
         .map_err(|e| bad(e.to_string()))?;
     Ok(Json(preview))
@@ -308,7 +308,7 @@ pub async fn start_hard_close_route(
     if body.confirmation.as_deref() != Some("CLOSE STRATEGY") {
         return Err(bad("type CLOSE STRATEGY to confirm hard close"));
     }
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let (account_id, _) = load_strategy_account(&mut tx, user.id, id).await?;
@@ -317,11 +317,11 @@ pub async fn start_hard_close_route(
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let op_id = start_hard_close(&state.pool, user.id, account_id, Some(id), idempotency)
+    let op_id = start_hard_close(&state.pool.get(), user.id, account_id, Some(id), idempotency)
         .await
         .map_err(|e| bad(e.to_string()))?;
     let _ = process_pending_operations(
-        &state.pool,
+        &state.pool.get(),
         &super::account_control::BooksAdapter(&state.polymarket),
         &state.polymarket,
         state.cfg.fee_rate,
@@ -337,12 +337,12 @@ pub async fn get_hard_close(
     Path((id, op_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let (account_id, _) = load_strategy_account(&mut tx, user.id, id).await?;
     tx.commit().await.map_err(internal)?;
-    let data = get_operation(&state.pool, user.id, account_id, Some(id), op_id)
+    let data = get_operation(&state.pool.get(), user.id, account_id, Some(id), op_id)
         .await
         .map_err(|e| bad(e.to_string()))?;
     Ok(Json(data))
@@ -354,16 +354,16 @@ pub async fn retry_hard_close(
     Path((id, op_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let mut tx = begin_as(&state.pool, Some(user.id), "user")
+    let mut tx = begin_as(&state.pool.get(), Some(user.id), "user")
         .await
         .map_err(internal)?;
     let (account_id, _) = load_strategy_account(&mut tx, user.id, id).await?;
     tx.commit().await.map_err(internal)?;
-    retry_operation(&state.pool, user.id, account_id, Some(id), op_id)
+    retry_operation(&state.pool.get(), user.id, account_id, Some(id), op_id)
         .await
         .map_err(|e| bad(e.to_string()))?;
     let _ = process_pending_operations(
-        &state.pool,
+        &state.pool.get(),
         &super::account_control::BooksAdapter(&state.polymarket),
         &state.polymarket,
         state.cfg.fee_rate,
