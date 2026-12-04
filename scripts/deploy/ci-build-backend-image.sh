@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CI/local build: linux/amd64 backend image from current checkout (optionally reproducible BUILD_TIME).
+# CI/local build: linux/amd64 backend image from current checkout (POM_USE_HOST_CARGO on CI).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
