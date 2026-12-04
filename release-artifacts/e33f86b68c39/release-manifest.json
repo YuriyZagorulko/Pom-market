@@ -1,0 +1,47 @@
+{
+  "schema": "pom-market-release-manifest/v1",
+  "generated_at": "2026-12-03T23:08:01Z",
+  "git": {
+    "sha_full": "e33f86b68c39779452bb7fa381d0f2371cee72ea",
+    "sha_short": "e33f86b68c39"
+  },
+  "image": {
+    "reference": "pom-market-backend:e33f86b68c39",
+    "registry_repository": "",
+    "config_digest": "sha256:fc00eec75dd50f788e935a4eec38612c2bfb080af1cf20c96932681abb78eb11",
+    "platform_manifest_digest": null,
+    "pull_platform": "linux/amd64",
+    "built_at_label": "2026-12-04T00:58:54+02:00",
+    "build_time_arg": "2026-12-04T00:58:54+02:00"
+  },
+  "executables": {
+    "pom-api": {
+      "path": "/usr/local/bin/pom-api",
+      "sha256": "fda5847f6cc43d978bcb4eb3490a1e03616326ec1d0f77928c4ed7426f9b0a93"
+    },
+    "pom-worker": {
+      "path": "/usr/local/bin/pom-worker",
+      "sha256": "eb3eea5e4cddd6e82f991dc06aa8464d49d4f958644bd0b093cb532f4d311ee9"
+    },
+    "pom-clob-capture": {
+      "path": "/usr/local/bin/pom-clob-capture",
+      "sha256": "dd229993f46863bf2ffa82e5c05a5840b4dffa3d424e644b2283bdb052002f24"
+    }
+  },
+  "deploy_env": {
+    "POM_BACKEND_IMAGE": "pom-market-backend:e33f86b68c39",
+    "POM_BACKEND_IMAGE_CONFIG_DIGEST": "sha256:fc00eec75dd50f788e935a4eec38612c2bfb080af1cf20c96932681abb78eb11",
+    "POM_BACKEND_IMAGE_DIGEST": "sha256:fc00eec75dd50f788e935a4eec38612c2bfb080af1cf20c96932681abb78eb11",
+    "POM_REGISTRY_MANIFEST_DIGEST": "",
+    "POM_GIT_SHA": "e33f86b68c39",
+    "POM_GIT_SHA_FULL": "e33f86b68c39779452bb7fa381d0f2371cee72ea",
+    "POM_BUILD_TIME": "2026-12-04T00:58:54+02:00",
+    "POM_REQUIRE_GIT_SHA": "1",
+    "POM_PULL_PLATFORM": "linux/amd64"
+  },
+  "notes": {
+    "content_identity": "executable sha256 in this manifest",
+    "fleet_identity": "image config_digest",
+    "pull_identity": "platform_manifest_digest after registry push"
+  }
+}

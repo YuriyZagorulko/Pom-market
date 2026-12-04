@@ -1,0 +1,12 @@
+POM Market backend — release package placeholder (4d82870)
+
+Status: CI on GitHub not yet green for this SHA at report time.
+Populate this directory from CI artifact pom-backend-release-<run_id> after successful Build and verify.
+
+Application: main HEAD 4d82870547ec7b969c22deff1d090a41a4921805
+Registry tag (when published): ghcr.io/yuriyzagorulko/pom-market-backend:4d82870547ec
+
+Backend application source since a9e4d8a: unchanged (CI/deploy only on main).
+
+Local pre-CI note: host (ubuntu) cargo + prebuilt image fails GLIBC on bookworm;
+CI must use bookworm cargo path (workflow commit 8ec1e80+).

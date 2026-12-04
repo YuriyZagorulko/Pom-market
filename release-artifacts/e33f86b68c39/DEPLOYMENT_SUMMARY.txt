@@ -1,0 +1,11 @@
+POM Market backend release package (local verified build)
+application_sha: e33f86b68c39779452bb7fa381d0f2371cee72ea
+config_digest: sha256:fc00eec75dd50f788e935a4eec38612c2bfb080af1cf20c96932681abb78eb11
+platform_manifest_digest: (set after GHCR publish)
+executables:
+  pom-api: fda5847f6cc43d978bcb4eb3490a1e03616326ec1d0f77928c4ed7426f9b0a93
+  pom-clob-capture: dd229993f46863bf2ffa82e5c05a5840b4dffa3d424e644b2283bdb052002f24
+  pom-worker: eb3eea5e4cddd6e82f991dc06aa8464d49d4f958644bd0b093cb532f4d311ee9
+
+CI status: await green GitHub Actions build-verify on same SHA
+GHCR: not published (requires registry-publish workflow)
