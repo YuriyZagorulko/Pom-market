@@ -1,7 +1,6 @@
 # Build and verify unified pom-market-backend image (linux/amd64).
-# Default: build application + tooling at workflow ref (main HEAD on dispatch/push).
-# Optional git_ref override checks out build-src/ for legacy/divergent builds only.
-# Registry publish: workflow_dispatch + registry-publish; loads verified CI artifact (no rebuild).
+# Release source = workflow ref (main HEAD). Optional git_ref → build-src/ only for divergent builds.
+# CI builds exclusively via docker/backend.Dockerfile (Rust compile in bookworm build stage).
 name: Backend image
 
 on:
@@ -14,6 +13,7 @@ on:
       - "docker/backend-image-verify.sh"
       - "scripts/deploy/build-backend-image.sh"
       - "scripts/deploy/ci-build-backend-image.sh"
+      - "scripts/deploy/write-backend-image-env.sh"
       - "scripts/deploy/verify-backend-image.sh"
       - "scripts/deploy/verify-backend-binaries.sh"
       - "scripts/deploy/push-backend-image.sh"
@@ -44,6 +44,10 @@ on:
         description: Workflow run id that produced pom-backend-release-* artifact (required when publish_only)
         required: false
         default: ""
+      fresh_gha_cache:
+        description: Skip GHA layer cache (clean reproducibility build)
+        type: boolean
+        default: false
 
 env:
   REGISTRY_IMAGE: ghcr.io/yuriyzagorulko/pom-market-backend
@@ -56,12 +60,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: write
     steps:
-      # CI scripts and workflows from the commit that defines this workflow run.
       - name: Checkout CI tooling
         uses: actions/checkout@v4
 
-      # Optional divergent app tree — omit git_ref for standard main HEAD release.
       - name: Checkout build source
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.git_ref != ''
         uses: actions/checkout@v4
@@ -69,84 +72,68 @@ jobs:
           ref: ${{ github.event.inputs.git_ref }}
           path: build-src
 
-      - name: Free disk space for Docker build
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force || true
-          df -h /
-
-      - name: Add swap for Rust linker (OOM guard)
-        run: |
-          sudo swapoff -a || true
-          if [[ ! -f /swapfile ]]; then
-            sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
-            sudo chmod 600 /swapfile
-            sudo mkswap /swapfile
-          fi
-          sudo swapon /swapfile
-          free -h
-
       - name: Resolve build context path
         id: build_ctx
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ github.event.inputs.git_ref }}" ]]; then
             echo "path=build-src" >>"$GITHUB_OUTPUT"
-            echo "manifest=build-src/backend/Cargo.toml" >>"$GITHUB_OUTPUT"
-            echo "cache_workspace=build-src/backend" >>"$GITHUB_OUTPUT"
           else
             echo "path=." >>"$GITHUB_OUTPUT"
-            echo "manifest=backend/Cargo.toml" >>"$GITHUB_OUTPUT"
-            echo "cache_workspace=backend" >>"$GITHUB_OUTPUT"
           fi
 
-      - name: Prepare bookworm cargo dependency cache
-        run: mkdir -p "${{ runner.tool_cache }}/pom-backend-cargo/registry" "${{ runner.tool_cache }}/pom-backend-cargo/git"
-
-      - name: Cache cargo registry (bookworm builds — not target/)
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.tool_cache }}/pom-backend-cargo
-          key: pom-cargo-bookworm-${{ hashFiles(format('{0}/Cargo.lock', steps.build_ctx.outputs.cache_workspace)) }}
-          restore-keys: |
-            pom-cargo-bookworm-
-
-      - name: Cargo build in bookworm (glibc match for runtime image)
-        env:
-          CARGO_REGISTRY_CACHE: ${{ runner.tool_cache }}/pom-backend-cargo/registry
-          CARGO_GIT_CACHE: ${{ runner.tool_cache }}/pom-backend-cargo/git
+      - name: Git release metadata
+        id: git_meta
         run: |
           set -euo pipefail
-          ROOT="${{ github.workspace }}"
           CTX="${{ steps.build_ctx.outputs.path }}"
-          BACKEND="${ROOT}/${CTX}/backend"
-          RUST_IMAGE="rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86"
-          DEBIAN_RUNTIME="debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e"
-          # Fresh checkout has no target/; avoid reusing incompatible cached target artifacts.
-          rm -rf "${BACKEND}/target"
-          docker run --rm \
-            -v "${BACKEND}:/src" \
-            -v "${CARGO_REGISTRY_CACHE}:/usr/local/cargo/registry" \
-            -v "${CARGO_GIT_CACHE}:/usr/local/cargo/git" \
-            -w /src \
-            -e CARGO_BUILD_JOBS=1 \
-            "$RUST_IMAGE" \
-            cargo build --release --locked
-          sudo chown -R "$(id -u):$(id -g)" "${BACKEND}/target"
-          for b in pom-api pom-worker pom-clob-capture; do
-            test -x "${BACKEND}/target/release/$b"
-          done
-          docker run --rm -v "${BACKEND}/target/release/pom-api:/t:ro" "$DEBIAN_RUNTIME" \
-            sh -ec 'ldd /t >/dev/null'
+          echo "sha=$(git -C "$CTX" rev-parse --short=12 HEAD)" >>"$GITHUB_OUTPUT"
+          echo "sha_full=$(git -C "$CTX" rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+          echo "build_time=$(git -C "$CTX" show -s --format=%cI HEAD)" >>"$GITHUB_OUTPUT"
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h /
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build and verify (CI)
+      - name: Build backend image (bookworm Dockerfile)
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ steps.build_ctx.outputs.path }}
+          file: docker/backend.Dockerfile
+          load: true
+          tags: pom-market-backend:${{ steps.git_meta.outputs.sha }}
+          platforms: linux/amd64
+          build-args: |
+            GIT_SHA=${{ steps.git_meta.outputs.sha }}
+            GIT_SHA_FULL=${{ steps.git_meta.outputs.sha_full }}
+            BUILD_TIME=${{ steps.git_meta.outputs.build_time }}
+            REQUIRE_GIT_SHA=1
+          no-cache: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.fresh_gha_cache == true }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Bookworm runtime glibc check
+        run: |
+          ID=$(docker create pom-market-backend:${{ steps.git_meta.outputs.sha }})
+          docker cp "$ID:/usr/local/bin/pom-api" /tmp/pom-api-ci
+          docker rm "$ID"
+          docker run --rm -v /tmp/pom-api-ci:/t:ro \
+            debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e \
+            sh -ec 'ldd /t >/dev/null'
+
+      - name: Package and verify (CI)
         env:
+          POM_SKIP_DOCKER_BUILD: "1"
           POM_USE_GIT_COMMIT_TIME: "1"
-          POM_USE_HOST_CARGO: "1"
-          DOCKER_DEFAULT_PLATFORM: linux/amd64
           POM_BUILD_CONTEXT: ${{ steps.build_ctx.outputs.path }}
+          POM_BACKEND_IMAGE: pom-market-backend:${{ steps.git_meta.outputs.sha }}
+          POM_GIT_SHA: ${{ steps.git_meta.outputs.sha }}
+          POM_GIT_SHA_FULL: ${{ steps.git_meta.outputs.sha_full }}
+          POM_BUILD_TIME: ${{ steps.git_meta.outputs.build_time }}
+          DOCKER_DEFAULT_PLATFORM: linux/amd64
           REGISTRY_IMAGE: ${{ env.REGISTRY_IMAGE }}
           PULL_PLATFORM: ${{ env.PULL_PLATFORM }}
         run: bash scripts/deploy/ci-build-backend-image.sh
@@ -175,8 +162,8 @@ jobs:
     if: >
       always()
       && github.event_name == 'workflow_dispatch'
-      && github.event.inputs.publish_registry == 'true'
-      && (needs.build-verify.result == 'success' || github.event.inputs.publish_only == 'true')
+      && github.event.inputs.publish_registry == true
+      && (needs.build-verify.result == 'success' || github.event.inputs.publish_only == true)
     runs-on: ubuntu-latest
     environment: registry-publish
     permissions:

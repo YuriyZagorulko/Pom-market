@@ -8,7 +8,14 @@ cd "$ROOT"
 export POM_USE_GIT_COMMIT_TIME="${POM_USE_GIT_COMMIT_TIME:-1}"
 export DOCKER_DEFAULT_PLATFORM="${DOCKER_DEFAULT_PLATFORM:-linux/amd64}"
 
-bash "${ROOT}/scripts/deploy/build-backend-image.sh"
+if [[ "${POM_SKIP_DOCKER_BUILD:-0}" == "1" ]]; then
+  [[ -n "${POM_BACKEND_IMAGE:-}" ]] || { echo "ci-build-backend-image: POM_SKIP_DOCKER_BUILD requires POM_BACKEND_IMAGE" >&2; exit 1; }
+  bash "${ROOT}/scripts/deploy/write-backend-image-env.sh"
+  POM_BACKEND_IMAGE="${POM_BACKEND_IMAGE}" POM_GIT_SHA_FULL="${POM_GIT_SHA_FULL:-}" \
+    bash "${ROOT}/scripts/deploy/verify-backend-image.sh"
+else
+  bash "${ROOT}/scripts/deploy/build-backend-image.sh"
+fi
 bash "${ROOT}/scripts/deploy/verify-backend-binaries.sh"
 
 TOOLING_SHA_FULL="$(git -C "$ROOT" rev-parse HEAD)"
