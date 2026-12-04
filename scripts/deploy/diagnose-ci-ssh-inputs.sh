@@ -48,6 +48,8 @@ ok = any(
     )
 )
 print(f"key_has_begin={str(ok).lower()} key_line_count={raw.count(chr(10)) + 1}")
+if ok:
+    print(f"::notice::diagnose-ci-ssh-inputs: PRODUCTION_SSH_PRIVATE_KEY present key_line_count={raw.count(chr(10)) + 1}")
 sys.exit(0 if ok else 2)
 PY
 then
@@ -62,6 +64,7 @@ sock.settimeout(8)
 try:
     sock.connect((host, port))
     print(f"tcp_connect=ok host={host} port={port}")
+    print(f"::notice::diagnose-ci-ssh-inputs: tcp_connect=ok host={host} port={port}")
 except Exception as exc:
     print(f"::error::diagnose-ci-ssh-inputs: tcp_connect failed host={host} port={port} err={type(exc).__name__}: {exc}")
     sys.exit(1)
