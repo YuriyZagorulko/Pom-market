@@ -62,14 +62,27 @@ unique = set(refs.values())
 if len(unique) != 1:
     raise SystemExit(f"validate-backend-image-compose: image mismatch {refs}")
 
+def is_unified_backend_ref(img: str) -> bool:
+    if img in ("pom-market-api:prod", "pom-market-worker:prod"):
+        return False
+    base = img.split("/")[-1]
+    if base.endswith(":prod") or base == "pom-market-backend:prod":
+        return False
+    if img.startswith("pom-market-backend:"):
+        return True
+    if base.startswith("pom-market-backend:"):
+        return True
+    return False
+
+
 for img in refs.values():
-    if img in ("pom-market-api:prod", "pom-market-worker:prod") or img.endswith(":prod"):
+    if img.endswith(":prod") or img.split("/")[-1].endswith(":prod"):
         raise SystemExit(
             f"validate-backend-image-compose: floating prod tag {img!r}; use pom-market-backend:<git-sha>"
         )
-    if not img.startswith("pom-market-backend:"):
+    if not is_unified_backend_ref(img):
         raise SystemExit(
-            f"validate-backend-image-compose: expected pom-market-backend:<sha>, got {img!r}"
+            f"validate-backend-image-compose: expected unified pom-market-backend:<sha> ref, got {img!r}"
         )
 
 print(f"validate-backend-image-compose: OK unified image {refs['prod_api']}")

@@ -71,9 +71,10 @@ File: **`.github/workflows/backend-image.yml`**
 
 | Trigger | Behavior |
 |---------|----------|
-| `push` / `pull_request` (backend paths) | Build + verify + upload artifact. **No registry push.** |
-| `workflow_dispatch` + `publish_registry: false` | Build at `git_ref` input + artifact |
-| `workflow_dispatch` + `publish_registry: true` | Requires **`registry-publish` environment approval** → `push-backend-image.sh` |
+| `push` to `main` (backend paths) | **Qualified build** → verify manifest → artifact → **Publish to GHCR** → **Deploy production** (if `production-deploy` secrets configured) |
+| `pull_request` (backend paths) | Qualified build + artifact only. **No publish / deploy.** |
+| `workflow_dispatch` + `publish_registry: false` | Qualified build at optional `git_ref` + artifact |
+| `workflow_dispatch` + `publish_registry: true` | Publish (and deploy when not `publish_only`) after qualified build or `prior_run_id` artifact |
 
 **Checkout architecture (workflow_dispatch):**
 
@@ -101,16 +102,24 @@ scripts/deploy/verify-backend-binaries.sh
 
 ## Operating model
 
-1. Merge approved code to `main`.  
-2. CI builds on path changes (no publish).  
-3. Operator runs **workflow_dispatch** for release SHA with `publish_registry: true` after `registry-publish` approval.  
-4. Download artifact → Coolify env (`docs/deployment/coolify-pom-backend.env.example`).  
-5. Pre-pull on VPS + capture by `POM_REGISTRY_MANIFEST_DIGEST`.  
-6. Coolify **Custom Start:** `up -d --no-build --pull missing` (see [PRODUCTION_AGENT_RUNBOOK.md](PRODUCTION_AGENT_RUNBOOK.md)).  
-7. `verify-backend-fleet-digest.sh` — **config** digest.  
-8. Capture cutover (S11) — **separate approval**.
+1. Merge approved code to `main` (app + CI paths).  
+2. **Qualified build** workflow runs on push (`Backend image` → job **Qualified build**).  
+3. **Publish to GHCR** runs on the same push (environment `registry-publish` if protected).  
+4. **Deploy production** runs when GitHub Environment `production-deploy` has SSH secrets (see below).  
+5. Manual fallback: download `pom-backend-release-published-*` artifact → `production-remote-cutover.sh` on VPS.
 
-Production **never** auto-deploys from CI push alone.
+**Deploy secrets (Environment `production-deploy`):**
+
+| Secret | Purpose |
+|--------|---------|
+| `PRODUCTION_SSH_HOST` | VPS IP or hostname |
+| `PRODUCTION_SSH_USER` | SSH user |
+| `PRODUCTION_SSH_PRIVATE_KEY` | Private key (ed25519) |
+| `PRODUCTION_SSH_PORT` | Optional (default 22) |
+| `PRODUCTION_DEPLOY_ROOT` | Path to git checkout with `docker-compose.prod.yml` |
+| `COOLIFY_DEPLOY_WEBHOOK_URL` | Optional Coolify redeploy webhook after env merge |
+
+Post-deploy gate: `scripts/deploy/post-deploy-verify.sh` (fleet digest + API `/health` + optional capture supervisor).
 
 ---
 

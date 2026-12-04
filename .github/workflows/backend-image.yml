@@ -18,6 +18,10 @@ on:
       - "scripts/deploy/verify-backend-binaries.sh"
       - "scripts/deploy/push-backend-image.sh"
       - "scripts/deploy/validate-backend-image-compose.sh"
+      - "scripts/deploy/verify-release-manifest.sh"
+      - "scripts/deploy/post-deploy-verify.sh"
+      - "scripts/deploy/production-remote-cutover.sh"
+      - "scripts/deploy/ci-ssh-production-deploy.sh"
       - ".github/workflows/backend-image.yml"
   pull_request:
     paths:
@@ -54,9 +58,11 @@ env:
   PULL_PLATFORM: linux/amd64
 
 jobs:
-  build-verify:
-    name: Build and verify
+  qualified-build:
+    name: Qualified build
     if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.publish_only != 'true' }}
+    outputs:
+      git_sha: ${{ steps.git_meta.outputs.sha_full }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -146,6 +152,9 @@ jobs:
           set +a
           bash scripts/deploy/validate-backend-image-compose.sh
 
+      - name: Verify release manifest
+        run: bash scripts/deploy/verify-release-manifest.sh
+
       - name: Upload release handoff
         uses: actions/upload-artifact@v4
         with:
@@ -158,12 +167,17 @@ jobs:
 
   publish-registry:
     name: Publish to GHCR
-    needs: build-verify
+    needs: qualified-build
     if: >
       always()
-      && github.event_name == 'workflow_dispatch'
-      && github.event.inputs.publish_registry == 'true'
-      && (needs.build-verify.result == 'success' || github.event.inputs.publish_only == 'true')
+      && (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.qualified-build.result == 'success')
+        || (
+          github.event_name == 'workflow_dispatch'
+          && github.event.inputs.publish_registry == 'true'
+          && (needs.qualified-build.result == 'success' || github.event.inputs.publish_only == 'true')
+        )
+      )
     runs-on: ubuntu-latest
     environment: registry-publish
     permissions:
@@ -221,6 +235,7 @@ jobs:
           docker image inspect "${POM_BACKEND_IMAGE}" >/dev/null
           bash scripts/deploy/push-backend-image.sh
           bash scripts/deploy/generate-release-manifest.sh
+          bash scripts/deploy/verify-release-manifest.sh
 
       - name: Upload published manifest
         uses: actions/upload-artifact@v4
@@ -230,3 +245,57 @@ jobs:
             .deploy/backend-image.env
             .deploy/release-manifest.json
           retention-days: 365
+
+  deploy-production:
+    name: Deploy production
+    needs: publish-registry
+    if: >
+      needs.publish-registry.result == 'success'
+      && (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        || (
+          github.event_name == 'workflow_dispatch'
+          && github.event.inputs.publish_registry == 'true'
+          && github.event.inputs.publish_only != 'true'
+        )
+      )
+    runs-on: ubuntu-latest
+    environment: production-deploy
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout deploy scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/deploy
+
+      - name: Download published release
+        uses: actions/download-artifact@v4
+        with:
+          name: pom-backend-release-published-${{ github.run_id }}
+          path: .deploy
+
+      - name: Verify manifest before deploy
+        run: bash scripts/deploy/verify-release-manifest.sh
+
+      - name: Deploy over SSH
+        env:
+          PRODUCTION_SSH_HOST: ${{ secrets.PRODUCTION_SSH_HOST }}
+          PRODUCTION_SSH_USER: ${{ secrets.PRODUCTION_SSH_USER }}
+          PRODUCTION_SSH_PRIVATE_KEY: ${{ secrets.PRODUCTION_SSH_PRIVATE_KEY }}
+          PRODUCTION_SSH_PORT: ${{ secrets.PRODUCTION_SSH_PORT }}
+          PRODUCTION_DEPLOY_ROOT: ${{ secrets.PRODUCTION_DEPLOY_ROOT }}
+          COOLIFY_DEPLOY_WEBHOOK_URL: ${{ secrets.COOLIFY_DEPLOY_WEBHOOK_URL }}
+          RECREATE_CAPTURE: ${{ vars.PRODUCTION_RECREATE_CAPTURE || '1' }}
+        run: bash scripts/deploy/ci-ssh-production-deploy.sh
+
+      - name: Deployment gate summary
+        run: |
+          set -euo pipefail
+          source .deploy/backend-image.env
+          echo "deploy_gate=success"
+          echo "git_sha=${POM_GIT_SHA_FULL}"
+          echo "config_digest=${POM_BACKEND_IMAGE_CONFIG_DIGEST}"
+          echo "registry_manifest=${POM_REGISTRY_MANIFEST_DIGEST}"
