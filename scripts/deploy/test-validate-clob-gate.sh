@@ -73,6 +73,17 @@ expect_fail "$tmpdir/capture-in-prod.yml" "clob-capture in prod compose"
 sed 's/CLOB_CAPTURE_CATALOG_READ_ONLY: "1"/CLOB_CAPTURE_CATALOG_READ_ONLY: "0"/' docker-compose.prod.yml >"$tmpdir/no-catalog-ro.yml"
 expect_fail "$tmpdir/no-catalog-ro.yml" "catalog read-only off"
 
+# Invalid: worker missing capture RO mount (strip worker volumes only)
+awk '
+  /^  worker:/ { in_worker=1 }
+  in_worker && /^  [a-z]/ && !/^  worker:/ { in_worker=0 }
+  in_worker && /^    volumes:/ { skip=1; next }
+  skip && /^    [a-z]/ { skip=0 }
+  skip { next }
+  { print }
+' docker-compose.prod.yml >"$tmpdir/worker-no-capture.yml"
+expect_fail "$tmpdir/worker-no-capture.yml" "worker missing capture mount"
+
 if [[ "$failures" -gt 0 ]]; then
   echo "test-validate-clob-gate: $failures failure(s)" >&2
   exit 1

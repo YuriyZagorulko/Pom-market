@@ -9,7 +9,9 @@ import {
   buildMarketBodies,
   canReplayMarket,
   parseRunMarkets,
+  describeReplaySubmissionBlock,
   resolveTimeRange,
+  submissionBlockMessage,
   type CapitalMode,
   type ReplayCatalogMarket,
   type TimeRangeMode,
@@ -128,19 +130,35 @@ export default function HistoricalReplayPage() {
     [chosenRows, timeMode, customFromMs, customToMs],
   );
 
+  const submissionBlock = useMemo(
+    () =>
+      describeReplaySubmissionBlock({
+        selectionMode,
+        catalog,
+        selected,
+        chosenRows,
+        timeRange,
+        submitting,
+      }),
+    [catalog, chosenRows, selected, selectionMode, submitting, timeRange],
+  );
+
+  const submitBlockedMessage = useMemo(() => submissionBlockMessage(submissionBlock), [submissionBlock]);
+
   const summary = useMemo(() => {
     const invalid = chosenRows.length === 0;
     const rangeOk = timeRange.from_ms != null && timeRange.to_ms != null;
+    const canSubmit = submissionBlock.kind === "ok";
     return {
       markets: chosenRows.length,
       capital,
       capitalMode,
       timeLabel: timeRange.label,
       rangeOk,
-      canSubmit: !invalid && rangeOk && !submitting,
+      canSubmit,
       invalid,
     };
-  }, [chosenRows.length, capital, capitalMode, timeRange, submitting]);
+  }, [capital, capitalMode, chosenRows.length, selectionBlock.kind, timeRange]);
 
   async function queueRun(markets: ReturnType<typeof buildMarketBodies>, label: string) {
     const body = {
@@ -171,7 +189,7 @@ export default function HistoricalReplayPage() {
     setMessage("");
     setBatchRuns([]);
     if (!summary.canSubmit) {
-      setMessage("Choose at least one replay-ready market and a valid time range.");
+      setMessage(submitBlockedMessage ?? "Cannot start replay with the current settings.");
       return;
     }
     setSubmitting(true);
@@ -390,7 +408,17 @@ export default function HistoricalReplayPage() {
             </ul>
           </div>
 
-          <button type="submit" disabled={!summary.canSubmit}>
+          {submitBlockedMessage && !submitting ? (
+            <p className="warn" role="status" style={{ margin: 0 }}>
+              {submitBlockedMessage}
+            </p>
+          ) : null}
+          <button
+            type="submit"
+            disabled={submitting}
+            aria-disabled={!summary.canSubmit || submitting}
+            title={submitBlockedMessage ?? undefined}
+          >
             {submitting ? "Starting…" : "Validate & run replay"}
           </button>
           <p className="muted small">

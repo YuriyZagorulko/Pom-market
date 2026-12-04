@@ -9,12 +9,32 @@
 #
 # See docs/PRODUCTION_DEPLOYMENT.md, docs/deployment/COOLIFY.md, docs/deployment/CLOB_COOLIFY_STORAGE.md
 # CLOB capture (writable): docker-compose.capture.yml + scripts/clob-capture-up.sh — not in this file.
-# API mounts production Parquet read-only for Historical Data catalog (mount guard fail-closed).
+# API and Worker mount production Parquet read-only (mount guard fail-closed) for catalog reads / replay.
 #
 # Backend (api, worker, migrate): one Git SHA → one image tag. Build: scripts/deploy/build-backend-image.sh
 # then `source .deploy/backend-image.env` before compose up. See docs/deployment/BACKEND_IMAGE.md.
 
 name: pom-market
+
+# Read-only Parquet catalog for API (Historical Data) and Worker (Historical Replay ticks).
+# Writable capture stays on docker-compose.capture.yml — never RW-mount here.
+x-pom-capture-catalog-ro-env: &pom_capture_catalog_ro_env
+  CLOB_CAPTURE_DATA_DIR: /data/market_capture
+  CLOB_CAPTURE_MOUNT_GUARD: "1"
+  CLOB_CAPTURE_CATALOG_READ_ONLY: "1"
+  CLOB_CAPTURE_DISK_UUID: ${CLOB_CAPTURE_DISK_UUID:-2074496e-f50e-431a-a74d-1abe609ee656}
+
+x-pom-capture-catalog-ro-volumes: &pom_capture_catalog_ro_volumes
+  - type: bind
+    source: ${CLOB_CAPTURE_HOST_DATA:-/mnt/pommarket-clob/market_capture}
+    target: /data/market_capture
+    read_only: true
+    bind:
+      create_host_path: false
+  - type: bind
+    source: /dev/disk/by-uuid
+    target: /dev/disk/by-uuid
+    read_only: true
 
 x-pom-backend: &pom_backend
   image: ${POM_BACKEND_IMAGE:?Set POM_BACKEND_IMAGE to pom-market-backend:<git-sha> — see docs/deployment/BACKEND_IMAGE.md}
@@ -80,21 +100,8 @@ services:
       LOG_FORMAT: ${LOG_FORMAT:-json}
       CONFIRM_LIVE_TRADING: "false"
       POM_SKIP_STARTUP_MIGRATION: "true"
-      CLOB_CAPTURE_DATA_DIR: /data/market_capture
-      CLOB_CAPTURE_MOUNT_GUARD: "1"
-      CLOB_CAPTURE_CATALOG_READ_ONLY: "1"
-      CLOB_CAPTURE_DISK_UUID: ${CLOB_CAPTURE_DISK_UUID:-2074496e-f50e-431a-a74d-1abe609ee656}
-    volumes:
-      - type: bind
-        source: ${CLOB_CAPTURE_HOST_DATA:-/mnt/pommarket-clob/market_capture}
-        target: /data/market_capture
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: /dev/disk/by-uuid
-        target: /dev/disk/by-uuid
-        read_only: true
+      <<: *pom_capture_catalog_ro_env
+    volumes: *pom_capture_catalog_ro_volumes
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4321/health || exit 1"]
       interval: 15s
@@ -125,6 +132,8 @@ services:
       LOG_FORMAT: ${LOG_FORMAT:-json}
       CONFIRM_LIVE_TRADING: "false"
       POM_SKIP_STARTUP_MIGRATION: "true"
+      <<: *pom_capture_catalog_ro_env
+    volumes: *pom_capture_catalog_ro_volumes
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://api:4321/health >/dev/null || exit 1"]
       interval: 30s

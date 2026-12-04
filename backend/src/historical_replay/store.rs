@@ -246,6 +246,23 @@ pub async fn save_checkpoint(
     Ok(())
 }
 
+pub async fn release_claim_to_ready(pool: &PgPool, id: Uuid, worker_id: &str) -> Result<bool, String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
+    let updated = sqlx::query(
+        "UPDATE gdsm_replay_runs SET status = 'ready', worker_id = NULL, locked_at = NULL
+         WHERE id = $1 AND worker_id = $2 AND status = 'running'",
+    )
+    .bind(id)
+    .bind(worker_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    tx.commit().await.map_err(|err| err.to_string())?;
+    Ok(updated.rows_affected() > 0)
+}
+
 pub async fn finish_run(
     pool: &PgPool,
     id: Uuid,

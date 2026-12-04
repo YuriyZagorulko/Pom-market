@@ -1,4 +1,4 @@
-# CLOB catalog storage — Coolify / production API
+# CLOB catalog storage — Coolify / production API + Worker
 
 Single compose file: **`docker-compose.prod.yml`**. Coolify must **not** use a second compose overlay for catalog access.
 
@@ -9,21 +9,27 @@ Capture (writable WebSocket recorder) and Capture Supervisor stay on **`docker-c
 | Component | Compose / start | HDD access |
 |-----------|-----------------|------------|
 | **api** | `docker-compose.prod.yml` | Bind `/mnt/pommarket-clob/market_capture` → `/data/market_capture` **read-only** |
-| **worker** | same prod file | **No** capture bind (by design) |
+| **worker** | same prod file | Same **read-only** bind as API (Historical Replay worker reads Parquet via `resolve_capture_dir`) |
+| **admin / user** | same prod file | **No** capture bind — frontends proxy to API only |
 | **clob-capture** | `docker-compose.capture.yml` + `scripts/clob-capture-up.sh` | **Read-write**, mount guard + write probe |
-| **postgres** | prod file | Unchanged; catalog metadata in DB, Parquet on HDD |
+| **postgres** | prod file | Catalog metadata in DB; tape bytes on HDD |
 
-### API environment (in compose)
+### API and Worker environment (shared anchor in compose)
 
 | Variable | Value | Role |
 |----------|-------|------|
-| `CLOB_CAPTURE_DATA_DIR` | `/data/market_capture` | Parquet root inside container |
+| `CLOB_CAPTURE_DATA_DIR` | `/data/market_capture` | Parquet root inside container (catalog index + segments) |
 | `CLOB_CAPTURE_MOUNT_GUARD` | `1` | Fail-closed mount / marker / ext4 / UUID |
-| `CLOB_CAPTURE_CATALOG_READ_ONLY` | `1` | Skip write probe; API must not mutate segments |
+| `CLOB_CAPTURE_CATALOG_READ_ONLY` | `1` | Skip write probe; catalog consumers must not mutate segments |
 | `CLOB_CAPTURE_DISK_UUID` | `2074496e-f50e-431a-a74d-1abe609ee656` (override via env) | Production Seagate disk |
 | `CLOB_CAPTURE_HOST_DATA` | `/mnt/pommarket-clob/market_capture` (host override) | Bind source on VPS |
 
-Compose also bind-mounts **`/dev/disk/by-uuid`** (read-only) so `mount_guard.rs` can confirm the visible block device.
+Both **api** and **worker** bind-mount:
+
+- Host `${CLOB_CAPTURE_HOST_DATA}` → `/data/market_capture` with `read_only: true` and `create_host_path: false`
+- `/dev/disk/by-uuid` (read-only) for `mount_guard.rs` device identity checks
+
+Historical Replay (`tick_replay_runs` → `load_events`) uses the **same** `resolve_capture_dir` / catalog paths as Historical Data HTTP. Mounting only a subdirectory of Parquet without the catalog index root is insufficient — use the full `market_capture` tree.
 
 ### Production disk (host)
 
@@ -48,7 +54,13 @@ Implemented in `backend/src/clob_capture/mount_guard.rs`:
 4. UUID symlink must match mounted block device.
 5. With `CATALOG_READ_ONLY=1`, **write probe is skipped** after the checks above (read-only bind is valid).
 
-Historical Data / replay routes call `resolve_capture_dir` when reading Parquet; bad mount → API error for those operations, not unguarded SSD paths.
+Historical Data routes and the Historical Replay worker call `resolve_capture_dir` when reading Parquet; bad mount → clear errors, not unguarded SSD paths.
+
+## Historical Replay dependency
+
+GDSM Historical Replay queues runs via API (preflight/create/ready) but **executes** in the worker loop. Without the worker RO catalog mount, runs can sit in `ready`/`running` while tape load fails.
+
+After deploy, verify worker can resolve capture dir (same guard as API) before expecting replay progress in the UI.
 
 ## Worker and watchlist retention
 
@@ -59,15 +71,12 @@ Code: `backend/src/historical_data/retention.rs`, worker loop in `backend/src/bi
 | `HISTORICAL_WATCHLIST_RETENTION_ENABLED` | unset (`0`) | Retention ticks **disabled** |
 | `HISTORICAL_WATCHLIST_RETENTION_APPLY` | unset | When enabled, dry-run unless `1` |
 
-**Decision:** **Do not** mount the HDD on **worker** in `docker-compose.prod.yml`.
+**Retention vs replay:** The worker RO catalog mount supports **reading** tape for replay only. Watchlist retention **deletes** Parquet and still requires a **writable**, guarded capture path (capture compose / dedicated host job).
 
-- Retention deletes Parquet under `CLOB_CAPTURE_DATA_DIR` and needs a **writable**, guarded path — same contract as capture, not catalog API.
-- Worker only attempts retention when `HISTORICAL_WATCHLIST_RETENTION_ENABLED=1` **and** `CLOB_CAPTURE_DATA_DIR` resolves via `resolve_capture_dir`.
-- Without a worker mount, each tick logs **`historical watchlist retention: bad capture dir`** and skips — **worker stays healthy**.
+- With retention **off** (default), worker uses RO mount for replay; retention ticks log **`historical watchlist retention: bad capture dir`** and skip — worker stays healthy.
+- Enabling retention on the Coolify worker without a RW capture mount does **not** delete data; configure retention only on a process with capture-grade **write** access.
 
-**Operational consequence:** Watchlist retention on production requires either (a) enabling retention on a host/process that runs worker **with** capture-grade writable HDD config (future explicit compose profile, not Coolify default), or (b) leaving retention off and using admin purge tools via API (purge needs RW; **not** available through read-only API mount — use capture host or operational procedure).
-
-For typical Coolify deploy: **retention off**, catalog read via API, capture on separate compose.
+For typical Coolify deploy: **retention off**, catalog read via API + worker RO binds, capture on separate compose.
 
 ## Validation (read-only)
 
@@ -77,7 +86,7 @@ bash scripts/deploy/test-validate-clob-gate.sh
 COMPOSE_FILE=docker-compose.prod.yml bash scripts/deploy/validate.sh   # includes clob check
 ```
 
-Checks: API env, read-only binds, `create_host_path: false`, no capture service in prod compose, worker without HDD mounts.
+Checks: API and worker env parity, read-only binds on both, `create_host_path: false`, no capture service in prod compose, admin/user/migrate without HDD mounts.
 
 ## Recovery procedure
 
@@ -85,7 +94,7 @@ Checks: API env, read-only binds, `create_host_path: false`, no capture service 
 2. Ensure fstab mount and marker file (see `docs/PRODUCTION_DEPLOYMENT.md` §5).
 3. Redeploy Coolify stack (`docker-compose.prod.yml` only).
 4. Start capture when ready: `bash scripts/clob-capture-up.sh`.
-5. If API historical routes fail: inspect API logs for mount guard errors; verify bind sources exist and UUID matches.
+5. If API or replay worker historical paths fail: inspect logs for mount guard errors; verify bind sources exist and UUID matches.
 
 ## Related
 

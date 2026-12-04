@@ -210,8 +210,69 @@ pub async fn tick_replay_runs(pool: &PgPool) -> Result<(), String> {
     let run_id = claim.id;
     if let Err(err) = process_claim(pool, &worker_id, claim).await {
         tracing::warn!(error = %err, run_id = %run_id, "gdsm replay batch failed");
+        handle_batch_failure(pool, run_id, &worker_id, &err).await;
     }
     Ok(())
+}
+
+async fn handle_batch_failure(pool: &PgPool, run_id: Uuid, worker_id: &str, err: &str) {
+    if replay_batch_error_is_transient(err) {
+        match store::release_claim_to_ready(pool, run_id, worker_id).await {
+            Ok(true) => {
+                tracing::info!(
+                    run_id = %run_id,
+                    error = %err,
+                    "released replay claim for retry after transient batch error"
+                );
+            }
+            Ok(false) => {
+                tracing::warn!(
+                    run_id = %run_id,
+                    error = %err,
+                    "transient replay error but claim no longer owned by this worker"
+                );
+            }
+            Err(release_err) => {
+                tracing::warn!(
+                    error = %release_err,
+                    run_id = %run_id,
+                    "failed to release replay claim after transient error"
+                );
+            }
+        }
+    } else {
+        let progress = json!({ "failed_batch": true });
+        if let Err(finish_err) = store::finish_run(
+            pool,
+            run_id,
+            worker_id,
+            "failed",
+            &progress,
+            None,
+            Some(err),
+            None,
+        )
+        .await
+        {
+            tracing::warn!(
+                error = %finish_err,
+                run_id = %run_id,
+                "failed to persist terminal replay failure"
+            );
+        }
+    }
+    drop_tape(run_id);
+}
+
+pub(crate) fn replay_batch_error_is_transient(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("too many connections")
+        || lower.contains("pool timed out")
+        || lower.contains("pool closed")
+        || lower.contains("tape cache lock poisoned")
 }
 
 async fn process_claim(pool: &PgPool, worker_id: &str, claim: WorkerClaim) -> Result<(), String> {
@@ -364,4 +425,29 @@ async fn persist_decisions(
         }
     }
     append_decisions(pool, run_id, &rows).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replay_batch_error_is_transient;
+
+    #[test]
+    fn capture_dir_errors_are_terminal() {
+        assert!(!replay_batch_error_is_transient(
+            "CLOB_CAPTURE_DATA_DIR is required"
+        ));
+        assert!(!replay_batch_error_is_transient("capture data directory is unavailable"));
+    }
+
+    #[test]
+    fn db_connectivity_errors_are_transient() {
+        assert!(replay_batch_error_is_transient("connection refused"));
+        assert!(replay_batch_error_is_transient("too many connections"));
+    }
+
+    #[test]
+    fn config_parse_errors_are_terminal() {
+        assert!(!replay_batch_error_is_transient("capital must be positive"));
+        assert!(!replay_batch_error_is_transient("select at least one market"));
+    }
 }

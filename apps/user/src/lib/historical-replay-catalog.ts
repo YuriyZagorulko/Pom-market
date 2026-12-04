@@ -9,6 +9,8 @@ export type ReplayCatalogMarket = {
   gaps: number;
   first_ms?: number | null;
   last_ms?: number | null;
+  catalog_min_ms?: number | null;
+  catalog_max_ms?: number | null;
   l2_ready: boolean;
   l2_yes?: boolean;
   l2_no?: boolean;
@@ -20,11 +22,28 @@ export type ReplayCatalogMarket = {
 export type TimeRangeMode = "full" | "last24h" | "custom";
 export type CapitalMode = "shared" | "per_market";
 
+export type TimeRangeBlockReason =
+  | "no_markets"
+  | "no_market_period"
+  | "no_overlap"
+  | "custom_outside"
+  | "invalid_custom";
+
 export type ResolvedTimeRange = {
   from_ms?: number;
   to_ms?: number;
   label: string;
+  blockReason?: TimeRangeBlockReason;
 };
+
+export type SubmissionBlock =
+  | { kind: "ok" }
+  | { kind: "submitting" }
+  | { kind: "no_markets_selected" }
+  | { kind: "no_replay_ready" }
+  | { kind: "no_historical_period"; label: string }
+  | { kind: "no_overlap"; label: string }
+  | { kind: "custom_outside"; label: string };
 
 export function marketLabel(row: ReplayCatalogMarket) {
   const text = row.question?.trim() || row.condition_id?.trim() || "";
@@ -62,12 +81,41 @@ export function canReplayMarket(row: ReplayCatalogMarket) {
   return metadataBlockers(row).length === 0 && (row.backtest_ready ?? row.l2_ready);
 }
 
+/** Segment DB stats first; fall back to on-disk Parquet catalog bounds when segment aggregates are absent. */
+export function effectiveMarketPeriodMs(row: ReplayCatalogMarket): { first_ms?: number; last_ms?: number } {
+  const segmentOk =
+    row.first_ms != null &&
+    row.last_ms != null &&
+    Number.isFinite(row.first_ms) &&
+    Number.isFinite(row.last_ms) &&
+    row.last_ms >= row.first_ms;
+  if (segmentOk) {
+    return { first_ms: row.first_ms!, last_ms: row.last_ms! };
+  }
+  const catFirst = row.catalog_min_ms;
+  const catLast = row.catalog_max_ms;
+  const catalogOk =
+    catFirst != null &&
+    catLast != null &&
+    Number.isFinite(catFirst) &&
+    Number.isFinite(catLast) &&
+    catLast >= catFirst;
+  if (catalogOk) {
+    return { first_ms: catFirst!, last_ms: catLast! };
+  }
+  return { first_ms: undefined, last_ms: undefined };
+}
+
 export function intersectPeriod(rows: ReplayCatalogMarket[]): { first_ms?: number; last_ms?: number } {
   let first: number | undefined;
   let last: number | undefined;
   for (const row of rows) {
-    if (row.first_ms != null) first = first == null ? row.first_ms : Math.max(first, row.first_ms);
-    if (row.last_ms != null) last = last == null ? row.last_ms : Math.min(last, row.last_ms);
+    const period = effectiveMarketPeriodMs(row);
+    if (period.first_ms == null || period.last_ms == null) {
+      continue;
+    }
+    first = first == null ? period.first_ms : Math.max(first, period.first_ms);
+    last = last == null ? period.last_ms : Math.min(last, period.last_ms);
   }
   if (first != null && last != null && last < first) {
     return { first_ms: undefined, last_ms: undefined };
@@ -81,9 +129,25 @@ export function resolveTimeRange(
   customFromMs: string,
   customToMs: string,
 ): ResolvedTimeRange {
+  if (rows.length === 0) {
+    return { label: "Select at least one replay-ready market", blockReason: "no_markets" };
+  }
+  const anyPeriod = rows.some((row) => {
+    const p = effectiveMarketPeriodMs(row);
+    return p.first_ms != null && p.last_ms != null;
+  });
+  if (!anyPeriod) {
+    return {
+      label: "No recorded historical period for the selected market(s)",
+      blockReason: "no_market_period",
+    };
+  }
   const { first_ms, last_ms } = intersectPeriod(rows);
   if (first_ms == null || last_ms == null) {
-    return { label: "No overlapping recorded period", from_ms: undefined, to_ms: undefined };
+    return {
+      label: "Selected markets have no overlapping recorded time range",
+      blockReason: "no_overlap",
+    };
   }
   const fmt = (ms: number) => new Date(ms).toLocaleString();
   if (mode === "full") {
@@ -95,14 +159,91 @@ export function resolveTimeRange(
     const from_ms = Math.max(first_ms, to_ms - day);
     return { from_ms, to_ms, label: `${fmt(from_ms)} → ${fmt(to_ms)} (last 24h)` };
   }
-  const rawFrom = customFromMs.trim() ? Number(customFromMs) : first_ms;
-  const rawTo = customToMs.trim() ? Number(customToMs) : last_ms;
+  const hasCustomFrom = customFromMs.trim().length > 0;
+  const hasCustomTo = customToMs.trim().length > 0;
+  const rawFrom = hasCustomFrom ? Number(customFromMs) : first_ms;
+  const rawTo = hasCustomTo ? Number(customToMs) : last_ms;
+  if (!Number.isFinite(rawFrom) || !Number.isFinite(rawTo)) {
+    return {
+      label: "Custom range must use valid millisecond timestamps",
+      blockReason: "invalid_custom",
+    };
+  }
+  if ((hasCustomFrom || hasCustomTo) && (rawFrom > last_ms || rawTo < first_ms)) {
+    return {
+      label: "Custom range is outside the available recorded overlap",
+      blockReason: "custom_outside",
+    };
+  }
   const from_ms = Math.max(first_ms, Math.min(rawFrom, last_ms));
   const to_ms = Math.min(last_ms, Math.max(rawTo, first_ms));
   if (to_ms < from_ms) {
-    return { label: "Custom range is outside recorded overlap", from_ms: undefined, to_ms: undefined };
+    return {
+      label: "Custom range is outside the available recorded overlap",
+      blockReason: "custom_outside",
+    };
   }
-  return { from_ms, to_ms, label: `${fmt(from_ms)} → ${fmt(to_ms)} (custom, clamped)` };
+  const clampNote =
+    (hasCustomFrom && rawFrom !== from_ms) || (hasCustomTo && rawTo !== to_ms) ? " (clamped)" : "";
+  return { from_ms, to_ms, label: `${fmt(from_ms)} → ${fmt(to_ms)} (custom${clampNote})` };
+}
+
+export function describeReplaySubmissionBlock(input: {
+  selectionMode: "all" | "pick";
+  catalog: ReplayCatalogMarket[];
+  selected: Record<string, boolean>;
+  chosenRows: ReplayCatalogMarket[];
+  timeRange: ResolvedTimeRange;
+  submitting: boolean;
+}): SubmissionBlock {
+  if (input.submitting) {
+    return { kind: "submitting" };
+  }
+  const readyCount = input.catalog.filter(canReplayMarket).length;
+  if (input.selectionMode === "pick") {
+    const picked = Object.keys(input.selected).filter((id) => input.selected[id]);
+    if (picked.length === 0) {
+      return { kind: "no_markets_selected" };
+    }
+  }
+  if (readyCount === 0) {
+    return { kind: "no_replay_ready" };
+  }
+  if (input.chosenRows.length === 0) {
+    return { kind: "no_replay_ready" };
+  }
+  if (input.timeRange.from_ms == null || input.timeRange.to_ms == null) {
+    const reason = input.timeRange.blockReason;
+    if (reason === "no_overlap") {
+      return { kind: "no_overlap", label: input.timeRange.label };
+    }
+    if (reason === "custom_outside" || reason === "invalid_custom") {
+      return { kind: "custom_outside", label: input.timeRange.label };
+    }
+    return { kind: "no_historical_period", label: input.timeRange.label };
+  }
+  return { kind: "ok" };
+}
+
+export function submissionBlockMessage(block: SubmissionBlock): string | null {
+  switch (block.kind) {
+    case "ok":
+      return null;
+    case "submitting":
+      return "Replay is starting — please wait.";
+    case "no_markets_selected":
+      return "Select at least one replay-ready market before starting.";
+    case "no_replay_ready":
+      return "No replay-ready markets in the current selection. Resolve catalog blockers (metadata, L2, gaps) first.";
+    case "no_historical_period":
+      return block.label;
+    case "no_overlap":
+      return block.label;
+    case "custom_outside":
+      return block.label;
+    default:
+      return null;
+  }
 }
 
 export function buildMarketBodies(rows: ReplayCatalogMarket[]) {
