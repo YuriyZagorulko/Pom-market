@@ -111,7 +111,7 @@ jobs:
             GIT_SHA_FULL=${{ steps.git_meta.outputs.sha_full }}
             BUILD_TIME=${{ steps.git_meta.outputs.build_time }}
             REQUIRE_GIT_SHA=1
-          no-cache: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.fresh_gha_cache == true }}
+          no-cache: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.fresh_gha_cache == 'true' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
