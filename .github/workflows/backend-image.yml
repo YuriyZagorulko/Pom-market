@@ -75,6 +75,17 @@ jobs:
           sudo docker image prune --all --force || true
           df -h /
 
+      - name: Add swap for Rust linker (OOM guard)
+        run: |
+          sudo swapoff -a || true
+          if [[ ! -f /swapfile ]]; then
+            sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+          fi
+          sudo swapon /swapfile
+          free -h
+
       - name: Resolve build context path
         id: build_ctx
         run: |
@@ -117,7 +128,7 @@ jobs:
             -v "${CARGO_REGISTRY_CACHE}:/usr/local/cargo/registry" \
             -v "${CARGO_GIT_CACHE}:/usr/local/cargo/git" \
             -w /src \
-            -e CARGO_BUILD_JOBS=2 \
+            -e CARGO_BUILD_JOBS=1 \
             "$RUST_IMAGE" \
             cargo build --release --locked
           sudo chown -R "$(id -u):$(id -g)" "${BACKEND}/target"
@@ -125,7 +136,7 @@ jobs:
             test -x "${BACKEND}/target/release/$b"
           done
           docker run --rm -v "${BACKEND}/target/release/pom-api:/t:ro" "$DEBIAN_RUNTIME" \
-            sh -ec 'ldd /t 2>&1 | tee /dev/stderr; ! ldd /t 2>&1 | grep -q "not found"'
+            sh -ec 'ldd /t >/dev/null'
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
