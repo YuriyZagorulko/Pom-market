@@ -18,9 +18,9 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl coreutils \
     && rm -rf /var/lib/apt/lists/*
 
-COPY backend/target/release/pom-api /usr/local/bin/pom-api
-COPY backend/target/release/pom-worker /usr/local/bin/pom-worker
-COPY backend/target/release/pom-clob-capture /usr/local/bin/pom-clob-capture
+COPY docker/ci-prebuilt/pom-api /usr/local/bin/pom-api
+COPY docker/ci-prebuilt/pom-worker /usr/local/bin/pom-worker
+COPY docker/ci-prebuilt/pom-clob-capture /usr/local/bin/pom-clob-capture
 COPY docker/backend-image-verify.sh /usr/local/bin/backend-image-verify.sh
 RUN chmod +x /usr/local/bin/backend-image-verify.sh \
     && /usr/local/bin/backend-image-verify.sh "$GIT_SHA" "$GIT_SHA_FULL" "$BUILD_TIME" "$REQUIRE_GIT_SHA"

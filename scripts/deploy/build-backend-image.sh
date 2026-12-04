@@ -41,10 +41,16 @@ mkdir -p "$MANIFEST_DIR"
 DOCKERFILE="${BUILD_CONTEXT}/docker/backend.Dockerfile"
 if [[ "${POM_USE_HOST_CARGO:-0}" == "1" ]]; then
   DOCKERFILE="${BUILD_CONTEXT}/docker/backend-prebuilt.Dockerfile"
+  PREBUILT_STAGE="${BUILD_CONTEXT}/docker/ci-prebuilt"
+  mkdir -p "$PREBUILT_STAGE"
   for bin in pom-api pom-worker pom-clob-capture; do
-    [[ -x "${BUILD_CONTEXT}/backend/target/release/${bin}" ]] \
-      || fail "POM_USE_HOST_CARGO=1 but missing ${BUILD_CONTEXT}/backend/target/release/${bin} — run cargo build --release --locked"
+    src="${BUILD_CONTEXT}/backend/target/release/${bin}"
+    [[ -x "$src" ]] \
+      || fail "POM_USE_HOST_CARGO=1 but missing $src — run cargo build --release --locked"
+    cp -f "$src" "${PREBUILT_STAGE}/${bin}"
+    chmod +x "${PREBUILT_STAGE}/${bin}"
   done
+  echo "build-backend-image: staged host binaries in ${PREBUILT_STAGE}"
   echo "build-backend-image: using prebuilt host binaries + ${DOCKERFILE}"
 else
   echo "build-backend-image: full in-Dockerfile cargo build"
