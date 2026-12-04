@@ -88,10 +88,11 @@ jobs:
             echo "cache_workspace=backend" >>"$GITHUB_OUTPUT"
           fi
 
-      - name: Cargo cache
+      - name: Cargo cache (bookworm-linked target)
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: ${{ steps.build_ctx.outputs.cache_workspace }} -> target
+          shared-key: docker-bookworm
 
       - name: Cargo build in bookworm (glibc match for runtime image)
         run: |
@@ -109,6 +110,7 @@ jobs:
           for b in pom-api pom-worker pom-clob-capture; do
             test -x "${BACKEND}/target/release/$b"
           done
+          docker run --rm -v "${BACKEND}/target/release/pom-api:/t:ro" debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e ldd /t | grep -q 'libc.so.6'
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
