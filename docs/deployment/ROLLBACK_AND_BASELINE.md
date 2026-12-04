@@ -17,7 +17,8 @@
 | Known DB migration head (operator) | **67** |
 | API startup | `POM_SKIP_STARTUP_MIGRATION=true` |
 | Current qualified release (GHCR) | `ghcr.io/yuriyzagorulko/pom-market-backend:ba775d8cb8b2` |
-| Config digest | `sha256:26b34324f394a07466795c6d84f21eb7b92bd3dd4c4018882df03de0140c3a86` |
+| Config digest (fleet / supervisor) | `sha256:5ec53d6ff6e6671201c4e40917dcfbc6ad24033c9b5ffee6e00519a150ce388a` |
+| Registry manifest (pull pin) | `sha256:281e8f7b65a12e3f42aebfc0c65e3977d0d82c877a5ff30512b9d634ebd6e08c` |
 | Git (image build) | `ba775d8cb8b24df1b1808906bd20f90f3c47adb2` |
 | Prior publish | `bf2d4a9c8a20` / `sha256:195cd464…` (same binary SHA256s) |
 | App backend last change | `a9e4d8afc9c6d4dc4d8ad7801afe5c56fe98cbf6` (commits after are CI/docs only) |

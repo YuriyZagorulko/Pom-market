@@ -48,7 +48,7 @@ doc = {
     "image": {
         "reference": env.get("POM_BACKEND_IMAGE", ""),
         "registry_repository": env.get("POM_REGISTRY_IMAGE", ""),
-        "config_digest": env.get("POM_BACKEND_IMAGE_CONFIG_DIGEST", config),
+        "config_digest": config,
         "platform_manifest_digest": env.get("POM_REGISTRY_MANIFEST_DIGEST") or None,
         "pull_platform": env.get("POM_PULL_PLATFORM", "linux/amd64"),
         "built_at_label": bin_manifest.get("built_at"),
@@ -59,8 +59,8 @@ doc = {
         "POM_BACKEND_IMAGE": env.get("POM_REGISTRY_IMAGE", "") + ":" + env.get("POM_GIT_SHA", "")
         if env.get("POM_REGISTRY_IMAGE")
         else env.get("POM_BACKEND_IMAGE", ""),
-        "POM_BACKEND_IMAGE_CONFIG_DIGEST": env.get("POM_BACKEND_IMAGE_CONFIG_DIGEST", ""),
-        "POM_BACKEND_IMAGE_DIGEST": env.get("POM_BACKEND_IMAGE_DIGEST", ""),
+        "POM_BACKEND_IMAGE_CONFIG_DIGEST": config,
+        "POM_BACKEND_IMAGE_DIGEST": config,
         "POM_REGISTRY_MANIFEST_DIGEST": env.get("POM_REGISTRY_MANIFEST_DIGEST") or "",
         "POM_GIT_SHA": env.get("POM_GIT_SHA", ""),
         "POM_GIT_SHA_FULL": env.get("POM_GIT_SHA_FULL", ""),

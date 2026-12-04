@@ -54,6 +54,10 @@ if deploy["POM_GIT_SHA_FULL"] != git_full:
     raise SystemExit("verify-release-manifest: deploy_env POM_GIT_SHA_FULL != git.sha_full")
 if deploy["POM_BACKEND_IMAGE_CONFIG_DIGEST"] != config:
     raise SystemExit("verify-release-manifest: deploy_env config digest != image.config_digest")
+if config == (img.get("platform_manifest_digest") or ""):
+    raise SystemExit(
+        "verify-release-manifest: config_digest equals platform_manifest_digest — use image config .Id for fleet checks"
+    )
 
 exes = doc.get("executables") or {}
 for name in ("pom-api", "pom-worker", "pom-clob-capture"):

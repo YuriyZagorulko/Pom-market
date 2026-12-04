@@ -17,6 +17,7 @@ on:
       - "scripts/deploy/verify-backend-image.sh"
       - "scripts/deploy/verify-backend-binaries.sh"
       - "scripts/deploy/push-backend-image.sh"
+      - "scripts/deploy/generate-release-manifest.sh"
       - "scripts/deploy/validate-backend-image-compose.sh"
       - "scripts/deploy/verify-release-manifest.sh"
       - "scripts/deploy/post-deploy-verify.sh"

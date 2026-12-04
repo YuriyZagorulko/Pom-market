@@ -87,6 +87,11 @@ docker tag "${REGISTRY_IMAGE}@${REGISTRY_MANIFEST_DIGEST}" "$REMOTE_REF"
 if [[ "$PULLED_CONFIG" != "$LOCAL_CONFIG" ]]; then
   fail "content mismatch after pull: registry config ${PULLED_CONFIG} != build ${LOCAL_CONFIG}"
 fi
+# Fleet/supervisor identity is always the image config digest (container .Image), never the manifest digest.
+LOCAL_CONFIG="$PULLED_CONFIG"
+if [[ "$LOCAL_CONFIG" == "$REGISTRY_MANIFEST_DIGEST" ]]; then
+  fail "config digest must not equal registry manifest digest (${LOCAL_CONFIG})"
+fi
 
 if [[ -x "${ROOT}/scripts/deploy/verify-backend-image.sh" ]]; then
   POM_BACKEND_IMAGE="$REMOTE_REF" POM_GIT_SHA_FULL="${POM_GIT_SHA_FULL:-}" \
