@@ -10,6 +10,7 @@ node_modules/
 
 # Rust / Cargo
 target/
+backend/.cargo-ci-home/
 
 # Next.js and Node build output
 # distDir defaults to .next; NEXT_DIST_DIR is also used as .next-local, .next-release, .next-audit, .next-host
