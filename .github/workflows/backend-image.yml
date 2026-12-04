@@ -73,6 +73,9 @@ jobs:
       - name: Checkout CI tooling
         uses: actions/checkout@v4
 
+      - name: SSH deploy port gate
+        run: bash scripts/deploy/test-ci-ssh-port-gate.sh
+
       - name: Checkout build source
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.git_ref != ''
         uses: actions/checkout@v4
