@@ -33,7 +33,22 @@ fn derive_phase(
 ) -> InventoryPhase {
     let yes = inv.yes_shares;
     let no = inv.no_shares;
+    let live_buy = state.orders.iter().any(|o| {
+        o.condition_id == inv.condition_id && o.side == OrderSide::Buy && o.live()
+    });
+    let selling = state.orders.iter().any(|o| {
+        o.condition_id == inv.condition_id && o.side == OrderSide::Sell && o.live()
+    });
     if !has_inventory(yes) && !has_inventory(no) {
+        if inv.phase == InventoryPhase::ResidualClosed {
+            return InventoryPhase::ResidualClosed;
+        }
+        if inv.phase == InventoryPhase::Merged {
+            return InventoryPhase::Merged;
+        }
+        if live_buy {
+            return InventoryPhase::FirstLegPending;
+        }
         return InventoryPhase::Flat;
     }
     let paired = inv.paired();
@@ -47,37 +62,51 @@ fn derive_phase(
     let timed_out = inv
         .unpaired_since
         .is_some_and(|t| now - t >= cfg.second_leg_timeout_secs);
+    if inv.phase == InventoryPhase::ResidualClosed {
+        return InventoryPhase::ResidualClosed;
+    }
     if inv.phase == InventoryPhase::ManualResidual {
-        if timed_out && cfg.unwind_enabled && cfg.unwind_max_loss_usd > zero() {
+        if timed_out
+            && matches!(
+                super::residual::effective_policy(cfg),
+                super::residual::ResidualPolicy::ControlledUnwind
+            )
+        {
             return InventoryPhase::UnwindRequired;
         }
         return InventoryPhase::ManualResidual;
     }
     if inv.phase == InventoryPhase::UnwindInProgress {
-        let selling = state
-            .orders
-            .iter()
-            .any(|o| o.condition_id == inv.condition_id && o.side == OrderSide::Sell && o.live());
         if selling {
             return InventoryPhase::UnwindInProgress;
         }
+        return InventoryPhase::UnwindRequired;
+    }
+    if inv.phase == InventoryPhase::UnwindRequired {
+        return InventoryPhase::UnwindRequired;
     }
     if timed_out {
-        if cfg.unwind_enabled && cfg.unwind_max_loss_usd > zero() {
-            return InventoryPhase::UnwindRequired;
-        }
-        return InventoryPhase::ManualResidual;
+        return super::residual::phase_after_timeout(cfg, selling);
+    }
+    let missing = one_sided_missing_leg(inv, Leg::Yes) || one_sided_missing_leg(inv, Leg::No);
+    let second_live = if let Some(heavy) = inventory_excess_leg(inv) {
+        state.orders.iter().any(|o| {
+            o.condition_id == inv.condition_id
+                && o.leg == heavy.other()
+                && o.side == OrderSide::Buy
+                && o.live()
+        })
+    } else {
+        false
+    };
+    if missing && second_live {
+        return InventoryPhase::SecondLegPending;
     }
     InventoryPhase::SecondLegCompletion
 }
 
 pub fn market_blocks_new_first_leg(phase: InventoryPhase) -> bool {
-    matches!(
-        phase,
-        InventoryPhase::UnwindRequired
-            | InventoryPhase::UnwindInProgress
-            | InventoryPhase::ManualResidual
-    )
+    phase.blocks_new_first_leg()
 }
 
 pub fn market_blocks_heavy_leg_buy(phase: InventoryPhase, leg: Leg, inv: &Inventory) -> bool {
@@ -86,6 +115,8 @@ pub fn market_blocks_heavy_leg_buy(phase: InventoryPhase, leg: Leg, inv: &Invent
         InventoryPhase::UnwindRequired
             | InventoryPhase::UnwindInProgress
             | InventoryPhase::ManualResidual
+            | InventoryPhase::ResidualClosed
+            | InventoryPhase::ResidualWaiting
     ) {
         if let Some(excess) = inventory_excess_leg(inv) {
             return leg == excess;
@@ -110,11 +141,29 @@ pub fn quote_unwind(
         return;
     };
     cancel_buys_for_market(state, cfg, now, snap, regime, report, &inv.condition_id);
+    let eval = super::residual::evaluate(cfg, &inv, Some(snap), now);
+    super::residual::record_evaluation(state, eval.clone());
     match inv.phase {
-        InventoryPhase::ManualResidual => {}
+        InventoryPhase::ManualResidual | InventoryPhase::ResidualClosed => {}
         InventoryPhase::UnwindRequired | InventoryPhase::UnwindInProgress => {
-            if cfg.unwind_enabled && cfg.unwind_max_loss_usd > zero() {
-                try_place_unwind_sell(state, cfg, now, snap, regime, report, &inv);
+            match eval.action {
+                super::residual::ResidualAction::FullUnwind
+                | super::residual::ResidualAction::PartialUnwind => {
+                    try_place_unwind_sell(
+                        state,
+                        cfg,
+                        now,
+                        snap,
+                        regime,
+                        report,
+                        &inv,
+                        eval.unwind_shares,
+                    );
+                }
+                super::residual::ResidualAction::QuoteSecondLeg => {
+                    // Completing the pair is preferred over selling when economics recover.
+                }
+                _ => {}
             }
         }
         _ => {}
@@ -153,11 +202,12 @@ fn try_place_unwind_sell(
     regime: Regime,
     report: &mut StepReport,
     inv: &Inventory,
+    share_cap: Decimal,
 ) {
     let Some(heavy) = inventory_excess_leg(inv) else {
         return;
     };
-    let shares = inv.unpaired(heavy);
+    let shares = inv.unpaired(heavy).min(share_cap);
     if shares <= zero() {
         return;
     }
@@ -248,12 +298,33 @@ pub fn hold_stale_unfillable_second_leg(
 mod tests {
     use super::*;
     use crate::gdsm::engine::{Book, EngineState, Inventory, Level};
+    use crate::gdsm::ResidualPolicy;
+
+    #[test]
+    fn timeout_wait_policy_moves_to_residual_waiting() {
+        let mut state = EngineState::new(dec("10000"));
+        let mut cfg = super::super::engine::paper_10k();
+        cfg.residual_policy = ResidualPolicy::WaitForSecondLeg;
+        cfg.unwind_enabled = false;
+        let mut inv = Inventory::new("c1", "eg", "t");
+        inv.no_shares = dec("171.83");
+        inv.no_cost = dec("64.35");
+        inv.unpaired_since = Some(1_000);
+        inv.phase = InventoryPhase::SecondLegCompletion;
+        state.markets.insert("c1".into(), inv);
+        sync_inventory_phases(&mut state, &cfg, 1_000 + cfg.second_leg_timeout_secs + 1);
+        assert_eq!(
+            state.markets.get("c1").unwrap().phase,
+            InventoryPhase::ResidualWaiting
+        );
+    }
 
     #[test]
     fn timeout_moves_to_manual_residual_when_unwind_disabled() {
         let mut state = EngineState::new(dec("10000"));
         let mut cfg = super::super::engine::paper_10k();
         cfg.unwind_enabled = false;
+        cfg.residual_policy = ResidualPolicy::ManualReview;
         let mut inv = Inventory::new("c1", "eg", "t");
         inv.no_shares = dec("100");
         inv.no_cost = dec("37.45");
@@ -268,9 +339,30 @@ mod tests {
     }
 
     #[test]
+    fn manual_residual_does_not_upgrade_without_controlled_policy() {
+        let mut state = EngineState::new(dec("10000"));
+        let mut cfg = super::super::engine::paper_10k();
+        cfg.residual_policy = ResidualPolicy::ManualReview;
+        cfg.unwind_enabled = true;
+        cfg.unwind_max_loss_usd = dec("50");
+        let mut inv = Inventory::new("c1", "eg", "t");
+        inv.no_shares = dec("100");
+        inv.no_cost = dec("40");
+        inv.unpaired_since = Some(100);
+        inv.phase = InventoryPhase::ManualResidual;
+        state.markets.insert("c1".into(), inv);
+        sync_inventory_phases(&mut state, &cfg, 100 + cfg.second_leg_timeout_secs + 5);
+        assert_eq!(
+            state.markets.get("c1").unwrap().phase,
+            InventoryPhase::ManualResidual
+        );
+    }
+
+    #[test]
     fn timeout_to_unwind_required_when_policy_enabled() {
         let mut state = EngineState::new(dec("10000"));
         let mut cfg = super::super::engine::paper_10k();
+        cfg.residual_policy = ResidualPolicy::ControlledUnwind;
         cfg.unwind_enabled = true;
         cfg.unwind_max_loss_usd = dec("50");
         let mut inv = Inventory::new("c1", "eg", "t");
@@ -342,6 +434,7 @@ mod tests {
     fn manual_residual_can_advance_to_unwind_required_when_policy_turns_on() {
         let mut state = EngineState::new(dec("10000"));
         let mut cfg = super::super::engine::paper_10k();
+        cfg.residual_policy = ResidualPolicy::ControlledUnwind;
         cfg.unwind_enabled = true;
         cfg.unwind_max_loss_usd = dec("25");
         let mut inv = Inventory::new("c1", "eg", "t");

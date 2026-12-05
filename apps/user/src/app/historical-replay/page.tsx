@@ -11,10 +11,15 @@ import {
   parseRunMarkets,
   deriveSelectionAfterCatalogLoad,
   describeReplaySubmissionBlock,
+  filterCatalogBySource,
   formatPeriodSummary,
   mergeReplayCatalogFromSources,
+  partitionMarketsForReplay,
   resolveTimeRange,
+  submissionBlockHints,
   submissionBlockMessage,
+  watchlistReplayReadyMarkets,
+  type CatalogSourceFilter,
   type CapitalMode,
   type ReplayCatalogMarket,
   type ReplayDatasetMarket,
@@ -30,6 +35,10 @@ import {
   stageLabel,
   type ReplayProgress,
 } from "@/lib/historical-replay-progress";
+import {
+  REPLAY_RUN_LIST_POLL_MS,
+  ReplayRunsListPoller,
+} from "@/lib/historical-replay-runs-poll";
 import { useSession } from "@/lib/session";
 
 type RunRow = {
@@ -94,7 +103,8 @@ export default function HistoricalReplayPage() {
   const [runs, setRuns] = useState<RunRow[]>([]);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<Record<string, boolean>>({});
-  const [selectionMode, setSelectionMode] = useState<"all" | "pick">("all");
+  const [selectionMode, setSelectionMode] = useState<"all" | "pick">("pick");
+  const [catalogSource, setCatalogSource] = useState<CatalogSourceFilter>("active");
   const [capital, setCapital] = useState(DEFAULT_CAPITAL);
   const [capitalMode, setCapitalMode] = useState<CapitalMode>("shared");
   const [timeMode, setTimeMode] = useState<TimeRangeMode>("full");
@@ -113,6 +123,7 @@ export default function HistoricalReplayPage() {
   const [runStalled, setRunStalled] = useState<Record<string, boolean>>({});
   const selectionRef = useRef({ selectionMode, selected });
   selectionRef.current = { selectionMode, selected };
+  const runsPollerRef = useRef<ReplayRunsListPoller | null>(null);
 
   const loadCatalog = useCallback(async () => {
     setCatalogLoading(true);
@@ -124,9 +135,9 @@ export default function HistoricalReplayPage() {
           indexed?: boolean;
           error?: string;
           refresh_scheduled?: boolean;
-        }>("/api/v1/historical-replay/datasets?limit=400"),
+        }>("/api/v1/historical-replay/datasets?limit=500"),
         client
-          .request<{ items?: ReplayCatalogMarket[]; error?: string }>(
+          .request<{ items?: (ReplayCatalogMarket & { catalog_scope?: string })[]; error?: string }>(
             "/api/v1/historical-data/markets?limit=400&scope=all",
           )
           .catch(() => ({ items: [] as ReplayCatalogMarket[], error: undefined as string | undefined })),
@@ -157,43 +168,82 @@ export default function HistoricalReplayPage() {
     }
   }, [client]);
 
-  const loadData = useCallback(async () => {
+  const fetchAndApplyRunsList = useCallback(async (): Promise<RunRow[]> => {
     const list = await client.request<{ runs: RunRow[] }>("/api/v1/historical-replay");
     const rows = list.runs ?? [];
     setRuns(rows);
     const active = rows.filter((row) => row.status === "running");
-    if (active.length === 0) return;
-    const stalled: Record<string, boolean> = {};
-    await Promise.all(
-      active.map(async (row) => {
-        try {
-          const snap = await client.request<{ stalled?: boolean; locked_at?: string }>(
-            `/api/v1/historical-replay/${row.id}/status`,
-          );
-          stalled[row.id] = isRunStalled(row.status, snap.locked_at ?? row.locked_at, snap.stalled);
-        } catch {
-          stalled[row.id] = isRunStalled(row.status, row.locked_at);
-        }
-      }),
-    );
-    setRunStalled((prev) => ({ ...prev, ...stalled }));
+    if (active.length > 0) {
+      const stalled: Record<string, boolean> = {};
+      await Promise.all(
+        active.map(async (row) => {
+          try {
+            const snap = await client.request<{ stalled?: boolean; locked_at?: string }>(
+              `/api/v1/historical-replay/${row.id}/status`,
+            );
+            stalled[row.id] = isRunStalled(row.status, snap.locked_at ?? row.locked_at, snap.stalled);
+          } catch {
+            stalled[row.id] = isRunStalled(row.status, row.locked_at);
+          }
+        }),
+      );
+      setRunStalled((prev) => ({ ...prev, ...stalled }));
+    }
+    return rows;
   }, [client]);
+
+  const refreshRunsList = useCallback(() => {
+    void runsPollerRef.current?.tick();
+  }, []);
 
   useEffect(() => {
     void loadCatalog();
-    void loadData();
-    const timer = setInterval(() => void loadData(), 1500);
-    return () => clearInterval(timer);
-  }, [loadCatalog, loadData]);
+  }, [loadCatalog]);
+
+  useEffect(() => {
+    const poller = new ReplayRunsListPoller({
+      intervalMs: REPLAY_RUN_LIST_POLL_MS,
+      fetchRuns: fetchAndApplyRunsList,
+      isDocumentHidden: () => typeof document !== "undefined" && document.hidden,
+      addVisibilityListener: (handler) => {
+        if (typeof document !== "undefined") {
+          document.addEventListener("visibilitychange", handler);
+        }
+      },
+      removeVisibilityListener: (handler) => {
+        if (typeof document !== "undefined") {
+          document.removeEventListener("visibilitychange", handler);
+        }
+      },
+    });
+    runsPollerRef.current = poller;
+    poller.start();
+    return () => {
+      poller.stop();
+      runsPollerRef.current = null;
+    };
+  }, [fetchAndApplyRunsList]);
+
+  const visibleCatalog = useMemo(
+    () => filterCatalogBySource(catalog, catalogSource),
+    [catalog, catalogSource],
+  );
+
+  const watchlistReady = useMemo(() => watchlistReplayReadyMarkets(catalog), [catalog]);
 
   const chosenRows = useMemo(() => {
-    if (selectionMode === "all") return catalog.filter(canReplayMarket);
-    return catalog.filter((row) => selected[row.condition_id] && canReplayMarket(row));
-  }, [catalog, selected, selectionMode]);
+    if (selectionMode === "all") return watchlistReady;
+    return visibleCatalog.filter((row) => selected[row.condition_id] && canReplayMarket(row));
+  }, [visibleCatalog, selected, selectionMode, watchlistReady]);
 
   const timeRange = useMemo(
-    () => resolveTimeRange(chosenRows, timeMode, customFromMs, customToMs),
-    [chosenRows, timeMode, customFromMs, customToMs],
+    () => resolveTimeRange(chosenRows, timeMode, customFromMs, customToMs, capitalMode),
+    [capitalMode, chosenRows, timeMode, customFromMs, customToMs],
+  );
+
+  const eligibility = useMemo(
+    () => partitionMarketsForReplay(chosenRows, timeRange.from_ms, timeRange.to_ms),
+    [chosenRows, timeRange.from_ms, timeRange.to_ms],
   );
 
   const submissionBlock = useMemo(
@@ -204,9 +254,15 @@ export default function HistoricalReplayPage() {
         selected,
         chosenRows,
         timeRange,
+        capitalMode,
         submitting,
       }),
-    [catalog, chosenRows, selected, selectionMode, submitting, timeRange],
+    [capitalMode, catalog, chosenRows, selected, selectionMode, submitting, timeRange],
+  );
+
+  const submissionHints = useMemo(
+    () => submissionBlockHints(submissionBlock, capitalMode),
+    [capitalMode, submissionBlock],
   );
 
   const submitBlockedMessage = useMemo(() => submissionBlockMessage(submissionBlock), [submissionBlock]);
@@ -223,6 +279,9 @@ export default function HistoricalReplayPage() {
     const canSubmit = submissionBlock.kind === "ok";
     return {
       markets: chosenRows.length,
+      eligible:
+        capitalMode === "shared" ? chosenRows.length : eligibility.eligible.length,
+      skipped: capitalMode === "per_market" ? eligibility.skipped.length : 0,
       capital,
       capitalMode,
       timeLabel: periodSummary.text,
@@ -230,7 +289,7 @@ export default function HistoricalReplayPage() {
       canSubmit,
       invalid,
     };
-  }, [capital, capitalMode, chosenRows.length, periodSummary, submissionBlock.kind]);
+  }, [capital, capitalMode, chosenRows.length, eligibility, periodSummary, submissionBlock.kind]);
 
   async function queueRun(markets: ReturnType<typeof buildMarketBodies>, label: string) {
     const body = {
@@ -273,7 +332,7 @@ export default function HistoricalReplayPage() {
         setMessage(`Shared-capital replay queued (${markets.length} market(s)). Run ${id.slice(0, 8)}…`);
       } else {
         const batch: BatchRow[] = [];
-        for (const row of chosenRows) {
+        for (const row of eligibility.eligible) {
           const markets = buildMarketBodies([row]);
           try {
             const id = await queueRun(markets, row.condition_id);
@@ -295,7 +354,7 @@ export default function HistoricalReplayPage() {
           `Per-market capital: queued ${batch.filter((b) => b.id).length} isolated replay(s). Each run uses $${capital} virtual capital.`,
         );
       }
-      await loadData();
+      refreshRunsList();
     } catch (err) {
       setMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -349,7 +408,7 @@ export default function HistoricalReplayPage() {
 
   async function control(id: string, action: "pause" | "resume" | "stop") {
     await client.request(`/api/v1/historical-replay/${id}/${action}`, { method: "POST", body: "{}" });
-    await loadData();
+    refreshRunsList();
   }
 
   async function loadJournal(id: string) {
@@ -377,17 +436,21 @@ export default function HistoricalReplayPage() {
   }, [active?.report]);
 
   return (
-    <section className="panel">
+    <section className="panel historical-replay-page">
       <h1>GDSM Historical Replay</h1>
-      <p className="subtitle" style={{ maxWidth: 720 }}>
+      <p className="subtitle historical-replay-lead">
         Pick recorded markets from the capture catalog, choose a time window and virtual capital, then replay through the same{" "}
         <code>gdsm::step</code> path as paper — no live CLOB orders.
       </p>
       {message ? <p className="notice">{message}</p> : null}
 
-      <div className="grid two" style={{ alignItems: "start" }}>
+      <div className="historical-replay-layout">
         <HistoricalReplayMarketPicker
-          catalog={catalog}
+          catalog={visibleCatalog}
+          totalCatalogCount={catalog.length}
+          watchlistReplayReadyCount={watchlistReady.length}
+          catalogSource={catalogSource}
+          onCatalogSource={setCatalogSource}
           loading={catalogLoading}
           error={catalogError}
           query={query}
@@ -399,13 +462,14 @@ export default function HistoricalReplayPage() {
           onRefresh={() => void loadCatalog()}
         />
 
-        <form onSubmit={createRun} className="panel inset" style={{ display: "grid", gap: 12 }}>
-          <h2 style={{ margin: 0 }}>Replay settings</h2>
+        <form onSubmit={createRun} className="panel inset historical-replay-settings">
+          <h2 className="historical-replay-settings-title">Replay settings</h2>
 
-          <div>
+          <div className="historical-replay-field">
             <SimpleFieldLabel htmlFor="hr-capital">Virtual capital (USD)</SimpleFieldLabel>
             <input
               id="hr-capital"
+              className="historical-replay-input"
               value={capital}
               onChange={(event) => setCapital(event.target.value)}
               inputMode="decimal"
@@ -415,37 +479,39 @@ export default function HistoricalReplayPage() {
             <p className="muted small">Default ${DEFAULT_CAPITAL}. One balance per replay session unless per-market mode is selected.</p>
           </div>
 
-          <fieldset style={{ border: "1px solid var(--line)", borderRadius: 10, padding: 12 }}>
+          <fieldset className="historical-replay-fieldset">
             <legend>Capital model</legend>
-            <label className="row-actions" style={{ gap: 8, cursor: "pointer" }}>
-              <input
-                type="radio"
-                name="capital-mode"
-                checked={capitalMode === "shared"}
-                onChange={() => setCapitalMode("shared")}
-              />
-              <span>
-                <strong>Shared capital</strong> — one engine, one wallet across all selected markets (native GDSM replay).
-              </span>
-            </label>
-            <label className="row-actions" style={{ gap: 8, cursor: "pointer", marginTop: 8 }}>
-              <input
-                type="radio"
-                name="capital-mode"
-                checked={capitalMode === "per_market"}
-                onChange={() => setCapitalMode("per_market")}
-              />
-              <span>
-                <strong>Per-market capital</strong> — separate replay run per market, each with full virtual capital (honest isolation).
-              </span>
-            </label>
+            <div className="historical-replay-radio-group">
+              <label className="historical-replay-radio">
+                <input
+                  type="radio"
+                  name="capital-mode"
+                  checked={capitalMode === "shared"}
+                  onChange={() => setCapitalMode("shared")}
+                />
+                <span>
+                  <strong>Shared capital</strong> — one engine, one wallet across all selected markets (native GDSM replay).
+                </span>
+              </label>
+              <label className="historical-replay-radio">
+                <input
+                  type="radio"
+                  name="capital-mode"
+                  checked={capitalMode === "per_market"}
+                  onChange={() => setCapitalMode("per_market")}
+                />
+                <span>
+                  <strong>Per-market capital</strong> — separate replay run per market, each with full virtual capital (honest isolation).
+                </span>
+              </label>
+            </div>
           </fieldset>
 
-          <fieldset style={{ border: "1px solid var(--line)", borderRadius: 10, padding: 12 }}>
+          <fieldset className="historical-replay-fieldset">
             <legend>Time range</legend>
-            <div className="row-actions" style={{ flexWrap: "wrap", gap: 8 }}>
+            <div className="historical-replay-segment">
               <button type="button" className={timeMode === "full" ? "" : "ghost"} onClick={() => setTimeMode("full")}>
-                Entire overlap
+                Full catalog span
               </button>
               <button type="button" className={timeMode === "last24h" ? "" : "ghost"} onClick={() => setTimeMode("last24h")}>
                 Last 24 hours
@@ -460,16 +526,25 @@ export default function HistoricalReplayPage() {
                 <TimeMsInput label="To (ms)" value={customToMs} onChange={setCustomToMs} />
               </div>
             ) : null}
-            <p className="muted small" style={{ marginBottom: 0 }}>
-              {timeRange.label}
+            <p className="muted small historical-replay-range-label">{timeRange.label}</p>
+            <p className="muted small" style={{ margin: 0 }}>
+              {capitalMode === "shared"
+                ? "Shared capital runs one GDSM engine and wallet. The replay window spans all selected catalog ranges; each market must have some L2 data in that window (markets may be active at different times)."
+                : "Per-market capital validates each market independently and queues separate replay runs."}
             </p>
           </fieldset>
 
-          <div className="panel inset" style={{ background: "var(--bg, #f8fafc)" }}>
-            <h3 style={{ marginTop: 0 }}>Summary</h3>
+          <div className="historical-replay-summary panel inset">
+            <h3>Summary</h3>
             <ul className="list compact">
               <li>
-                Markets: <strong>{summary.markets}</strong>
+                Selected: <strong>{summary.markets}</strong> · Eligible: <strong>{summary.eligible}</strong>
+                {summary.skipped > 0 ? (
+                  <>
+                    {" "}
+                    · Skipped: <strong className="warn">{summary.skipped}</strong>
+                  </>
+                ) : null}
               </li>
               <li>
                 Capital: <strong>${capital}</strong> ({capitalMode === "shared" ? "shared pool" : "per market"})
@@ -484,15 +559,45 @@ export default function HistoricalReplayPage() {
             </ul>
           </div>
 
+          {(submissionBlock.kind === "shared_coverage" ||
+            (capitalMode === "per_market" && eligibility.skipped.length > 0)) ? (
+            <div className="historical-replay-skipped" role="status">
+              <p className="muted small" style={{ margin: "0 0 8px" }}>
+                <strong>
+                  {submissionBlock.kind === "shared_coverage"
+                    ? "Markets blocking shared replay"
+                    : "Skipped for per-market replay"}
+                </strong>
+              </p>
+              <ul className="list compact historical-replay-skipped-list">
+                {(submissionBlock.kind === "shared_coverage"
+                  ? submissionBlock.failing
+                  : eligibility.skipped
+                )
+                  .slice(0, 8)
+                  .map((row) => (
+                    <li key={row.condition_id}>
+                      <span className="historical-replay-skipped-title">{row.title}</span>
+                      <span className="muted small"> — {row.reason}</span>
+                    </li>
+                  ))}
+              </ul>
+            </div>
+          ) : null}
+
           {submitBlockedMessage && !submitting ? (
-            <p className="warn" role="status" style={{ margin: 0 }}>
-              {submitBlockedMessage}
-            </p>
+            <div className="historical-replay-status-wrap" role="status">
+              <p className="warn historical-replay-status">{submitBlockedMessage}</p>
+              {submissionHints.map((hint) => (
+                <p key={hint} className="muted small historical-replay-hint">
+                  {hint}
+                </p>
+              ))}
+            </div>
           ) : null}
           <button
             type="submit"
-            disabled={submitting}
-            aria-disabled={!summary.canSubmit || submitting}
+            disabled={!summary.canSubmit || submitting}
             title={submitBlockedMessage ?? undefined}
           >
             {submitting ? "Starting…" : "Validate & run replay"}
@@ -509,7 +614,8 @@ export default function HistoricalReplayPage() {
       ) : null}
 
       <h2>Runs</h2>
-      <table className="data">
+      <div className="historical-replay-runs-scroll">
+      <table className="data historical-replay-runs-table">
         <thead>
           <tr>
             <th>Status</th>
@@ -530,23 +636,21 @@ export default function HistoricalReplayPage() {
               <Fragment key={row.id}>
               <tr>
                 <td>
-                  <button type="button" className="linkish" onClick={() => void loadJournal(row.id)}>
-                    {statusLabel}
-                  </button>
-                  <button
-                    type="button"
-                    className="linkish small"
-                    style={{ marginLeft: 6 }}
-                    onClick={() => setExpandedRunId((id) => (id === row.id ? "" : row.id))}
-                  >
-                    {expandedRunId === row.id ? "Hide" : "Details"}
-                  </button>
-                  {row.status === "completed" && (
-                    <>
-                      {" · "}
+                  <div className="historical-replay-run-status-cell">
+                    <button type="button" className="linkish" onClick={() => void loadJournal(row.id)}>
+                      {statusLabel}
+                    </button>
+                    <button
+                      type="button"
+                      className="linkish small"
+                      onClick={() => setExpandedRunId((id) => (id === row.id ? "" : row.id))}
+                    >
+                      {expandedRunId === row.id ? "Hide" : "Details"}
+                    </button>
+                    {row.status === "completed" && (
                       <Link href={`/historical-replay/${row.id}`}>Analytics report</Link>
-                    </>
-                  )}
+                    )}
+                  </div>
                 </td>
                 <td>{markets.length || "—"}</td>
                 <td>
@@ -603,6 +707,7 @@ export default function HistoricalReplayPage() {
           })}
         </tbody>
       </table>
+      </div>
 
       {active?.report && (
         <div className="panel inset">

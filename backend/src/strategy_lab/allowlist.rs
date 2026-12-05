@@ -31,6 +31,12 @@ const VARIANT_KEYS: &[&str] = &[
     "max_open_orders",
     "max_concurrent_markets",
     "max_daily_loss_usd",
+    "residual_policy",
+    "min_meaningful_improve_ticks",
+    "reprice_hysteresis_ticks",
+    "unwind_max_fraction",
+    "unwind_enabled",
+    "unwind_max_loss_usd",
 ];
 
 const UNSUPPORTED_KEYS: &[&str] = &[

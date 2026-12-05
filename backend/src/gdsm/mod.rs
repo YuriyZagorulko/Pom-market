@@ -2,10 +2,14 @@
 //! Decision, inventory, and merge math live here and are shared by the
 //! paper runtime and by replay. Nothing in this module sends a live order.
 
+mod analytics;
 mod audit;
 mod engine;
+mod execution;
 mod feasibility;
 mod inventory_lifecycle;
+mod readiness;
+mod residual;
 mod runtime;
 mod selection;
 mod store;
@@ -14,6 +18,10 @@ pub use audit::{
     dec_str, fill_execution, leg_label, regime_label, AuditCheck, DecisionAudit, EventTrigger,
     ExecutionAudit, MarketContext, PnlSlice, StateSlice, AUDIT_VERSION,
 };
+pub use analytics::{
+    event_group_exposure, mark_inventory, remaining_second_leg_shares,
+    snapshot as performance_snapshot, MarketMark, PerformanceSnapshot,
+};
 pub use engine::{
     friction, max_second_leg_price, normalize_engine_after_load, pair_ok, paper_10k, post_only_bid,
     reconcile_duplicates_after_load, release_orders, replay, resting_pair_economics, screen_market,
@@ -21,6 +29,12 @@ pub use engine::{
     GdsmConfig, Inventory, InventoryPhase, Leg, Level, MarketSnap, OrderSide, OrderStatus, Print,
     QuoteMode, Regime, RestingOrder, RestingPairEconomics, SelectionMode, SimMode, StepInput,
     StepReport,
+};
+pub use execution::{CancelClass, RepriceDecision};
+pub use readiness::{assess_execution_readiness, ExecutionReadiness, ReadinessStatus};
+pub use residual::{
+    effective_policy, evaluate as evaluate_residual, ResidualAction, ResidualEvaluation,
+    ResidualPolicy,
 };
 pub use feasibility::{
     assess_second_leg_completion, assess_simultaneous_entry, SecondLegFeasibility,

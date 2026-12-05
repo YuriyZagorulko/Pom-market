@@ -19,7 +19,8 @@ pub use catalog::{
     segment_shas_for_filter, Catalog, Contribution, MarketEntry, SegmentEntry, TokenEntry,
 };
 pub use execute::{
-    assumptions, group_seconds, idempotency_key, preflight, run_gdsm, run_gdsm_streaming,
+    assumptions, catalog_period_overlaps_request, group_seconds, idempotency_key, preflight,
+    run_gdsm, run_gdsm_streaming,
     run_gdsm_with_records, ReplayExecutionProgress, ReplaySnapshot, SecondGrouper, synthetic_spec,
     write_stress_tape, write_synthetic_tape, Coverage, ExecutionModel, HistoricalReport, MarketSpec,
     Preflight, Resume,

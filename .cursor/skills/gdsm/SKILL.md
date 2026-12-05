@@ -15,6 +15,10 @@ description: >-
 | Area | Path |
 |------|------|
 | Engine (pure logic) | `backend/src/gdsm/engine.rs` |
+| Residual policy / decision engine | `backend/src/gdsm/residual.rs` |
+| Execution reprice / cancel class | `backend/src/gdsm/execution.rs` |
+| Execution readiness | `backend/src/gdsm/readiness.rs` |
+| Analytics / marks | `backend/src/gdsm/analytics.rs` |
 | Paper runtime | `backend/src/gdsm/runtime.rs` |
 | Persistence | `backend/src/gdsm/store.rs` |
 | HTTP | `backend/src/api/gdsm_http.rs` |
@@ -67,7 +71,7 @@ GDSM implements a **dual-sided accumulation** strategy on **binary Polymarket ma
 | 11. Persist | Project capital columns + full `engine_state` | `save_locked`; journal rows for fills/merges/steps |
 | 12. Stop | Cancel resting orders | `POST .../stop` → `release_orders` |
 | 12b. Delete | Soft-delete paper strategy (list hides row; journal retained) | `DELETE /api/v1/gdsm/{id}` → `delete_strategy` (paper only; rejects while `capital.invested` or market shares remain; stops + `release_orders` + clears pending repricing; `deleted_at`) |
-| 13. UI | Poll detail | `GET /api/v1/gdsm/{id}` includes `strategy` + `journal` (last 200) |
+| 13. UI | Poll detail | `GET /api/v1/gdsm/{id}` includes `strategy` + `journal` (last 200) + `diagnostics` (lifecycle, residual evaluation, mid vs executable marks) |
 
 **Partial fills:** `OrderStatus::Partial` / `Filled`; inventory updated only on accepted fills.
 
@@ -123,9 +127,13 @@ Defaults are from `gdsm::paper_10k()` in `engine.rs` unless the user passes cust
 | `max_volatility` | price | `0.08` | `screen_market`, regime |
 | `include_elections` | bool | `false` | `screen_meta` tag filter |
 | `allowlist` / `blocklist` | condition ids | `[]` | `screen_meta` |
-| `second_leg_timeout_secs` | seconds | `172800` (48h) | Per-market `InventoryPhase` (`ManualResidual` or `UnwindRequired`); **not** portfolio `ReduceOnly` |
-| `unwind_enabled` | bool | `false` | Paper unwind asks only when true **and** `unwind_max_loss_usd > 0` |
+| `second_leg_timeout_secs` | seconds | `172800` (48h) | Per-market residual policy transition; **not** portfolio `ReduceOnly` and **not** automatic liquidation |
+| `residual_policy` | enum | `wait_for_second_leg` (`paper_10k`); **serde default `manual_review`** | Existing stored configs without the field stay ManualReview. New paper strategies wait for an economic second leg after timeout. |
+| `unwind_enabled` | bool | `false` | Paper unwind asks only when policy is ControlledUnwind **and** `unwind_max_loss_usd > 0` |
 | `unwind_max_loss_usd` | USD | `0` | Max loss budget per unwind; owner must set explicitly — no default loss-taking |
+| `unwind_max_fraction` | ratio | `1` | Cap on unpaired shares sold in one unwind clip |
+| `min_meaningful_improve_ticks` | ticks | `2` (`paper_10k`); serde default `1` | Execution-efficiency reprice threshold |
+| `reprice_hysteresis_ticks` | ticks | `1` (`paper_10k`); serde default `0` | Oscillation guard |
 | `book_stale_secs` | seconds | `15` | `screen_market` |
 | `cancel_delay_secs` | seconds | `2` | `cancel_all` / `apply_cancels` |
 | `event_jump` | price | `0.08` | `detect_regime` Event |
@@ -140,7 +148,7 @@ Defaults are from `gdsm::paper_10k()` in `engine.rs` unless the user passes cust
 | `max_reprices_per_market` | count / rolling 3600s window | `12` | `manage_resting_leg`; window expires even without a successful replace |
 | `max_order_age_secs` | seconds | `3600` | stale resting cancel |
 
-**Resting repricing (paper):** each quote step calls `reprice_resting_for_market` before new bids. REPLACE schedules `CancelPending`, queues `pending_replaces` (`target_shares`, `replaces_order_id`), and only places after `apply_cancels`. Per tick: `apply_trades` → `apply_cancels` → `apply_pending_replaces` (fills may land while cancel is pending). `normalize_engine_after_load` runs when `engine_state` is read from DB. Stats `cancelled` increment on `CANCEL_ORDER_EFFECTIVE` only. The reprice window (`REPRICE_WINDOW_SECS` = 3600) is evaluated on every HOLD/REPLACE decision from `window_start_ts`; reaching `max_reprices_per_market` does not hold forever. Cooldown still uses `last_reprice_ts`. Event/halt/daily-loss `cancel_all` clears `pending_replaces` (stale replace prices) but does **not** reset `reprice_trackers`.
+**Resting repricing (paper):** each quote step calls `reprice_resting_for_market` before new bids. REPLACE requires a **meaningful** tick improvement (`min_reprice_ticks` and `min_meaningful_improve_ticks`) plus hysteresis. REPLACE schedules `CancelPending`, queues `pending_replaces` (`target_shares`, `replaces_order_id`), and only places after `apply_cancels`. A missing post-only target on an **inventory-capped second leg** does **not** cancel a still-economic resting bid. Per tick: `apply_trades` → `apply_cancels` → `apply_pending_replaces`. Stats `cancelled` increment on `CANCEL_ORDER_EFFECTIVE` only; `cancel_reasons` classifies risk vs economics vs execution-efficiency. Event/halt/daily-loss `cancel_all` clears `pending_replaces` but does **not** reset `reprice_trackers`.
 
 **Quote modes** (`QuoteMode`): `simultaneous`, `asymmetric`, `sequential`, `hybrid` (migration `0049` added `sequential`). Asymmetric and sequential share one-leg-then-other logic; hybrid quotes both legs only when the simultaneous book pair is economic **and inventory is balanced** (no unpaired excess on either leg). With YES-only or NO-only inventory, or **partial imbalance** (e.g. YES 100 / NO 80), Hybrid switches to inventory-aware quoting on the deficit leg only: `max_second_leg_price = max_pair_cost - avg_filled_other - min_net_edge` (tightened for friction), candidate `min(post_only_bid, cap)`, never using a live other-leg bid as a stand-in for fill average. If the capped price is not a valid post-only bid, Hybrid waits. `place_leg_internal` and pending replaces re-check `pair_ok` against inventory average so fill, reprice, event restore, and worker restart cannot bypass the cap. Fill rejection via `pair_price_breaks` stays strict. Selection still uses book `resting_pair_economics` (unchanged thresholds).
 
@@ -161,8 +169,11 @@ UI editable limits: see form in `apps/user/src/app/gdsm/[id]/page.tsx` (subset o
 | One-sided Hybrid second-leg cap | `max_second_leg_price` + `adjust_bid_for_inventory` | Live other-leg resting bid is not used as inventory cost |
 | Placement/reprice pair check | `placement_pair_economics_ok` in `place_leg_internal` and `apply_pending_replaces` | — |
 | First-leg second-leg feasibility | `feasibility::assess_second_leg_completion` / `assess_simultaneous_entry` in `place_leg_internal` and simultaneous quote | Post-only + `max_second_leg_price` + opposite depth; no fill-probability model |
-| Per-market inventory phase | `InventoryPhase` on `Inventory`; `inventory_lifecycle::sync_inventory_phases` | Survives in `engine_state` JSON (no new migration) |
+| Per-market inventory phase | `InventoryPhase` on `Inventory`; `inventory_lifecycle::sync_inventory_phases` | Survives in `engine_state` JSON (no new migration). New variants: `FirstLegPending`, `SecondLegPending`, `ResidualWaiting`, `ResidualClosed`, `MergePending`, `Merged`. Existing JSON names (`manual_residual`, `unwind_required`, …) still deserialize. |
+| Residual policy | `residual::evaluate` + `residual_policy` | Timeout changes policy, never auto-liquidates. Controlled unwind uses executable bid VWAP, fees, max loss, and partial clips. Admission-screen failures do **not** skip residual/unwind quoting when inventory already exists. |
 | Paper sell / unwind | `apply_sell_print`; `quote_unwind` | Buy-aggressor through resting ask; **no** LIVE sells |
+| Second-leg timing | `Inventory.first_fill_ts` / `opposite_leg_first_fill_ts`; `stats.second_leg_secs` | Records first opposite-leg fill even when first-leg inventory already existed |
+| Marks | `analytics::mark_inventory` | Mid, executable bid-side, unwind-after-fees; unavailable when books missing — never fabricate PnL |
 | Stale second-leg churn | `hold_stale_unfillable_second_leg` in `manage_resting_leg` | Skips `REPRICE_STALE` when ask is above cap and bid is already capped |
 | Limits before each new order | `place_leg` checks unpaired, group, deploy, cash | — |
 | Partial fills update orders + capital | `apply_trades` | — |
@@ -303,7 +314,7 @@ bash scripts/test-integration.sh
 |-------|------|
 | Live trading | **Not implemented** for GDSM |
 | `status = halted` | In DB CHECK; rarely/never set by current Rust |
-| Limits form HTTP method | UI POST vs API PATCH (likely broken save) |
+| Limits form HTTP method | Detail page saves with `PATCH /api/v1/gdsm/{id}` |
 | Scanner | Metadata filter; books rechecked each tick |
 | Pre-CLOB shortlist | Quality head plus a 900s rotating slice, still capped at `max_candidates` (default 25). Markets outside that batch are not CLOB-analyzed on that scan. Gamma liquidity is a proxy, not book depth. Full-universe book refresh stays on the paper tick. |
 | Historical backtest | Separate table/runner; shares `gdsm::step` only |
@@ -314,6 +325,7 @@ bash scripts/test-integration.sh
 
 | Date | Change | Reason |
 |------|--------|--------|
+| 2026-12-05 | Residual policy engine (`WAIT_FOR_SECOND_LEG` / `CONTROLLED_UNWIND` / `MANUAL_REVIEW`); timeout is not liquidation; meaningful reprice + hysteresis; keep economic second-leg bids when post-only target is missing; second-leg size cap vs unpaired inventory; execution-readiness diagnostics; bid-side marks; second-leg timing fix | Production audit 2026-12-05: unpaired Netanyahu residual, 147 cancels, `no_post_only_price` churn, `unwind_enabled=false` capital trap |
 | 2026-12-04 | Per-market inventory lifecycle, paper sell simulation, first-leg feasibility gate, timeout → `ManualResidual`/`UnwindRequired` (not portfolio `ReduceOnly`), stale unfillable second-leg hold; `unwind_*` gated off by default | One-sided traps and hourly cap churn on strategy `68a1681a` pattern |
 | 2026-12-04 | Pre-CLOB shortlist ranks Gamma metadata and rotates coverage; admitted markets no longer fill the new-admission batch | Lexicographic `condition_id` + `take(25)` analyzed only the lowest ids (~25 of ~766) |
 | 2026-12-03 | Hybrid one-sided quoting uses inventory average + `max_second_leg_price`; reprice window expires without a successful replace; event mass-cancel drops pending replaces; unified `pair_ok` on place/reprice/replace | Production Hybrid simultaneous bids ignored filled-leg average (`geopolitical-gdsm-paper-10k`) |

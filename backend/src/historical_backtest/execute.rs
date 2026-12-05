@@ -346,25 +346,33 @@ fn market_blockers(entry: &MarketEntry, market: &MarketSpec, coverage: &Coverage
             market.condition_id
         ));
     }
-    if let Some(from) = coverage.from_ms {
-        match entry.min_ts_ms {
-            Some(min) if min <= from => {}
-            _ => reasons.push(format!(
-                "{} does not cover the start of the requested period",
-                market.condition_id
-            )),
-        }
-    }
-    if let Some(to) = coverage.to_ms {
-        match entry.max_ts_ms {
-            Some(max) if max >= to => {}
-            _ => reasons.push(format!(
-                "{} does not cover the end of the requested period",
-                market.condition_id
-            )),
-        }
+    if !catalog_period_overlaps_request(entry, coverage.from_ms, coverage.to_ms) {
+        reasons.push(format!(
+            "{} has no L2 catalog data in the requested period",
+            market.condition_id
+        ));
     }
     reasons
+}
+
+/// True when catalogued L2 span intersects the requested window (inclusive). Empty window means no period constraint.
+pub fn catalog_period_overlaps_request(
+    entry: &MarketEntry,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+) -> bool {
+    let (Some(min), Some(max)) = (entry.min_ts_ms, entry.max_ts_ms) else {
+        return from_ms.is_none() && to_ms.is_none();
+    };
+    match (from_ms, to_ms) {
+        (None, None) => true,
+        // Requested window starts at `from`: catalog must include that instant.
+        (Some(from), None) => min <= from && max >= from,
+        // Requested window ends at `to`: catalog must include that instant.
+        (None, Some(to)) => min <= to && max >= to,
+        (Some(from), Some(to)) if from > to => false,
+        (Some(from), Some(to)) => max >= from && min <= to,
+    }
 }
 
 pub fn run_gdsm(
@@ -541,12 +549,14 @@ where
         .map(|snap| snap.segment_refs.clone())
         .unwrap_or_default();
     let mut grouper = SecondGrouper::new(sorted_events);
-    let mut index = if snapshot_mode.is_some() {
-        start
-    } else {
-        0
-    };
+    let mut index = 0usize;
     while let Some((second, rows)) = grouper.next_group() {
+        let skip_step = index < start;
+        // Carried snapshot already reflects books through `start`; do not replay those seconds.
+        if snapshot_mode.is_some() && skip_step {
+            index += 1;
+            continue;
+        }
         let mut prints: BTreeMap<String, Vec<crate::gdsm::Print>> = BTreeMap::new();
         for event in &rows {
             let book = books.entry(event.token_id.clone()).or_default();
@@ -620,7 +630,7 @@ where
             &mut mid_window,
         );
         let (yes_mid, no_mid) = snap_mids(spec, &snaps);
-        if snapshot_mode.is_none() && index < start {
+        if skip_step {
             index += 1;
             continue;
         }
@@ -686,22 +696,26 @@ where
                 rejected_notes.insert(note.clone());
             }
         }
-        journal.push(JournalEntry {
-            ts: second,
-            notes: report.notes.clone(),
-            placed: report.placed.clone(),
-            fills: (state.fills.len() - before_fills) as u64,
-            merges: report.new_merges.len() as u64,
-        });
+        if journal.last().map(|j| j.ts) != Some(second) {
+            journal.push(JournalEntry {
+                ts: second,
+                notes: report.notes.clone(),
+                placed: report.placed.clone(),
+                fills: (state.fills.len() - before_fills) as u64,
+                merges: report.new_merges.len() as u64,
+            });
+        }
         let eq = state.capital.equity();
-        equity.push(CurvePoint {
-            ts: second,
-            value: eq,
-        });
-        drawdown.push(CurvePoint {
-            ts: second,
-            value: state.max_drawdown,
-        });
+        if equity.last().map(|p| p.ts) != Some(second) {
+            equity.push(CurvePoint {
+                ts: second,
+                value: eq,
+            });
+            drawdown.push(CurvePoint {
+                ts: second,
+                value: state.max_drawdown,
+            });
+        }
         let day = second.div_euclid(86_400);
         *daily.entry(day).or_insert(Decimal::ZERO) += state.capital.realized - before_realized;
         executed += 1;
@@ -1446,11 +1460,112 @@ mod tests {
     use crate::gdsm::paper_10k;
     use std::str::FromStr;
 
-    use super::super::catalog::refresh_catalog;
+    use super::super::catalog::{refresh_catalog, Catalog, MarketEntry, TokenEntry};
     use super::super::replay::{load_events, EventFilter};
 
     fn dec(text: &str) -> Decimal {
         Decimal::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn catalog_period_overlap_rejects_open_ended_before_catalog_start() {
+        let entry = MarketEntry {
+            condition_id: "c".into(),
+            min_ts_ms: Some(1_000),
+            max_ts_ms: Some(5_000),
+            ..MarketEntry::default()
+        };
+        assert!(!catalog_period_overlaps_request(
+            &entry,
+            Some(500),
+            None
+        ));
+        assert!(catalog_period_overlaps_request(&entry, Some(1_000), None));
+        assert!(!catalog_period_overlaps_request(&entry, None, Some(500)));
+        assert!(catalog_period_overlaps_request(&entry, None, Some(4_999)));
+        assert!(catalog_period_overlaps_request(&entry, None, Some(5_000)));
+    }
+
+    #[test]
+    fn preflight_allows_partial_market_coverage_in_global_window() {
+        let mk = |cond: &str, min: i64, max: i64| MarketEntry {
+            condition_id: cond.into(),
+            manifest_ok: true,
+            gaps: 0,
+            min_ts_ms: Some(min),
+            max_ts_ms: Some(max),
+            l2_ready: true,
+            tokens: [
+                (
+                    "yes-tok".into(),
+                    TokenEntry {
+                        token_id: "yes-tok".into(),
+                        books: 2,
+                        ..TokenEntry::default()
+                    },
+                ),
+                (
+                    "no-tok".into(),
+                    TokenEntry {
+                        token_id: "no-tok".into(),
+                        books: 2,
+                        ..TokenEntry::default()
+                    },
+                ),
+            ]
+            .into(),
+            ..MarketEntry::default()
+        };
+        let catalog = Catalog {
+            indexed: true,
+            markets: [
+                ("a".into(), mk("a", 100, 200)),
+                ("b".into(), mk("b", 500, 800)),
+            ]
+            .into(),
+            ..Catalog::default()
+        };
+        let markets = vec![
+            MarketSpec {
+                condition_id: "a".into(),
+                yes_token: "yes-tok".into(),
+                no_token: "no-tok".into(),
+                title: "A".into(),
+                event_group: "g".into(),
+                end_ts: 9_999,
+                tags: vec![],
+            },
+            MarketSpec {
+                condition_id: "b".into(),
+                yes_token: "yes-tok".into(),
+                no_token: "no-tok".into(),
+                title: "B".into(),
+                event_group: "g".into(),
+                end_ts: 9_999,
+                tags: vec![],
+            },
+        ];
+        let ok = preflight(
+            &catalog,
+            &markets,
+            &["polymarket_clob/l2_capture".into()],
+            &Coverage {
+                from_ms: Some(100),
+                to_ms: Some(800),
+            },
+        );
+        assert!(ok.ready, "{:?}", ok.reasons);
+        let mid = preflight(
+            &catalog,
+            &markets,
+            &["polymarket_clob/l2_capture".into()],
+            &Coverage {
+                from_ms: Some(300),
+                to_ms: Some(400),
+            },
+        );
+        assert!(!mid.ready);
+        assert!(mid.reasons.iter().any(|r| r.contains("a has no L2")));
     }
 
     fn spec(capital: &str, fee_bps: i32) -> RunSpec {

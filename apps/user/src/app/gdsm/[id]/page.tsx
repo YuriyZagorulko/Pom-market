@@ -23,7 +23,30 @@ type CompareResult = {
   note: string;
 };
 
+type MarketDiag = {
+  condition_id?: string;
+  title?: string;
+  event_group?: string;
+  phase?: string;
+  lifecycle?: string;
+  unpaired_cost?: string;
+  residual_age_secs?: number | null;
+  quote_block?: { action?: string; reason?: string } | null;
+  last_residual?: { action?: string; rejection_reason?: string; policy?: string } | null;
+  mark?: {
+    mid_value?: string | null;
+    executable_bid_value?: string | null;
+    unwind_proceeds_after_fees?: string | null;
+    unavailable?: boolean;
+  } | null;
+};
+
 type Detail = {
+  diagnostics?: {
+    performance?: Record<string, unknown>;
+    markets?: MarketDiag[];
+    residual_policy?: string;
+  };
   strategy: {
     id: string;
     name: string;
@@ -43,6 +66,7 @@ type Detail = {
         capital: { available: string; reserved: string; invested: string; realized: string; bankroll: string };
         markets: Record<string, {
           title: string;
+          event_group?: string;
           yes_shares: string;
           no_shares: string;
           yes_cost: string;
@@ -50,8 +74,18 @@ type Detail = {
           merged_shares: string;
           realized: string;
           unpaired_since: number | null;
+          phase?: string;
+          last_residual?: { action?: string; rejection_reason?: string; policy?: string } | null;
         }>;
-        orders: Array<{ id: string; condition_id: string; leg: string; limit: string; original_shares: string; filled_shares: string; status: string }>;
+        quote_blocks?: Record<string, { action?: string; reason?: string }>;
+        marks?: Record<string, {
+          mid_value?: string | null;
+          executable_bid_value?: string | null;
+          unwind_proceeds_after_fees?: string | null;
+          unavailable?: boolean;
+        }>;
+        orders: Array<{ id: string; condition_id: string; leg: string; side?: string; limit: string; original_shares: string; filled_shares: string; status: string }>;
+        cancel_meta?: Record<string, { class?: string; reason?: string }>;
         merges: Array<{ id: string; condition_id: string; shares: string; pnl: string; collateral: string }>;
         fills: Array<{ id: string; leg: string; price: string; shares: string; quality: string }>;
         regime: string;
@@ -378,6 +412,7 @@ function Detail() {
         <div className="card"><b>Reserved</b><div>{s.reserved_cash_usd}</div></div>
         <div className="card"><b>Invested</b><div>{s.invested_capital_usd}</div></div>
         <div className="card"><b>Realized</b><div>{s.realized_pnl_usd}</div></div>
+        <div className="card"><b>Capital in residual</b><div>{String(data.diagnostics?.performance?.capital_tied_residual ?? "—")}</div></div>
         <div className="card"><b>Equity</b><div>{equity.toFixed(2)}</div></div>
         <div className="card"><b>ROI on bankroll</b><div>{roi.toFixed(2)}%</div></div>
         <div className="card"><b>Max drawdown</b><div>{s.max_drawdown_usd}</div></div>
@@ -391,13 +426,38 @@ function Detail() {
         const paired = Math.min(yes, no);
         const avgYes = yes ? Number(m.yes_cost) / yes : 0;
         const avgNo = no ? Number(m.no_cost) / no : 0;
+        const diag = data.diagnostics?.markets?.find((row) => row.condition_id === cid);
+        const phase = diag?.lifecycle ?? m.phase ?? "—";
+        const block = diag?.quote_block ?? engine.quote_blocks?.[cid];
+        const mark = diag?.mark ?? engine.marks?.[cid];
+        const residual = diag?.last_residual ?? m.last_residual;
+        const waiting = phase.includes("second_leg") || phase === "one_sided" || phase === "residual_waiting";
+        const residualish = phase.includes("residual") || phase.includes("manual");
         return (
           <div key={cid} className="card">
             <b>{m.title || cid}</b>
+            <div className="gdsm-phase-row">
+              <span className={`gdsm-phase gdsm-phase-${waiting ? "wait" : residualish ? "residual" : "active"}`}>{phase}</span>
+              {m.event_group ? <span className="muted">{m.event_group}</span> : null}
+            </div>
             <div>YES {m.yes_shares} @ {avgYes.toFixed(4)} · NO {m.no_shares} @ {avgNo.toFixed(4)}</div>
             <div>Paired {paired.toFixed(4)} · unpaired YES {Math.max(yes - paired, 0).toFixed(4)} · unpaired NO {Math.max(no - paired, 0).toFixed(4)}</div>
             <div>Pair cost {(yes && no) ? (avgYes + avgNo).toFixed(4) : "—"} · merged {m.merged_shares} · realized {m.realized}</div>
             <div className="muted">Waiting since {m.unpaired_since ? new Date(m.unpaired_since * 1000).toISOString() : "flat"}</div>
+            <details className="gdsm-diag">
+              <summary>Diagnostics</summary>
+              <div>Why not quoting: {block ? `${block.action ?? ""} — ${block.reason ?? ""}` : "no quote block this tick"}</div>
+              <div>Residual: {residual ? `${residual.action ?? "—"} (${residual.policy ?? ""}) ${residual.rejection_reason ?? ""}` : "n/a"}</div>
+              <div>
+                Marks:
+                {" "}
+                mid {mark?.mid_value ?? "unavailable"}
+                {" · "}
+                executable bid {mark?.executable_bid_value ?? "unavailable"}
+                {" · "}
+                unwind after fees {mark?.unwind_proceeds_after_fees ?? "unavailable"}
+              </div>
+            </details>
           </div>
         );
       })}
@@ -407,9 +467,15 @@ function Detail() {
       {unpaired.map(([cid, m]) => <div key={cid}>{m.title}: YES {m.yes_shares} / NO {m.no_shares}</div>)}
 
       <h2>Orders</h2>
-      {(engine.orders ?? []).slice(-30).reverse().map((o) => (
-        <div key={o.id}>{o.status} {o.leg} {o.filled_shares}/{o.original_shares} @ {o.limit} · {o.condition_id.slice(0, 10)}</div>
-      ))}
+      {(engine.orders ?? []).slice(-30).reverse().map((o) => {
+        const meta = engine.cancel_meta?.[o.id];
+        return (
+          <div key={o.id}>
+            {o.status} {o.side ?? "buy"} {o.leg} {o.filled_shares}/{o.original_shares} @ {o.limit} · {o.condition_id.slice(0, 10)}
+            {meta ? ` · cancel ${meta.class ?? ""} ${meta.reason ?? ""}` : ""}
+          </div>
+        );
+      })}
 
       <h2>Fills</h2>
       {(engine.fills ?? []).slice(-20).reverse().map((f) => (
@@ -437,6 +503,9 @@ function Detail() {
           if (!rows.length) return "—";
           return `${Math.round(rows.reduce((a, b) => a + b, 0) / rows.length)}s`;
         })()}</div></div>
+        <div className="card"><b>Executable liquidation</b><div>{String(data.diagnostics?.performance?.executable_liquidation ?? "unavailable")}</div></div>
+        <div className="card"><b>Unwind proceeds</b><div>{String(data.diagnostics?.performance?.unwind_proceeds ?? "unavailable")}</div></div>
+        <div className="card"><b>Capital utilization</b><div>{String(data.diagnostics?.performance?.capital_utilization ?? "—")}</div></div>
       </div>
       <div className="grid">
         <div className="card"><b>Fills</b><div>{(engine.fills ?? []).length}</div></div>
@@ -583,6 +652,12 @@ function Detail() {
           config.fee_bps = Number(form.get("fee_bps"));
           config.capital_cost_bps = Number(form.get("capital_cost_bps"));
           config.second_leg_timeout_secs = Number(form.get("second_leg_timeout_secs"));
+          config.residual_policy = String(form.get("residual_policy") || s.config.residual_policy || "manual_review");
+          config.unwind_enabled = form.get("unwind_enabled") === "on";
+          config.unwind_max_loss_usd = String(form.get("unwind_max_loss_usd") || s.config.unwind_max_loss_usd || "0");
+          config.unwind_max_fraction = String(form.get("unwind_max_fraction") || s.config.unwind_max_fraction || "1");
+          config.min_meaningful_improve_ticks = String(form.get("min_meaningful_improve_ticks") || s.config.min_meaningful_improve_ticks || "2");
+          config.reprice_hysteresis_ticks = String(form.get("reprice_hysteresis_ticks") || s.config.reprice_hysteresis_ticks || "1");
           config.include_elections = form.get("include_elections") === "on";
           config.all_binary = form.get("all_binary") === "on";
           config.max_open_orders = Number(form.get("max_open_orders") || 0);
@@ -635,6 +710,36 @@ function Detail() {
         <div className="form-field">
           <label className="simple-field-label" htmlFor="gdsm-second_leg_timeout_secs">Second-leg timeout seconds</label>
           <input id="gdsm-second_leg_timeout_secs" name="second_leg_timeout_secs" defaultValue={String(s.config.second_leg_timeout_secs ?? "")} />
+        </div>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-residual_policy">Residual policy</label>
+          <select id="gdsm-residual_policy" name="residual_policy" defaultValue={String(s.config.residual_policy ?? "manual_review")}>
+            <option value="wait_for_second_leg">Wait for second leg</option>
+            <option value="controlled_unwind">Controlled unwind (requires loss budget)</option>
+            <option value="manual_review">Manual review</option>
+          </select>
+        </div>
+        <div className="form-field">
+          <label className="gdsm-check">
+            <input name="unwind_enabled" type="checkbox" defaultChecked={Boolean(s.config.unwind_enabled)} />
+            <span>Enable paper unwind (never live)</span>
+          </label>
+        </div>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-unwind_max_loss_usd">Unwind max loss USD</label>
+          <input id="gdsm-unwind_max_loss_usd" name="unwind_max_loss_usd" defaultValue={String(s.config.unwind_max_loss_usd ?? "0")} />
+        </div>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-unwind_max_fraction">Unwind max fraction</label>
+          <input id="gdsm-unwind_max_fraction" name="unwind_max_fraction" defaultValue={String(s.config.unwind_max_fraction ?? "1")} />
+        </div>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-min_meaningful_improve_ticks">Min reprice ticks</label>
+          <input id="gdsm-min_meaningful_improve_ticks" name="min_meaningful_improve_ticks" defaultValue={String(s.config.min_meaningful_improve_ticks ?? "2")} />
+        </div>
+        <div className="form-field">
+          <label className="simple-field-label" htmlFor="gdsm-reprice_hysteresis_ticks">Reprice hysteresis ticks</label>
+          <input id="gdsm-reprice_hysteresis_ticks" name="reprice_hysteresis_ticks" defaultValue={String(s.config.reprice_hysteresis_ticks ?? "1")} />
         </div>
         <div className="form-field">
           <label className="gdsm-check">

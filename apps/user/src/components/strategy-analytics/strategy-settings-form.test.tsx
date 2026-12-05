@@ -14,6 +14,10 @@ vi.mock("@/components/toast", () => ({
   useToast: () => ({ error: toastError, success: vi.fn(), info: vi.fn() }),
 }));
 
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: vi.fn(), replace: vi.fn(), refresh: vi.fn(), back: vi.fn() }),
+}));
+
 const baseData: Record<string, unknown> = {
   sizing_mode: "position_value_ratio",
   allocation_mode: "fixed_usd",

@@ -247,7 +247,17 @@ pub async fn get_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<Valu
         .into_iter()
         .map(|(kind, payload, at)| json!({ "kind": kind, "payload": payload, "at": at }))
         .collect::<Vec<_>>();
-    Ok(json!({ "strategy": row, "journal": journal }))
+    let diagnostics = diagnostics_from_row(&row);
+    Ok(json!({ "strategy": row, "journal": journal, "diagnostics": diagnostics }))
+}
+
+fn diagnostics_from_row(row: &StrategyRow) -> Value {
+    let cfg: GdsmConfig = serde_json::from_value(row.config.clone()).unwrap_or_else(|_| paper_10k());
+    let persisted: Result<Persisted, _> = serde_json::from_value(row.engine_state.clone());
+    let Ok(p) = persisted else {
+        return json!({ "available": false });
+    };
+    crate::gdsm::analytics::operator_view(&p.engine, &cfg, Utc::now().timestamp())
 }
 
 pub async fn patch_strategy(

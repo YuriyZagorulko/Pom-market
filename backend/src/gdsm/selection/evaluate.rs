@@ -52,6 +52,9 @@ pub struct CandidateEvaluation {
     pub universe_remove: UniverseRemoveVerdict,
     /// `absent` | `partial` | `dual_confirmed`
     pub tape_quality: String,
+    pub readiness: String,
+    pub readiness_structural: bool,
+    pub readiness_summary: String,
 }
 
 pub struct EvaluateInput<'a> {
@@ -197,7 +200,15 @@ pub fn evaluate_candidate(input: EvaluateInput<'_>) -> CandidateEvaluation {
     if checks.iter().any(|c| !c.passed) {
         hard_reject = true;
         reason_codes.push(codes::SCREEN_FAILED.into());
-        return base_eval(
+        let econ = economics_for_selection(snap, input.cfg, input.state);
+        let ready = crate::gdsm::readiness::assess_execution_readiness(
+            snap,
+            input.cfg,
+            &econ,
+            true,
+            false,
+        );
+        let mut ev = base_eval(
             input.market,
             in_universe,
             evaluated_at,
@@ -212,8 +223,15 @@ pub fn evaluate_candidate(input: EvaluateInput<'_>) -> CandidateEvaluation {
             empty_verdict,
             remove_verdict,
             vec![],
-            "Failed screen_market_checks".into(),
+            ready.summary.clone(),
         );
+        ev.readiness = ready.status.as_str().into();
+        ev.readiness_structural = false;
+        ev.readiness_summary = ready.summary;
+        ev.pair_ok = econ.pair_ok;
+        ev.yes_bid = econ.yes_bid.map(dec_str);
+        ev.no_bid = econ.no_bid.map(dec_str);
+        return ev;
     }
 
     let universe_add =
@@ -223,7 +241,14 @@ pub fn evaluate_candidate(input: EvaluateInput<'_>) -> CandidateEvaluation {
     if econ.yes_bid.is_none() || econ.no_bid.is_none() {
         hard_reject = true;
         reason_codes.push(codes::ECON_NO_POST_ONLY.into());
-        return base_eval(
+        let ready = crate::gdsm::readiness::assess_execution_readiness(
+            snap,
+            input.cfg,
+            &econ,
+            false,
+            false,
+        );
+        let mut ev = base_eval(
             input.market,
             in_universe,
             evaluated_at,
@@ -238,8 +263,15 @@ pub fn evaluate_candidate(input: EvaluateInput<'_>) -> CandidateEvaluation {
             universe_add,
             remove_verdict,
             vec![],
-            "Could not derive post-only resting bids".into(),
+            ready.summary.clone(),
         );
+        ev.readiness = ready.status.as_str().into();
+        ev.readiness_structural = false;
+        ev.readiness_summary = ready.summary;
+        ev.pair_ok = econ.pair_ok;
+        ev.yes_bid = econ.yes_bid.map(dec_str);
+        ev.no_bid = econ.no_bid.map(dec_str);
+        return ev;
     }
 
     let tape_quality_enum = classify_tape(snap, &econ);
@@ -289,6 +321,13 @@ pub fn evaluate_candidate(input: EvaluateInput<'_>) -> CandidateEvaluation {
     let pair_headroom = econ
         .all_in_resting
         .map(|all_in| dec_str(input.cfg.max_pair_cost - all_in));
+    let ready = crate::gdsm::readiness::assess_execution_readiness(
+        snap,
+        input.cfg,
+        &econ,
+        false,
+        false,
+    );
     let summary = match tier {
         Tier::Excellent => "Excellent dual-sided opportunity at resting bids",
         Tier::Good => "Good economics; meets pair_ok",
@@ -335,6 +374,9 @@ pub fn evaluate_candidate(input: EvaluateInput<'_>) -> CandidateEvaluation {
         universe_add,
         universe_remove: remove_verdict,
         tape_quality,
+        readiness: ready.status.as_str().into(),
+        readiness_structural: ready.structural,
+        readiness_summary: ready.summary,
     }
 }
 
@@ -384,11 +426,20 @@ fn base_eval(
         passed_checks,
         rejected_checks,
         reason_codes,
-        summary,
+        summary: summary.clone(),
         factors,
         universe_add,
         universe_remove,
         tape_quality: "absent".into(),
+        readiness: if mandatory_data_missing {
+            "temporarily_unavailable".into()
+        } else if hard_reject {
+            "rejected".into()
+        } else {
+            "discovery_eligible".into()
+        },
+        readiness_structural: hard_reject && !mandatory_data_missing,
+        readiness_summary: summary,
     }
 }
 
@@ -455,6 +506,28 @@ mod tests {
         });
         assert_eq!(rj.tier, Tier::Rejected);
         assert!(rj.hard_reject);
+        assert_eq!(rj.readiness, "temporarily_unavailable");
+        assert!(!rj.readiness_structural);
+    }
+
+    #[test]
+    fn excellent_is_execution_ready() {
+        let now = 1_700_000_000i64;
+        let cfg = paper_10k();
+        let state = EngineState::new(rust_decimal::Decimal::from(10_000));
+        let snap = rich_snap(now);
+        let ev = evaluate_candidate(EvaluateInput {
+            market: &listed_from_snap(&snap),
+            snap: Some(&snap),
+            snap_miss: None,
+            cfg: &cfg,
+            state: &state,
+            universe: &[],
+            now,
+        });
+        assert!(matches!(ev.tier, Tier::Excellent | Tier::Good));
+        assert_eq!(ev.readiness, "execution_ready");
+        assert!(!ev.readiness_structural);
     }
 
     #[test]
@@ -475,5 +548,7 @@ mod tests {
         });
         assert!(ev.mandatory_data_missing);
         assert!(ev.reason_codes.iter().any(|c| c == codes::SNAP_UNAVAILABLE));
+        assert_eq!(ev.readiness, "temporarily_unavailable");
+        assert!(!ev.readiness_structural);
     }
 }

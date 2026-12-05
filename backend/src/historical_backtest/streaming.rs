@@ -199,6 +199,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("replay-merge-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         write_synthetic_tape(&dir).unwrap();
+        super::super::catalog::refresh_catalog(&dir).unwrap();
         let filter = EventFilter::default();
         let loaded = load_events(&dir, &filter).unwrap();
         let budget = StreamBudget::from_limits(&ReplayLimits::default());
@@ -222,6 +223,7 @@ mod tests {
             std::fs::create_dir_all(&part_dir).unwrap();
             crate::historical_backtest::write_stress_tape(&part_dir, 1).unwrap();
         }
+        super::super::catalog::refresh_catalog(&segment_dir).unwrap();
         let filter = EventFilter::default();
         let limits = ReplayLimits {
             max_merge_fan_in: 8,
@@ -256,6 +258,7 @@ mod tests {
             std::fs::create_dir_all(&part_dir).unwrap();
             crate::historical_backtest::write_stress_tape(&part_dir, 1).unwrap();
         }
+        super::super::catalog::refresh_catalog(&segment_dir).unwrap();
         let filter = EventFilter::default();
         let limits = ReplayLimits {
             max_merge_fan_in: 8,

@@ -41,7 +41,8 @@
     ".next/types/**/*.ts",
     ".next-host/types/**/*.ts",
     ".next-audit/types/**/*.ts",
-    ".next-release/types/**/*.ts"
+    ".next-release/types/**/*.ts",
+    "/tmp/pom-user-next/types/**/*.ts"
   ],
   "exclude": [
     "node_modules",

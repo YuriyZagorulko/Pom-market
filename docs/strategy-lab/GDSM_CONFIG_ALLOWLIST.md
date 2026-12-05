@@ -50,7 +50,13 @@ Types use Rust/Decimal semantics unless noted. Constraints reflect engine usage;
 | `min_depth_usd` | USD | `50` | ≥0 | Book depth gate. |
 | `max_spread` | USD price | `0.06` | >0 | Max spread to quote. |
 | `max_volatility` | USD price | `0.08` | >0 | Volatility gate / regime input. |
-| `second_leg_timeout_secs` | seconds | `172800` | ≥0 | Time until ReduceOnly on one leg. |
+| `second_leg_timeout_secs` | seconds | `172800` | ≥0 | Time until residual policy applies (not automatic liquidation). |
+| `residual_policy` | enum | `wait_for_second_leg` (new paper_10k); missing JSON → `manual_review` | `wait_for_second_leg` \| `controlled_unwind` \| `manual_review` | Residual lifecycle after timeout. |
+| `unwind_enabled` | bool | `false` | — | Paper sell simulation; required with loss budget for controlled unwind. |
+| `unwind_max_loss_usd` | USD | `0` | ≥0 | Max realized loss per unwind; `0` disables selling. |
+| `unwind_max_fraction` | ratio | `1` | (0,1] | Max fraction of unpaired inventory in one unwind clip. |
+| `min_meaningful_improve_ticks` | ticks | `2` (paper_10k); serde default `1` | ≥0 | Execution-efficiency reprice threshold. |
+| `reprice_hysteresis_ticks` | ticks | `1` (paper_10k); serde default `0` | ≥0 | Oscillation guard on reprice. |
 | `book_stale_secs` | seconds | `15` | ≥0 | Stale book rejection. |
 | `cancel_delay_secs` | seconds | `2` | ≥0 | Cancel processing delay. |
 | `event_jump` | USD price | `0.08` | >0 | Event regime threshold. |

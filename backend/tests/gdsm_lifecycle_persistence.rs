@@ -18,7 +18,7 @@ fn round_trip_engine(mut state: EngineState) -> EngineState {
     state
 }
 
-fn round_trip_persisted(mut persisted: Persisted) -> Persisted {
+fn round_trip_persisted(persisted: Persisted) -> Persisted {
     let raw = serde_json::to_value(&persisted).expect("serialize persisted");
     let mut out: Persisted = serde_json::from_value(raw).expect("deserialize persisted");
     normalize_engine_after_load(&mut out.engine);
@@ -51,7 +51,14 @@ fn sample_inventory(phase: InventoryPhase) -> Inventory {
             i.unpaired_since = Some(500);
             i
         }
-        InventoryPhase::ManualResidual | InventoryPhase::UnwindRequired => {
+        InventoryPhase::ManualResidual
+        | InventoryPhase::UnwindRequired
+        | InventoryPhase::ResidualWaiting
+        | InventoryPhase::ResidualClosed
+        | InventoryPhase::FirstLegPending
+        | InventoryPhase::SecondLegPending
+        | InventoryPhase::MergePending
+        | InventoryPhase::Merged => {
             let mut i = Inventory::new("c1", "eg", "t");
             i.no_shares = dec("25");
             i.no_cost = dec("10");

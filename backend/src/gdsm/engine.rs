@@ -9,6 +9,10 @@ use std::str::FromStr;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use super::analytics::{CancelMeta, MarketMark, QuoteBlock};
+use super::execution;
+use super::residual::{ResidualEvaluation, ResidualPolicy};
+
 pub fn dec(s: &str) -> Decimal {
     Decimal::from_str(s).unwrap_or_else(|_| panic!("decimal {s}"))
 }
@@ -96,12 +100,55 @@ pub enum OrderSide {
 pub enum InventoryPhase {
     #[default]
     Normal,
-    SecondLegCompletion,
-    PairedMergeEligible,
-    UnwindRequired,
-    UnwindInProgress,
     Flat,
+    FirstLegPending,
+    /// One-sided inventory waiting to complete the pair (alias: one_sided).
+    #[serde(alias = "one_sided")]
+    SecondLegCompletion,
+    SecondLegPending,
+    #[serde(alias = "paired")]
+    PairedMergeEligible,
+    MergePending,
+    Merged,
+    ResidualWaiting,
+    #[serde(alias = "residual_unwind_eligible")]
+    UnwindRequired,
+    #[serde(alias = "residual_unwind_pending")]
+    UnwindInProgress,
+    ResidualClosed,
+    #[serde(alias = "manual_intervention_required")]
     ManualResidual,
+}
+
+impl InventoryPhase {
+    pub fn operator_label(self) -> &'static str {
+        match self {
+            Self::Flat => "flat",
+            Self::Normal => "active",
+            Self::FirstLegPending => "first_leg_pending",
+            Self::SecondLegCompletion => "one_sided",
+            Self::SecondLegPending => "second_leg_pending",
+            Self::PairedMergeEligible => "paired",
+            Self::MergePending => "merge_pending",
+            Self::Merged => "merged",
+            Self::ResidualWaiting => "residual_waiting",
+            Self::UnwindRequired => "residual_unwind_eligible",
+            Self::UnwindInProgress => "residual_unwind_pending",
+            Self::ResidualClosed => "residual_closed",
+            Self::ManualResidual => "manual_intervention_required",
+        }
+    }
+
+    pub fn blocks_new_first_leg(self) -> bool {
+        matches!(
+            self,
+            Self::UnwindRequired
+                | Self::UnwindInProgress
+                | Self::ManualResidual
+                | Self::ResidualClosed
+                | Self::ResidualWaiting
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +241,18 @@ pub struct GdsmConfig {
     /// Maximum realized loss per market unwind when `unwind_enabled`. Zero disables loss-taking.
     #[serde(default)]
     pub unwind_max_loss_usd: Decimal,
+    /// Residual lifecycle policy after second-leg timeout. Missing field → ManualReview.
+    #[serde(default)]
+    pub residual_policy: ResidualPolicy,
+    /// Minimum ticks of price improvement before an execution-efficiency reprice.
+    #[serde(default = "default_min_meaningful_improve_ticks")]
+    pub min_meaningful_improve_ticks: Decimal,
+    /// Extra ticks required to reverse a recent reprice (oscillation guard).
+    #[serde(default)]
+    pub reprice_hysteresis_ticks: Decimal,
+    /// Max fraction of unpaired inventory sold in one unwind clip (1 = full).
+    #[serde(default = "default_unwind_max_fraction")]
+    pub unwind_max_fraction: Decimal,
 }
 
 fn default_inventory_phase() -> InventoryPhase {
@@ -231,6 +290,14 @@ fn default_max_reprices_per_market() -> u32 {
 
 fn default_max_order_age_secs() -> i64 {
     3600
+}
+
+fn default_min_meaningful_improve_ticks() -> Decimal {
+    Decimal::ONE
+}
+
+fn default_unwind_max_fraction() -> Decimal {
+    Decimal::ONE
 }
 
 /// Rolling hour for `max_reprices_per_market`. Expires even without a successful replace.
@@ -289,6 +356,10 @@ pub fn paper_10k() -> GdsmConfig {
         max_order_age_secs: default_max_order_age_secs(),
         unwind_enabled: false,
         unwind_max_loss_usd: zero(),
+        residual_policy: ResidualPolicy::WaitForSecondLeg,
+        min_meaningful_improve_ticks: dec("2"),
+        reprice_hysteresis_ticks: Decimal::ONE,
+        unwind_max_fraction: default_unwind_max_fraction(),
     }
 }
 
@@ -452,6 +523,16 @@ pub struct Inventory {
     pub merged_shares: Decimal,
     #[serde(default = "default_inventory_phase")]
     pub phase: InventoryPhase,
+    #[serde(default)]
+    pub first_fill_ts: Option<i64>,
+    #[serde(default)]
+    pub opposite_leg_first_fill_ts: Option<i64>,
+    #[serde(default)]
+    pub pair_complete_ts: Option<i64>,
+    #[serde(default)]
+    pub last_fill_ts: Option<i64>,
+    #[serde(default)]
+    pub last_residual: Option<ResidualEvaluation>,
 }
 
 impl Inventory {
@@ -468,6 +549,11 @@ impl Inventory {
             unpaired_since: None,
             merged_shares: zero(),
             phase: InventoryPhase::Normal,
+            first_fill_ts: None,
+            opposite_leg_first_fill_ts: None,
+            pair_complete_ts: None,
+            last_fill_ts: None,
+            last_residual: None,
         }
     }
 
@@ -636,6 +722,20 @@ pub struct GdsmStats {
     pub merge_cost: Decimal,
     #[serde(default)]
     pub merge_pnl: Decimal,
+    #[serde(default)]
+    pub unwind_pnl: Decimal,
+    #[serde(default)]
+    pub orders_placed: u64,
+    #[serde(default)]
+    pub order_lifetimes_secs: Vec<i64>,
+    #[serde(default)]
+    pub cancel_reasons: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub pair_complete_secs: Vec<i64>,
+    #[serde(default)]
+    pub first_leg_fills: u64,
+    #[serde(default)]
+    pub second_leg_fills: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -670,6 +770,14 @@ pub struct EngineState {
     /// Diagnostics from load/tick recovery (not user-facing trading signals).
     #[serde(default)]
     pub recovery_events: Vec<String>,
+    #[serde(default)]
+    pub cancel_meta: BTreeMap<String, CancelMeta>,
+    #[serde(default)]
+    pub quote_blocks: BTreeMap<String, QuoteBlock>,
+    #[serde(default)]
+    pub marks: BTreeMap<String, MarketMark>,
+    #[serde(default)]
+    pub residual_log: Vec<ResidualEvaluation>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -690,6 +798,10 @@ pub struct RepriceTracker {
     pub last_reprice_ts: i64,
     pub reprices_in_window: u32,
     pub window_start_ts: i64,
+    #[serde(default)]
+    pub last_target: Option<Decimal>,
+    #[serde(default)]
+    pub last_direction: i8,
 }
 
 impl EngineState {
@@ -714,6 +826,10 @@ impl EngineState {
             pending_replaces: vec![],
             reprice_trackers: BTreeMap::new(),
             recovery_events: vec![],
+            cancel_meta: BTreeMap::new(),
+            quote_blocks: BTreeMap::new(),
+            marks: BTreeMap::new(),
+            residual_log: vec![],
         }
     }
 
@@ -1294,7 +1410,7 @@ fn push_audit(
 }
 
 fn quote_reject(
-    state: &EngineState,
+    state: &mut EngineState,
     cfg: &GdsmConfig,
     snap: &MarketSnap,
     now: i64,
@@ -1305,6 +1421,14 @@ fn quote_reject(
     checks: Vec<super::audit::AuditCheck>,
     rejected: Vec<String>,
 ) {
+    state.quote_blocks.insert(
+        snap.condition_id.clone(),
+        QuoteBlock {
+            action: action.into(),
+            reason: reason.into(),
+            ts: now,
+        },
+    );
     report
         .notes
         .push(format!("{} {}", snap.condition_id, reason));
@@ -1329,7 +1453,7 @@ fn quote_reject(
 }
 
 fn place_reject(
-    state: &EngineState,
+    state: &mut EngineState,
     cfg: &GdsmConfig,
     snap: &MarketSnap,
     now: i64,
@@ -1340,6 +1464,14 @@ fn place_reject(
     reason: &str,
     check: super::audit::AuditCheck,
 ) {
+    state.quote_blocks.insert(
+        snap.condition_id.clone(),
+        QuoteBlock {
+            action: action.into(),
+            reason: reason.into(),
+            ts: now,
+        },
+    );
     report
         .notes
         .push(format!("{} {}", snap.condition_id, reason));
@@ -1527,6 +1659,7 @@ pub fn step(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
             );
         }
         remember_mids(state, input.snaps);
+        refresh_marks(state, input.config, input.snaps, input.now);
         purge_satisfied_pending_replaces(state);
         record_stats(state, &report, input.now);
         state.note_equity();
@@ -1536,12 +1669,34 @@ pub fn step(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
 
     for snap in input.snaps {
         let checks = screen_market_checks(snap, input.config, input.now);
+        let phase = state
+            .markets
+            .get(&snap.condition_id)
+            .map(|m| m.phase)
+            .unwrap_or(InventoryPhase::Normal);
+        let residual_path = matches!(
+            phase,
+            InventoryPhase::UnwindRequired
+                | InventoryPhase::UnwindInProgress
+                | InventoryPhase::ManualResidual
+                | InventoryPhase::ResidualClosed
+                | InventoryPhase::ResidualWaiting
+                | InventoryPhase::SecondLegCompletion
+                | InventoryPhase::SecondLegPending
+        );
         if let Some(fail) = checks.iter().find(|check| !check.passed) {
             let reason = fail.explanation.clone();
             let before = state.state_slice(&snap.condition_id, input.config);
-            report
-                .notes
-                .push(format!("{} skipped: {}", snap.condition_id, reason));
+            report.notes.push(format!(
+                "{} skipped: {}{}",
+                snap.condition_id,
+                reason,
+                if residual_path {
+                    " (residual path continues)"
+                } else {
+                    ""
+                }
+            ));
             push_audit(
                 &mut report,
                 state,
@@ -1551,7 +1706,7 @@ pub fn step(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
                 regime,
                 "REJECT",
                 &reason,
-                checks,
+                checks.clone(),
                 Some(super::audit::MarketContext::from_snap(snap)),
                 None,
                 before,
@@ -1560,32 +1715,60 @@ pub fn step(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
                 None,
                 None,
             );
-            continue;
+            if !residual_path {
+                continue;
+            }
         }
         let quoted_before = state.state_slice(&snap.condition_id, input.config);
         let audit_start = report.audits.len();
         let placed_before = report.placed.len();
         let notes_before = report.notes.len();
-        let phase = state
-            .markets
-            .get(&snap.condition_id)
-            .map(|m| m.phase)
-            .unwrap_or(InventoryPhase::Normal);
         if matches!(
             phase,
             InventoryPhase::UnwindRequired
                 | InventoryPhase::UnwindInProgress
                 | InventoryPhase::ManualResidual
+                | InventoryPhase::ResidualClosed
         ) {
-            super::inventory_lifecycle::quote_unwind(
-                state,
-                input.config,
-                input.now,
-                snap,
-                regime,
-                &mut report,
-            );
+            let prefer_second = state.markets.get(&snap.condition_id).is_some_and(|inv| {
+                let ev = super::residual::evaluate(input.config, inv, Some(snap), input.now);
+                matches!(ev.action, super::residual::ResidualAction::QuoteSecondLeg)
+                    && !matches!(
+                        phase,
+                        InventoryPhase::ManualResidual | InventoryPhase::ResidualClosed
+                    )
+            });
+            if prefer_second {
+                quote(
+                    state,
+                    input.mode,
+                    input.config,
+                    input.now,
+                    snap,
+                    regime,
+                    &mut report,
+                );
+            } else {
+                super::inventory_lifecycle::quote_unwind(
+                    state,
+                    input.config,
+                    input.now,
+                    snap,
+                    regime,
+                    &mut report,
+                );
+            }
         } else {
+            if matches!(
+                phase,
+                InventoryPhase::ResidualWaiting | InventoryPhase::SecondLegCompletion
+            ) {
+                let inv = state.markets.get(&snap.condition_id).cloned();
+                if let Some(inv) = inv {
+                    let eval = super::residual::evaluate(input.config, &inv, Some(snap), input.now);
+                    super::residual::record_evaluation(state, eval);
+                }
+            }
             quote(
                 state,
                 input.mode,
@@ -1627,11 +1810,25 @@ pub fn step(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
         }
     }
     remember_mids(state, input.snaps);
+    refresh_marks(state, input.config, input.snaps, input.now);
     purge_satisfied_pending_replaces(state);
     record_stats(state, &report, input.now);
     state.note_equity();
     debug_assert!(state.capital.identity_ok());
     report
+}
+
+fn refresh_marks(state: &mut EngineState, cfg: &GdsmConfig, snaps: &[MarketSnap], now: i64) {
+    let by: std::collections::BTreeMap<&str, &MarketSnap> =
+        snaps.iter().map(|s| (s.condition_id.as_str(), s)).collect();
+    let ids: Vec<String> = state.markets.keys().cloned().collect();
+    for id in ids {
+        let snap = by.get(id.as_str()).copied();
+        if let Some(inv) = state.markets.get(&id) {
+            let mark = super::analytics::mark_inventory(inv, snap, cfg, now);
+            state.marks.insert(id, mark);
+        }
+    }
 }
 
 fn record_recovery_event(state: &mut EngineState, msg: impl Into<String>) {
@@ -2123,6 +2320,15 @@ fn apply_cancels(
         release += released;
         state.orders[index].reserved_usd = zero();
         state.orders[index].status = OrderStatus::Cancelled;
+        let lifetime = (now - order.placed_ts).max(0);
+        state.stats.order_lifetimes_secs.push(lifetime);
+        if let Some(meta) = state.cancel_meta.get(&order.id) {
+            *state
+                .stats
+                .cancel_reasons
+                .entry(meta.class.clone())
+                .or_insert(0) += 1;
+        }
         push_audit(
             report,
             state,
@@ -2678,21 +2884,41 @@ fn apply_trades(
             state.capital.invested = (state.capital.invested - cost_removed).max(zero());
             state.capital.available += rec.notional - rec.fee;
             state.capital.realized += pnl;
+            state.stats.unwind_pnl += pnl;
         } else {
             state.capital.reserved =
                 (state.capital.reserved - rec.notional - rec.fee - leftover).max(zero());
             state.capital.invested += rec.notional;
             state.capital.available += leftover;
             state.capital.realized -= rec.fee;
-            let other_before = inv.shares(rec.leg.other());
-            let since = inv.unpaired_since;
+            let had_this = has_inventory(inv.shares(rec.leg));
+            let had_other = has_inventory(inv.shares(rec.leg.other()));
+            let paired_before = inv.paired();
+            let since = inv.unpaired_since.or(inv.first_fill_ts);
             inv.add(rec.leg, rec.shares, rec.notional, rec.ts);
-            if other_before <= zero()
-                && inv.shares(rec.leg) > zero()
-                && inv.shares(rec.leg.other()) > zero()
-            {
+            if inv.first_fill_ts.is_none() {
+                inv.first_fill_ts = Some(rec.ts);
+                state.stats.first_leg_fills += 1;
+            }
+            inv.last_fill_ts = Some(rec.ts);
+            if !had_this && had_other {
+                if inv.opposite_leg_first_fill_ts.is_none() {
+                    inv.opposite_leg_first_fill_ts = Some(rec.ts);
+                    state.stats.second_leg_fills += 1;
+                }
                 if let Some(started) = since {
                     state.stats.second_leg_secs.push((rec.ts - started).max(0));
+                }
+            }
+            if paired_before <= dec("0.0000001") && inv.paired() > dec("0.0000001") {
+                if inv.pair_complete_ts.is_none() {
+                    inv.pair_complete_ts = Some(rec.ts);
+                }
+                if let Some(started) = inv.first_fill_ts.or(since) {
+                    state
+                        .stats
+                        .pair_complete_secs
+                        .push((rec.ts - started).max(0));
                 }
             }
         }
@@ -3022,6 +3248,13 @@ fn reprice_resting_for_market(
             manage_resting_leg(state, cfg, now, snap, leg, px, other, regime, report);
         } else {
             let order = state.orders[index].clone();
+            let keep_second = state.markets.get(&snap.condition_id).is_some_and(|m| {
+                inventory_second_leg_cap(m, leg)
+                    && !pair_price_breaks(&state.markets, &order, order.limit, cfg)
+            });
+            if keep_second {
+                continue;
+            }
             schedule_order_cancel(
                 state,
                 cfg,
@@ -3451,6 +3684,33 @@ fn quote_hybrid_second_leg(
         );
         return;
     };
+    let need = state.markets.get(&snap.condition_id).map(|inv| {
+        super::analytics::remaining_second_leg_shares(
+            inv,
+            super::analytics::live_buy_remaining(state, &snap.condition_id, second),
+        )
+    });
+    if need.is_some_and(|n| n <= dec("0.0000001")) {
+        quote_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            "REJECT_QUOTE_SECOND_LEG_FILLED",
+            "second-leg size already covers unpaired inventory; skip overbuy",
+            vec![super::audit::AuditCheck {
+                name: "second_leg_size".into(),
+                passed: true,
+                explanation: "remaining required quantity is zero".into(),
+                observed: Some("0".into()),
+                limit: None,
+            }],
+            vec![format!("PLACE_BID_{}", super::audit::leg_label(second))],
+        );
+        return;
+    }
     if !second_leg_pair_ok(cfg, second, limit, avg_filled) {
         quote_reject(
             state,
@@ -3473,7 +3733,7 @@ fn quote_hybrid_second_leg(
         return;
     }
     place_leg_internal(
-        state, cfg, now, snap, second, limit, None, regime, report, false, None,
+        state, cfg, now, snap, second, limit, None, regime, report, false, need,
     );
 }
 
@@ -3670,6 +3930,16 @@ fn schedule_order_cancel(
     let effective = now + cfg.cancel_delay_secs;
     state.orders[index].status = OrderStatus::CancelPending;
     state.orders[index].cancel_effective_ts = Some(effective);
+    let class = execution::classify_cancel_trigger(trigger);
+    state.cancel_meta.insert(
+        order.id.clone(),
+        CancelMeta {
+            class: class.as_str().into(),
+            reason: reason.into(),
+            placed_ts: order.placed_ts,
+            improvement_ticks: None,
+        },
+    );
     report.cancelled.push(order.id.clone());
     push_audit(
         report,
@@ -3747,16 +4017,22 @@ fn manage_resting_leg(
     let age = now - order.placed_ts;
     let stale = cfg.max_order_age_secs > 0 && age >= cfg.max_order_age_secs;
     let tracker_key = reprice_leg_key(&snap.condition_id, leg);
-    let tracker = state.reprice_trackers.get(&tracker_key);
-    let in_cooldown = tracker
-        .map(|t| reprice_in_cooldown(t, now, cfg.reprice_cooldown_secs))
-        .unwrap_or(false);
-    let reprices_capped = tracker
-        .map(|t| {
-            cfg.max_reprices_per_market > 0
-                && reprice_window_count(t, now) >= cfg.max_reprices_per_market
-        })
-        .unwrap_or(false);
+    let (in_cooldown, reprices_capped, tracker_dir, tracker_target) = {
+        let tracker = state.reprice_trackers.get(&tracker_key);
+        (
+            tracker
+                .map(|t| reprice_in_cooldown(t, now, cfg.reprice_cooldown_secs))
+                .unwrap_or(false),
+            tracker
+                .map(|t| {
+                    cfg.max_reprices_per_market > 0
+                        && reprice_window_count(t, now) >= cfg.max_reprices_per_market
+                })
+                .unwrap_or(false),
+            tracker.map(|t| t.last_direction).unwrap_or(0),
+            tracker.and_then(|t| t.last_target),
+        )
+    };
 
     if matches!(regime, Regime::ReduceOnly) {
         let inv = state.markets.get(&snap.condition_id);
@@ -3936,7 +4212,16 @@ fn manage_resting_leg(
         return true;
     }
 
-    let needs_move = distance >= cfg.min_reprice_ticks;
+    let new_dir = execution::price_direction(order.limit, target);
+    let verdict = execution::execution_reprice(
+        distance,
+        cfg,
+        tracker_target,
+        target,
+        tracker_dir,
+        new_dir,
+    );
+    let needs_move = verdict.decision == execution::RepriceDecision::Replace;
     if needs_move && !in_cooldown && !reprices_capped {
         schedule_order_cancel(
             state,
@@ -3946,7 +4231,7 @@ fn manage_resting_leg(
             report,
             regime,
             "REPRICE_REPLACE",
-            &format!("reprice: {distance} ticks from target"),
+            &format!("reprice: {distance} ticks from target ({})", verdict.reason),
         );
         state
             .pending_replaces
@@ -3960,6 +4245,10 @@ fn manage_resting_leg(
             replaces_order_id: Some(order.id.clone()),
         });
         touch_reprice_tracker(state, &tracker_key, now);
+        if let Some(t) = state.reprice_trackers.get_mut(&tracker_key) {
+            t.last_target = Some(target);
+            t.last_direction = new_dir;
+        }
         push_audit(
             report,
             state,
@@ -3988,7 +4277,7 @@ fn manage_resting_leg(
     }
 
     let hold_reason = if !needs_move {
-        "resting bid within min_reprice_ticks of target".to_string()
+        verdict.reason.to_string()
     } else if in_cooldown {
         "reprice cooldown: hold resting bid".to_string()
     } else if reprices_capped {
@@ -4641,6 +4930,12 @@ fn place_leg_internal(
         queue_estimated: true,
     });
     report.placed.push(id.clone());
+    state.stats.orders_placed += 1;
+    state
+        .markets
+        .entry(snap.condition_id.clone())
+        .or_insert_with(|| Inventory::new(&snap.condition_id, &snap.event_group, &snap.title));
+    state.quote_blocks.remove(&snap.condition_id);
     push_audit(
         report,
         state,
@@ -6621,6 +6916,8 @@ mod tests {
                 last_reprice_ts: now,
                 reprices_in_window: 1,
                 window_start_ts: now,
+                last_target: None,
+                last_direction: 0,
             },
         );
         let mut moved = snap(now + 1);
@@ -7550,6 +7847,8 @@ mod tests {
                 last_reprice_ts: now,
                 reprices_in_window: 12,
                 window_start_ts: now,
+                last_target: None,
+                last_direction: 0,
             },
         );
         let mut frame = snap(now + 1);
@@ -7669,6 +7968,8 @@ mod tests {
                 last_reprice_ts: now - 3601,
                 reprices_in_window: 12,
                 window_start_ts: now - 3601,
+                last_target: None,
+                last_direction: 0,
             },
         );
         let mut moved = snap(now);
@@ -7708,6 +8009,8 @@ mod tests {
                 last_reprice_ts: now - 10,
                 reprices_in_window: 3,
                 window_start_ts: now - 100,
+                last_target: None,
+                last_direction: 0,
             },
         );
         let mut moved = snap(now);
@@ -7743,6 +8046,8 @@ mod tests {
                 last_reprice_ts: now - 5,
                 reprices_in_window: 12,
                 window_start_ts: now - 10,
+                last_target: None,
+                last_direction: 0,
             },
         );
         let mut moved = snap(now);
@@ -7930,6 +8235,8 @@ mod tests {
                 last_reprice_ts: now - 4000,
                 reprices_in_window: 12,
                 window_start_ts: now - 4000,
+                last_target: None,
+                last_direction: 0,
             },
         );
         let raw = serde_json::to_string(&state).unwrap();
@@ -8608,7 +8915,14 @@ mod tests {
         let regime = detect_regime(&state, &cfg, now, &[snap(now)]);
         assert_eq!(regime, Regime::Quiet);
         super::super::inventory_lifecycle::sync_inventory_phases(&mut state, &cfg, now);
-        assert_eq!(state.markets["c1"].phase, InventoryPhase::ManualResidual);
+        assert!(
+            matches!(
+                state.markets["c1"].phase,
+                InventoryPhase::ManualResidual | InventoryPhase::ResidualWaiting
+            ),
+            "{:?}",
+            state.markets["c1"].phase
+        );
     }
 
     #[test]

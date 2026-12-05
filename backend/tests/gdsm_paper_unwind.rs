@@ -15,6 +15,7 @@ fn dec(s: &str) -> Decimal {
 
 fn unwind_cfg() -> GdsmConfig {
     let mut cfg = pommarket::gdsm::paper_10k();
+    cfg.residual_policy = pommarket::gdsm::ResidualPolicy::ControlledUnwind;
     cfg.unwind_enabled = true;
     cfg.unwind_max_loss_usd = dec("15");
     cfg.second_leg_timeout_secs = 60;
@@ -59,6 +60,8 @@ fn unwind_success_buy_aggressor_reduces_inventory() {
     let now = 8_000_000i64;
     let mut state = one_sided_no_state(dec("40"), dec("16"), now);
     let mut snap = rich_snap(now);
+    snap.yes.bids.clear();
+    snap.yes.asks.clear();
     snap.no = book("0.38", "200", "0.41", "200");
     let report = step(
         &mut state,
@@ -78,6 +81,8 @@ fn unwind_success_buy_aggressor_reduces_inventory() {
         .unwrap();
     assert!(sell.limit >= dec("0.39"));
     let mut hit = rich_snap(now + 1);
+    hit.yes.bids.clear();
+    hit.yes.asks.clear();
     hit.no = book("0.38", "200", "0.41", "200");
     hit.trades = vec![Print {
         id: "buy-through".into(),
@@ -147,6 +152,8 @@ fn unwind_respects_loss_budget_floor_on_sell_limit() {
     let avg = cost / shares;
     let mut state = one_sided_no_state(shares, cost, now);
     let mut snap = rich_snap(now);
+    snap.yes.bids.clear();
+    snap.yes.asks.clear();
     snap.no = book("0.30", "100", "0.33", "100");
     step(
         &mut state,
