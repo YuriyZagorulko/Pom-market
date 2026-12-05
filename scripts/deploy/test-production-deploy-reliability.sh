@@ -16,6 +16,10 @@ pass() {
   echo "test-production-deploy-reliability: OK $*"
 }
 
+# --- GDSM DB release gating + deploy concurrency ---
+bash "$DEPLOY/test-ci-gdsm-release-gating.sh" && pass "GDSM DB release gating policy" \
+  || fail_test "GDSM DB release gating policy (see test-ci-gdsm-release-gating.sh)"
+
 # --- GitHub Actions deploy concurrency gate ---
 if grep -q 'group: pom-market-production-deploy' "$ROOT/.github/workflows/backend-image.yml"; then
   pass "workflow deploy concurrency group present"

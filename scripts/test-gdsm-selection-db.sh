@@ -13,7 +13,6 @@ export ENCRYPTION_KEY_ID="${ENCRYPTION_KEY_ID:-k1}"
 export CONFIRM_LIVE_TRADING=false
 export ENVIRONMENT=test
 
-docker compose up -d postgres
 bash scripts/ensure-test-databases.sh
 
 db_name=$(echo "postgres://x@localhost:${POSTGRES_PORT}/pommarket_test" | sed 's|.*/||')

@@ -1,33 +1,31 @@
+# GDSM selection DB tests on feature branches and pull requests.
+# Main-branch pushes run the same suite inside backend-image.yml (release gate); excluded here to avoid duplicate runs.
 name: GDSM selection DB tests
 
 on:
   push:
+    branches-ignore:
+      - main
     paths:
-      - 'backend/src/gdsm/**'
-      - 'backend/tests/gdsm_selection*.rs'
-      - 'backend/migrations/*gdsm*'
-      - 'scripts/test-gdsm-selection-db.sh'
-      - 'scripts/ensure-test-databases.sh'
+      - "backend/src/gdsm/**"
+      - "backend/tests/gdsm_selection*.rs"
+      - "backend/migrations/**"
+      - "scripts/test-gdsm-selection-db.sh"
+      - "scripts/ensure-test-databases.sh"
+      - "scripts/lib/postgres-test-readiness.sh"
+      - "scripts/ci/gdsm-db-validation-paths.txt"
+      - "scripts/ci/requires-gdsm-db-validation.sh"
   pull_request:
     paths:
-      - 'backend/src/gdsm/**'
-      - 'backend/tests/gdsm_selection*.rs'
+      - "backend/src/gdsm/**"
+      - "backend/tests/gdsm_selection*.rs"
+      - "backend/migrations/**"
+      - "scripts/test-gdsm-selection-db.sh"
+      - "scripts/ensure-test-databases.sh"
+      - "scripts/lib/postgres-test-readiness.sh"
 
 jobs:
   gdsm-selection-db:
-    runs-on: ubuntu-latest
-    env:
-      POSTGRES_PASSWORD: pommarket_ci_password
-      POSTGRES_PORT: "5440"
-      APP_DB_PASSWORD: app_ci_password
-      WORKER_DB_PASSWORD: worker_ci_password
-      JWT_SECRET: ci-jwt-secret-0123456789abcdef
-      ENCRYPTION_MASTER_KEY: ci-master-key-32-chars-minimum
-      ENCRYPTION_KEY_ID: k1
-      CONFIRM_LIVE_TRADING: "false"
-      ENVIRONMENT: test
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Run GDSM selection DB tests
-        run: bash scripts/test-gdsm-selection-db.sh
+    uses: ./.github/workflows/gdsm-selection-db-reusable.yml
+    with:
+      source_sha: ${{ github.sha }}

@@ -117,9 +117,22 @@ Never report SUCCESS if `deploy-production` was skipped while a backend release 
 
 **Jobs (conceptual)**
 
-1. `qualified-build` — `docker/backend.Dockerfile`, binary manifest, artifacts.
-2. `publish-registry` — GHCR (`environment: registry-publish`).
-3. `deploy-production` — SSH cutover when `vars.PRODUCTION_DEPLOY_ENABLED == 'true'` (`environment: production-deploy`).
+1. `resolve-release-source` — immutable source SHA (`scripts/ci/resolve-release-source-sha.sh`); resolves `workflow_dispatch` `git_ref` or uses `github.sha`; fail closed if unresolvable.
+2. `detect-gdsm-db-validation` — path detector on **`GDSM_VALIDATION_SOURCE_SHA`**; fails closed on errors.
+3. `qualified-build` — `docker/backend.Dockerfile`, binary manifest; build SHA must match resolve output.
+4. `gdsm-db-validation` — reusable GDSM tests at **`inputs.source_sha`** when `required=true` on **`main` push** or **`workflow_dispatch` publish** only (not on PR — PR uses `gdsm-selection-db.yml` once).
+5. `publish-registry` — GHCR (`environment: registry-publish`); **blocked** when required GDSM validation failed, detector failed, or required validation was skipped unexpectedly.
+6. `deploy-production` — SSH cutover when `vars.PRODUCTION_DEPLOY_ENABLED == 'true'` (`environment: production-deploy`).
+
+**GDSM DB release gate (mandatory for agents)**
+
+- Do **not** add `paths:` filters to `push` on `main` for `backend-image.yml`.
+- When `requires-gdsm-db-validation.sh` is `true` for a `main` push, `publish-registry` must not run unless `gdsm-db-validation` succeeded inside **this** workflow (`needs` + explicit `if` on `required` and job `result`).
+- A separate workflow (e.g. feature-branch GDSM) is **not** a substitute gate for backend publish.
+- Do **not** add a second backend image build to GDSM workflows — only `postgres:16-alpine` for tests.
+- One immutable **`POM_BACKEND_IMAGE_CONFIG_DIGEST`** still applies to migrate / api / worker on a given release.
+- Successful GHCR publish does **not** prove production deploy succeeded; deploy is a later job and may be skipped when `PRODUCTION_DEPLOY_ENABLED` is false.
+- Do not bypass a failed required GDSM validation by manual image publish or Coolify rebuild from Git.
 
 **Trigger policy**
 

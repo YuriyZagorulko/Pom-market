@@ -321,6 +321,54 @@ bash scripts/test-integration.sh
 
 ---
 
+## 11. GDSM selection DB tests and PostgreSQL readiness (CI + local)
+
+**Mandatory when changing:** `backend/src/gdsm/**`, GDSM persistence/selection code, **any** `backend/migrations/**`, `scripts/ensure-test-databases.sh`, `scripts/lib/postgres-test-readiness.sh`, or `backend/tests/gdsm_selection*.rs`.
+
+### Commands
+
+```bash
+# Full suite (starts compose postgres, applies migrations via test harness, runs ignored DB test)
+bash scripts/test-gdsm-selection-db.sh
+
+# Clean volume integration (Docker required; removes postgres volume first)
+bash scripts/test-gdsm-selection-db-integration.sh
+
+# Readiness + path-detector unit tests (mock docker, no daemon required)
+bash scripts/test-postgres-test-readiness.sh
+```
+
+Environment defaults match CI when unset: `POSTGRES_PORT=5440`, `POSTGRES_PASSWORD=pommarket_dev_password` (override for CI via workflow `env`).
+
+### Readiness contract
+
+- **Never** run `psql`, migrations, or Cargo DB tests immediately after `docker compose up -d` alone — initialization can accept connections and then **shut down** to finish init.
+- `scripts/ensure-test-databases.sh` calls `postgres_readiness_service_start` in `scripts/lib/postgres-test-readiness.sh`:
+  - Starts compose service **`postgres` once** (`docker compose up -d --wait postgres` when supported, then stable probes).
+  - Requires **consecutive** successful readiness (`POSTGRES_READINESS_STABLE_PROBES`, default `2`) plus container **health** not `starting`/`unhealthy`/`restarting`.
+  - Bounded timeout: `POSTGRES_READINESS_TIMEOUT_SEC` (default `120`).
+  - On failure: nonzero exit and prints `docker compose ps` / recent logs.
+- `postgres_readiness_exec_psql` retries only **transient** connection errors (e.g. `shutting down`, `connection refused`); permission/syntax errors fail immediately.
+
+### CI / release gating
+
+- **Immutable source SHA:** `resolve-release-source` → detector, GDSM tests, and image `POM_GIT_SHA_FULL` must match (`workflow_dispatch` `git_ref` included).
+- **Pull requests / feature pushes:** `.github/workflows/gdsm-selection-db.yml` only (backend-image PR does **not** run a second GDSM job).
+- **`main` / dispatch publish:** `.github/workflows/backend-image.yml` → `gdsm-db-validation` when detector `required=true`. **GHCR publish blocked** if required GDSM fails or detector/resolve fails.
+- Postgres readiness requires Docker **health=healthy** when using project `docker-compose.yml` (see `POSTGRES_COMPOSE_HEALTHCHECK_EXPECTED`).
+
+See `docs/qa/CI_GDSM_DB_RELEASE_GATING.md` for path lists and troubleshooting.
+
+### Distinguish failure types
+
+| Symptom | Likely class |
+|---------|----------------|
+| `shutting down` / socket errors before `cargo test` | Infrastructure / readiness |
+| `cargo test` assertion or migration error | Application or schema regression |
+| Green GDSM on branch but red on `main` with same SHA | Treat as readiness flake until logs show assertion failures |
+
+---
+
 ## Change Log
 
 | Date | Change | Reason |
@@ -329,4 +377,6 @@ bash scripts/test-integration.sh
 | 2026-12-04 | Per-market inventory lifecycle, paper sell simulation, first-leg feasibility gate, timeout → `ManualResidual`/`UnwindRequired` (not portfolio `ReduceOnly`), stale unfillable second-leg hold; `unwind_*` gated off by default | One-sided traps and hourly cap churn on strategy `68a1681a` pattern |
 | 2026-12-04 | Pre-CLOB shortlist ranks Gamma metadata and rotates coverage; admitted markets no longer fill the new-admission batch | Lexicographic `condition_id` + `take(25)` analyzed only the lowest ids (~25 of ~766) |
 | 2026-12-03 | Hybrid one-sided quoting uses inventory average + `max_second_leg_price`; reprice window expires without a successful replace; event mass-cancel drops pending replaces; unified `pair_ok` on place/reprice/replace | Production Hybrid simultaneous bids ignored filled-leg average (`geopolitical-gdsm-paper-10k`) |
+| 2026-12-05 | Resolve release source SHA, strict Postgres health, PR dedupe, publish gate semantic tests | git_ref/detector alignment; empty Docker health readiness edge |
+| 2026-12-05 | GDSM selection DB CI readiness contract, local commands, backend release gating via `backend-image.yml` | Postgres init race on GHA; publish was not gated on GDSM DB tests |
 | 2025-11-30 | Initial skill from codebase survey (`0048`/`0049`, engine, store, runtime, worker, user/admin UI) | Establish agent source of truth for GDSM |

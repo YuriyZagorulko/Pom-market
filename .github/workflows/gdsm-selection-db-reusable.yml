@@ -1,0 +1,32 @@
+# Reusable GDSM selection DB test job (main release gate + PR/feature via gdsm-selection-db.yml).
+name: GDSM selection DB tests (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      source_sha:
+        description: Immutable git commit to test (must match backend image source SHA)
+        required: true
+        type: string
+
+jobs:
+  gdsm-selection-db:
+    name: GDSM selection DB tests
+    runs-on: ubuntu-latest
+    env:
+      POSTGRES_PASSWORD: pommarket_ci_password
+      POSTGRES_PORT: "5440"
+      APP_DB_PASSWORD: app_ci_password
+      WORKER_DB_PASSWORD: worker_ci_password
+      JWT_SECRET: ci-jwt-secret-0123456789abcdef
+      ENCRYPTION_MASTER_KEY: ci-master-key-32-chars-minimum
+      ENCRYPTION_KEY_ID: k1
+      CONFIRM_LIVE_TRADING: "false"
+      ENVIRONMENT: test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run GDSM selection DB tests
+        run: bash scripts/test-gdsm-selection-db.sh

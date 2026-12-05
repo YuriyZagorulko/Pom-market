@@ -5,21 +5,24 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 export POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-pommarket_dev_password}"
 export POSTGRES_PORT="${POSTGRES_PORT:-5440}"
-docker compose up -d postgres
-for _ in $(seq 1 30); do
-  if docker compose exec -T postgres pg_isready -U pommarket -d pommarket >/dev/null 2>&1; then
-    break
-  fi
-  sleep 1
-done
+
+# shellcheck source=scripts/lib/postgres-test-readiness.sh
+source "${root}/scripts/lib/postgres-test-readiness.sh"
+
+postgres_readiness_service_start
+
 create_db() {
   local name=$1
-  docker compose exec -T postgres psql -U pommarket -d postgres -tc \
-    "SELECT 1 FROM pg_database WHERE datname = '${name}'" | grep -q 1 \
-    || docker compose exec -T postgres psql -U pommarket -d postgres -c \
-      "CREATE DATABASE ${name} OWNER pommarket"
-  docker compose exec -T postgres psql -U pommarket -d postgres -c \
-    "GRANT ALL PRIVILEGES ON DATABASE ${name} TO pommarket"
+  local exists
+  exists="$(postgres_readiness_exec_psql -U pommarket -d postgres -tc \
+    "SELECT 1 FROM pg_database WHERE datname = '${name}'")"
+  if ! grep -q 1 <<<"$exists"; then
+    postgres_readiness_exec_psql -U pommarket -d postgres -c \
+      "CREATE DATABASE ${name} OWNER pommarket" >/dev/null
+  fi
+  postgres_readiness_exec_psql -U pommarket -d postgres -c \
+    "GRANT ALL PRIVILEGES ON DATABASE ${name} TO pommarket" >/dev/null
 }
+
 create_db pommarket_test
 create_db pommarket_e2e
