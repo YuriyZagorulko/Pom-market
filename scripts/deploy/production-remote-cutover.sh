@@ -7,10 +7,17 @@
 #   $HOME/.config/pommarket/production-cutover.env
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 fail() {
   echo "production-remote-cutover: $*" >&2
   exit 1
 }
+
+production_remote_cutover_main() {
+  # shellcheck disable=SC1091
+  source "${SCRIPT_DIR}/production-deploy-lock-lib.sh"
+  pom_deploy_lock_assert_held || fail "cutover requires deployment flock on FD 9"
 
 HOST_CUTOVER_ENV="${HOST_CUTOVER_ENV:-$HOME/.config/pommarket/production-cutover.env}"
 if [[ -f "$HOST_CUTOVER_ENV" ]]; then
@@ -41,6 +48,15 @@ cd "$POM_DEPLOY_ROOT"
 
 # shellcheck disable=SC1090
 source "$BACKEND_IMAGE_ENV"
+
+EXPECTED_GIT_SHA_FULL="${EXPECTED_GIT_SHA_FULL:-${POM_GIT_SHA_FULL:-}}"
+if [[ -n "$EXPECTED_GIT_SHA_FULL" ]]; then
+  got_head="$(git rev-parse HEAD 2>/dev/null || true)"
+  if [[ "$got_head" != "$EXPECTED_GIT_SHA_FULL" ]]; then
+    fail "deploy root at ${got_head:-unknown} expected release ${EXPECTED_GIT_SHA_FULL} (run sync-production-deploy-root.sh first)"
+  fi
+  echo "production-remote-cutover: deploy root commit ${EXPECTED_GIT_SHA_FULL}"
+fi
 
 SNAP="${POM_DEPLOY_SNAPSHOT_DIR:-$HOME/pom-deploy-snapshots}/$(date -u +%Y%m%dT%H%MZ)"
 mkdir -p "$SNAP"
@@ -143,26 +159,8 @@ compose_backend() {
   docker compose "${args[@]}" "$@"
 }
 
-# Coolify compose can retain stale container IDs when api+worker are recreated together.
-recreate_backend_service() {
-  local svc="$1"
-  local err_file
-  err_file="$(mktemp)"
-  if compose_backend up -d --no-deps --no-build --pull never "$svc" 2>"$err_file"; then
-    rm -f "$err_file"
-    return 0
-  fi
-  if grep -qE 'No such container|container [0-9a-f]+ is not running' "$err_file"; then
-    echo "production-remote-cutover: stale compose ref for ${svc}; remove and force-recreate" >&2
-    rm -f "$err_file"
-    compose_backend rm -sf "$svc" 2>/dev/null || true
-    compose_backend up -d --no-deps --no-build --pull never --force-recreate "$svc"
-    return 0
-  fi
-  cat "$err_file" >&2
-  rm -f "$err_file"
-  return 1
-}
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/compose-backend-recovery.sh"
 
 if [[ -n "$COOLIFY_APP_UUID" ]]; then
   COOLIFY_COMPOSE_DIR="${COOLIFY_COMPOSE_DIR:-$SNAP/coolify-compose}"
@@ -179,20 +177,19 @@ if [[ -n "$COOLIFY_APP_UUID" ]]; then
 fi
 
 if [[ "$SKIP_MIGRATE" != "1" ]]; then
-  compose_backend up -d --no-deps --no-build --pull never migrate
-  cid="$(compose_backend ps -a -q migrate)"
-  [[ -n "$cid" ]] || fail "migrate container missing"
-  code="$(docker wait "$cid")"
-  [[ "$code" == "0" ]] || fail "migrate exit $code"
+  run_migrate_with_recovery || fail "migrate failed"
   echo "production-remote-cutover: migrate OK"
 fi
 
 recreate_backend_service api
 recreate_backend_service worker
 
+compose_capture() {
+  docker compose -p "$CAPTURE_PROJECT" -f "$CAPTURE_COMPOSE" --env-file "$ENV_FILE" "$@"
+}
+
 if [[ "$RECREATE_CAPTURE" == "1" && -f "$CAPTURE_COMPOSE" ]]; then
-  docker compose -p "$CAPTURE_PROJECT" -f "$CAPTURE_COMPOSE" --env-file "$ENV_FILE" \
-    up -d --no-deps --no-build --pull never --force-recreate clob-capture
+  recreate_compose_service compose_capture clob-capture || fail "clob-capture recreate failed"
 fi
 
 for c in $(docker ps -a --format '{{.Names}}' | grep -E 'api|worker|migrate|clob-capture' || true); do
@@ -202,7 +199,20 @@ done
 export POM_COMPOSE_PROJECT="${COMPOSE_PROJECT_NAME:-}"
 export CAPTURE_PROJECT
 export API_HEALTH_URL
+export ADMIN_HEALTH_URL="${ADMIN_HEALTH_URL:-https://pommarket-admin.pomvix.com/}"
+export USER_HEALTH_URL="${USER_HEALTH_URL:-https://pommarket.pomvix.com/health}"
+[[ -n "${POM_COMPOSE_PROJECT:-${COMPOSE_PROJECT_NAME:-}}" ]] \
+  || fail "COMPOSE_PROJECT_NAME / POM_COMPOSE_PROJECT required for post-deploy verification"
 BACKEND_IMAGE_ENV="$BACKEND_IMAGE_ENV" \
   bash scripts/deploy/post-deploy-verify.sh "$BACKEND_IMAGE_ENV"
 
 echo "production-remote-cutover: OK snapshot=$SNAP"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  # shellcheck disable=SC1091
+  source "${SCRIPT_DIR}/production-deploy-lock-lib.sh"
+  pom_deploy_lock_assert_held || fail "direct cutover requires with-production-deploy-lock.sh exec"
+  production_remote_cutover_main
+fi

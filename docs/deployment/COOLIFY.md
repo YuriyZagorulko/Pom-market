@@ -47,7 +47,7 @@ Browser traffic: HTTPS → Coolify proxy → **user** / **admin**. Next.js proxi
    | A | `pommarket-api` | VPS IP |
 
 8. **Volume:** ensure `postgres-data` is persistent (do not delete on redeploy).
-9. **Auto deploy:** enable webhook / “deploy on push” for the selected branch in Coolify.
+9. **Auto deploy (frontend vs backend):** Coolify “deploy on push” is fine for **admin/user** rebuilds when that is your chosen UI delivery path. For **migrate / api / worker / clob-capture**, production cutover must use the **GitHub Actions SSH pipeline** with a single GHCR digest — do **not** enable Coolify auto-rebuild of the unified backend image on the same compose project in parallel with CI. See [DEPLOYMENT_RELIABILITY.md](DEPLOYMENT_RELIABILITY.md).
 10. First deploy → verify health (below) → change bootstrap admin password.
 
 Pre-deploy on server or CI:

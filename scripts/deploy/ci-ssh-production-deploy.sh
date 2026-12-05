@@ -18,19 +18,29 @@ ENV_FILE="${DEPLOY_DIR}/backend-image.env"
 
 bash scripts/deploy/verify-release-manifest.sh "$MANIFEST" "$ENV_FILE"
 
+# shellcheck disable=SC1090
+source "$ENV_FILE"
+EXPECTED_GIT_SHA_FULL="${POM_GIT_SHA_FULL:-}"
+[[ -n "$EXPECTED_GIT_SHA_FULL" ]] || fail "POM_GIT_SHA_FULL missing in $ENV_FILE"
+
+DEPLOY_RUN_ID="${GITHUB_RUN_ID:-manual-$$-$(date -u +%Y%m%dT%H%M%SZ)}"
+echo "ci-ssh-production-deploy: run_id=${DEPLOY_RUN_ID} git_sha=${EXPECTED_GIT_SHA_FULL} image=${POM_BACKEND_IMAGE:-}"
+
 SSH_HOST="${PRODUCTION_SSH_HOST:-}"
 SSH_USER="${PRODUCTION_SSH_USER:-}"
 SSH_KEY="${PRODUCTION_SSH_PRIVATE_KEY:-}"
-# Public mapping is 22602→22. Never default to 22 (filtered on the WAN).
 SSH_PORT="${PRODUCTION_SSH_PORT:-22602}"
 REMOTE_ROOT="${PRODUCTION_DEPLOY_ROOT:-}"
 
 [[ -n "$SSH_HOST" && -n "$SSH_USER" && -n "$SSH_KEY" && -n "$SSH_PORT" && -n "$REMOTE_ROOT" ]] \
-  || fail "set PRODUCTION_SSH_HOST, PRODUCTION_SSH_USER, PRODUCTION_SSH_PRIVATE_KEY, PRODUCTION_DEPLOY_ROOT (PRODUCTION_SSH_PORT defaults to 22602)"
+  || fail "set PRODUCTION_SSH_HOST, PRODUCTION_SSH_USER, PRODUCTION_SSH_PRIVATE_KEY, PRODUCTION_DEPLOY_ROOT"
 
 KEY_FILE="$(mktemp)"
-trap 'rm -f "$KEY_FILE"' EXIT
-# Normalize GitHub secret paste (CRLF or literal \n) without printing the key.
+cleanup_local() {
+  rm -f "$KEY_FILE"
+}
+trap cleanup_local EXIT
+
 python3 - "$KEY_FILE" <<'PY'
 import os, pathlib, sys
 raw = os.environ.get("PRODUCTION_SSH_PRIVATE_KEY", "")
@@ -43,39 +53,76 @@ pathlib.Path(sys.argv[1]).write_text(raw)
 PY
 chmod 600 "$KEY_FILE"
 [[ -s "$KEY_FILE" ]] || fail "PRODUCTION_SSH_PRIVATE_KEY wrote empty key file"
-if ! grep -q "BEGIN OPENSSH PRIVATE KEY\|BEGIN RSA PRIVATE KEY\|BEGIN PRIVATE KEY" "$KEY_FILE"; then
-  fail "PRODUCTION_SSH_PRIVATE_KEY is not an OpenSSH/PEM private key (check GitHub secret newlines)"
-fi
-echo "ci-ssh-production-deploy: host=${SSH_HOST} user=${SSH_USER} port=${SSH_PORT} root=${REMOTE_ROOT} key_file_bytes=$(wc -c <"$KEY_FILE")"
 
-REMOTE_STAGE="${PRODUCTION_REMOTE_STAGE:-/tmp/pom-backend-release}"
-# ssh uses -p; scp uses -P. Sharing -p with scp would preserve times and hit port 22.
+REMOTE_STAGE="${PRODUCTION_REMOTE_STAGE:-/tmp/pom-backend-release-${DEPLOY_RUN_ID}}"
+REMOTE_DEPLOY_BIN="${REMOTE_STAGE}/deploy-bin"
+
+DEPLOY_BIN_FILES=(
+  production-deploy-lock-lib.sh
+  flock-probe-free.sh
+  with-production-deploy-lock.sh
+  verify-deployment-handoff.sh
+  verify-release-manifest.sh
+  sync-production-deploy-root.sh
+  production-deploy-entry.sh
+  production-remote-cutover.sh
+  compose-backend-recovery.sh
+  post-deploy-verify.sh
+  resolve-image-config-digest.sh
+  verify-backend-fleet-digest.sh
+)
+
 ssh_opts=(-i "$KEY_FILE" -p "$SSH_PORT" -o IdentitiesOnly=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new -o BatchMode=yes)
 scp_opts=(-i "$KEY_FILE" -P "$SSH_PORT" -o IdentitiesOnly=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new -o BatchMode=yes)
 
-if ! ssh_err="$(ssh "${ssh_opts[@]}" "${SSH_USER}@${SSH_HOST}" "mkdir -p ${REMOTE_STAGE}" 2>&1)"; then
-  fail "ssh mkdir failed (port ${SSH_PORT}): ${ssh_err}"
-fi
-if ! scp_err="$(scp "${scp_opts[@]}" "$MANIFEST" "$ENV_FILE" "${SSH_USER}@${SSH_HOST}:${REMOTE_STAGE}/" 2>&1)"; then
-  fail "scp release artifacts failed (port ${SSH_PORT}): ${scp_err}"
+remote_cleanup() {
+  ssh "${ssh_opts[@]}" "${SSH_USER}@${SSH_HOST}" "rm -rf '${REMOTE_STAGE}'" 2>/dev/null || true
+}
+
+if ! ssh_err="$(ssh "${ssh_opts[@]}" "${SSH_USER}@${SSH_HOST}" "mkdir -p '${REMOTE_STAGE}' '${REMOTE_DEPLOY_BIN}'" 2>&1)"; then
+  fail "ssh mkdir failed: ${ssh_err}"
 fi
 
+if ! scp_err="$(scp "${scp_opts[@]}" "$MANIFEST" "$ENV_FILE" "${SSH_USER}@${SSH_HOST}:${REMOTE_STAGE}/" 2>&1)"; then
+  fail "scp release artifacts failed: ${scp_err}"
+fi
+
+bin_scp=()
+for f in "${DEPLOY_BIN_FILES[@]}"; do
+  src="${ROOT}/scripts/deploy/${f}"
+  [[ -f "$src" ]] || fail "missing ${src}"
+  bin_scp+=("$src")
+done
+if ! scp_err="$(scp "${scp_opts[@]}" "${bin_scp[@]}" "${SSH_USER}@${SSH_HOST}:${REMOTE_DEPLOY_BIN}/" 2>&1)"; then
+  fail "scp deploy-bin failed: ${scp_err}"
+fi
+
+ssh "${ssh_opts[@]}" "${SSH_USER}@${SSH_HOST}" "chmod +x '${REMOTE_DEPLOY_BIN}'/*.sh" 2>/dev/null || true
+
+# shellcheck disable=SC2086
+ssh_rc=0
 ssh "${ssh_opts[@]}" "${SSH_USER}@${SSH_HOST}" \
-  "BACKEND_IMAGE_ENV=${REMOTE_STAGE}/backend-image.env \
-   POM_DEPLOY_ROOT=${REMOTE_ROOT} \
-   RECREATE_CAPTURE=${RECREATE_CAPTURE:-1} \
-   bash -s" <<'REMOTE'
-set -euo pipefail
-cd "$POM_DEPLOY_ROOT"
-git fetch origin main --depth=50
-git checkout -B main origin/main
-bash scripts/deploy/production-remote-cutover.sh
-REMOTE
+  "POM_DEPLOY_ROOT='${REMOTE_ROOT}' \
+   EXPECTED_GIT_SHA_FULL='${EXPECTED_GIT_SHA_FULL}' \
+   BACKEND_IMAGE_ENV='${REMOTE_STAGE}/backend-image.env' \
+   RELEASE_MANIFEST='${REMOTE_STAGE}/release-manifest.json' \
+   POM_DEPLOY_STAGING_DIR='${REMOTE_STAGE}' \
+   RECREATE_CAPTURE='${RECREATE_CAPTURE:-1}' \
+   DEPLOY_RUN_ID='${DEPLOY_RUN_ID}' \
+   '${REMOTE_DEPLOY_BIN}/with-production-deploy-lock.sh' \
+   '${REMOTE_DEPLOY_BIN}/production-deploy-entry.sh'" \
+  || ssh_rc=$?
+
+if [[ "${POM_DEPLOY_STAGING_KEEP:-0}" != "1" ]]; then
+  remote_cleanup
+else
+  echo "ci-ssh-production-deploy: kept staging ${REMOTE_STAGE} (POM_DEPLOY_STAGING_KEEP=1)"
+fi
+
+[[ "$ssh_rc" == "0" ]] || fail "remote deployment failed (exit ${ssh_rc})"
 
 if [[ -n "${COOLIFY_DEPLOY_WEBHOOK_URL:-}" ]]; then
-  code="$(curl -fsS -o /dev/null -w '%{http_code}' -X POST "$COOLIFY_DEPLOY_WEBHOOK_URL" || true)"
-  [[ "$code" =~ ^2 ]] || fail "Coolify webhook HTTP $code"
-  echo "ci-ssh-production-deploy: Coolify webhook invoked"
+  echo "ci-ssh-production-deploy: COOLIFY_DEPLOY_WEBHOOK_URL set but auto-invoke disabled"
 fi
 
-echo "ci-ssh-production-deploy: production deploy finished"
+echo "ci-ssh-production-deploy: OK run_id=${DEPLOY_RUN_ID}"

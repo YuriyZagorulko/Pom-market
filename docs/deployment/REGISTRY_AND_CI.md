@@ -106,7 +106,7 @@ scripts/deploy/verify-backend-binaries.sh
 2. **Qualified build** workflow runs on push (`Backend image` → job **Qualified build**).  
 3. **Publish to GHCR** runs on the same push (environment `registry-publish` if protected).  
 4. **Deploy production** runs when repository variable `PRODUCTION_DEPLOY_ENABLED=true` **and** Environment `production-deploy` has SSH secrets (see below). Until then, publish completes and the workflow stays green; deploy is skipped.  
-5. Manual fallback: download `pom-backend-release-published-*` artifact → `production-remote-cutover.sh` on VPS.
+5. Manual fallback: download `pom-backend-release-published-*` artifact → unique `/tmp/pom-backend-release-<run_id>/` staging → `with-production-deploy-lock.sh` exec `production-deploy-entry.sh` on VPS (see [DEPLOYMENT_RELIABILITY.md](DEPLOYMENT_RELIABILITY.md)).
 
 **Deploy secrets (Environment `production-deploy`):**
 
@@ -117,11 +117,13 @@ scripts/deploy/verify-backend-binaries.sh
 | `PRODUCTION_SSH_PRIVATE_KEY` | OpenSSH private key (`github_actions`), real newlines |
 | `PRODUCTION_SSH_PORT` | WAN SSH port (**22602** on this host; script default 22602, never 22) |
 | `PRODUCTION_DEPLOY_ROOT` | Path to git checkout with compose files |
-| `COOLIFY_DEPLOY_WEBHOOK_URL` | Optional Coolify redeploy webhook after env merge |
+| `COOLIFY_DEPLOY_WEBHOOK_URL` | Optional; **not** auto-invoked by `ci-ssh-production-deploy.sh` (avoids competing deploys) |
 
 Empty Environment secrets override same-named repository secrets. Set these on Environment **`production-deploy`**, not as blank environment placeholders.
 
 Post-deploy gate: `scripts/deploy/post-deploy-verify.sh` (fleet digest + API `/health` + optional capture supervisor).
+
+**Deployment reliability** (serialization, compose recovery, SHA pinning, extended verify): [DEPLOYMENT_RELIABILITY.md](DEPLOYMENT_RELIABILITY.md).
 
 ---
 

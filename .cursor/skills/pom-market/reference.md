@@ -20,17 +20,14 @@ git push origin main:main
 ```text
 push main → backend-image.yml
   → qualified-build → publish-registry → deploy-production (if PRODUCTION_DEPLOY_ENABLED)
-  → production-remote-cutover.sh on VPS
+  → ci-ssh-production-deploy.sh (per-run staging + flock)
+  → production-deploy-entry.sh on VPS
   → post-deploy-verify.sh
 ```
 
 ## Host cutover (operator / SSH job)
 
-```bash
-cd "$POM_DEPLOY_ROOT"
-source /path/to/backend-image.env   # from CI artifact
-bash scripts/deploy/production-remote-cutover.sh
-```
+Use unique staging + `with-production-deploy-lock.sh` exec `production-deploy-entry.sh` — full example in [DEPLOYMENT_RELIABILITY.md](../../docs/deployment/DEPLOYMENT_RELIABILITY.md).
 
 Uses: backup → migrate (`--no-build --pull never`) → api/worker → optional capture recreate.
 

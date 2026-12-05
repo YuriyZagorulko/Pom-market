@@ -107,7 +107,7 @@ Agents must:
 | BUILDING | Docker/backend build in progress |
 | QUALIFIED | `verify-backend-image`, manifest, compose validate passed |
 | PUBLISHING | GHCR push |
-| DEPLOYING | `ci-ssh-production-deploy.sh` → `production-remote-cutover.sh` |
+| DEPLOYING | `ci-ssh-production-deploy.sh` → `with-production-deploy-lock.sh` exec `production-deploy-entry.sh` |
 | VERIFYING | `post-deploy-verify.sh`, fleet digest |
 | SUCCESS | All required jobs + verification passed |
 | FAILED | Stop; keep last good release |
@@ -143,6 +143,12 @@ Backend roles on a given release share **`POM_BACKEND_IMAGE_CONFIG_DIGEST`**.
 - `scripts/deploy/push-backend-image.sh`
 - `scripts/deploy/production-remote-cutover.sh`
 - `scripts/deploy/ci-ssh-production-deploy.sh`
+- `scripts/deploy/production-deploy-entry.sh`
+- `scripts/deploy/verify-deployment-handoff.sh`
+- `scripts/deploy/flock-probe-free.sh`
+- `scripts/deploy/with-production-deploy-lock.sh`
+- `scripts/deploy/sync-production-deploy-root.sh`
+- `scripts/deploy/compose-backend-recovery.sh`
 - `scripts/deploy/post-deploy-verify.sh`
 - `scripts/deploy/verify-backend-fleet-digest.sh`
 - `scripts/deploy/verify-release-manifest.sh`

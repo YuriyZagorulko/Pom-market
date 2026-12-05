@@ -3,7 +3,7 @@
 ## Rollback (image only)
 
 1. Restore **previous** `pom-backend-release-published-*` artifact (or saved `backend-image.env` + `release-manifest.json` from snapshot `~/pom-deploy-snapshots/`).
-2. On VPS: `BACKEND_IMAGE_ENV=/path/to/backend-image.env POM_DEPLOY_ROOT=/path/to/repo bash scripts/deploy/production-remote-cutover.sh`
+2. On VPS: stage artifact under `/tmp/pom-backend-release-<run_id>/` and run the locked entry (see [DEPLOYMENT_RELIABILITY.md](DEPLOYMENT_RELIABILITY.md) § Safe manual recovery) — **not** bare `production-remote-cutover.sh`.
 3. On capture host: same `POM_*` digest; recreate `clob-capture`; set supervisor `POM_BACKEND_IMAGE_DIGEST` to **config** digest.
 4. Run `scripts/deploy/post-deploy-verify.sh` with that env file.
 
