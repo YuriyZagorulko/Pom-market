@@ -1,0 +1,10 @@
+# Paths that require GDSM selection DB validation before backend GHCR publish on main.
+# One pattern per line (bash PATHNAME match). Lines starting with # are ignored.
+backend/src/gdsm/**
+backend/tests/gdsm_selection*
+backend/migrations/**
+scripts/test-gdsm-selection-db.sh
+scripts/ensure-test-databases.sh
+scripts/lib/postgres-test-readiness.sh
+scripts/ci/requires-gdsm-db-validation.sh
+scripts/ci/gdsm-db-validation-paths.txt

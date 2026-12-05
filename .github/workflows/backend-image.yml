@@ -43,11 +43,61 @@ env:
   PULL_PLATFORM: linux/amd64
 
 jobs:
+  resolve-release-source:
+    name: Resolve release source SHA
+    runs-on: ubuntu-latest
+    outputs:
+      sha_full: ${{ steps.resolve.outputs.sha_full }}
+      sha_short: ${{ steps.resolve.outputs.sha_short }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve immutable source commit
+        id: resolve
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          WORKFLOW_DISPATCH_GIT_REF: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.git_ref || '' }}
+        run: |
+          set -euo pipefail
+          eval "$(bash scripts/ci/resolve-release-source-sha.sh)"
+          echo "sha_full=${sha_full}" >>"$GITHUB_OUTPUT"
+          echo "sha_short=${sha_short}" >>"$GITHUB_OUTPUT"
+          echo "release_source_sha_full=${sha_full}"
+
+  detect-gdsm-db-validation:
+    name: Detect GDSM DB validation requirement
+    needs: resolve-release-source
+    runs-on: ubuntu-latest
+    outputs:
+      required: ${{ steps.detect.outputs.required }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.resolve-release-source.outputs.sha_full }}
+      - name: Evaluate changed paths for release gate
+        id: detect
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          GDSM_VALIDATION_SOURCE_SHA: ${{ needs.resolve-release-source.outputs.sha_full }}
+          GITHUB_EVENT_PULL_REQUEST_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GDSM_VALIDATION_PUBLISH_ONLY: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish_only == 'true' && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          required="$(bash scripts/ci/requires-gdsm-db-validation.sh)"
+          echo "required=${required}" >>"$GITHUB_OUTPUT"
+          echo "GDSM DB validation required for publish (source ${{ needs.resolve-release-source.outputs.sha_full }}): ${required}"
+
   qualified-build:
     name: Qualified build
+    needs: resolve-release-source
     if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.publish_only != 'true' }}
     outputs:
       git_sha: ${{ steps.git_meta.outputs.sha_full }}
+      source_sha_full: ${{ needs.resolve-release-source.outputs.sha_full }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -68,7 +118,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.git_ref != ''
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.git_ref }}
+          ref: ${{ needs.resolve-release-source.outputs.sha_full }}
           path: build-src
 
       - name: Resolve build context path
@@ -82,11 +132,18 @@ jobs:
 
       - name: Git release metadata
         id: git_meta
+        env:
+          EXPECTED_SHA_FULL: ${{ needs.resolve-release-source.outputs.sha_full }}
         run: |
           set -euo pipefail
           CTX="${{ steps.build_ctx.outputs.path }}"
+          SHA_FULL="$(git -C "$CTX" rev-parse HEAD)"
+          if [[ "$SHA_FULL" != "$EXPECTED_SHA_FULL" ]]; then
+            echo "build source SHA mismatch: build=${SHA_FULL} expected=${EXPECTED_SHA_FULL}" >&2
+            exit 1
+          fi
           echo "sha=$(git -C "$CTX" rev-parse --short=12 HEAD)" >>"$GITHUB_OUTPUT"
-          echo "sha_full=$(git -C "$CTX" rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+          echo "sha_full=${SHA_FULL}" >>"$GITHUB_OUTPUT"
           echo "build_time=$(git -C "$CTX" show -s --format=%cI HEAD)" >>"$GITHUB_OUTPUT"
 
       - name: Free disk space
@@ -158,13 +215,48 @@ jobs:
             .deploy/pom-market-backend-image.tar
           retention-days: 90
 
+  gdsm-db-validation:
+    name: GDSM DB validation
+    needs:
+      - resolve-release-source
+      - qualified-build
+      - detect-gdsm-db-validation
+    if: >
+      needs.qualified-build.result == 'success'
+      && needs.detect-gdsm-db-validation.result == 'success'
+      && needs.detect-gdsm-db-validation.outputs.required == 'true'
+      && (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        || (
+          github.event_name == 'workflow_dispatch'
+          && github.event.inputs.publish_registry == 'true'
+          && github.event.inputs.publish_only != 'true'
+        )
+      )
+    uses: ./.github/workflows/gdsm-selection-db-reusable.yml
+    with:
+      source_sha: ${{ needs.resolve-release-source.outputs.sha_full }}
+
   publish-registry:
     name: Publish to GHCR
-    needs: qualified-build
+    needs:
+      - resolve-release-source
+      - qualified-build
+      - detect-gdsm-db-validation
+      - gdsm-db-validation
     if: >
       always()
+      && needs.detect-gdsm-db-validation.result == 'success'
       && (
-        (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.qualified-build.result == 'success')
+        needs.detect-gdsm-db-validation.outputs.required != 'true'
+        || needs.gdsm-db-validation.result == 'success'
+      )
+      && (
+        (
+          github.event_name == 'push'
+          && github.ref == 'refs/heads/main'
+          && needs.qualified-build.result == 'success'
+        )
         || (
           github.event_name == 'workflow_dispatch'
           && github.event.inputs.publish_registry == 'true'
