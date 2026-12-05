@@ -78,6 +78,101 @@ pub struct TokenEntry {
     pub max_ts_ms: Option<i64>,
 }
 
+/// Whether a catalog segment contributes events for this replay filter.
+pub fn segment_entry_matches_filter(segment: &SegmentEntry, filter: &EventFilter) -> bool {
+    if !segment.manifest_ok {
+        return false;
+    }
+    if !filter.providers.is_empty() && !filter.providers.contains(&segment.provider) {
+        return false;
+    }
+    let conditions: BTreeSet<String> = filter.conditions.iter().cloned().collect();
+    let all_conditions = conditions.is_empty();
+    for contrib in &segment.contributions {
+        if !all_conditions && !conditions.contains(&contrib.condition_id) {
+            continue;
+        }
+        if !segment_time_overlaps_filter(filter, contrib.min_ts_ms, contrib.max_ts_ms) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn allow_full_capture_tree_walk() -> bool {
+    std::env::var("GDSM_REPLAY_ALLOW_FULL_CAPTURE_WALK").ok().as_deref() == Some("1")
+}
+
+/// Sorted Parquet paths for segments that match the filter (catalog-scoped; never walks the whole tree in production replay).
+pub fn list_sorted_parquet_paths_for_filter(
+    root: &Path,
+    filter: &EventFilter,
+) -> Result<Vec<PathBuf>, String> {
+    let catalog = load_catalog(root);
+    if !catalog.indexed || catalog.segments.is_empty() {
+        if allow_full_capture_tree_walk() {
+            return Ok(crate::historical_backtest::segment_stream::list_sorted_parquet_paths(
+                root,
+            ));
+        }
+        return Err(
+            "capture catalog is empty or not indexed — refresh the capture catalog before replay"
+                .into(),
+        );
+    }
+    let mut paths = Vec::new();
+    for segment in catalog.segments.values() {
+        if !segment_entry_matches_filter(segment, filter) {
+            continue;
+        }
+        let full = root.join(&segment.path);
+        if full.is_file() {
+            paths.push(full);
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    if paths.is_empty() {
+        return Err(
+            "no sealed parquet segments match the selected markets and time window".into(),
+        );
+    }
+    Ok(paths)
+}
+
+/// Segment content SHAs that would be included for a replay filter (catalog metadata only).
+pub fn segment_shas_for_filter(catalog: &Catalog, filter: &EventFilter) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for segment in catalog.segments.values() {
+        if segment_entry_matches_filter(segment, filter) {
+            out.insert(segment.sha256.clone());
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn segment_time_overlaps_filter(
+    filter: &EventFilter,
+    min_ts: Option<i64>,
+    max_ts: Option<i64>,
+) -> bool {
+    let (Some(lo), Some(hi)) = (min_ts, max_ts) else {
+        return true;
+    };
+    if let Some(from) = filter.from_ms {
+        if hi < from {
+            return false;
+        }
+    }
+    if let Some(to) = filter.to_ms {
+        if lo > to {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn load_catalog(root: &Path) -> Catalog {
     let path = index_path(root);
     let Ok(bytes) = fs::read(&path) else {
@@ -393,6 +488,81 @@ mod tests {
             detail_raw: None,
             raw_payload: "{}".into(),
         }
+    }
+
+    #[test]
+    fn parquet_paths_for_filter_exclude_unrelated_markets() {
+        let dir = std::env::temp_dir().join(format!("hist-scope-{}", uuid::Uuid::new_v4()));
+        let mut yes =
+            PartWriter::create(&dir, "cond-hist", "yes-tok", "2023-11-14", "seg-yes").unwrap();
+        yes.push(1, 1, "seg-yes", book("yes-tok", 1_700_000_000_000));
+        yes.close("complete").unwrap();
+        let mut other = PartWriter::create(&dir, "cond-other", "yes-o", "2023-11-14", "seg-o")
+            .unwrap();
+        other.push(1, 1, "seg-o", CapturedRow {
+            condition_id: Some("cond-other".into()),
+            token_id: Some("yes-o".into()),
+            ..book("yes-o", 1_700_000_000_000)
+        });
+        other.close("complete").unwrap();
+        refresh_catalog(&dir).unwrap();
+        let all = crate::historical_backtest::segment_stream::list_sorted_parquet_paths(&dir);
+        assert!(all.len() >= 2, "fixture should have multiple parquet files");
+        let mut filter = EventFilter::default();
+        filter.conditions = vec!["cond-hist".into()];
+        let scoped = list_sorted_parquet_paths_for_filter(&dir, &filter).expect("scoped");
+        assert!(
+            scoped.len() < all.len(),
+            "filter should exclude unrelated capture segments"
+        );
+        assert!(!scoped.is_empty());
+        for path in &scoped {
+            let text = path.to_string_lossy();
+            assert!(
+                text.contains("cond-hist"),
+                "scoped path should belong to cond-hist: {text}"
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scoped_paths_err_when_catalog_not_indexed() {
+        let dir = std::env::temp_dir().join(format!("hist-empty-cat-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut yes =
+            PartWriter::create(&dir, "cond-hist", "yes-tok", "2023-11-14", "orphan-seg").unwrap();
+        yes.push(1, 1, "orphan-seg", book("yes-tok", 1_700_000_000_000));
+        yes.close("complete").unwrap();
+        let filter = EventFilter::default();
+        let err = list_sorted_parquet_paths_for_filter(&dir, &filter).unwrap_err();
+        assert!(
+            err.contains("catalog is empty") || err.contains("not indexed"),
+            "{err}"
+        );
+        std::env::set_var("GDSM_REPLAY_ALLOW_FULL_CAPTURE_WALK", "1");
+        let walked = list_sorted_parquet_paths_for_filter(&dir, &filter).expect("opt-in walk");
+        assert!(!walked.is_empty());
+        std::env::remove_var("GDSM_REPLAY_ALLOW_FULL_CAPTURE_WALK");
+        refresh_catalog(&dir).unwrap();
+        let scoped = list_sorted_parquet_paths_for_filter(&dir, &filter).expect("indexed");
+        assert!(!scoped.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scoped_paths_err_when_filter_matches_nothing() {
+        let dir = std::env::temp_dir().join(format!("hist-no-match-{}", uuid::Uuid::new_v4()));
+        let mut yes =
+            PartWriter::create(&dir, "cond-hist", "yes-tok", "2023-11-14", "seg-yes").unwrap();
+        yes.push(1, 1, "seg-yes", book("yes-tok", 1_700_000_000_000));
+        yes.close("complete").unwrap();
+        refresh_catalog(&dir).unwrap();
+        let mut filter = EventFilter::default();
+        filter.conditions = vec!["missing-condition".into()];
+        let err = list_sorted_parquet_paths_for_filter(&dir, &filter).unwrap_err();
+        assert!(err.contains("no sealed parquet"), "{err}");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HistoricalReplayMarketPicker } from "@/components/historical-replay/market-picker";
 import { SimpleFieldLabel } from "@/components/simple-field-label";
 import {
@@ -9,22 +9,40 @@ import {
   buildMarketBodies,
   canReplayMarket,
   parseRunMarkets,
+  deriveSelectionAfterCatalogLoad,
   describeReplaySubmissionBlock,
+  formatPeriodSummary,
+  mergeReplayCatalogFromSources,
   resolveTimeRange,
   submissionBlockMessage,
   type CapitalMode,
   type ReplayCatalogMarket,
+  type ReplayDatasetMarket,
   type TimeRangeMode,
 } from "@/lib/historical-replay-catalog";
+import {
+  formatBytes,
+  formatDuration,
+  formatEta,
+  formatRate,
+  isRunStalled,
+  progressPercent,
+  stageLabel,
+  type ReplayProgress,
+} from "@/lib/historical-replay-progress";
 import { useSession } from "@/lib/session";
 
 type RunRow = {
   id: string;
   status: string;
-  progress: { total_steps?: number; completed_steps?: number; gaps?: number };
+  progress: ReplayProgress;
   report?: Record<string, unknown> | null;
   config: Record<string, unknown>;
   created_at: string;
+  error?: string | null;
+  locked_at?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
 };
 
 type DecisionItem = {
@@ -76,7 +94,7 @@ export default function HistoricalReplayPage() {
   const [runs, setRuns] = useState<RunRow[]>([]);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<Record<string, boolean>>({});
-  const [selectionMode, setSelectionMode] = useState<"all" | "pick">("pick");
+  const [selectionMode, setSelectionMode] = useState<"all" | "pick">("all");
   const [capital, setCapital] = useState(DEFAULT_CAPITAL);
   const [capitalMode, setCapitalMode] = useState<CapitalMode>("shared");
   const [timeMode, setTimeMode] = useState<TimeRangeMode>("full");
@@ -91,16 +109,47 @@ export default function HistoricalReplayPage() {
   const [openDecision, setOpenDecision] = useState("");
   const [message, setMessage] = useState("");
   const [batchRuns, setBatchRuns] = useState<BatchRow[]>([]);
+  const [expandedRunId, setExpandedRunId] = useState("");
+  const [runStalled, setRunStalled] = useState<Record<string, boolean>>({});
+  const selectionRef = useRef({ selectionMode, selected });
+  selectionRef.current = { selectionMode, selected };
 
   const loadCatalog = useCallback(async () => {
     setCatalogLoading(true);
     setCatalogError("");
     try {
-      const body = await client.request<{ items: ReplayCatalogMarket[]; error?: string }>(
-        "/api/v1/historical-data/markets?limit=400&scope=all",
-      );
-      setCatalog(body.items ?? []);
-      setCatalogError(body.error ?? "");
+      const [datasetsBody, metaBody] = await Promise.all([
+        client.request<{
+          markets?: ReplayDatasetMarket[];
+          indexed?: boolean;
+          error?: string;
+          refresh_scheduled?: boolean;
+        }>("/api/v1/historical-replay/datasets?limit=400"),
+        client
+          .request<{ items?: ReplayCatalogMarket[]; error?: string }>(
+            "/api/v1/historical-data/markets?limit=400&scope=all",
+          )
+          .catch(() => ({ items: [] as ReplayCatalogMarket[], error: undefined as string | undefined })),
+      ]);
+      const merged = mergeReplayCatalogFromSources(datasetsBody.markets ?? [], metaBody.items ?? []);
+      const derived = deriveSelectionAfterCatalogLoad(merged, selectionRef.current);
+      setCatalog(merged);
+      setSelectionMode(derived.selectionMode);
+      setSelected(derived.selected);
+      const notes: string[] = [];
+      if (datasetsBody.error) notes.push(datasetsBody.error);
+      if (metaBody.error) notes.push(metaBody.error);
+      if (datasetsBody.indexed === false) {
+        notes.push(
+          datasetsBody.refresh_scheduled
+            ? "Capture catalog is indexing — refresh again shortly."
+            : "Capture catalog is not indexed — refresh catalog on Historical Data.",
+        );
+      }
+      if (merged.length > 0 && merged.filter(canReplayMarket).length === 0) {
+        notes.push("Markets are listed but none are replay-ready (L2, gaps, or token metadata).");
+      }
+      setCatalogError(notes.join(" "));
     } catch (err) {
       setCatalogError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -110,13 +159,30 @@ export default function HistoricalReplayPage() {
 
   const loadData = useCallback(async () => {
     const list = await client.request<{ runs: RunRow[] }>("/api/v1/historical-replay");
-    setRuns(list.runs ?? []);
+    const rows = list.runs ?? [];
+    setRuns(rows);
+    const active = rows.filter((row) => row.status === "running");
+    if (active.length === 0) return;
+    const stalled: Record<string, boolean> = {};
+    await Promise.all(
+      active.map(async (row) => {
+        try {
+          const snap = await client.request<{ stalled?: boolean; locked_at?: string }>(
+            `/api/v1/historical-replay/${row.id}/status`,
+          );
+          stalled[row.id] = isRunStalled(row.status, snap.locked_at ?? row.locked_at, snap.stalled);
+        } catch {
+          stalled[row.id] = isRunStalled(row.status, row.locked_at);
+        }
+      }),
+    );
+    setRunStalled((prev) => ({ ...prev, ...stalled }));
   }, [client]);
 
   useEffect(() => {
     void loadCatalog();
     void loadData();
-    const timer = setInterval(() => void loadData(), 4000);
+    const timer = setInterval(() => void loadData(), 1500);
     return () => clearInterval(timer);
   }, [loadCatalog, loadData]);
 
@@ -145,20 +211,26 @@ export default function HistoricalReplayPage() {
 
   const submitBlockedMessage = useMemo(() => submissionBlockMessage(submissionBlock), [submissionBlock]);
 
+  const readyCount = useMemo(() => catalog.filter(canReplayMarket).length, [catalog]);
+
+  const periodSummary = useMemo(
+    () => formatPeriodSummary(timeRange, readyCount, chosenRows.length),
+    [chosenRows.length, readyCount, timeRange],
+  );
+
   const summary = useMemo(() => {
     const invalid = chosenRows.length === 0;
-    const rangeOk = timeRange.from_ms != null && timeRange.to_ms != null;
     const canSubmit = submissionBlock.kind === "ok";
     return {
       markets: chosenRows.length,
       capital,
       capitalMode,
-      timeLabel: timeRange.label,
-      rangeOk,
+      timeLabel: periodSummary.text,
+      rangeOk: periodSummary.ok,
       canSubmit,
       invalid,
     };
-  }, [capital, capitalMode, chosenRows.length, submissionBlock.kind, timeRange]);
+  }, [capital, capitalMode, chosenRows.length, periodSummary, submissionBlock.kind]);
 
   async function queueRun(markets: ReturnType<typeof buildMarketBodies>, label: string) {
     const body = {
@@ -403,7 +475,11 @@ export default function HistoricalReplayPage() {
                 Capital: <strong>${capital}</strong> ({capitalMode === "shared" ? "shared pool" : "per market"})
               </li>
               <li>
-                Period: {summary.rangeOk ? timeRange.label : <span className="warn">invalid range</span>}
+                Period: {summary.rangeOk ? (
+                  summary.timeLabel
+                ) : (
+                  <span className="warn">{summary.timeLabel}</span>
+                )}
               </li>
             </ul>
           </div>
@@ -438,7 +514,7 @@ export default function HistoricalReplayPage() {
           <tr>
             <th>Status</th>
             <th>Markets</th>
-            <th>Progress</th>
+            <th>Progress / stage</th>
             <th>Created</th>
             <th>Actions</th>
           </tr>
@@ -446,11 +522,24 @@ export default function HistoricalReplayPage() {
         <tbody>
           {runs.map((row) => {
             const markets = parseRunMarkets(row.config);
+            const pct = progressPercent(row.progress);
+            const stalled = runStalled[row.id];
+            const statusLabel =
+              row.status === "running" && stalled ? "stalled" : row.status;
             return (
-              <tr key={row.id}>
+              <Fragment key={row.id}>
+              <tr>
                 <td>
                   <button type="button" className="linkish" onClick={() => void loadJournal(row.id)}>
-                    {row.status}
+                    {statusLabel}
+                  </button>
+                  <button
+                    type="button"
+                    className="linkish small"
+                    style={{ marginLeft: 6 }}
+                    onClick={() => setExpandedRunId((id) => (id === row.id ? "" : row.id))}
+                  >
+                    {expandedRunId === row.id ? "Hide" : "Details"}
                   </button>
                   {row.status === "completed" && (
                     <>
@@ -461,7 +550,27 @@ export default function HistoricalReplayPage() {
                 </td>
                 <td>{markets.length || "—"}</td>
                 <td>
-                  {row.progress?.completed_steps ?? 0} / {row.progress?.total_steps ?? "?"}
+                  <div className="replay-progress-cell">
+                    {pct != null ? (
+                      <div
+                        className="replay-progress-bar"
+                        role="progressbar"
+                        aria-valuenow={pct}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                      >
+                        <div style={{ width: `${pct}%` }} />
+                      </div>
+                    ) : (
+                      <span className="muted small">—</span>
+                    )}
+                    <span className="small">
+                      {row.progress?.completed_steps ?? row.progress?.events_processed ?? 0} /{" "}
+                      {row.progress?.total_steps ?? row.progress?.events_total ?? "?"}{" "}
+                      steps
+                    </span>
+                    <span className="muted small">{stageLabel(row.progress?.current_stage)}</span>
+                  </div>
                 </td>
                 <td>{new Date(row.created_at).toLocaleString()}</td>
                 <td className="row-actions">
@@ -482,6 +591,14 @@ export default function HistoricalReplayPage() {
                   )}
                 </td>
               </tr>
+              {expandedRunId === row.id ? (
+                <tr key={`${row.id}-details`}>
+                  <td colSpan={5}>
+                    <ReplayRunDetails row={row} stalled={!!stalled} />
+                  </td>
+                </tr>
+              ) : null}
+              </Fragment>
             );
           })}
         </tbody>
@@ -639,6 +756,65 @@ export default function HistoricalReplayPage() {
         </>
       )}
     </section>
+  );
+}
+
+function ReplayRunDetails({ row, stalled }: { row: RunRow; stalled: boolean }) {
+  const p = row.progress ?? {};
+  const pct = progressPercent(p);
+  const elapsed =
+    p.elapsed_seconds ??
+    (row.started_at
+      ? Math.max(0, Math.floor((Date.now() - new Date(row.started_at).getTime()) / 1000))
+      : null);
+  return (
+    <div className="panel inset replay-run-details">
+      <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fit,minmax(160px,1fr))", gap: 8 }}>
+        <Metric label="Stage" value={stageLabel(p.current_stage)} />
+        <Metric label="Progress" value={pct != null ? `${pct.toFixed(1)}%` : "—"} />
+        <Metric
+          label="Events"
+          value={`${p.events_processed ?? p.completed_steps ?? 0} / ${p.events_total ?? p.total_steps ?? "?"}`}
+        />
+        <Metric
+          label="Chunks"
+          value={`${p.chunks_processed ?? 0} / ${p.chunks_total ?? "?"}`}
+        />
+        <Metric label="Elapsed" value={formatDuration(elapsed)} />
+        <Metric label="ETA" value={formatEta(p.estimated_remaining_seconds)} />
+        <Metric label="Speed" value={formatRate(p.events_per_second)} />
+        <Metric
+          label="Worker RAM"
+          value={`${formatBytes(p.memory_used_bytes)} / ${formatBytes(p.memory_limit_bytes)}`}
+        />
+        <Metric label="Disk" value={formatBytes(p.disk_used_bytes)} />
+        <Metric
+          label="Last checkpoint"
+          value={p.last_checkpoint_at ? new Date(p.last_checkpoint_at).toLocaleString() : "—"}
+        />
+        {row.status === "running" ? (
+          <Metric label="Heartbeat" value={stalled ? "Stalled" : "Running"} />
+        ) : null}
+      </div>
+      {(row.error || p.error) && (
+        <p className="warn" role="status">
+          {row.error ?? p.error}
+        </p>
+      )}
+      {row.status === "completed" && row.finished_at && row.started_at ? (
+        <p className="muted small">
+          Total execution time:{" "}
+          {formatDuration(
+            Math.max(
+              0,
+              Math.floor(
+                (new Date(row.finished_at).getTime() - new Date(row.started_at).getTime()) / 1000,
+              ),
+            ),
+          )}
+        </p>
+      ) : null}
+    </div>
   );
 }
 

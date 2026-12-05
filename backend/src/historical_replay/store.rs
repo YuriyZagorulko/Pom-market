@@ -204,6 +204,29 @@ pub async fn claim_run(
     )
 }
 
+pub async fn update_running_progress(
+    pool: &PgPool,
+    id: Uuid,
+    worker_id: &str,
+    progress: &Value,
+) -> Result<(), String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
+    sqlx::query(
+        "UPDATE gdsm_replay_runs SET progress = $3, locked_at = now()
+         WHERE id = $1 AND worker_id = $2 AND status = 'running'",
+    )
+    .bind(id)
+    .bind(worker_id)
+    .bind(progress)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    tx.commit().await.map_err(|err| err.to_string())?;
+    Ok(())
+}
+
 pub async fn touch_lock(pool: &PgPool, id: Uuid, worker_id: &str) -> Result<(), String> {
     let mut tx = begin_as(pool, None, "worker")
         .await
@@ -226,22 +249,146 @@ pub async fn save_checkpoint(
     resume: &Value,
     status: &str,
 ) -> Result<(), String> {
+    persist_progress_and_release(
+        pool,
+        id,
+        worker_id,
+        progress,
+        Some(resume),
+        status,
+        None,
+    )
+    .await
+}
+
+/// Progress (and optional resume) while this worker still owns the batch — keeps the lease for finalization.
+pub async fn checkpoint_in_batch(
+    pool: &PgPool,
+    id: Uuid,
+    worker_id: &str,
+    progress: &Value,
+    resume: Option<&Value>,
+) -> Result<(), String> {
     let mut tx = begin_as(pool, None, "worker")
         .await
         .map_err(|err| err.to_string())?;
-    sqlx::query(
-        "UPDATE gdsm_replay_runs SET progress = $3, resume = $4, status = $5,
-            worker_id = NULL, locked_at = NULL
-         WHERE id = $1 AND worker_id = $2",
+    let rows = match resume {
+        Some(resume) => {
+            sqlx::query(
+                "UPDATE gdsm_replay_runs SET progress = $3, resume = $4, locked_at = now()
+                 WHERE id = $1 AND worker_id = $2 AND status = 'running'",
+            )
+            .bind(id)
+            .bind(worker_id)
+            .bind(progress)
+            .bind(resume)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| err.to_string())?
+            .rows_affected()
+        }
+        None => {
+            sqlx::query(
+                "UPDATE gdsm_replay_runs SET progress = $3, locked_at = now()
+                 WHERE id = $1 AND worker_id = $2 AND status = 'running'",
+            )
+            .bind(id)
+            .bind(worker_id)
+            .bind(progress)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| err.to_string())?
+            .rows_affected()
+        }
+    };
+    if rows == 0 {
+        return Err("checkpoint_in_batch: run not owned by worker".into());
+    }
+    tx.commit().await.map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+/// Atomically append journal rows and checkpoint (progress + resume + status), then release the worker lease.
+pub async fn persist_replay_batch(
+    pool: &PgPool,
+    id: Uuid,
+    worker_id: &str,
+    progress: &Value,
+    resume: &Value,
+    status: &str,
+    journal_rows: &[(i64, i64, Value)],
+) -> Result<(), String> {
+    persist_progress_and_release(
+        pool,
+        id,
+        worker_id,
+        progress,
+        Some(resume),
+        status,
+        Some(journal_rows),
     )
-    .bind(id)
-    .bind(worker_id)
-    .bind(progress)
-    .bind(resume)
-    .bind(status)
-    .execute(&mut *tx)
     .await
-    .map_err(|err| err.to_string())?;
+}
+
+async fn persist_progress_and_release(
+    pool: &PgPool,
+    id: Uuid,
+    worker_id: &str,
+    progress: &Value,
+    resume: Option<&Value>,
+    status: &str,
+    journal_rows: Option<&[(i64, i64, Value)]>,
+) -> Result<(), String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
+    if let Some(rows) = journal_rows {
+        for (step_index, event_ts, payload) in rows {
+            sqlx::query(
+                "INSERT INTO gdsm_replay_journal (run_id, step_index, event_ts, payload)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (run_id, step_index) DO UPDATE SET payload = EXCLUDED.payload",
+            )
+            .bind(id)
+            .bind(step_index)
+            .bind(event_ts)
+            .bind(payload)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| err.to_string())?;
+        }
+    }
+    match resume {
+        Some(resume) => {
+            sqlx::query(
+                "UPDATE gdsm_replay_runs SET progress = $3, resume = $4, status = $5,
+                    worker_id = NULL, locked_at = NULL
+                 WHERE id = $1 AND worker_id = $2",
+            )
+            .bind(id)
+            .bind(worker_id)
+            .bind(progress)
+            .bind(resume)
+            .bind(status)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| err.to_string())?;
+        }
+        None => {
+            sqlx::query(
+                "UPDATE gdsm_replay_runs SET progress = $3, status = $4,
+                    worker_id = NULL, locked_at = NULL
+                 WHERE id = $1 AND worker_id = $2",
+            )
+            .bind(id)
+            .bind(worker_id)
+            .bind(progress)
+            .bind(status)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| err.to_string())?;
+        }
+    }
     tx.commit().await.map_err(|err| err.to_string())?;
     Ok(())
 }
@@ -273,10 +420,52 @@ pub async fn finish_run(
     error: Option<&str>,
     fingerprint: Option<&str>,
 ) -> Result<(), String> {
+    finish_run_with_journal(
+        pool,
+        id,
+        worker_id,
+        status,
+        progress,
+        report,
+        error,
+        fingerprint,
+        None,
+    )
+    .await
+}
+
+/// Atomically persist final journal rows and mark the run completed (or failed).
+pub async fn finish_run_with_journal(
+    pool: &PgPool,
+    id: Uuid,
+    worker_id: &str,
+    status: &str,
+    progress: &Value,
+    report: Option<&Value>,
+    error: Option<&str>,
+    fingerprint: Option<&str>,
+    journal_rows: Option<&[(i64, i64, Value)]>,
+) -> Result<(), String> {
     let mut tx = begin_as(pool, None, "worker")
         .await
         .map_err(|err| err.to_string())?;
-    sqlx::query(
+    if let Some(rows) = journal_rows {
+        for (step_index, event_ts, payload) in rows {
+            sqlx::query(
+                "INSERT INTO gdsm_replay_journal (run_id, step_index, event_ts, payload)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (run_id, step_index) DO UPDATE SET payload = EXCLUDED.payload",
+            )
+            .bind(id)
+            .bind(step_index)
+            .bind(event_ts)
+            .bind(payload)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| err.to_string())?;
+        }
+    }
+    let updated = sqlx::query(
         "UPDATE gdsm_replay_runs SET status = $3, progress = $4, report = $5, error = $6,
             fingerprint = COALESCE($7, fingerprint), finished_at = now(),
             worker_id = NULL, locked_at = NULL, resume = NULL
@@ -291,7 +480,11 @@ pub async fn finish_run(
     .bind(fingerprint)
     .execute(&mut *tx)
     .await
-    .map_err(|err| err.to_string())?;
+    .map_err(|err| err.to_string())?
+    .rows_affected();
+    if updated == 0 {
+        return Err("finish_run_with_journal: run not owned by worker".into());
+    }
     tx.commit().await.map_err(|err| err.to_string())?;
     Ok(())
 }

@@ -5,6 +5,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rust_decimal::Decimal;
+use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::str::FromStr;
@@ -12,8 +13,9 @@ use std::str::FromStr;
 use crate::gdsm::{paper_10k, QuoteMode, SimMode};
 use crate::historical_backtest::HistoricalReport;
 use crate::historical_backtest::{
-    idempotency_key, load_events, preflight, refresh_catalog, Coverage, EventFilter, MarketSpec,
+    load_catalog, preflight, refresh_catalog, Coverage, EventFilter, MarketSpec,
 };
+use crate::historical_replay::{fingerprint_from_catalog, ReplayLimits};
 use crate::historical_replay::{
     build_analytics_report, count_decisions, create_run, get_run, list_decisions, list_journal,
     list_runs, patch_run, set_user_status,
@@ -27,6 +29,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/historical-replay/preflight", post(check))
         .route("/api/v1/historical-replay", get(list).post(create))
         .route("/api/v1/historical-replay/{id}", get(one).patch(update))
+        .route("/api/v1/historical-replay/{id}/status", get(status))
         .route("/api/v1/historical-replay/{id}/ready", post(ready))
         .route("/api/v1/historical-replay/{id}/run", post(run))
         .route("/api/v1/historical-replay/{id}/pause", post(pause))
@@ -65,11 +68,20 @@ async fn datasets(
             ))
         }
     };
-    if query.refresh.unwrap_or(false) || !dir.join("catalog/index.json").is_file() {
-        refresh_catalog(&dir).map_err(bad)?;
-    }
     let limit = query.limit.unwrap_or(200);
-    let catalog = crate::historical_backtest::load_catalog(&dir);
+    let refresh = query.refresh.unwrap_or(false);
+    let needs_index = !dir.join("catalog/index.json").is_file();
+    let mut refresh_scheduled = false;
+    if refresh || needs_index {
+        let dir_bg = dir.clone();
+        refresh_scheduled = true;
+        tokio::task::spawn_blocking(move || {
+            if let Err(err) = refresh_catalog(&dir_bg) {
+                tracing::warn!(error = %err, "background catalog refresh failed");
+            }
+        });
+    }
+    let catalog = load_catalog(&dir);
     let markets: Vec<Value> = catalog
         .markets
         .values()
@@ -89,9 +101,11 @@ async fn datasets(
             })
         })
         .collect();
-    Ok(Json(
-        json!({ "indexed": catalog.indexed, "markets": markets }),
-    ))
+    Ok(Json(json!({
+        "indexed": catalog.indexed,
+        "markets": markets,
+        "refresh_scheduled": refresh_scheduled,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -163,6 +177,8 @@ struct CreateBody {
     speed_factor: Option<f64>,
     #[serde(default)]
     replay_integrity_mode: Option<String>,
+    #[serde(default)]
+    batch_steps: Option<usize>,
 }
 
 async fn create(
@@ -197,6 +213,32 @@ async fn one(
     }
 }
 
+async fn status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<uuid::Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    let row = get_run(&state.pool.get(), user.id, id)
+        .await
+        .map_err(bad)?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "replay not found".into()))?;
+    let stalled = row.locked_at.map(|locked| {
+        Utc::now().signed_duration_since(locked).num_seconds() > 120
+    });
+    Ok(Json(json!({
+        "id": row.id,
+        "status": row.status,
+        "progress": row.progress,
+        "error": row.error,
+        "worker_id": row.worker_id,
+        "locked_at": row.locked_at,
+        "started_at": row.started_at,
+        "finished_at": row.finished_at,
+        "stalled": stalled.unwrap_or(false),
+    })))
+}
+
 async fn update(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -222,6 +264,7 @@ async fn ready(
         .map_err(bad)?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "replay not found".into()))?;
     preflight_run(&row.config)?;
+    ReplayLimits::from_env().validate_config(&row.config).map_err(bad)?;
     let fingerprint = fingerprint_for_config(&row.config)?;
     patch_run(
         &state.pool.get(),
@@ -371,6 +414,7 @@ fn build_config(body: &CreateBody) -> Result<Value, ApiError> {
         "playback_speed": body.playback_speed.clone().unwrap_or_else(|| "max".into()),
         "speed_factor": body.speed_factor.unwrap_or(10.0),
         "replay_integrity_mode": body.replay_integrity_mode.clone().unwrap_or_else(|| "gap_aware".into()),
+        "batch_steps": body.batch_steps,
     }))
 }
 
@@ -403,15 +447,9 @@ fn fingerprint_for_config(config: &Value) -> Result<String, ApiError> {
         .map(|market| market.condition_id.clone())
         .collect();
     let dir = capture_dir().map_err(bad)?;
-    let events = load_events(&dir, &filter).map_err(bad)?;
+    let catalog = load_catalog(&dir);
     let spec = run_spec_from_body(&body, markets)?;
-    let shas: Vec<String> = events
-        .iter()
-        .map(|event| event.segment_sha.clone())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    Ok(idempotency_key(&spec, &shas))
+    fingerprint_from_catalog(&catalog, &spec, &filter).map_err(bad)
 }
 
 fn run_spec_from_body(

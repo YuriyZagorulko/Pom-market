@@ -43,7 +43,7 @@ if [[ "${POM_USE_HOST_CARGO:-0}" == "1" ]]; then
   DOCKERFILE="${BUILD_CONTEXT}/docker/backend-prebuilt.Dockerfile"
   PREBUILT_STAGE="${BUILD_CONTEXT}/docker/ci-prebuilt"
   mkdir -p "$PREBUILT_STAGE"
-  for bin in pom-api pom-worker pom-clob-capture; do
+  for bin in pom-api pom-worker pom-historical-replay-worker pom-clob-capture; do
     src="${BUILD_CONTEXT}/backend/target/release/${bin}"
     [[ -x "$src" ]] \
       || fail "POM_USE_HOST_CARGO=1 but missing $src — run cargo build --release --locked"

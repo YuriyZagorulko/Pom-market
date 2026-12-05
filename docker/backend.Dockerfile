@@ -15,9 +15,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked \
     && test -x target/release/pom-api \
     && test -x target/release/pom-worker \
+    && test -x target/release/pom-historical-replay-worker \
     && test -x target/release/pom-clob-capture \
     && install -D target/release/pom-api /artifacts/pom-api \
     && install -D target/release/pom-worker /artifacts/pom-worker \
+    && install -D target/release/pom-historical-replay-worker /artifacts/pom-historical-replay-worker \
     && install -D target/release/pom-clob-capture /artifacts/pom-clob-capture
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
@@ -39,6 +41,7 @@ RUN apt-get update \
 
 COPY --from=build /artifacts/pom-api /usr/local/bin/pom-api
 COPY --from=build /artifacts/pom-worker /usr/local/bin/pom-worker
+COPY --from=build /artifacts/pom-historical-replay-worker /usr/local/bin/pom-historical-replay-worker
 COPY --from=build /artifacts/pom-clob-capture /usr/local/bin/pom-clob-capture
 COPY docker/backend-image-verify.sh /usr/local/bin/backend-image-verify.sh
 RUN chmod +x /usr/local/bin/backend-image-verify.sh \

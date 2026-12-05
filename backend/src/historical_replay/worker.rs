@@ -1,33 +1,35 @@
-//! Worker batches for historical GDSM replay.
+//! Historical GDSM replay execution (dedicated worker process only).
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use chrono::Utc;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use tokio::signal::unix::{signal, SignalKind};
+use tokio::time::sleep;
 use uuid::Uuid;
 
 use crate::gdsm::{paper_10k, GdsmConfig, QuoteMode, SimMode};
 use crate::historical_backtest::{
-    group_seconds, load_events, run_gdsm_with_records, EventFilter, MarketSpec, Resume, RunSpec,
-    StepAuditEnvelope,
+    list_sorted_parquet_paths_for_filter, load_catalog, run_gdsm_streaming, scan_tape_metrics,
+    tape_fingerprint, EventFilter, FallibleMerge, MergedReplayEvents, MarketSpec,
+    ReplayIntegrityMode, Resume, RunSpec, StepAuditEnvelope, StreamBudget, TapeScanMetrics,
 };
+use crate::historical_replay::limits::{count_active_replay_jobs, ReplayLimits};
+use crate::historical_replay::progress::{
+    build_progress, estimate_eta_seconds, merge_stored_progress, process_rss_bytes, ProgressInput,
+    STAGE_CATALOG, STAGE_CHUNK_LOAD, STAGE_GDSM, STAGE_HISTORICAL, STAGE_PREP,
+};
+use crate::historical_backtest::FanInPrepSnapshot;
 use crate::historical_replay::store::{self, WorkerClaim};
 use crate::historical_replay::BATCH_STEPS_DEFAULT;
 use crate::historical_replay::{
     append_decisions, build_analytics_report, set_analytics_report, set_audit_summary, summarize,
 };
-
-fn tape_cache() -> &'static Mutex<HashMap<Uuid, Vec<crate::historical_backtest::ReplayEvent>>> {
-    static CACHE: OnceLock<Mutex<HashMap<Uuid, Vec<crate::historical_backtest::ReplayEvent>>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 #[derive(Clone, Debug, Deserialize)]
 struct ReplayConfig {
@@ -73,6 +75,30 @@ struct ReplayMarket {
     event_group: Option<String>,
     #[serde(default)]
     tags: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReplayWorkerSettings {
+    pub poll_interval: Duration,
+    pub lock_stale_secs: i64,
+}
+
+impl ReplayWorkerSettings {
+    pub fn from_env() -> Self {
+        let poll_ms = std::env::var("GDSM_REPLAY_POLL_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2_000)
+            .max(500);
+        let stale = std::env::var("GDSM_REPLAY_LOCK_STALE_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(120);
+        Self {
+            poll_interval: Duration::from_millis(poll_ms),
+            lock_stale_secs: stale,
+        }
+    }
 }
 
 fn parse_config(raw: &Value) -> Result<(ReplayConfig, RunSpec, EventFilter), String> {
@@ -156,31 +182,42 @@ fn capture_dir() -> Result<PathBuf, String> {
     crate::clob_capture::resolve_capture_dir(None)
 }
 
-fn tape_for(
-    run_id: Uuid,
-    filter: &EventFilter,
-) -> Result<Vec<crate::historical_backtest::ReplayEvent>, String> {
-    {
-        let guard = tape_cache()
-            .lock()
-            .map_err(|_| "tape cache lock poisoned".to_string())?;
-        if let Some(events) = guard.get(&run_id) {
-            return Ok(events.clone());
+fn estimate_catalog_events(dir: &PathBuf, filter: &EventFilter) -> Result<u64, String> {
+    let catalog = load_catalog(dir);
+    let set: std::collections::BTreeSet<_> = filter.conditions.iter().cloned().collect();
+    let mut total = 0u64;
+    for market in catalog.markets.values() {
+        if !set.is_empty() && !set.contains(&market.condition_id) {
+            continue;
         }
+        if let (Some(from), Some(max)) = (filter.from_ms, market.max_ts_ms) {
+            if max < from {
+                continue;
+            }
+        }
+        if let (Some(to), Some(min)) = (filter.to_ms, market.min_ts_ms) {
+            if min > to {
+                continue;
+            }
+        }
+        total = total.saturating_add(market.events);
     }
-    let dir = capture_dir()?;
-    let events = load_events(&dir, filter)?;
-    let mut guard = tape_cache()
-        .lock()
-        .map_err(|_| "tape cache lock poisoned".to_string())?;
-    guard.insert(run_id, events.clone());
-    Ok(events)
+    Ok(total)
 }
 
-fn drop_tape(run_id: Uuid) {
-    if let Ok(mut guard) = tape_cache().lock() {
-        guard.remove(&run_id);
-    }
+fn tape_metrics_from_progress(progress: &Value) -> Option<TapeScanMetrics> {
+    let events_total = progress.get("events_total")?.as_u64()?;
+    let seconds_total = progress
+        .get("total_steps")
+        .or_else(|| progress.get("seconds_total"))
+        .and_then(|v| v.as_u64())?;
+    let chunks_total = progress.get("chunks_total")?.as_u64()?;
+    Some(TapeScanMetrics {
+        events_total,
+        seconds_total,
+        chunks_total,
+        gaps_seen: progress.get("gaps").and_then(|v| v.as_u64()).unwrap_or(0),
+    })
 }
 
 fn playback_delay(cfg: &ReplayConfig, steps: usize, last_ts: i64, first_ts: i64) -> Duration {
@@ -198,19 +235,63 @@ fn playback_delay(cfg: &ReplayConfig, steps: usize, last_ts: i64, first_ts: i64)
     }
 }
 
+/// Process at most one replay job (used by dedicated replay worker).
 pub async fn tick_replay_runs(pool: &PgPool) -> Result<(), String> {
-    let worker_id = format!("replay-{}", std::process::id());
-    let stale = std::env::var("GDSM_REPLAY_LOCK_STALE_SECS")
-        .ok()
-        .and_then(|raw| raw.parse().ok())
-        .unwrap_or(120i64);
-    let Some(claim) = store::claim_run(pool, &worker_id, stale).await? else {
+    let limits = ReplayLimits::from_env();
+    let settings = ReplayWorkerSettings::from_env();
+    tick_replay_runs_with(pool, &limits, &settings).await
+}
+
+pub async fn tick_replay_runs_with(
+    pool: &PgPool,
+    limits: &ReplayLimits,
+    settings: &ReplayWorkerSettings,
+) -> Result<(), String> {
+    let active = count_active_replay_jobs(pool).await?;
+    if active >= limits.max_concurrent_jobs as i64 {
+        return Ok(());
+    }
+    let worker_id = std::env::var("GDSM_REPLAY_WORKER_ID")
+        .unwrap_or_else(|_| format!("replay-{}", std::process::id()));
+    let Some(claim) = store::claim_run(pool, &worker_id, settings.lock_stale_secs).await? else {
         return Ok(());
     };
     let run_id = claim.id;
-    if let Err(err) = process_claim(pool, &worker_id, claim).await {
+    if let Err(err) = process_claim(pool, &worker_id, claim, limits).await {
         tracing::warn!(error = %err, run_id = %run_id, "gdsm replay batch failed");
         handle_batch_failure(pool, run_id, &worker_id, &err).await;
+    }
+    Ok(())
+}
+
+/// Dedicated historical replay worker main loop (SIGTERM/SIGINT stops after current tick).
+pub async fn run_replay_worker_loop(pool: PgPool) -> Result<(), String> {
+    let limits = ReplayLimits::from_env();
+    let settings = ReplayWorkerSettings::from_env();
+    let mut term = signal(SignalKind::terminate()).map_err(|err| err.to_string())?;
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(|err| err.to_string())?;
+    tracing::info!(
+        poll_ms = settings.poll_interval.as_millis() as u64,
+        max_concurrent = limits.max_concurrent_jobs,
+        max_events = limits.max_events_per_job,
+        "historical replay worker started"
+    );
+    loop {
+        tokio::select! {
+            _ = term.recv() => {
+                tracing::info!("historical replay worker received SIGTERM");
+                break;
+            }
+            _ = interrupt.recv() => {
+                tracing::info!("historical replay worker received SIGINT");
+                break;
+            }
+            _ = sleep(settings.poll_interval) => {
+                if let Err(err) = tick_replay_runs_with(&pool, &limits, &settings).await {
+                    tracing::warn!(error = %err, "historical replay worker tick failed");
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -261,7 +342,6 @@ async fn handle_batch_failure(pool: &PgPool, run_id: Uuid, worker_id: &str, err:
             );
         }
     }
-    drop_tape(run_id);
 }
 
 pub(crate) fn replay_batch_error_is_transient(err: &str) -> bool {
@@ -272,11 +352,16 @@ pub(crate) fn replay_batch_error_is_transient(err: &str) -> bool {
         || lower.contains("too many connections")
         || lower.contains("pool timed out")
         || lower.contains("pool closed")
-        || lower.contains("tape cache lock poisoned")
 }
 
-async fn process_claim(pool: &PgPool, worker_id: &str, claim: WorkerClaim) -> Result<(), String> {
+async fn process_claim(
+    pool: &PgPool,
+    worker_id: &str,
+    claim: WorkerClaim,
+    limits: &ReplayLimits,
+) -> Result<(), String> {
     let run_id = claim.id;
+    limits.validate_config(&claim.config)?;
     let status_row = store::get_run_worker(pool, run_id).await?;
     let Some(row) = status_row else {
         return Ok(());
@@ -284,10 +369,99 @@ async fn process_claim(pool: &PgPool, worker_id: &str, claim: WorkerClaim) -> Re
     if row.status == "paused" || row.status == "stopped" {
         return Ok(());
     }
+    if let Some(started) = row.started_at {
+        let elapsed = Utc::now().signed_duration_since(started).num_seconds().max(0) as u64;
+        if elapsed > limits.max_wall_clock_secs {
+            store::finish_run(
+                pool,
+                run_id,
+                worker_id,
+                "failed",
+                &json!({ "timeout": true, "elapsed_secs": elapsed }),
+                None,
+                Some("replay exceeded wall-clock limit"),
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+    limits.memory_ok()?;
     let (replay_cfg, mut spec, filter) = parse_config(&claim.config)?;
-    let batch = replay_cfg.batch_steps.unwrap_or(BATCH_STEPS_DEFAULT);
-    let events = tape_for(run_id, &filter)?;
-    let total_steps = group_seconds(events.clone()).len() as i64;
+    let batch = replay_cfg
+        .batch_steps
+        .unwrap_or(BATCH_STEPS_DEFAULT)
+        .min(limits.max_batch_steps);
+    let dir = capture_dir()?;
+    let estimate = estimate_catalog_events(&dir, &filter)?;
+    if estimate > limits.max_events_per_job as u64 {
+        return Err(format!(
+            "replay catalog estimate {estimate} events exceeds limit {}",
+            limits.max_events_per_job
+        ));
+    }
+    let max_events = Some(limits.max_events_per_job as u64);
+    let budget = StreamBudget::from_limits(limits);
+    limits.memory_ok()?;
+    let scoped_paths = list_sorted_parquet_paths_for_filter(&dir, &filter)?;
+    let tape_path_count = scoped_paths.len();
+    if tape_path_count <= budget.max_merge_fan_in {
+        budget.check_segment_open(tape_path_count)?;
+    } else {
+        budget.check_active_readers(budget.max_merge_fan_in)?;
+    }
+    let metrics = if let Some(metrics) = tape_metrics_from_progress(&claim.progress) {
+        metrics
+    } else {
+        let scanning = build_progress(&ProgressInput {
+            status: "running".into(),
+            current_stage: STAGE_CATALOG.into(),
+            chunks_total: Some(tape_path_count as u64),
+            gaps: claim
+                .progress
+                .get("gaps")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            partial: true,
+            memory_limit_bytes: Some(limits.memory_budget_bytes),
+            worker_locked_at: row.locked_at,
+            ..ProgressInput::default()
+        });
+        store::checkpoint_in_batch(
+            pool,
+            run_id,
+            worker_id,
+            &scanning,
+            claim.resume.as_ref(),
+        )
+        .await?;
+        let scanned = scan_tape_metrics(&dir, &filter, max_events, budget.clone())?;
+        let stage = build_progress(&ProgressInput {
+            status: "running".into(),
+            current_stage: STAGE_CATALOG.into(),
+            events_total: Some(scanned.events_total),
+            chunks_total: Some(scanned.chunks_total),
+            total_steps: Some(scanned.seconds_total as i64),
+            gaps: scanned.gaps_seen,
+            ..ProgressInput::default()
+        });
+        store::checkpoint_in_batch(
+            pool,
+            run_id,
+            worker_id,
+            &stage,
+            claim.resume.as_ref(),
+        )
+        .await?;
+        scanned
+    };
+    if spec.integrity_mode == ReplayIntegrityMode::Strict && metrics.gaps_seen > 0 {
+        return Err(format!(
+            "strict replay blocked: {} gap row(s) in selected range",
+            metrics.gaps_seen
+        ));
+    }
+    let total_steps = metrics.seconds_total as i64;
     let resume: Option<Resume> = claim
         .resume
         .as_ref()
@@ -297,21 +471,131 @@ async fn process_claim(pool: &PgPool, worker_id: &str, claim: WorkerClaim) -> Re
         .map(|item| item.next_step as i64)
         .unwrap_or(0);
     spec.max_steps = Some(batch);
+    let tape_fp = tape_fingerprint(&scoped_paths, &filter);
+    let stream_cursor = resume
+        .as_ref()
+        .and_then(|item| item.tape_cursor.as_ref())
+        .filter(|cursor| cursor.tape_fingerprint == tape_fp);
+    if resume.as_ref().is_some_and(|item| item.next_step > 0)
+        && stream_cursor.is_none()
+        && resume
+            .as_ref()
+            .and_then(|item| item.replay_snapshot.as_ref())
+            .is_none()
+    {
+        return Err(
+            "resume requires tape cursor and replay snapshot for streaming worker".into(),
+        );
+    }
+    let fan_in_needed = tape_path_count > budget.max_merge_fan_in;
+    let prep_pool = pool.clone();
+    let prep_run_id = run_id;
+    let prep_worker = worker_id.to_string();
+    let prep_limits = limits.clone();
+    let prep_row_started = row.started_at;
+    let prep_locked = row.locked_at;
+    let prep_metrics = metrics.clone();
+    let prep_total_steps = total_steps;
+    let prep_start_step = start_step;
+    let mut fan_in_listener = fan_in_needed.then(|| {
+        Box::new(move |snap: FanInPrepSnapshot| {
+            let progress = build_progress(&fan_in_prep_shell(
+                prep_row_started,
+                &prep_metrics,
+                prep_total_steps,
+                prep_start_step,
+                &snap,
+                prep_limits.memory_budget_bytes,
+                prep_limits.max_merge_temp_disk_bytes,
+                prep_locked,
+            ));
+            let pool = prep_pool.clone();
+            let worker = prep_worker.clone();
+            tokio::runtime::Handle::current().spawn(async move {
+                let _ = store::update_running_progress(&pool, prep_run_id, &worker, &progress).await;
+            });
+        }) as crate::historical_backtest::FanInPrepListener
+    });
+    let mut merge = MergedReplayEvents::open_with_cursor_prep(
+        &dir,
+        &filter,
+        max_events,
+        budget.clone(),
+        stream_cursor,
+        limits.max_merge_temp_disk_bytes,
+        &mut fan_in_listener,
+    )?;
+    let chunks_total = merge.chunks_total();
+    let mut fallible = FallibleMerge::new(&mut merge);
+    let prep = build_progress(&progress_shell(
+        row.started_at,
+        &metrics,
+        chunks_total,
+        total_steps,
+        start_step,
+        STAGE_PREP,
+        limits.memory_budget_bytes,
+        row.locked_at,
+    ));
+    store::checkpoint_in_batch(
+        pool,
+        run_id,
+        worker_id,
+        &merge_stored_progress(&claim.progress, prep),
+        claim.resume.as_ref(),
+    )
+    .await?;
     let mut records = Some(Vec::new());
     let mut audit_envelopes = Some(Vec::new());
-    let output = run_gdsm_with_records(events, &spec, resume, &mut records, &mut audit_envelopes)?;
+    let output = run_gdsm_streaming(
+        &mut fallible,
+        Some(metrics.seconds_total as usize),
+        &spec,
+        resume.clone(),
+        &mut records,
+        &mut audit_envelopes,
+    )?;
+    if let Some(err) = fallible.take_error() {
+        return Err(err);
+    }
     let records = records.unwrap_or_default();
     let report = serde_json::to_value(&output.report).unwrap_or(json!({}));
     let fingerprint = output.report.fingerprint.clone();
     let completed_steps = output.report.next_step as i64;
-    let progress = json!({
-        "total_steps": total_steps,
-        "completed_steps": completed_steps,
-        "events_loaded": output.report.journal.len(),
-        "gaps": output.report.gaps,
-        "partial": output.report.stopped,
-        "last_ts": output.report.journal.last().map(|j| j.ts),
-    });
+    let events_processed = metrics
+        .events_total
+        .min(start_step as u64 * metrics.events_total / metrics.seconds_total.max(1))
+        .saturating_add(records.len() as u64);
+    let progress = build_progress(&progress_shell(
+        row.started_at,
+        &TapeScanMetrics {
+            events_total: metrics.events_total,
+            seconds_total: metrics.seconds_total,
+            chunks_total: metrics.chunks_total,
+            gaps_seen: output.report.gaps,
+        },
+        chunks_total,
+        total_steps,
+        completed_steps,
+        if output.report.stopped && (completed_steps as usize) < total_steps as usize {
+            STAGE_GDSM
+        } else {
+            STAGE_HISTORICAL
+        },
+        limits.memory_budget_bytes,
+        row.locked_at,
+    ));
+    let mut progress = merge_stored_progress(&claim.progress, progress);
+    if let Some(obj) = progress.as_object_mut() {
+        obj.insert("partial".into(), json!(output.report.stopped));
+        obj.insert("gaps".into(), json!(output.report.gaps));
+        obj.insert(
+            "last_ts".into(),
+            json!(output.report.journal.last().map(|j| j.ts)),
+        );
+        obj.insert("events_processed".into(), json!(events_processed));
+        obj.insert("chunks_processed".into(), json!(chunks_total));
+    }
     let journal_base = start_step;
     let journal_rows: Vec<(i64, i64, Value)> = records
         .iter()
@@ -325,43 +609,63 @@ async fn process_claim(pool: &PgPool, worker_id: &str, claim: WorkerClaim) -> Re
             )
         })
         .collect();
-    store::append_journal(pool, run_id, journal_base - 1, &journal_rows).await?;
     if let Some(envelopes) = audit_envelopes {
         persist_decisions(pool, run_id, &envelopes).await?;
     }
 
+    let resume_value =
+        serde_json::to_value(checkpoint_resume(&output, &merge, &tape_fp)).unwrap_or(json!({}));
     let fresh = store::get_run_worker(pool, run_id).await?;
     if let Some(fresh) = fresh {
         if fresh.status == "stopped" {
-            let resume_value = serde_json::to_value(Resume::carry(&output)).unwrap_or(json!({}));
-            store::save_checkpoint(pool, run_id, worker_id, &progress, &resume_value, "stopped")
-                .await?;
-            drop_tape(run_id);
+            store::persist_replay_batch(
+                pool,
+                run_id,
+                worker_id,
+                &progress,
+                &resume_value,
+                "stopped",
+                &journal_rows,
+            )
+            .await?;
             return Ok(());
         }
         if fresh.status == "paused" {
-            let resume_value = serde_json::to_value(Resume::carry(&output)).unwrap_or(json!({}));
-            store::save_checkpoint(pool, run_id, worker_id, &progress, &resume_value, "paused")
-                .await?;
+            store::persist_replay_batch(
+                pool,
+                run_id,
+                worker_id,
+                &progress,
+                &resume_value,
+                "paused",
+                &journal_rows,
+            )
+            .await?;
             return Ok(());
         }
     }
 
     if output.report.stopped && (completed_steps as usize) < total_steps as usize {
-        let resume_value = serde_json::to_value(Resume::carry(&output)).unwrap_or(json!({}));
-        store::save_checkpoint(pool, run_id, worker_id, &progress, &resume_value, "running")
-            .await?;
+        store::persist_replay_batch(
+            pool,
+            run_id,
+            worker_id,
+            &progress,
+            &resume_value,
+            "running",
+            &journal_rows,
+        )
+        .await?;
         if let (Some(first), Some(last)) = (records.first(), records.last()) {
             let delay = playback_delay(&replay_cfg, records.len(), last.ts, first.ts);
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
         }
-        store::touch_lock(pool, run_id, worker_id).await?;
         return Ok(());
     }
 
-    store::finish_run(
+    store::finish_run_with_journal(
         pool,
         run_id,
         worker_id,
@@ -370,6 +674,7 @@ async fn process_claim(pool: &PgPool, worker_id: &str, claim: WorkerClaim) -> Re
         Some(&report),
         None,
         Some(&fingerprint),
+        Some(&journal_rows),
     )
     .await?;
     if let Ok(rows) = store::list_all_decisions_worker(pool, run_id).await {
@@ -382,8 +687,126 @@ async fn process_claim(pool: &PgPool, worker_id: &str, claim: WorkerClaim) -> Re
         let analytics = build_analytics_report(&output.report, &progress, &summary, &decisions);
         let _ = set_analytics_report(pool, run_id, &analytics).await;
     }
-    drop_tape(run_id);
     Ok(())
+}
+
+fn checkpoint_resume(
+    output: &crate::historical_backtest::RunOutput,
+    merge: &MergedReplayEvents,
+    tape_fp: &str,
+) -> Resume {
+    let mut item = Resume::carry(output);
+    item.tape_cursor = Some(merge.tape_cursor(tape_fp.to_string()));
+    item
+}
+
+fn fan_in_prep_shell(
+    started_at: Option<chrono::DateTime<Utc>>,
+    metrics: &TapeScanMetrics,
+    total_steps: i64,
+    completed_steps: i64,
+    snap: &FanInPrepSnapshot,
+    memory_limit_bytes: u64,
+    disk_limit_bytes: u64,
+    locked_at: Option<chrono::DateTime<Utc>>,
+) -> ProgressInput {
+    let elapsed_seconds = started_at.map(|start| {
+        Utc::now()
+            .signed_duration_since(start)
+            .num_seconds()
+            .max(0) as u64
+    });
+    let segments_total = snap.segments_total.max(1);
+    let fan_in_percent = (snap.segments_merged as f64 / segments_total as f64).clamp(0.0, 1.0);
+    ProgressInput {
+        status: "running".into(),
+        current_stage: STAGE_CHUNK_LOAD.into(),
+        events_total: Some(metrics.events_total),
+        events_processed: (metrics.events_total as f64 * fan_in_percent) as u64,
+        chunks_total: Some(snap.segments_total),
+        chunks_processed: snap.segments_merged,
+        total_steps: Some(total_steps),
+        completed_steps,
+        started_at,
+        elapsed_seconds,
+        estimated_remaining_seconds: None,
+        events_per_second: None,
+        memory_used_bytes: process_rss_bytes(),
+        memory_limit_bytes: Some(memory_limit_bytes),
+        disk_used_bytes: Some(snap.disk_used_bytes),
+        last_checkpoint_at: None,
+        worker_locked_at: locked_at,
+        error: None,
+        partial: true,
+        gaps: metrics.gaps_seen,
+        last_ts: None,
+        fan_in_segments_total: Some(snap.segments_total),
+        fan_in_segments_merged: Some(snap.segments_merged),
+        fan_in_runs_created: Some(snap.intermediate_runs_created),
+        fan_in_prep_elapsed_seconds: Some(snap.elapsed_ms / 1000),
+        fan_in_disk_limit_bytes: Some(disk_limit_bytes),
+    }
+}
+
+fn progress_shell(
+    started_at: Option<chrono::DateTime<Utc>>,
+    metrics: &TapeScanMetrics,
+    chunks_total: u64,
+    total_steps: i64,
+    completed_steps: i64,
+    stage: &str,
+    memory_limit_bytes: u64,
+    locked_at: Option<chrono::DateTime<Utc>>,
+) -> ProgressInput {
+    let elapsed_seconds = started_at.map(|start| {
+        Utc::now()
+            .signed_duration_since(start)
+            .num_seconds()
+            .max(0) as u64
+    });
+    let events_processed = metrics
+        .events_total
+        .saturating_mul(completed_steps.max(0) as u64)
+        .checked_div(metrics.seconds_total.max(1))
+        .unwrap_or(0);
+    let events_per_second = elapsed_seconds.and_then(|elapsed| {
+        if elapsed == 0 {
+            None
+        } else {
+            Some(events_processed as f64 / elapsed as f64)
+        }
+    });
+    let estimated_remaining_seconds = elapsed_seconds.and_then(|elapsed| {
+        estimate_eta_seconds(Some(metrics.events_total), events_processed, elapsed)
+    });
+    ProgressInput {
+        status: "running".into(),
+        current_stage: stage.into(),
+        events_total: Some(metrics.events_total),
+        events_processed,
+        chunks_total: Some(chunks_total),
+        chunks_processed: chunks_total,
+        total_steps: Some(total_steps),
+        completed_steps,
+        started_at,
+        elapsed_seconds,
+        estimated_remaining_seconds,
+        events_per_second,
+        memory_used_bytes: crate::historical_replay::progress::process_rss_bytes(),
+        memory_limit_bytes: Some(memory_limit_bytes),
+        disk_used_bytes: None,
+        last_checkpoint_at: Some(Utc::now()),
+        worker_locked_at: locked_at,
+        error: None,
+        partial: false,
+        gaps: metrics.gaps_seen,
+        last_ts: None,
+        fan_in_segments_total: None,
+        fan_in_segments_merged: None,
+        fan_in_runs_created: None,
+        fan_in_prep_elapsed_seconds: None,
+        fan_in_disk_limit_bytes: None,
+    }
 }
 
 async fn persist_decisions(
@@ -446,8 +869,9 @@ mod tests {
     }
 
     #[test]
-    fn config_parse_errors_are_terminal() {
-        assert!(!replay_batch_error_is_transient("capital must be positive"));
-        assert!(!replay_batch_error_is_transient("select at least one market"));
+    fn event_limit_errors_are_terminal() {
+        assert!(!replay_batch_error_is_transient(
+            "loaded tape 999 events exceeds limit 100"
+        ));
     }
 }

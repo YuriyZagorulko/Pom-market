@@ -47,6 +47,31 @@ services:
       CAPTURE_SUPERVISOR_TOKEN: ${CAPTURE_SUPERVISOR_TOKEN:-}
       CAPTURE_SUPERVISOR_HTTP_TIMEOUT_SECS: ${CAPTURE_SUPERVISOR_HTTP_TIMEOUT_SECS:-600}
 
+  historical-replay-worker:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile.dev
+    image: pom-market-replay-worker-dev
+    command: ["/bin/sh", "/docker/dev-replay-worker-watch.sh"]
+    user: root
+    env_file:
+      - path: .env
+        required: false
+    depends_on:
+      postgres:
+        condition: service_healthy
+    labels:
+      pommarket.stack: dev
+    volumes:
+      - ./docker:/docker:ro
+      - ./backend:/src
+      - cargo-target-replay-worker:/src/target-replay-worker
+      - cargo-registry:/usr/local/cargo/registry
+      - capture-data-dev:/var/lib/pommarket-capture
+    environment:
+      CARGO_TARGET_DIR: /src/target-replay-worker
+      <<: *capture_dev_env
+
   worker:
     build:
       context: .
@@ -133,5 +158,6 @@ services:
 volumes:
   cargo-target-api:
   cargo-target-worker:
+  cargo-target-replay-worker:
   cargo-registry:
   capture-data-dev:

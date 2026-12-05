@@ -19,6 +19,7 @@ description: >-
 | Persistence | `backend/src/gdsm/store.rs` |
 | HTTP | `backend/src/api/gdsm_http.rs` |
 | Worker loop | `backend/src/bin/worker.rs` (calls `gdsm::tick_running`) |
+| Historical replay worker | `backend/src/bin/historical_replay_worker.rs` → `historical_replay/worker.rs` |
 | Historical replay | `backend/src/historical_backtest/execute.rs` (`run_gdsm` → `gdsm::step`) |
 | User UI | `apps/user/src/app/gdsm/`, `apps/user/src/app/gdsm/[id]/page.tsx` |
 | Admin list | `apps/admin/src/app/gdsm/page.tsx` |

@@ -28,7 +28,7 @@ impl ReplayIntegrityMode {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ReplayIntegrityReport {
     pub gaps_seen: u64,
     pub gaps_skipped: u64,

@@ -40,7 +40,7 @@ if [[ -n "$EXPECTED_SHA" && "$REV" != "$EXPECTED_SHA" ]]; then
   fail "revision label ${REV} != expected ${EXPECTED_SHA}"
 fi
 
-for bin in pom-api pom-worker pom-clob-capture; do
+for bin in pom-api pom-worker pom-historical-replay-worker pom-clob-capture; do
   docker run --rm --entrypoint test "$IMAGE" -x "/usr/local/bin/$bin" \
     || fail "missing or non-executable $bin"
 done

@@ -135,12 +135,14 @@ retry_until "API HTTP health (${API_HEALTH_URL})" "$POST_DEPLOY_VERIFY_ATTEMPTS"
 
 api_c="$(discover_compose_container "$COMPOSE_PROJECT" api)"
 worker_c="$(discover_compose_container "$COMPOSE_PROJECT" worker)"
+replay_c="$(discover_compose_container "$COMPOSE_PROJECT" historical-replay-worker)"
 pg_c="$(discover_compose_container "$COMPOSE_PROJECT" postgres)"
 admin_c="$(discover_compose_container "$COMPOSE_PROJECT" admin)"
 user_c="$(discover_compose_container "$COMPOSE_PROJECT" user)"
 
 [[ -n "$api_c" ]] || fail "api container not found (project=${COMPOSE_PROJECT})"
 [[ -n "$worker_c" ]] || fail "worker container not found (project=${COMPOSE_PROJECT})"
+[[ -n "$replay_c" ]] || fail "historical-replay-worker container not found (project=${COMPOSE_PROJECT})"
 [[ -n "$pg_c" ]] || fail "postgres container not found (project=${COMPOSE_PROJECT})"
 [[ -n "$admin_c" ]] || fail "admin container not found (project=${COMPOSE_PROJECT})"
 [[ -n "$user_c" ]] || fail "user container not found (project=${COMPOSE_PROJECT})"
@@ -152,6 +154,9 @@ retry_until "api compose health (${api_c})" "$POST_DEPLOY_VERIFY_ATTEMPTS" "$POS
 
 retry_until "worker compose health (${worker_c})" "$POST_DEPLOY_VERIFY_ATTEMPTS" "$POST_DEPLOY_VERIFY_INTERVAL_SEC" \
   container_healthy_or_running "$worker_c"
+
+retry_until "historical-replay-worker health (${replay_c})" "$POST_DEPLOY_VERIFY_ATTEMPTS" "$POST_DEPLOY_VERIFY_INTERVAL_SEC" \
+  container_healthy_or_running "$replay_c"
 
 retry_until "postgres connectivity (${pg_c})" "$POST_DEPLOY_VERIFY_ATTEMPTS" "$POST_DEPLOY_VERIFY_INTERVAL_SEC" \
   verify_postgres_ready "$pg_c"

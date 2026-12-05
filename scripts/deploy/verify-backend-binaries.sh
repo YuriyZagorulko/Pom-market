@@ -26,7 +26,7 @@ MANIFEST_JSON="$(docker run --rm --entrypoint cat "$IMAGE" /usr/local/share/pom-
 
 # Live binary hashes must match in-image manifest (always).
 ACTUAL_JSON="$(docker run --rm --entrypoint sh "$IMAGE" -ec '
-  for b in pom-api pom-worker pom-clob-capture; do
+  for b in pom-api pom-worker pom-historical-replay-worker pom-clob-capture; do
   sha=$(sha256sum "/usr/local/bin/$b" | awk "{print \$1}")
   printf "\"%s\":\"%s\",\n" "$b" "$sha"
   done

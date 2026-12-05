@@ -2,13 +2,19 @@ import { describe, expect, it } from "vitest";
 
 import {
   canReplayMarket,
+  deriveSelectionAfterCatalogLoad,
   describeReplaySubmissionBlock,
   effectiveMarketPeriodMs,
+  formatPeriodSummary,
   intersectPeriod,
+  mapDatasetMarketToReplayRow,
+  mergeReplayCatalogFromSources,
   preflightCoverageReasons,
   resolveTimeRange,
   submissionBlockMessage,
+  tokenPairFromDataset,
   type ReplayCatalogMarket,
+  type ReplayDatasetMarket,
 } from "./historical-replay-catalog";
 
 function row(overrides: Partial<ReplayCatalogMarket> = {}): ReplayCatalogMarket {
@@ -193,5 +199,176 @@ describe("describeReplaySubmissionBlock", () => {
       submitting: true,
     });
     expect(block.kind).toBe("submitting");
+  });
+});
+
+describe("mergeReplayCatalogFromSources", () => {
+  it("maps dataset tokens and catalog timestamps into replay-ready rows", () => {
+    const ds: ReplayDatasetMarket = {
+      condition_id: "cond-hist",
+      events: 4,
+      segments: 2,
+      gaps: 0,
+      min_ts_ms: 1_700_000_000_000,
+      max_ts_ms: 1_700_000_360_000,
+      l2_ready: true,
+      manifest_ok: true,
+      tokens: {
+        "yes-tok": { token_id: "yes-tok", books: 10 },
+        "no-tok": { token_id: "no-tok", books: 8 },
+      },
+    };
+    const merged = mergeReplayCatalogFromSources([ds], []);
+    expect(merged).toHaveLength(1);
+    expect(canReplayMarket(merged[0])).toBe(true);
+    expect(merged[0].yes_token_id).toBe("yes-tok");
+    expect(merged[0].no_token_id).toBe("no-tok");
+    expect(merged[0].end_ts_sec).toBe(Math.ceil(1_700_000_360_000 / 1000));
+    const range = resolveTimeRange(merged, "full", "", "");
+    expect(range.from_ms).toBe(1_700_000_000_000);
+    expect(range.to_ms).toBe(1_700_000_360_000);
+  });
+
+  it("does not inherit historical-data backtest blockers onto capture datasets", () => {
+    const ds: ReplayDatasetMarket = {
+      condition_id: "cond-a",
+      min_ts_ms: 100,
+      max_ts_ms: 500,
+      l2_ready: true,
+      gaps: 0,
+      tokens: { yes: { token_id: "y1", books: 1 }, no: { token_id: "n1", books: 1 } },
+    };
+    const meta = [
+      row({
+        condition_id: "cond-a",
+        backtest_ready: false,
+        backtest_blockers: ["Not on trading watchlist"],
+        yes_token_id: "",
+      }),
+    ];
+    const merged = mergeReplayCatalogFromSources([ds], meta);
+    expect(canReplayMarket(merged[0])).toBe(true);
+    expect(merged[0].backtest_blockers).toBeUndefined();
+  });
+
+  it("merges watchlist metadata when present", () => {
+    const ds: ReplayDatasetMarket = {
+      condition_id: "cond-a",
+      min_ts_ms: 100,
+      max_ts_ms: 500,
+      l2_ready: true,
+      gaps: 0,
+      tokens: { yes: { token_id: "y1", books: 1 }, no: { token_id: "n1", books: 1 } },
+    };
+    const meta = [
+      row({
+        condition_id: "cond-a",
+        question: "Watchlist title",
+        end_ts_sec: 9_999,
+        yes_token_id: "stale-yes",
+      }),
+    ];
+    const merged = mergeReplayCatalogFromSources([ds], meta);
+    expect(merged[0].question).toBe("Watchlist title");
+    expect(merged[0].yes_token_id).toBe("y1");
+    expect(merged[0].end_ts_sec).toBe(9_999);
+  });
+
+  it("returns empty list for empty catalog input", () => {
+    expect(mergeReplayCatalogFromSources([], [])).toEqual([]);
+    const period = formatPeriodSummary(
+      resolveTimeRange([], "full", "", ""),
+      0,
+      0,
+    );
+    expect(period.ok).toBe(false);
+  });
+});
+
+describe("deriveSelectionAfterCatalogLoad", () => {
+  it("defaults to all replay-ready when nothing valid is picked", () => {
+    const catalog = [row({ condition_id: "a" }), row({ condition_id: "b", l2_ready: false })];
+    const next = deriveSelectionAfterCatalogLoad(catalog, { selectionMode: "pick", selected: {} });
+    expect(next.selectionMode).toBe("all");
+    expect(next.selected).toEqual({});
+    const range = resolveTimeRange(catalog.filter(canReplayMarket), "full", "", "");
+    expect(range.from_ms).toBeDefined();
+  });
+
+  it("preserves valid picks on refresh", () => {
+    const catalog = [row({ condition_id: "a" }), row({ condition_id: "b" })];
+    const next = deriveSelectionAfterCatalogLoad(catalog, {
+      selectionMode: "pick",
+      selected: { a: true, b: false, gone: true },
+    });
+    expect(next.selectionMode).toBe("pick");
+    expect(next.selected).toEqual({ a: true });
+  });
+
+  it("keeps all mode across refresh", () => {
+    const catalog = [row()];
+    const next = deriveSelectionAfterCatalogLoad(catalog, { selectionMode: "all", selected: { x: true } });
+    expect(next.selectionMode).toBe("all");
+    expect(next.selected).toEqual({});
+  });
+});
+
+describe("formatPeriodSummary", () => {
+  it("does not label missing selection as invalid range when replay-ready markets exist", () => {
+    const summary = formatPeriodSummary(
+      { label: "Select at least one replay-ready market", blockReason: "no_markets" },
+      2,
+      0,
+    );
+    expect(summary.ok).toBe(false);
+    expect(summary.text).toMatch(/All replay-ready/);
+    expect(summary.text).not.toMatch(/invalid/i);
+  });
+
+  it("reports overlapping multi-market windows in UTC ms", () => {
+    const a = row({ condition_id: "a", catalog_min_ms: 0, catalog_max_ms: 10_000 });
+    const b = row({ condition_id: "b", catalog_min_ms: 5_000, catalog_max_ms: 8_000 });
+    const resolved = resolveTimeRange([a, b], "full", "", "");
+    expect(resolved.from_ms).toBe(5_000);
+    expect(resolved.to_ms).toBe(8_000);
+    expect(formatPeriodSummary(resolved, 2, 2).ok).toBe(true);
+  });
+
+  it("surfaces no-overlap explicitly", () => {
+    const a = row({ condition_id: "a", catalog_min_ms: 0, catalog_max_ms: 100 });
+    const b = row({ condition_id: "b", catalog_min_ms: 200, catalog_max_ms: 300 });
+    const resolved = resolveTimeRange([a, b], "full", "", "");
+    expect(resolved.blockReason).toBe("no_overlap");
+    expect(formatPeriodSummary(resolved, 2, 2).text).toMatch(/no overlapping/);
+  });
+
+  it("rejects reversed custom millisecond range", () => {
+    const markets = [row({ catalog_min_ms: 1_000, catalog_max_ms: 10_000 })];
+    const resolved = resolveTimeRange(markets, "custom", "9000", "2000");
+    expect(resolved.blockReason).toBe("custom_outside");
+  });
+});
+
+describe("tokenPairFromDataset", () => {
+  it("prefers yes/no hints in token ids", () => {
+    expect(
+      tokenPairFromDataset({
+        "tok-yes": { token_id: "poly-yes-1", books: 1 },
+        "tok-no": { token_id: "poly-no-9", books: 1 },
+      }),
+    ).toEqual({ yes_token_id: "poly-yes-1", no_token_id: "poly-no-9" });
+  });
+});
+
+describe("mapDatasetMarketToReplayRow coverage-only end time", () => {
+  it("uses catalog max when watchlist end is absent", () => {
+    const mapped = mapDatasetMarketToReplayRow({
+      condition_id: "c1",
+      max_ts_ms: 4_200_000,
+      l2_ready: true,
+      gaps: 0,
+      tokens: { a: { token_id: "yes-a", books: 2 }, b: { token_id: "no-b", books: 2 } },
+    });
+    expect(mapped.end_ts_sec).toBe(Math.ceil(4_200_000 / 1000));
   });
 });

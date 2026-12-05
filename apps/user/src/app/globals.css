@@ -333,3 +333,7 @@ button.danger { background: var(--bad); color: #fff; }
 .gdsm-detail button:not(.ghost):not(.danger):hover:not(:disabled) { filter: brightness(0.94); }
 .gdsm-detail button.ghost:hover:not(:disabled) { background: #fff; }
 .gdsm-stack { display: grid; gap: 8px; margin: 8px 0 0; font-size: 14px; }
+.replay-progress-cell { display: grid; gap: 4px; min-width: 140px; }
+.replay-progress-bar { height: 6px; border-radius: 4px; background: var(--line); overflow: hidden; }
+.replay-progress-bar > div { height: 100%; background: var(--accent); border-radius: 4px; transition: width 0.3s ease; }
+.replay-run-details { margin: 4px 0 8px; }

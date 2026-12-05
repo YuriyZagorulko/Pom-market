@@ -15,6 +15,10 @@ name = "pom-worker"
 path = "src/bin/worker.rs"
 
 [[bin]]
+name = "pom-historical-replay-worker"
+path = "src/bin/historical_replay_worker.rs"
+
+[[bin]]
 name = "paper-settle-once"
 path = "src/bin/paper_settle_once.rs"
 

@@ -60,7 +60,7 @@ if config == (img.get("platform_manifest_digest") or ""):
     )
 
 exes = doc.get("executables") or {}
-for name in ("pom-api", "pom-worker", "pom-clob-capture"):
+for name in ("pom-api", "pom-worker", "pom-historical-replay-worker", "pom-clob-capture"):
     block = exes.get(name) or {}
     sha = block.get("sha256") or ""
     if not re.fullmatch(r"[0-9a-f]{64}", sha):

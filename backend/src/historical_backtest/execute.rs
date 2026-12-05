@@ -1,9 +1,10 @@
 //! GDSM historical run. Decisions, fills, and merges come from `gdsm::step`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rust_decimal::prelude::MathematicalOps;
 use rust_decimal::Decimal;
+use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -15,6 +16,7 @@ use crate::gdsm::{
 
 use super::catalog::{Catalog, MarketEntry};
 use super::replay::{apply_book, sort_events, ReplayEvent, ReplayKind};
+use super::TapeCursor;
 
 pub const STRATEGY_VERSION: &str = "gdsm-step-1";
 pub const EXECUTION_MODEL: &str = "gdsm-paper-step";
@@ -154,6 +156,26 @@ pub struct HistoricalReport {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SerializableTokenBook {
+    pub bids: Vec<(String, String)>,
+    pub asks: Vec<(String, String)>,
+    pub tick: String,
+    pub snapshot_ms: Option<i64>,
+    pub gap: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReplaySnapshot {
+    pub books: BTreeMap<String, SerializableTokenBook>,
+    pub history: Vec<(i64, BTreeMap<String, SerializableTokenBook>)>,
+    pub last_mid: BTreeMap<String, String>,
+    pub mid_window: BTreeMap<String, Vec<String>>,
+    pub segment_shas: Vec<String>,
+    #[serde(default)]
+    pub segment_refs: Vec<SegmentRef>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Resume {
     pub state: EngineState,
     pub next_step: usize,
@@ -169,6 +191,10 @@ pub struct Resume {
     pub daily_pnl: Vec<DailyPnl>,
     #[serde(default)]
     pub rejected_notes: BTreeSet<String>,
+    #[serde(default)]
+    pub tape_cursor: Option<TapeCursor>,
+    #[serde(default)]
+    pub replay_snapshot: Option<ReplaySnapshot>,
 }
 
 impl Resume {
@@ -191,6 +217,8 @@ impl Resume {
                         || note.contains("rejected")
                 })
                 .collect(),
+            tape_cursor: output.tape_cursor.clone(),
+            replay_snapshot: output.replay_snapshot.clone(),
         }
     }
 }
@@ -205,6 +233,8 @@ pub struct Coverage {
 pub struct RunOutput {
     pub report: HistoricalReport,
     pub state: EngineState,
+    pub replay_snapshot: Option<ReplaySnapshot>,
+    pub tape_cursor: Option<TapeCursor>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -347,6 +377,35 @@ pub fn run_gdsm(
     run_gdsm_with_records(events, spec, resume, &mut none, &mut no_audit)
 }
 
+/// Run GDSM over a globally sorted event iterator (streaming merge). Caller must pass
+/// `total_seconds_hint` when resuming so the saved cursor can be validated.
+pub fn run_gdsm_streaming<I>(
+    sorted_events: I,
+    total_seconds_hint: Option<usize>,
+    spec: &RunSpec,
+    resume: Option<Resume>,
+    step_records: &mut Option<Vec<StepRecord>>,
+    audit_envelopes: &mut Option<Vec<StepAuditEnvelope>>,
+) -> Result<RunOutput, String>
+where
+    I: Iterator<Item = ReplayEvent>,
+{
+    run_gdsm_sorted_iter(
+        sorted_events,
+        total_seconds_hint,
+        spec,
+        resume,
+        step_records,
+        audit_envelopes,
+        None,
+    )
+}
+
+pub struct ReplayExecutionProgress {
+    pub events_processed: u64,
+    pub seconds_processed: u64,
+}
+
 pub fn run_gdsm_with_records(
     events: Vec<ReplayEvent>,
     spec: &RunSpec,
@@ -367,10 +426,47 @@ pub fn run_gdsm_with_records(
     super::replay_integrity::assess_tape(&events, spec.integrity_mode)?;
     let mut events = events;
     sort_events(&mut events);
-    let groups = group_seconds(events);
+    let total_seconds = group_seconds(events.clone()).len();
+    run_gdsm_sorted_iter(
+        events.into_iter(),
+        Some(total_seconds),
+        spec,
+        resume,
+        step_records,
+        audit_envelopes,
+        Some(&mut integrity),
+    )
+}
+
+fn run_gdsm_sorted_iter<I>(
+    sorted_events: I,
+    total_seconds_hint: Option<usize>,
+    spec: &RunSpec,
+    resume: Option<Resume>,
+    step_records: &mut Option<Vec<StepRecord>>,
+    audit_envelopes: &mut Option<Vec<StepAuditEnvelope>>,
+    integrity_seed: Option<&mut super::replay_integrity::ReplayIntegrityReport>,
+) -> Result<RunOutput, String>
+where
+    I: Iterator<Item = ReplayEvent>,
+{
+    if spec.capital <= Decimal::ZERO {
+        return Err("capital must be positive".into());
+    }
+    if spec.markets.is_empty() {
+        return Err("select at least one market".into());
+    }
+    for market in &spec.markets {
+        validate_market(market)?;
+    }
+    let mut integrity =
+        integrity_seed.cloned().unwrap_or_default();
+    let snapshot_mode = resume
+        .as_ref()
+        .and_then(|item| item.replay_snapshot.clone());
     let carried = match resume {
         Some(item) => {
-            if item.next_step > groups.len() {
+            if total_seconds_hint.is_some_and(|total| item.next_step > total) {
                 return Err("resume step is past the tape".into());
             }
             if item.state.capital.bankroll != spec.capital {
@@ -415,17 +511,44 @@ pub fn run_gdsm_with_records(
     };
     let (mut state, start, mut journal, mut equity, mut drawdown, mut daily, mut rejected_notes) =
         carried;
-    let mut books: BTreeMap<String, TokenBook> = BTreeMap::new();
-    let mut history: Vec<(i64, BTreeMap<String, TokenBook>)> = Vec::new();
-    let mut last_mid: BTreeMap<String, Decimal> = BTreeMap::new();
-    let mut mid_window: BTreeMap<String, Vec<Decimal>> = BTreeMap::new();
+    let mut books: BTreeMap<String, TokenBook> = snapshot_mode
+        .as_ref()
+        .map(|snap| restore_books(&snap.books))
+        .unwrap_or_default();
+    let mut history: VecDeque<(i64, BTreeMap<String, TokenBook>)> = snapshot_mode
+        .as_ref()
+        .map(|snap| restore_history(&snap.history))
+        .unwrap_or_default();
+    let history_window_ms = book_history_window_ms(spec);
+    let mut last_mid: BTreeMap<String, Decimal> = snapshot_mode
+        .as_ref()
+        .map(|snap| restore_decimals(&snap.last_mid))
+        .unwrap_or_default();
+    let mut mid_window: BTreeMap<String, Vec<Decimal>> = snapshot_mode
+        .as_ref()
+        .map(|snap| restore_mid_window(&snap.mid_window))
+        .unwrap_or_default();
     let mut gaps = 0u64;
     let mut stopped = false;
-    let mut next_step = groups.len();
+    let mut next_step = total_seconds_hint.unwrap_or(0);
     let mut executed = 0usize;
-    for (index, (second, rows)) in groups.iter().enumerate() {
+    let mut segment_seen: BTreeSet<String> = snapshot_mode
+        .as_ref()
+        .map(|snap| snap.segment_shas.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut segment_refs_out: Vec<SegmentRef> = snapshot_mode
+        .as_ref()
+        .map(|snap| snap.segment_refs.clone())
+        .unwrap_or_default();
+    let mut grouper = SecondGrouper::new(sorted_events);
+    let mut index = if snapshot_mode.is_some() {
+        start
+    } else {
+        0
+    };
+    while let Some((second, rows)) = grouper.next_group() {
         let mut prints: BTreeMap<String, Vec<crate::gdsm::Print>> = BTreeMap::new();
-        for event in rows {
+        for event in &rows {
             let book = books.entry(event.token_id.clone()).or_default();
             match &event.kind {
                 ReplayKind::Gap { .. } => {
@@ -459,7 +582,7 @@ pub fn run_gdsm_with_records(
                             leg,
                             price: worsened,
                             size: *size,
-                            ts: *second,
+                            ts: second,
                             aggressor: if *aggressor_sell {
                                 Aggressor::Sell
                             } else {
@@ -485,18 +608,20 @@ pub fn run_gdsm_with_records(
                 }
             }
         }
-        history.push((*second * 1000, books.clone()));
-        let visible = books_at(&history, *second * 1000 - spec.latency_ms.max(0));
+        history.push_back((second * 1000, books.clone()));
+        trim_book_history(&mut history, second * 1000 - history_window_ms);
+        let visible = books_at(&history, second * 1000 - spec.latency_ms.max(0));
         let snaps = snaps_of(
             spec,
-            *second,
+            second,
             &visible,
             &prints,
             &mut last_mid,
             &mut mid_window,
         );
         let (yes_mid, no_mid) = snap_mids(spec, &snaps);
-        if index < start {
+        if snapshot_mode.is_none() && index < start {
+            index += 1;
             continue;
         }
         let before_fills = state.fills.len();
@@ -505,7 +630,7 @@ pub fn run_gdsm_with_records(
         let report = step(
             &mut state,
             StepInput {
-                now: *second,
+                now: second,
                 mode: spec.quote_mode,
                 sim: spec.sim_mode,
                 config: &spec.config,
@@ -525,7 +650,7 @@ pub fn run_gdsm_with_records(
                 &state,
                 spec,
                 fill,
-                *second,
+                second,
                 report.regime,
             ));
         }
@@ -533,15 +658,15 @@ pub fn run_gdsm_with_records(
         if let Some(envelopes) = audit_envelopes {
             envelopes.push(StepAuditEnvelope {
                 step_index: index as i64,
-                historical_ts: *second,
-                triggers: triggers_from_rows(rows),
+                historical_ts: second,
+                triggers: triggers_from_rows(&rows),
                 decisions,
             });
         }
         if let Some(records) = step_records {
             let (yes_shares, no_shares) = inventory_totals(spec, &state);
             records.push(StepRecord {
-                ts: *second,
+                ts: second,
                 yes_mid,
                 no_mid,
                 notes: report.notes.clone(),
@@ -562,7 +687,7 @@ pub fn run_gdsm_with_records(
             }
         }
         journal.push(JournalEntry {
-            ts: *second,
+            ts: second,
             notes: report.notes.clone(),
             placed: report.placed.clone(),
             fills: (state.fills.len() - before_fills) as u64,
@@ -570,21 +695,35 @@ pub fn run_gdsm_with_records(
         });
         let eq = state.capital.equity();
         equity.push(CurvePoint {
-            ts: *second,
+            ts: second,
             value: eq,
         });
         drawdown.push(CurvePoint {
-            ts: *second,
+            ts: second,
             value: state.max_drawdown,
         });
         let day = second.div_euclid(86_400);
         *daily.entry(day).or_insert(Decimal::ZERO) += state.capital.realized - before_realized;
         executed += 1;
+        for event in &rows {
+            if event.segment_sha.is_empty() || !segment_seen.insert(event.segment_sha.clone()) {
+                continue;
+            }
+            segment_refs_out.push(SegmentRef {
+                sha256: event.segment_sha.clone(),
+                provider: event.provider.clone(),
+                dataset: event.dataset.clone(),
+            });
+        }
+        index += 1;
         if spec.max_steps.is_some_and(|limit| executed >= limit) {
             stopped = true;
-            next_step = index + 1;
+            next_step = index;
             break;
         }
+    }
+    if !stopped {
+        next_step = index;
     }
     let initial = spec.capital;
     let final_capital = state.capital.equity();
@@ -595,7 +734,15 @@ pub fn run_gdsm_with_records(
         Decimal::ZERO
     };
     let fees: Decimal = state.fills.iter().map(|fill| fill.fee).sum();
-    let segments = segment_refs(&groups);
+    let replay_snapshot = Some(snapshot_from_runtime(
+        &books,
+        &history,
+        &last_mid,
+        &mid_window,
+        &segment_seen,
+        &segment_refs_out,
+    ));
+    let segments = segment_refs_out;
     let fingerprint = idempotency_key(
         spec,
         &segments
@@ -659,7 +806,126 @@ pub fn run_gdsm_with_records(
         integrity_gaps_seen: integrity.gaps_seen,
         integrity_snapshots_after_gap: integrity.snapshots_after_gap,
     };
-    Ok(RunOutput { report, state })
+    Ok(RunOutput {
+        report,
+        state,
+        replay_snapshot,
+        tape_cursor: None,
+    })
+}
+
+fn snapshot_from_runtime(
+    books: &BTreeMap<String, TokenBook>,
+    history: &VecDeque<(i64, BTreeMap<String, TokenBook>)>,
+    last_mid: &BTreeMap<String, Decimal>,
+    mid_window: &BTreeMap<String, Vec<Decimal>>,
+    segment_seen: &BTreeSet<String>,
+    segment_refs: &[SegmentRef],
+) -> ReplaySnapshot {
+    ReplaySnapshot {
+        books: books.iter().map(|(k, v)| (k.clone(), serialize_book(v))).collect(),
+        history: history
+            .iter()
+            .map(|(ts, map)| {
+                (
+                    *ts,
+                    map.iter()
+                        .map(|(k, v)| (k.clone(), serialize_book(v)))
+                        .collect(),
+                )
+            })
+            .collect(),
+        last_mid: last_mid
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_string()))
+            .collect(),
+        mid_window: mid_window
+            .iter()
+            .map(|(k, v)| (k.clone(), v.iter().map(ToString::to_string).collect()))
+            .collect(),
+        segment_shas: segment_seen.iter().cloned().collect(),
+        segment_refs: segment_refs.to_vec(),
+    }
+}
+
+fn serialize_book(book: &TokenBook) -> SerializableTokenBook {
+    SerializableTokenBook {
+        bids: book
+            .bids
+            .iter()
+            .map(|(p, s)| (p.to_string(), s.to_string()))
+            .collect(),
+        asks: book
+            .asks
+            .iter()
+            .map(|(p, s)| (p.to_string(), s.to_string()))
+            .collect(),
+        tick: book.tick.to_string(),
+        snapshot_ms: book.snapshot_ms,
+        gap: book.gap,
+    }
+}
+
+fn restore_books(raw: &BTreeMap<String, SerializableTokenBook>) -> BTreeMap<String, TokenBook> {
+    raw.iter()
+        .map(|(k, v)| (k.clone(), deserialize_book(v)))
+        .collect()
+}
+
+fn restore_history(
+    raw: &[(i64, BTreeMap<String, SerializableTokenBook>)],
+) -> VecDeque<(i64, BTreeMap<String, TokenBook>)> {
+    raw.iter()
+        .map(|(ts, map)| {
+            (
+                *ts,
+                map.iter()
+                    .map(|(k, v)| (k.clone(), deserialize_book(v)))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn restore_decimals(raw: &BTreeMap<String, String>) -> BTreeMap<String, Decimal> {
+    raw.iter()
+        .filter_map(|(k, v)| Decimal::from_str(v).ok().map(|d| (k.clone(), d)))
+        .collect()
+}
+
+fn restore_mid_window(raw: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<Decimal>> {
+    raw.iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                v.iter()
+                    .filter_map(|s| Decimal::from_str(s).ok())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn deserialize_book(raw: &SerializableTokenBook) -> TokenBook {
+    let mut book = TokenBook::default();
+    book.tick = Decimal::from_str(&raw.tick).unwrap_or_else(|_| Decimal::new(1, 2));
+    book.snapshot_ms = raw.snapshot_ms;
+    book.gap = raw.gap;
+    for (p, s) in &raw.bids {
+        if let (Ok(price), Ok(size)) = (Decimal::from_str(p), Decimal::from_str(s)) {
+            if size > Decimal::ZERO {
+                book.bids.insert(price, size);
+            }
+        }
+    }
+    for (p, s) in &raw.asks {
+        if let (Ok(price), Ok(size)) = (Decimal::from_str(p), Decimal::from_str(s)) {
+            if size > Decimal::ZERO {
+                book.asks.insert(price, size);
+            }
+        }
+    }
+    book
 }
 
 #[derive(Clone, Debug, Default)]
@@ -750,6 +1016,50 @@ fn inventory_totals(spec: &RunSpec, state: &EngineState) -> (Decimal, Decimal) {
     (yes, no)
 }
 
+fn book_history_window_ms(spec: &RunSpec) -> i64 {
+    spec.latency_ms.max(0) + 120_000
+}
+
+fn trim_book_history(history: &mut VecDeque<(i64, BTreeMap<String, TokenBook>)>, keep_from_ms: i64) {
+    while history
+        .front()
+        .is_some_and(|(ts, _)| *ts < keep_from_ms)
+    {
+        history.pop_front();
+    }
+}
+
+pub struct SecondGrouper<I>
+where
+    I: Iterator<Item = ReplayEvent>,
+{
+    inner: std::iter::Peekable<I>,
+}
+
+impl<I> SecondGrouper<I>
+where
+    I: Iterator<Item = ReplayEvent>,
+{
+    pub fn new(inner: I) -> Self {
+        Self {
+            inner: inner.peekable(),
+        }
+    }
+
+    pub fn next_group(&mut self) -> Option<(i64, Vec<ReplayEvent>)> {
+        let first = self.inner.next()?;
+        let second = first.ts_ms.div_euclid(1000);
+        let mut rows = vec![first];
+        while let Some(peek) = self.inner.peek() {
+            if peek.ts_ms.div_euclid(1000) != second {
+                break;
+            }
+            rows.push(self.inner.next().expect("peeked event"));
+        }
+        Some((second, rows))
+    }
+}
+
 pub fn group_seconds(events: Vec<ReplayEvent>) -> Vec<(i64, Vec<ReplayEvent>)> {
     let mut groups: Vec<(i64, Vec<ReplayEvent>)> = Vec::new();
     for event in events {
@@ -763,7 +1073,7 @@ pub fn group_seconds(events: Vec<ReplayEvent>) -> Vec<(i64, Vec<ReplayEvent>)> {
 }
 
 fn books_at(
-    history: &[(i64, BTreeMap<String, TokenBook>)],
+    history: &VecDeque<(i64, BTreeMap<String, TokenBook>)>,
     at_ms: i64,
 ) -> BTreeMap<String, TokenBook> {
     history
@@ -1056,6 +1366,42 @@ pub fn write_synthetic_tape(dir: &std::path::Path) -> Result<(), String> {
         }
         writer.close("complete")?;
     }
+    Ok(())
+}
+
+/// Deterministic single-token stress fixture (`rows` book snapshots, one Parquet part).
+pub fn write_stress_tape(dir: &std::path::Path, rows: usize) -> Result<(), String> {
+    use crate::clob_capture::parquet::PartWriter;
+    use crate::clob_capture::CapturedRow;
+    std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    let mut writer = PartWriter::create(dir, "cond-stress", "yes-tok", "2024-06-01", "yes")?;
+    let base = 1_700_000_000_000i64;
+    for i in 0..rows {
+        let ts = base + i as i64 * 1000;
+        writer.push(
+            i as i64,
+            ts * 1000,
+            "yes",
+            CapturedRow {
+                event_kind: "book".into(),
+                exchange_ts_ms: Some(ts),
+                condition_id: Some("cond-stress".into()),
+                token_id: Some("yes-tok".into()),
+                price_raw: None,
+                size_raw: None,
+                side: None,
+                source_hash: Some(format!("stress-{i}")),
+                best_bid_raw: None,
+                best_ask_raw: None,
+                bids_json: Some(r#"[{"price":"0.40","size":"100"}]"#.into()),
+                asks_json: Some(r#"[{"price":"0.42","size":"100"}]"#.into()),
+                tick_size_raw: Some("0.01".into()),
+                detail_raw: None,
+                raw_payload: "{}".into(),
+            },
+        );
+    }
+    writer.close("complete")?;
     Ok(())
 }
 

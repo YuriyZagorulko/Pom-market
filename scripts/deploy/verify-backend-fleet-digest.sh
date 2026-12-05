@@ -60,7 +60,7 @@ else
   PROJECT="${POM_COMPOSE_PROJECT:-${COMPOSE_PROJECT_NAME:-}}"
   PREFIX="${CONTAINER_PREFIX:-pom-market}"
   if [[ -n "$PROJECT" ]]; then
-    for svc in api worker migrate; do
+    for svc in api worker historical-replay-worker migrate; do
       n="$(discover_service "$PROJECT" "$svc" || true)"
       [[ -n "$n" ]] && NAMES+=("$n")
     done

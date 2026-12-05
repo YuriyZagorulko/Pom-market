@@ -20,7 +20,7 @@ if [ "$REQUIRE_GIT_SHA" = "1" ]; then
   fi
 fi
 
-bins="pom-api pom-worker pom-clob-capture"
+bins="pom-api pom-worker pom-historical-replay-worker pom-clob-capture"
 for b in $bins; do
   if [ ! -x "/usr/local/bin/$b" ]; then
     echo "backend-image-verify: missing executable /usr/local/bin/$b" >&2

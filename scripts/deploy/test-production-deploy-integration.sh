@@ -52,6 +52,7 @@ EOF
   "executables": {
     "pom-api": {"sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
     "pom-worker": {"sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+    "pom-historical-replay-worker": {"sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},
     "pom-clob-capture": {"sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
   }
 }

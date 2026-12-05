@@ -141,16 +141,12 @@ async fn main() -> anyhow::Result<()> {
     let gdsm_selection_gamma = cfg.gamma_host.clone();
     let gdsm_selection_data = cfg.data_api_host.clone();
     let gdsm_selection_every = Duration::from_secs(cfg.gdsm_selection_poll_seconds.max(15));
-    let replay_db = db.clone();
+    let lab_db = db.clone();
     tokio::spawn(async move {
         loop {
-            let pool = replay_db.pool().await;
-            if let Err(err) = pommarket::historical_replay::tick_replay_runs(&pool).await {
-                refresh_if_transient(&replay_db, &err).await;
-                tracing::warn!(error = %pommarket::security::redact(&err), "gdsm historical replay tick failed");
-            }
+            let pool = lab_db.pool().await;
             if let Err(err) = pommarket::strategy_lab::tick_strategy_lab_experiments(&pool).await {
-                refresh_if_transient(&replay_db, &err).await;
+                refresh_if_transient(&lab_db, &err).await;
                 tracing::warn!(error = %pommarket::security::redact(&err), "strategy lab orchestration tick failed");
             }
             sleep(Duration::from_secs(2)).await;

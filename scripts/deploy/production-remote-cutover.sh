@@ -183,6 +183,7 @@ fi
 
 recreate_backend_service api
 recreate_backend_service worker
+recreate_backend_service historical-replay-worker
 
 compose_capture() {
   docker compose -p "$CAPTURE_PROJECT" -f "$CAPTURE_COMPOSE" --env-file "$ENV_FILE" "$@"

@@ -89,6 +89,8 @@ services:
     command: ["pom-api"]
     restart: unless-stopped
     stop_grace_period: 30s
+    cpus: 1.5
+    mem_limit: 1536m
     expose:
       - "4321"
     env_file:
@@ -124,6 +126,8 @@ services:
     command: ["pom-worker"]
     restart: unless-stopped
     stop_grace_period: 45s
+    cpus: 2.0
+    mem_limit: 2048m
     env_file:
       - path: .env
         required: true
@@ -147,6 +151,43 @@ services:
         condition: service_completed_successfully
       api:
         condition: service_healthy
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    networks:
+      - internal
+
+  # GDSM Historical Replay — isolated from trading worker (Parquet + gdsm::step CPU).
+  historical-replay-worker:
+    <<: *pom_backend
+    command: ["pom-historical-replay-worker"]
+    restart: unless-stopped
+    stop_grace_period: 60s
+    cpus: 1.0
+    mem_limit: 1536m
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      POM_SKIP_STARTUP_MIGRATION: "true"
+      GDSM_REPLAY_MAX_CONCURRENT_JOBS: ${GDSM_REPLAY_MAX_CONCURRENT_JOBS:-2}
+      GDSM_REPLAY_MAX_EVENTS_PER_JOB: ${GDSM_REPLAY_MAX_EVENTS_PER_JOB:-12000000}
+      REPLAY_WORKER_DB_MAX_CONNECTIONS: ${REPLAY_WORKER_DB_MAX_CONNECTIONS:-3}
+      <<: *pom_capture_catalog_ro_env
+    volumes: *pom_capture_catalog_ro_volumes
+    healthcheck:
+      test: ["CMD-SHELL", "pom-historical-replay-worker --health-check || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     dns:
       - 1.1.1.1
       - 8.8.8.8

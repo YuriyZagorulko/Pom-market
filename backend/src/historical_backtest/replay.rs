@@ -21,9 +21,9 @@ use std::str::FromStr;
 use crate::clob_capture::parquet::load_part;
 use crate::clob_capture::SCHEMA_VERSION as CLOB_SCHEMA;
 
-const ARCHIVE_SCHEMA: &str = "capture-archive-1";
+pub(crate) const ARCHIVE_SCHEMA: &str = "capture-archive-1";
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReplayEvent {
     pub ts_ms: i64,
     pub ordinal: i64,
@@ -36,7 +36,7 @@ pub struct ReplayEvent {
     pub kind: ReplayKind,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ReplayKind {
     Book {
         bids: Vec<(Decimal, Decimal)>,
@@ -59,14 +59,20 @@ pub enum ReplayKind {
     },
 }
 
+pub fn cmp_events(left: &ReplayEvent, right: &ReplayEvent) -> std::cmp::Ordering {
+    left.ts_ms
+        .cmp(&right.ts_ms)
+        .then(left.ordinal.cmp(&right.ordinal))
+        .then(left.segment_sha.cmp(&right.segment_sha))
+        .then(left.row_index.cmp(&right.row_index))
+}
+
 pub fn sort_events(events: &mut [ReplayEvent]) {
-    events.sort_by(|left, right| {
-        left.ts_ms
-            .cmp(&right.ts_ms)
-            .then(left.ordinal.cmp(&right.ordinal))
-            .then(left.segment_sha.cmp(&right.segment_sha))
-            .then(left.row_index.cmp(&right.row_index))
-    });
+    events.sort_by(cmp_events);
+}
+
+pub(crate) fn keep_event(event: &ReplayEvent, filter: &EventFilter) -> bool {
+    keep(event, filter)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -75,6 +81,17 @@ pub struct EventFilter {
     pub to_ms: Option<i64>,
     pub conditions: Vec<String>,
     pub providers: Vec<String>,
+}
+
+pub fn load_segment_events(path: &Path, filter: &EventFilter) -> Result<Vec<ReplayEvent>, String> {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("parquet") {
+        return Ok(Vec::new());
+    }
+    let sha = crate::clob_capture::parquet::file_sha256(path).unwrap_or_default();
+    let mut rows = read_parquet(path, &sha)?;
+    rows.retain(|event| keep(event, filter));
+    sort_events(&mut rows);
+    Ok(rows)
 }
 
 pub fn load_events(root: &Path, filter: &EventFilter) -> Result<Vec<ReplayEvent>, String> {
@@ -190,7 +207,7 @@ fn read_parquet(path: &Path, sha: &str) -> Result<Vec<ReplayEvent>, String> {
     read_archive(path, sha)
 }
 
-fn clob_event(
+pub(crate) fn clob_event(
     sha: &str,
     index: u32,
     ordinal: i64,
@@ -241,6 +258,219 @@ fn clob_event(
         dataset: "l2_capture".into(),
         kind,
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParquetSegmentFormat {
+    Clob,
+    Archive,
+}
+
+pub(crate) fn parquet_segment_format(schema: &arrow_schema::Schema) -> ParquetSegmentFormat {
+    if schema
+        .fields()
+        .iter()
+        .any(|field| field.name() == "connection_session_id")
+    {
+        ParquetSegmentFormat::Clob
+    } else {
+        ParquetSegmentFormat::Archive
+    }
+}
+
+pub(crate) fn events_from_clob_batch(
+    batch: &arrow_array::RecordBatch,
+    sha: &str,
+    start_row_index: u32,
+) -> Result<Vec<ReplayEvent>, String> {
+    if let Ok(rows) = decode_clob_stored_batch(batch) {
+        let mut events = Vec::new();
+        for (offset, row) in rows.into_iter().enumerate() {
+            let index = start_row_index + offset as u32;
+            if let Some(event) =
+                clob_event(sha, index, row.ordinal, row.received_at_us, row.row)
+            {
+                events.push(event);
+            }
+        }
+        return Ok(events);
+    }
+    Err("clob batch decode failed".into())
+}
+
+fn decode_clob_stored_batch(
+    batch: &arrow_array::RecordBatch,
+) -> Result<Vec<crate::clob_capture::parquet::PartRow>, String> {
+    use arrow_array::StringArray;
+    let ordinal = batch
+        .column_by_name("receive_ordinal")
+        .ok_or("missing receive_ordinal")?
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("receive_ordinal type")?;
+    let ts = batch
+        .column_by_name("exchange_ts_ms")
+        .ok_or("missing exchange_ts_ms")?
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("exchange_ts_ms type")?;
+    let received = batch
+        .column_by_name("received_at_us")
+        .ok_or("missing received_at_us")?
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("received_at_us type")?;
+    let session = batch
+        .column_by_name("connection_session_id")
+        .ok_or("missing connection_session_id")?
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or("connection_session_id type")?;
+    let kind = batch
+        .column_by_name("event_kind")
+        .ok_or("missing event_kind")?
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or("event_kind type")?;
+    let text = |name: &str| -> Result<StringArray, String> {
+        Ok(batch
+            .column_by_name(name)
+            .ok_or_else(|| format!("missing {name}"))?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| format!("{name} type"))?
+            .clone())
+    };
+    let condition = text("condition_id")?;
+    let token = text("token_id")?;
+    let price = text("price_raw")?;
+    let size = text("size_raw")?;
+    let side = text("side")?;
+    let hash = text("source_event_hash")?;
+    let bid = text("best_bid_raw")?;
+    let ask = text("best_ask_raw")?;
+    let bids = text("bids_json")?;
+    let asks = text("asks_json")?;
+    let tick = text("tick_size_raw")?;
+    let detail = text("detail_raw")?;
+    let raw = text("raw_payload")?;
+    let cell = |column: &StringArray, i: usize| {
+        (!column.is_null(i)).then(|| column.value(i).to_string())
+    };
+    let mut rows = Vec::with_capacity(batch.num_rows());
+    for i in 0..batch.num_rows() {
+        rows.push(crate::clob_capture::parquet::PartRow {
+            ordinal: if ordinal.is_null(i) {
+                i as i64
+            } else {
+                ordinal.value(i)
+            },
+            received_at_us: if received.is_null(i) {
+                0
+            } else {
+                received.value(i)
+            },
+            session_id: if session.is_null(i) {
+                String::new()
+            } else {
+                session.value(i).to_string()
+            },
+            row: crate::clob_capture::CapturedRow {
+                event_kind: if kind.is_null(i) {
+                    String::new()
+                } else {
+                    kind.value(i).to_string()
+                },
+                exchange_ts_ms: if ts.is_null(i) {
+                    None
+                } else {
+                    Some(ts.value(i))
+                },
+                condition_id: cell(&condition, i),
+                token_id: cell(&token, i),
+                price_raw: cell(&price, i),
+                size_raw: cell(&size, i),
+                side: cell(&side, i),
+                source_hash: cell(&hash, i),
+                best_bid_raw: cell(&bid, i),
+                best_ask_raw: cell(&ask, i),
+                bids_json: cell(&bids, i),
+                asks_json: cell(&asks, i),
+                tick_size_raw: cell(&tick, i),
+                detail_raw: cell(&detail, i),
+                raw_payload: cell(&raw, i).unwrap_or_else(|| "{}".into()),
+            },
+        });
+    }
+    Ok(rows)
+}
+
+pub(crate) fn events_from_archive_batch(
+    batch: &arrow_array::RecordBatch,
+    sha: &str,
+    row_in_file: &mut u32,
+) -> Result<Vec<ReplayEvent>, String> {
+    let schema = text_col(batch, "schema_version");
+    let schema_name = cell(&schema, 0).unwrap_or("");
+    if schema_name != ARCHIVE_SCHEMA && schema_name != CLOB_SCHEMA {
+        return Err("parquet schema is not a capture archive".into());
+    }
+    let ordinal = i64_col(batch, "receive_ordinal");
+    let source_ts = i64_col(batch, "source_ts_ms");
+    let received = i64_col(batch, "received_at_us");
+    let kind = text_col(batch, "event_kind");
+    let provider = text_col(batch, "provider");
+    let dataset = text_col(batch, "dataset");
+    let condition = text_col(batch, "condition_id");
+    let token = text_col(batch, "token_id");
+    let trade_id = text_col(batch, "trade_id");
+    let dedup = text_col(batch, "dedup_key");
+    let normalized = text_col(batch, "normalized_json");
+    let mut events = Vec::new();
+    for row in 0..batch.num_rows() {
+        let ts_ms = cell_i64(&source_ts, row)
+            .or_else(|| cell_i64(&received, row).map(|us| us / 1000))
+            .unwrap_or(0);
+        let body: Value =
+            serde_json::from_str(cell(&normalized, row).unwrap_or("{}")).unwrap_or(Value::Null);
+        let event_kind = cell(&kind, row).unwrap_or("");
+        let parsed = if event_kind == "gap" {
+            Some(ReplayKind::Gap {
+                reason: text_of(&body, &["reason"]).unwrap_or_else(|| "gap".into()),
+            })
+        } else if let (Some(price), Some(size)) = (
+            decimal_of(body.get("price")),
+            decimal_of(body.get("size")).or_else(|| decimal_of(body.get("size_shares"))),
+        ) {
+            Some(ReplayKind::Trade {
+                id: cell(&trade_id, row)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| cell(&dedup, row).map(str::to_string))
+                    .unwrap_or_else(|| format!("{sha}:{row_in_file}")),
+                price,
+                size,
+                aggressor_sell: is_sell(&text_of(&body, &["side"]).unwrap_or_default()),
+            })
+        } else {
+            None
+        };
+        if let Some(kind) = parsed {
+            events.push(ReplayEvent {
+                ts_ms,
+                ordinal: cell_i64(&ordinal, row).unwrap_or(*row_in_file as i64),
+                segment_sha: sha.into(),
+                row_index: *row_in_file,
+                condition_id: cell(&condition, row).unwrap_or("").to_string(),
+                token_id: cell(&token, row).unwrap_or("").to_string(),
+                provider: cell(&provider, row).unwrap_or("").to_string(),
+                dataset: cell(&dataset, row).unwrap_or("").to_string(),
+                kind,
+            });
+        }
+        *row_in_file += 1;
+    }
+    Ok(events)
 }
 
 fn read_archive(path: &Path, sha: &str) -> Result<Vec<ReplayEvent>, String> {
