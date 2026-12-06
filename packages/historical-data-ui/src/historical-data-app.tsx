@@ -4,6 +4,7 @@ import Link from "next/link";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { errorText, formatCatalogLoadError } from "./catalog-load-error";
+import { IntegrityPanel } from "./integrity-panel";
 import { canStartRecording, startRecordingLabel } from "./recording-controls";
 
 import "./historical-data.css";
@@ -165,7 +166,7 @@ function fmtTime(iso?: string | null) {
 
 export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; client: HistoricalClient }) {
   const isAdmin = mode === "admin";
-  const [tab, setTab] = useState<"markets" | "storage" | "quality" | "audit">("markets");
+  const [tab, setTab] = useState<"markets" | "storage" | "quality" | "integrity" | "audit">("markets");
   const [audit, setAudit] = useState<AuditRow[]>([]);
   const [recordingEvents, setRecordingEvents] = useState<RecordingEventRow[]>([]);
   const [status, setStatus] = useState<Status | null>(null);
@@ -646,6 +647,9 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
         <button type="button" className={tab === "quality" ? "active" : "ghost"} onClick={() => setTab("quality")}>
           Quality
         </button>
+        <button type="button" className={tab === "integrity" ? "active" : "ghost"} onClick={() => setTab("integrity")}>
+          Integrity
+        </button>
         {isAdmin ? (
           <button type="button" className={tab === "audit" ? "active" : "ghost"} onClick={() => setTab("audit")}>
             Audit
@@ -799,6 +803,7 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
           Open the full <Link href="/historical-data/quality">Data Quality</Link> table.
         </p>
       ) : null}
+      {tab === "integrity" ? <IntegrityPanel client={client} /> : null}
       {tab === "storage" && storage ? (
         <article className="panel">
           <p>Path {storage.capture_dir}. Archive {storage.archive_bytes ?? 0} bytes across {storage.segment_count ?? 0} indexed segments.</p>

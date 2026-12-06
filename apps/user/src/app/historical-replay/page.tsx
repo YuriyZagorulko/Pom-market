@@ -31,6 +31,8 @@ import {
   formatDuration,
   formatEta,
   formatEventsLine,
+  formatHeartbeat,
+  formatIntegrityScope,
   formatRate,
   isRunStalled,
   progressPercent,
@@ -917,8 +919,15 @@ function ReplayRunDetails({ row, stalled }: { row: RunRow; stalled: boolean }) {
           value={p.last_checkpoint_at ? new Date(p.last_checkpoint_at).toLocaleString() : "—"}
         />
         {row.status === "running" ? (
-          <Metric label="Heartbeat" value={stalled ? "Stalled" : "Running"} />
+          <Metric
+            label="Heartbeat"
+            value={stalled ? "Stalled" : formatHeartbeat(p)}
+          />
         ) : null}
+        {p.current_operation ? (
+          <Metric label="Now" value={p.current_operation} />
+        ) : null}
+        <Metric label="Integrity scope" value={formatIntegrityScope(p)} />
       </div>
       {(row.error || p.error) && (
         <p className="warn" role="status">

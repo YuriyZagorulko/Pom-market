@@ -8,9 +8,15 @@ on:
       - main
     paths:
       - "backend/src/gdsm/**"
+      - "backend/src/historical_backtest/**"
+      - "backend/src/historical_data/**"
+      - "backend/src/historical_replay/**"
       - "backend/tests/gdsm_selection*.rs"
+      - "backend/tests/gdsm_replay*.rs"
+      - "backend/tests/historical_*.rs"
       - "backend/migrations/**"
       - "scripts/test-gdsm-selection-db.sh"
+      - "scripts/test-historical-replay-integrity-db.sh"
       - "scripts/ensure-test-databases.sh"
       - "scripts/lib/postgres-test-readiness.sh"
       - "scripts/ci/gdsm-db-validation-paths.txt"
@@ -18,9 +24,15 @@ on:
   pull_request:
     paths:
       - "backend/src/gdsm/**"
+      - "backend/src/historical_backtest/**"
+      - "backend/src/historical_data/**"
+      - "backend/src/historical_replay/**"
       - "backend/tests/gdsm_selection*.rs"
+      - "backend/tests/gdsm_replay*.rs"
+      - "backend/tests/historical_*.rs"
       - "backend/migrations/**"
       - "scripts/test-gdsm-selection-db.sh"
+      - "scripts/test-historical-replay-integrity-db.sh"
       - "scripts/ensure-test-databases.sh"
       - "scripts/lib/postgres-test-readiness.sh"
 

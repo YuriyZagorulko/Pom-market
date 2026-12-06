@@ -187,7 +187,22 @@ Quality dimensions:
 
 ## 9. Historical Replay
 
-**Tape loading:** `historical_backtest::load_events` walks confirmed Parquet under `CLOB_CAPTURE_DATA_DIR`.
+**Tape loading (production path):** the worker streams through `MergedReplayEvents` (`historical_backtest::streaming` + `merge_fanin` + `segment_stream`), one Parquet record batch at a time. `load_events` still exists for tests and legacy HTTP helpers, but it is **not** the worker path: it collects the whole tape in one `Vec`.
+
+**Segment identity:** `segment_stream::segment_identity(path)` returns the seal SHA-256 from the segment manifest (or a hash of the path for unsealed/synthetic files). Event tie-breaking and resume cursors use it, so replay never has to read a segment to learn its identity.
+
+### 9.1 Catalog Validation vs Integrity Check (mandatory split)
+
+| Operation | Scope | Allowed | Forbidden |
+|-----------|-------|---------|-----------|
+| **Catalog Validation** (every replay, `historical_backtest::catalog_validation`) | Only the selected markets/tokens/time window | Directory + HDD check, catalog index, market/token presence, file existence, Parquet footer + required columns, manifest/time-range sanity | SHA-256 of segments, decoding rows, walking the whole archive, loading events into memory |
+| **Check data integrity** (explicit, `historical_data::integrity`) | Whole archive | Walk every segment, streamed SHA-256, Parquet structure, seal comparison, stored per-file results | Running automatically on replay start |
+
+`refresh_catalog` is metadata-only: it reads segment manifests plus file size/mtime and derives market/token from the `condition=…/token=…` directory layout. It never decodes or hashes Parquet, and it is **not** an integrity check. Manifest seal hashes are trusted as the segment identity; verifying that the bytes still match is the integrity check's job.
+
+Progress invariant: `historical_backtest::archive_hash_probe()` must stay at zero for a replay. Tests assert this.
+
+When a segment cannot be opened or decoded during streaming, the error names the file, the requested markets and the time window (`StreamingSegmentReader::describe`), and the run fails instead of pretending the tape was complete.
 
 **Book semantics:** `ReplayKind::Gap` clears book; trading logic must not use stale depth until a new `book` snapshot (`apply_book`, `TokenBook.gap` in `execute.rs`).
 
@@ -195,13 +210,44 @@ Quality dimensions:
 
 | Mode | Behavior |
 |------|----------|
-| **Strict** | Abort if gap rows exist in selected window |
+| **Strict** | Abort if gap rows exist in selected window (catalog manifest gap counters) |
 | **Gap-Aware** (default) | Replay available segments; clear book on gap; resume after snapshot |
 | **Diagnostic** | Emphasize gap metrics / notes; minimal trading assumptions |
 
 After any gap, simulation must **not** trade on pre-gap book state. Resume only after sufficient fresh market state (typically full L2 snapshot per token).
 
 Incomplete tapes are valid for **analysis**, not for claiming uninterrupted live fidelity.
+
+### 9.2 Check data integrity (explicit operation)
+
+* **Queue:** `POST /api/v1/historical-data/integrity/check` (user or admin) → row in `historical_integrity_runs` with `status='queued'`. Idempotent while one is queued/running.
+* **Execute:** `pom-historical-replay-worker` runs `historical_data::integrity::run_integrity_worker_loop` in its **own task**, claiming the row with a worker-scoped lease (`worker_id` + `locked_at`). API and UI never scan the archive inside a request.
+* **Cancel:** `POST /api/v1/historical-data/integrity/{id}/cancel` sets `cancelled`; the scan sees it on its next heartbeat and stops.
+* **Results:** `historical_integrity_files` (path PK, bytes, modified_ms, sha256, seal_sha256, status, error, detail, run_id, checked_at) plus run totals on `historical_integrity_runs`.
+* **Reuse rule:** a stored row is reused only when **size and mtime still match** and its status is `ok`. Anything new or changed is hashed again; a leftover row for a purged file is deleted (`files_removed`). Existing rows never make a file "verified" on existence alone.
+* **Statuses:** `queued|running|completed|completed_with_errors|failed|cancelled`; per file `ok|corrupt|unreadable|changed_since_seal|missing`.
+* **Restart safety:** counters and file rows are persisted in batches (~100 files) and the lease is heartbeated every 2 s, so a restarted worker resumes and re-reads only files that still need it.
+* **UI:** `Integrity` tab in `@pom/historical-data-ui` — button, live status/progress/heartbeat, last successful full check, verified bytes/files, pending (new/changed) files, and the problem-file table. A check is **never** started automatically by a replay.
+* **Not used for replay gating:** replay uses Catalog Validation (§9.1). Integrity results are informational/operator-driven.
+
+### 9.3 Replay honours stored integrity verdicts (metadata only)
+
+Replay reads **only the stored verdict rows** for the segments it selected (`integrity::scoped_file_states` → one indexed query). It never hashes, never opens a file for this, and never runs a check.
+
+| Stored status for a scoped segment | Replay behavior |
+|---|---|
+| `corrupt`, `unreadable`, `changed_since_seal` | **Refused** — run fails with file, market, status and detail (`ScopedIntegrityGate::failure`); the API `/preflight` reports the same blockers before launch |
+| `ok` and `bytes`+`modified_ms` match the file | Counted as **verified** for this run |
+| `ok` but size/mtime moved, or no row at all | Counted as **unverified**; replay proceeds (a full check is not a prerequisite) |
+| Archive never checked | `integrity_archive_checked=false` in progress; replay proceeds |
+| `missing` | Handled by Catalog Validation (file existence), not by the gate |
+
+Progress exposes `integrity_verified_files`, `integrity_unverified_files`, `integrity_archive_checked` (preserved across batches by `merge_stored_progress`).
+
+**Reuse guarantee (accuracy boundary).** Skipping an unchanged file is an **optimisation, not proof**: it compares `st_size` and `st_mtime` truncated to **milliseconds**. A rewrite that keeps both values inside the same millisecond is indistinguishable and can be reported as reused. The authoritative comparison is the seal SHA-256 recorded when the capture closed the segment; a later full check recomputes the hash and reports `changed_since_seal`. UI text must say “matched size + mtime”, never “cryptographically verified”.
+
+Seal integrity on write: `PartWriter::close` fsyncs the temp file, reads the final bytes back, hashes them, renames, then `seal_segment` → `seal_verified` recomputes `file_sha256` on the renamed file and refuses to publish a manifest on mismatch. Archive datasets go through `seal_verified` the same way. So a manifest SHA-256 always describes the final on-disk Parquet content.
+
 
 ---
 
@@ -318,6 +364,10 @@ Use temp dirs for Parquet corruption tests — **never** prod mount paths.
 | Dual ops paths | Legacy shell up vs supervisor — avoid fighting `supervisor_desired` |
 | Recording events coverage | DB events from supervisor/API; not every drive lifecycle line mirrored yet |
 | Archive backfill datasets | Separate from CLOB socket; provenance via archive manifests |
+| Catalog gap gating | `MarketEntry.gaps` counts gap rows that carry a condition id (the launch gate); gaps sealed without a condition (CLOB capture) are reported as `MarketEntry.manifest_gaps` and drive strict-mode blocking, but do not change `backtest_ready` |
+| Legacy manifests without `books`/`trades` | L2 readiness for CLOB segments assumes `rows - gaps` book-backed rows when a manifest predates the per-kind counters |
+| Integrity results vs replay | Replay reads stored verdicts only (§9.3) to refuse known-damaged segments; it never hashes or re-checks, and an unchecked archive still replays |
+| Reuse accuracy | A rewrite that preserves both size and millisecond mtime is not detected by the reuse check; the seal hash comparison in a later full check is authoritative |
 
 When implementing new fault-tolerance features, update this table and the Change Log.
 
@@ -331,3 +381,5 @@ When implementing new fault-tolerance features, update this table and the Change
 | 2025-12-02 | Self-healing supervisor + fast reconcile | PG retry, status health, single drive reconcile, disk cache |
 | 2025-12-03 | Capture scope vs copy strategies | `desired_tokens()` is watchlist-only; `strategy_market_tokens()` for catalog; `sync_subscriptions` filters out of scope; Historical Markets API `scope=watchlist\|archive\|all` (default watchlist) |
 | 2026-12-04 | Production reliability | Stale supervisor PID lock is reclaimed. Production `compose up` is `--no-build --pull never` and forwards `POM_BACKEND_IMAGE`. API and worker use `ResilientDbPool`. HDD preflight still blocks capture start. |
+| 2026-12-06 | Replay no longer catalogs/hashes the HDD archive | `refresh_catalog` is metadata-only (manifest + path layout, no Parquet decode, no SHA-256); `segment_identity` replaces `file_sha256` for event tie-breaking, tape fingerprints and cursors; replay runs an explicit, scoped **Catalog Validation** stage with heartbeat/progress/cancel; the archive-wide **Check data integrity** operation, its tables, worker task, API and UI were added. |
+| 2026-12-06 | Replay honours stored integrity verdicts | Scoped query of `historical_integrity_files` blocks `corrupt`/`unreadable`/`changed_since_seal` segments (worker + `/preflight`), counts `ok`-with-matching-metadata as verified, and never requires a full check. Reuse is documented as a size+mtime optimisation, not a cryptographic guarantee. |

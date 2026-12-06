@@ -3,7 +3,14 @@
 backend/src/gdsm/**
 backend/tests/gdsm_selection*
 backend/migrations/**
+# The reusable DB job also runs the historical replay / integrity suites.
+backend/src/historical_replay/**
+backend/src/historical_data/**
+backend/src/historical_backtest/**
+backend/tests/historical_*
+backend/tests/gdsm_replay*
 scripts/test-gdsm-selection-db.sh
+scripts/test-historical-replay-integrity-db.sh
 scripts/ensure-test-databases.sh
 scripts/lib/postgres-test-readiness.sh
 scripts/ci/requires-gdsm-db-validation.sh

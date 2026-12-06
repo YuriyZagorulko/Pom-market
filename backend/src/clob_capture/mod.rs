@@ -30,7 +30,10 @@ pub use mount_guard::{
     is_mount_point, resolve_capture_dir, CAPTURE_GID, CAPTURE_UID, MARKER_NAME,
     PRODUCTION_DISK_UUID, PRODUCTION_HOST_DATA_DIR, PRODUCTION_HOST_MOUNT,
 };
-pub use recovery::{reconcile_capture, unrecoverable_outage, RecoveryGap, RecoveryReport};
+pub use recovery::{
+    manifest_path, reconcile_capture, unrecoverable_outage, RecoveryGap, RecoveryReport,
+    SegmentManifest,
+};
 pub use store::{
     add_watch, close_open_gaps, close_session, desired_tokens, finish_supervisor_operation, gaps,
     health, insert_gap, insert_segment, interrupt_capturing, open_gap_count, open_session,

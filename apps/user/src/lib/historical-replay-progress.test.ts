@@ -4,6 +4,9 @@ import {
   formatDuration,
   formatEta,
   formatEventsLine,
+  formatHeartbeat,
+  formatIntegrityScope,
+  heartbeatAgeSeconds,
   isRunStalled,
   progressPercent,
   runStatusLabel,
@@ -72,5 +75,30 @@ describe("historical-replay-progress", () => {
     expect(runStatusLabel("running", false)).toBe("running");
     expect(runStatusLabel("running", true)).toBe("stalled");
     expect(runStatusLabel("completed", false)).toBe("completed");
+  });
+
+  it("reports the real heartbeat age instead of implying activity", () => {
+    const now = Date.parse("2026-12-06T12:00:00.000Z");
+    expect(heartbeatAgeSeconds(undefined, now)).toBeNull();
+    expect(heartbeatAgeSeconds({ last_progress_at: "not a date" }, now)).toBeNull();
+    expect(
+      heartbeatAgeSeconds({ last_progress_at: "2026-12-06T11:59:45.000Z" }, now),
+    ).toBe(15);
+    expect(formatHeartbeat({ last_progress_at: "2026-12-06T11:59:45.000Z" }, now)).toBe(
+      "15s ago",
+    );
+    expect(formatHeartbeat(undefined, now)).toBe("—");
+  });
+
+  it("describes the integrity scope without claiming an unchecked archive", () => {
+    expect(formatIntegrityScope(undefined)).toBe("—");
+    expect(formatIntegrityScope({ integrity_archive_checked: false })).toBe("not checked");
+    expect(
+      formatIntegrityScope({
+        integrity_archive_checked: true,
+        integrity_verified_files: 118,
+        integrity_unverified_files: 2,
+      }),
+    ).toBe("118 verified · 2 unverified");
   });
 });

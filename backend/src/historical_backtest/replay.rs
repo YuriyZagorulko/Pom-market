@@ -83,17 +83,22 @@ pub struct EventFilter {
     pub providers: Vec<String>,
 }
 
+/// Read one segment in full (legacy helper: tests, tapes and small archives).
+///
+/// Production replay never calls this — it streams through `MergedReplayEvents` so the
+/// archive is never collected into one `Vec`.
 pub fn load_segment_events(path: &Path, filter: &EventFilter) -> Result<Vec<ReplayEvent>, String> {
     if path.extension().and_then(|ext| ext.to_str()) != Some("parquet") {
         return Ok(Vec::new());
     }
-    let sha = crate::clob_capture::parquet::file_sha256(path).unwrap_or_default();
+    let sha = super::segment_stream::segment_identity(path);
     let mut rows = read_parquet(path, &sha)?;
     rows.retain(|event| keep(event, filter));
     sort_events(&mut rows);
     Ok(rows)
 }
 
+/// Load every matching event into memory (legacy helper; not the worker path).
 pub fn load_events(root: &Path, filter: &EventFilter) -> Result<Vec<ReplayEvent>, String> {
     let mut files = Vec::new();
     walk(root, &mut files);
@@ -102,7 +107,7 @@ pub fn load_events(root: &Path, filter: &EventFilter) -> Result<Vec<ReplayEvent>
         if path.extension().and_then(|ext| ext.to_str()) != Some("parquet") {
             continue;
         }
-        let sha = crate::clob_capture::parquet::file_sha256(&path).unwrap_or_default();
+        let sha = super::segment_stream::segment_identity(&path);
         let mut rows = read_parquet(&path, &sha)?;
         rows.retain(|event| keep(event, filter));
         events.extend(rows);

@@ -5,6 +5,7 @@
 #[cfg(test)]
 mod audit;
 mod catalog;
+mod catalog_validation;
 mod execute;
 mod merge_fanin;
 mod merge_stats;
@@ -18,6 +19,10 @@ pub use catalog::{
     list_sorted_parquet_paths_for_filter, load_catalog, refresh_catalog,
     segment_entry_matches_filter, segment_shas_for_filter, Catalog, Contribution, MarketEntry,
     SegmentEntry, TokenEntry,
+};
+pub use catalog_validation::{
+    catalog_validation_probe, reset_catalog_validation_probe, validate_for_replay,
+    validate_for_replay_with_progress, validate_scope_paths, CatalogIssue, CatalogValidation,
 };
 pub use execute::{
     assumptions, catalog_period_overlaps_request, group_seconds, idempotency_key, preflight,
@@ -38,9 +43,23 @@ pub use replay_integrity::{
     assess_tape, on_gap_event, on_snapshot_after_gap, ReplayIntegrityMode, ReplayIntegrityReport,
 };
 pub use segment_stream::tape_fingerprint;
-pub use segment_stream::{list_sorted_parquet_paths, EventOrderKey, StreamBudget, TapeCursor};
+pub use segment_stream::{
+    list_sorted_parquet_paths, segment_identity, EventOrderKey, StreamBudget, TapeCursor,
+};
 pub use store::{find_by_fingerprint, finish_run, get_run, list_runs, start_run, HistoricalRunRow};
 pub use streaming::{
     reset_tape_scan_probe, scan_tape_metrics, scan_tape_metrics_with_progress, tape_scan_probe,
     FallibleMerge, MergedReplayEvents, TapeScanMetrics, TapeScanProgress,
 };
+
+/// `(files hashed, bytes hashed)` for the capture archive since the last reset.
+///
+/// A replay must leave this at zero: only the explicit integrity check is allowed to
+/// read whole segments for a checksum.
+pub fn archive_hash_probe() -> (u64, u64) {
+    crate::clob_capture::parquet::hash_probe()
+}
+
+pub fn reset_archive_hash_probe() {
+    crate::clob_capture::parquet::reset_hash_probe();
+}

@@ -215,6 +215,21 @@ jobs:
             .deploy/pom-market-backend-image.tar
           retention-days: 90
 
+  backend-unit-tests:
+    name: Backend unit tests (lib)
+    needs: resolve-release-source
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.publish_only != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-release-source.outputs.sha_full }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run backend unit tests
+        # No database required: catalog validation, streaming merge, progress and the
+        # integrity scan/gate tests all run against temp directories.
+        run: cargo test --locked --lib --manifest-path backend/Cargo.toml
+
   gdsm-db-validation:
     name: GDSM DB validation
     needs:
@@ -242,6 +257,7 @@ jobs:
     needs:
       - resolve-release-source
       - qualified-build
+      - backend-unit-tests
       - detect-gdsm-db-validation
       - gdsm-db-validation
     if: >
@@ -256,11 +272,18 @@ jobs:
           github.event_name == 'push'
           && github.ref == 'refs/heads/main'
           && needs.qualified-build.result == 'success'
+          && needs.backend-unit-tests.result == 'success'
         )
         || (
           github.event_name == 'workflow_dispatch'
           && github.event.inputs.publish_registry == 'true'
-          && (needs.qualified-build.result == 'success' || github.event.inputs.publish_only == 'true')
+          && (
+            (
+              needs.qualified-build.result == 'success'
+              && needs.backend-unit-tests.result == 'success'
+            )
+            || github.event.inputs.publish_only == 'true'
+          )
         )
       )
     runs-on: ubuntu-latest

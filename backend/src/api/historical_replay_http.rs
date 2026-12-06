@@ -94,6 +94,7 @@ async fn datasets(
                 "events": entry.events,
                 "segments": entry.segments,
                 "gaps": entry.gaps,
+                "manifest_gaps": entry.manifest_gaps,
                 "min_ts_ms": entry.min_ts_ms,
                 "max_ts_ms": entry.max_ts_ms,
                 "l2_ready": entry.l2_ready,
@@ -137,18 +138,106 @@ async fn check(
 ) -> Result<Json<Value>, ApiError> {
     let _user = require_user(&state, &headers, Some("user"))?;
     let dir = capture_dir().map_err(bad)?;
-    let catalog = crate::historical_backtest::load_catalog(&dir);
     let markets = specs(&body.markets)?;
     let coverage = Coverage {
         from_ms: body.from_ms,
         to_ms: body.to_ms,
     };
-    Ok(Json(json!(preflight(
-        &catalog,
-        &markets,
-        &body.sources,
-        &coverage
-    ))))
+    let mut filter = EventFilter::default();
+    filter.from_ms = body.from_ms;
+    filter.to_ms = body.to_ms;
+    filter.conditions = markets
+        .iter()
+        .map(|market| market.condition_id.clone())
+        .collect();
+    if !body.sources.is_empty() {
+        filter.providers = body
+            .sources
+            .iter()
+            .filter_map(|source| source.split('/').next().map(str::to_string))
+            .collect();
+    }
+    // Replay-scoped validation: metadata + Parquet headers for the selected
+    // markets/window only. Nothing is hashed and the archive is not walked.
+    let validation_dir = dir.clone();
+    let validation_markets = markets.clone();
+    let validation = tokio::task::spawn_blocking(move || {
+        let catalog = crate::historical_backtest::load_catalog(&validation_dir);
+        crate::historical_backtest::validate_for_replay(
+            &validation_dir,
+            &catalog,
+            &filter,
+            &validation_markets,
+        )
+    })
+    .await
+    .map_err(|err| bad(err.to_string()))?;
+    let catalog = crate::historical_backtest::load_catalog(&dir);
+    let mut preflight = preflight(&catalog, &markets, &body.sources, &coverage);
+    if !validation.ready {
+        preflight.ready = false;
+        preflight.reasons.push(validation.failure_summary());
+    }
+    // Stored integrity verdicts for the same scope: a segment the archive already knows
+    // to be damaged must be visible here, before a run is queued. No hashing involved.
+    let mut integrity_value = json!(null);
+    if validation.ready {
+        let paths: Vec<String> = validation
+            .scoped_meta
+            .iter()
+            .map(|meta| meta.path.clone())
+            .collect();
+        let states =
+            crate::historical_data::integrity::scoped_file_states(&state.pool.get(), &paths)
+                .await
+                .map_err(bad)?;
+        let mut scope_gate = if states.archive_ever_checked {
+            crate::historical_data::integrity::evaluate_scoped_files(
+                &validation.scoped_meta,
+                &states.files,
+            )
+        } else {
+            crate::historical_data::integrity::ScopedIntegrityGate::not_checked()
+        };
+        if !scope_gate.passes() {
+            let mut market_by_path: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for meta in &validation.scoped_meta {
+                if let Some(segment) = catalog.segments.get(&meta.path) {
+                    if let Some(contribution) = segment.contributions.first() {
+                        market_by_path
+                            .entry(meta.path.clone())
+                            .or_insert_with(|| contribution.condition_id.clone());
+                    }
+                }
+            }
+            scope_gate.annotate_markets(&market_by_path);
+            preflight.ready = false;
+            preflight.reasons.push(scope_gate.failure());
+        }
+        integrity_value = json!({
+            "archive_checked": !scope_gate.never_checked,
+            "verified_files": scope_gate.verified,
+            "unverified_files": scope_gate.unverified,
+            "blocked": scope_gate.blocked.len(),
+            "blockers": scope_gate
+                .blocked
+                .iter()
+                .map(|blocker| json!({
+                    "path": blocker.path,
+                    "market": blocker.market,
+                    "status": blocker.status,
+                    "detail": blocker.detail,
+                }))
+                .collect::<Vec<_>>(),
+        });
+    }
+    let mut value = json!(preflight);
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("catalog_validation".into(), validation.to_json());
+        obj.insert("integrity".into(), integrity_value);
+    }
+    Ok(Json(value))
 }
 
 #[derive(Deserialize)]

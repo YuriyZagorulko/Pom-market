@@ -1,6 +1,6 @@
 //! Historical GDSM replay execution (dedicated worker process only).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -21,9 +21,10 @@ use crate::gdsm::{paper_10k, GdsmConfig, QuoteMode, SimMode};
 use crate::historical_backtest::FanInPrepSnapshot;
 use crate::historical_backtest::{
     list_sorted_parquet_paths_for_filter, load_catalog, run_gdsm_streaming,
-    scan_tape_metrics_with_progress, tape_fingerprint, EventFilter, FallibleMerge,
-    FanInPrepListener, MarketSpec, MergedReplayEvents, ReplayIntegrityMode, Resume, RunSpec,
-    StepAuditEnvelope, StreamBudget, TapeScanMetrics, TapeScanProgress, REPLAY_PREP_CANCELLED,
+    scan_tape_metrics_with_progress, tape_fingerprint, Catalog, CatalogValidation, EventFilter,
+    FallibleMerge, FanInPrepListener, MarketSpec, MergedReplayEvents, ReplayIntegrityMode, Resume,
+    RunSpec, StepAuditEnvelope, StreamBudget, TapeScanMetrics, TapeScanProgress,
+    REPLAY_PREP_CANCELLED,
 };
 use crate::historical_replay::limits::{count_active_replay_jobs, ReplayLimits};
 use crate::historical_replay::progress::{
@@ -188,9 +189,10 @@ fn capture_dir() -> Result<PathBuf, String> {
     crate::clob_capture::resolve_capture_dir(None)
 }
 
-fn estimate_catalog_events(dir: &PathBuf, filter: &EventFilter) -> Result<u64, String> {
-    let catalog = load_catalog(dir);
-    let set: std::collections::BTreeSet<_> = filter.conditions.iter().cloned().collect();
+/// Events the catalog attributes to this replay scope. Metadata only: this is scale,
+/// never a measured denominator (progress marks it as an estimate).
+fn estimate_events_for(catalog: &Catalog, filter: &EventFilter) -> u64 {
+    let set: BTreeSet<_> = filter.conditions.iter().cloned().collect();
     let mut total = 0u64;
     for market in catalog.markets.values() {
         if !set.is_empty() && !set.contains(&market.condition_id) {
@@ -208,32 +210,31 @@ fn estimate_catalog_events(dir: &PathBuf, filter: &EventFilter) -> Result<u64, S
         }
         total = total.saturating_add(market.events);
     }
-    Ok(total)
+    total
 }
 
-fn estimate_catalog_gaps(dir: &Path, filter: &EventFilter) -> u64 {
-    let catalog = load_catalog(dir);
+/// Gap rows sealed into the segments that cover this scope (manifest counters).
+fn estimate_catalog_gaps_for(catalog: &Catalog, filter: &EventFilter) -> u64 {
     let set: BTreeSet<_> = filter.conditions.iter().cloned().collect();
     catalog
         .markets
         .values()
         .filter(|market| set.is_empty() || set.contains(&market.condition_id))
-        .map(|market| market.gaps)
+        .map(|market| market.manifest_gaps)
         .sum()
 }
 
 fn catalog_tape_metrics(
-    dir: &Path,
+    catalog: &Catalog,
     filter: &EventFilter,
     chunks_total: u64,
-) -> Result<TapeScanMetrics, String> {
-    let events_total = estimate_catalog_events(&dir.to_path_buf(), filter)?;
-    Ok(TapeScanMetrics {
-        events_total,
+) -> TapeScanMetrics {
+    TapeScanMetrics {
+        events_total: estimate_events_for(catalog, filter),
         seconds_total: 0,
         chunks_total,
-        gaps_seen: estimate_catalog_gaps(dir, filter),
-    })
+        gaps_seen: estimate_catalog_gaps_for(catalog, filter),
+    }
 }
 
 fn replay_force_full_tape_scan() -> bool {
@@ -485,7 +486,7 @@ pub async fn resolve_tape_metrics(
     let catalog = load_catalog(dir);
     let use_catalog = catalog.indexed && !replay_force_full_tape_scan();
     if use_catalog {
-        let metrics = catalog_tape_metrics(dir, filter, chunks_total)?;
+        let metrics = catalog_tape_metrics(&catalog, filter, chunks_total);
         let progress = build_progress(&ProgressInput {
             status: "running".into(),
             current_stage: STAGE_CATALOG.into(),
@@ -606,6 +607,202 @@ fn tape_metrics_from_progress(progress: &Value) -> Option<TapeScanMetrics> {
     })
 }
 
+/// Run the replay-scoped catalog validation on a blocking thread.
+///
+/// The heartbeat and the stop request are handled by this async loop (2 s cadence,
+/// exactly like the tape scan), so a slow HDD cannot let the lease expire while the
+/// worker is still validating: `locked_at` is refreshed and real counters are published
+/// while the blocking task reads Parquet footers.
+#[allow(clippy::too_many_arguments)]
+async fn validate_catalog_scope(
+    pool: &PgPool,
+    run_id: Uuid,
+    worker_id: &str,
+    dir: &Path,
+    catalog: &Catalog,
+    filter: &EventFilter,
+    markets: &[MarketSpec],
+    claim_progress: &Value,
+    locked_at: Option<chrono::DateTime<Utc>>,
+    started_at: Option<chrono::DateTime<Utc>>,
+    limits: &ReplayLimits,
+    markets_total: u32,
+    check_parquet_headers: bool,
+) -> Result<CatalogValidation, String> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<(u64, u64)>();
+    let task_dir = dir.to_path_buf();
+    let task_catalog = catalog.clone();
+    let task_filter = filter.clone();
+    let task_markets = markets.to_vec();
+    let task_cancel = cancel.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        let sender = progress_tx;
+        crate::historical_backtest::validate_for_replay_with_progress(
+            &task_dir,
+            &task_catalog,
+            &task_filter,
+            &task_markets,
+            &|checked, total| {
+                let _ = sender.send((checked, total));
+            },
+            &|| task_cancel.load(Ordering::Relaxed),
+            check_parquet_headers,
+        )
+    });
+    tokio::pin!(handle);
+    let mut last = (0u64, 0u64);
+    loop {
+        tokio::select! {
+            snap = progress_rx.recv() => {
+                if let Some((checked, total)) = snap {
+                    last = (checked, total);
+                    let progress = catalog_stage_progress(checked, total, claim_progress, locked_at, started_at, limits, markets_total);
+                    let _ = store::update_running_progress(pool, run_id, worker_id, &progress).await;
+                } else {
+                    return (&mut handle).await.map_err(|err| err.to_string());
+                }
+            }
+            _ = sleep(Duration::from_secs(2)) => {
+                let _ = store::touch_lock(pool, run_id, worker_id).await;
+                let progress = catalog_stage_progress(last.0, last.1, claim_progress, locked_at, started_at, limits, markets_total);
+                let _ = store::update_running_progress(pool, run_id, worker_id, &progress).await;
+                if run_cancelled(pool, run_id).await? {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            res = &mut handle => {
+                return res.map_err(|err| err.to_string());
+            }
+        }
+    }
+}
+
+/// Progress for the catalog stage: real file counters, an explicitly estimated event
+/// total, and the heartbeat timestamp the UI shows.
+fn catalog_stage_progress(
+    checked: u64,
+    total: u64,
+    claim_progress: &Value,
+    locked_at: Option<chrono::DateTime<Utc>>,
+    started_at: Option<chrono::DateTime<Utc>>,
+    limits: &ReplayLimits,
+    markets_total: u32,
+) -> Value {
+    let input = ProgressInput {
+        status: "running".into(),
+        current_stage: STAGE_CATALOG.into(),
+        current_operation: Some(format!(
+            "Validating catalog scope: {checked}/{total} segment(s)"
+        )),
+        chunks_total: Some(total.max(checked)),
+        chunks_processed: checked,
+        markets_total: Some(markets_total),
+        partial: true,
+        memory_used_bytes: process_rss_bytes(),
+        memory_limit_bytes: Some(limits.memory_budget_bytes),
+        worker_locked_at: locked_at,
+        started_at,
+        last_progress_at: Some(Utc::now()),
+        ..ProgressInput::default()
+    };
+    merge_stored_progress(claim_progress, build_progress(&input))
+}
+
+/// Apply stored integrity verdicts to the segments this replay selected.
+///
+/// Replay never hashes here: it compares the stored per-file verdict with the size/mtime
+/// the catalog validation just observed. `corrupt`, `unreadable` and `changed_since_seal`
+/// block the run; anything without a matching verdict is simply *not verified* and the
+/// replay proceeds, because a full integrity check is not a prerequisite for replay.
+async fn integrity_gate_for_scope(
+    pool: &PgPool,
+    catalog: &Catalog,
+    validation: &CatalogValidation,
+) -> Result<crate::historical_data::integrity::ScopedIntegrityGate, String> {
+    let paths: Vec<String> = validation
+        .scoped_meta
+        .iter()
+        .map(|meta| meta.path.clone())
+        .collect();
+    let states = crate::historical_data::integrity::scoped_file_states(pool, &paths).await?;
+    if !states.archive_ever_checked {
+        return Ok(crate::historical_data::integrity::ScopedIntegrityGate::not_checked());
+    }
+    let mut gate = crate::historical_data::integrity::evaluate_scoped_files(
+        &validation.scoped_meta,
+        &states.files,
+    );
+    if !gate.passes() {
+        let mut market_by_path: HashMap<String, String> = HashMap::new();
+        for meta in &validation.scoped_meta {
+            if let Some(segment) = catalog.segments.get(&meta.path) {
+                if let Some(contribution) = segment.contributions.first() {
+                    market_by_path
+                        .entry(meta.path.clone())
+                        .or_insert_with(|| contribution.condition_id.clone());
+                }
+            }
+        }
+        gate.annotate_markets(&market_by_path);
+    }
+    Ok(gate)
+}
+
+/// Publish the catalog-validation result before preparation starts.
+#[allow(clippy::too_many_arguments)]
+async fn record_catalog_validation(
+    pool: &PgPool,
+    run_id: Uuid,
+    worker_id: &str,
+    validation: &CatalogValidation,
+    metrics: &TapeScanMetrics,
+    claim: &WorkerClaim,
+    locked_at: Option<chrono::DateTime<Utc>>,
+    started_at: Option<chrono::DateTime<Utc>>,
+    memory_limit_bytes: u64,
+    integrity: &crate::historical_data::integrity::ScopedIntegrityGate,
+) -> Result<(), String> {
+    let input = ProgressInput {
+        status: "running".into(),
+        current_stage: STAGE_CATALOG.into(),
+        current_operation: Some(format!(
+            "Validated {} segment(s) ({} bytes) for {} market(s) in {} ms",
+            validation.checked_files,
+            validation.scoped_bytes,
+            validation.markets_present,
+            validation.elapsed_ms
+        )),
+        events_total: Some(metrics.events_total),
+        events_total_is_estimate: true,
+        chunks_total: Some(metrics.chunks_total.max(validation.scoped_files)),
+        chunks_processed: validation.checked_files,
+        gaps: metrics.gaps_seen,
+        markets_total: Some(validation.markets_requested as u32),
+        markets_completed: Some(validation.markets_present as u32),
+        integrity_verified_files: Some(integrity.verified),
+        integrity_unverified_files: Some(integrity.unverified),
+        integrity_archive_checked: Some(!integrity.never_checked),
+        partial: true,
+        memory_used_bytes: process_rss_bytes(),
+        memory_limit_bytes: Some(memory_limit_bytes),
+        worker_locked_at: locked_at,
+        started_at,
+        last_progress_at: Some(Utc::now()),
+        ..ProgressInput::default()
+    };
+    let progress = merge_stored_progress(&claim.progress, build_progress(&input));
+    store::checkpoint_in_batch(pool, run_id, worker_id, &progress, claim.resume.as_ref()).await?;
+    if validation.warning_count() > 0 {
+        tracing::warn!(
+            run_id = %run_id,
+            warnings = validation.warning_count(),
+            "catalog validation finished with warnings"
+        );
+    }
+    Ok(())
+}
+
 fn playback_delay(cfg: &ReplayConfig, steps: usize, last_ts: i64, first_ts: i64) -> Duration {
     match cfg.playback_speed.as_deref().unwrap_or("max") {
         "realtime" => {
@@ -699,6 +896,16 @@ pub async fn run_replay_worker_loop(pool: PgPool) -> Result<(), String> {
         max_events = limits.max_events_per_job,
         "historical replay worker started"
     );
+    // "Check data integrity" is an explicit, archive-wide operation. It runs in its own
+    // task so a long HDD scan never delays a replay tick.
+    let integrity_pool = pool.clone();
+    let integrity_task = tokio::spawn(async move {
+        crate::historical_data::integrity::run_integrity_worker_loop(
+            integrity_pool,
+            Duration::from_secs(5),
+        )
+        .await
+    });
     loop {
         tokio::select! {
             _ = term.recv() => {
@@ -716,6 +923,7 @@ pub async fn run_replay_worker_loop(pool: PgPool) -> Result<(), String> {
             }
         }
     }
+    integrity_task.abort();
     Ok(())
 }
 
@@ -868,7 +1076,8 @@ async fn process_claim(
         .unwrap_or(BATCH_STEPS_DEFAULT)
         .min(limits.max_batch_steps);
     let dir = capture_dir()?;
-    let estimate = estimate_catalog_events(&dir, &filter)?;
+    let catalog = load_catalog(&dir);
+    let estimate = estimate_events_for(&catalog, &filter);
     if estimate > limits.max_events_per_job as u64 {
         return Err(format!(
             "replay catalog estimate {estimate} events exceeds limit {}",
@@ -878,29 +1087,121 @@ async fn process_claim(
     let max_events = Some(limits.max_events_per_job as u64);
     let budget = StreamBudget::from_limits(limits);
     limits.memory_ok()?;
-    let scoped_paths = list_sorted_parquet_paths_for_filter(&dir, &filter)?;
+
+    // Stage 1 — Catalog validation. Replay-scoped: only the selected markets/window.
+    // No hashing and no full-tree scan (see `historical_backtest::catalog_validation`).
+    let indexed = catalog.indexed && !catalog.segments.is_empty();
+    // A resumed batch re-checks the scope (mount, index, markets, files) but does not
+    // re-open every Parquet header again on each tick.
+    let resuming = claim
+        .resume
+        .as_ref()
+        .and_then(|value| value.get("next_step"))
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0)
+        > 0;
+    let validated = if indexed {
+        let validation = validate_catalog_scope(
+            pool,
+            run_id,
+            worker_id,
+            &dir,
+            &catalog,
+            &filter,
+            &spec.markets,
+            &claim.progress,
+            row.locked_at,
+            row.started_at,
+            limits,
+            markets_total,
+            !resuming,
+        )
+        .await?;
+        if !validation.ready {
+            return Err(format!(
+                "catalog validation failed: {}",
+                validation.failure_summary()
+            ));
+        }
+        Some(validation)
+    } else {
+        None
+    };
+    // Stage 1b — known-integrity gate. Stored verdicts only: no hashing, no file reads,
+    // and no requirement that a full integrity check has ever run.
+    let integrity_gate = match &validated {
+        Some(validation) => integrity_gate_for_scope(pool, &catalog, validation).await?,
+        None => crate::historical_data::integrity::ScopedIntegrityGate::not_checked(),
+    };
+    if !integrity_gate.passes() {
+        return Err(integrity_gate.failure());
+    }
+    if !integrity_gate.never_checked && integrity_gate.unverified > 0 {
+        tracing::info!(
+            run_id = %run_id,
+            verified = integrity_gate.verified,
+            unverified = integrity_gate.unverified,
+            "replay scope includes segments not verified by the last integrity check"
+        );
+    }
+    let scoped_paths = match &validated {
+        Some(validation) => validation.paths.clone(),
+        // No index: legacy path (opt-in walk + measured tape scan).
+        None => list_sorted_parquet_paths_for_filter(&dir, &filter)?,
+    };
     let tape_path_count = scoped_paths.len();
     if tape_path_count <= budget.max_merge_fan_in {
         budget.check_segment_open(tape_path_count)?;
     } else {
         budget.check_active_readers(budget.max_merge_fan_in)?;
     }
-    let metrics = resolve_tape_metrics(
-        pool,
-        run_id,
-        worker_id,
-        &dir,
-        &filter,
-        max_events,
-        budget.clone(),
-        tape_path_count as u64,
-        &claim.progress,
-        row.locked_at,
-        row.started_at,
-        limits,
-        markets_total,
-    )
-    .await?;
+    let metrics = match &validated {
+        Some(validation) if !replay_force_full_tape_scan() => {
+            match tape_metrics_from_progress(&claim.progress) {
+                Some(metrics) if metrics.seconds_total > 0 || metrics.events_total > 0 => metrics,
+                _ => {
+                    let metrics = TapeScanMetrics {
+                        events_total: estimate,
+                        seconds_total: 0,
+                        chunks_total: validation.scoped_files,
+                        gaps_seen: estimate_catalog_gaps_for(&catalog, &filter),
+                    };
+                    record_catalog_validation(
+                        pool,
+                        run_id,
+                        worker_id,
+                        validation,
+                        &metrics,
+                        &claim,
+                        row.locked_at,
+                        row.started_at,
+                        limits.memory_budget_bytes,
+                        &integrity_gate,
+                    )
+                    .await?;
+                    metrics
+                }
+            }
+        }
+        _ => {
+            resolve_tape_metrics(
+                pool,
+                run_id,
+                worker_id,
+                &dir,
+                &filter,
+                max_events,
+                budget.clone(),
+                tape_path_count as u64,
+                &claim.progress,
+                row.locked_at,
+                row.started_at,
+                limits,
+                markets_total,
+            )
+            .await?
+        }
+    };
     if spec.integrity_mode == ReplayIntegrityMode::Strict && metrics.gaps_seen > 0 {
         return Err(format!(
             "strict replay blocked: {} gap row(s) in selected range",
@@ -1167,6 +1468,9 @@ async fn process_claim(
         last_ts: last_journal_ts,
         markets_total: Some(markets_total),
         current_market_ts: last_journal_ts,
+        integrity_verified_files: Some(integrity_gate.verified),
+        integrity_unverified_files: Some(integrity_gate.unverified),
+        integrity_archive_checked: Some(!integrity_gate.never_checked),
         ..ProgressInput::default()
     });
     let mut progress = merge_stored_progress(&claim.progress, progress);

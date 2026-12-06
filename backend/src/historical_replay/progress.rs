@@ -57,6 +57,12 @@ pub struct ProgressInput {
     pub capital_available: Option<String>,
     pub current_market: Option<String>,
     pub current_market_ts: Option<i64>,
+    /// Segments whose stored `ok` verdict still matches their size + mtime.
+    pub integrity_verified_files: Option<u64>,
+    /// Segments with no verdict, or a verdict older than the file's metadata.
+    pub integrity_unverified_files: Option<u64>,
+    /// Whether the archive has ever been integrity-checked (replay never requires it).
+    pub integrity_archive_checked: Option<bool>,
 }
 
 pub fn build_progress(input: &ProgressInput) -> Value {
@@ -93,6 +99,9 @@ pub fn build_progress(input: &ProgressInput) -> Value {
         "capital_available": input.capital_available,
         "current_market": input.current_market,
         "current_market_ts": input.current_market_ts,
+        "integrity_verified_files": input.integrity_verified_files,
+        "integrity_unverified_files": input.integrity_unverified_files,
+        "integrity_archive_checked": input.integrity_archive_checked,
         "error": input.error,
         "partial": input.partial,
         "gaps": input.gaps,
@@ -183,6 +192,20 @@ pub fn merge_stored_progress(existing: &Value, built: Value) -> Value {
         if obj.get("total_steps").and_then(|v| v.as_i64()).is_none() {
             if let Some(v) = existing.get("total_steps") {
                 obj.insert("total_steps".into(), v.clone());
+            }
+        }
+        // Integrity scope counters describe the whole run, not one batch: a later
+        // snapshot that does not recompute them must not erase them.
+        for key in [
+            "integrity_verified_files",
+            "integrity_unverified_files",
+            "integrity_archive_checked",
+        ] {
+            let missing = obj.get(key).map(|value| value.is_null()).unwrap_or(true);
+            if missing {
+                if let Some(value) = existing.get(key) {
+                    obj.insert(key.into(), value.clone());
+                }
             }
         }
     }
@@ -296,6 +319,21 @@ mod tests {
         assert_eq!(merged["chunks_total"], 22_844);
         assert_eq!(merged["total_steps"], 86_400);
         assert_eq!(merged["events_processed"], 10);
+    }
+
+    #[test]
+    fn stored_integrity_scope_survives_a_snapshot_that_lost_it() {
+        let existing = json!({
+            "integrity_verified_files": 118,
+            "integrity_unverified_files": 2,
+            "integrity_archive_checked": true,
+        });
+        let mut next = input(STAGE_GDSM);
+        next.completed_steps = 5;
+        let merged = merge_stored_progress(&existing, build_progress(&next));
+        assert_eq!(merged["integrity_verified_files"], 118);
+        assert_eq!(merged["integrity_unverified_files"], 2);
+        assert_eq!(merged["integrity_archive_checked"], true);
     }
 
     #[test]

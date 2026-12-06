@@ -32,6 +32,9 @@ export type ReplayProgress = {
   capital_available?: string;
   current_market?: string;
   current_market_ts?: number;
+  integrity_verified_files?: number | null;
+  integrity_unverified_files?: number | null;
+  integrity_archive_checked?: boolean | null;
 };
 
 const STAGE_LABELS: Record<string, string> = {
@@ -117,6 +120,43 @@ export function formatRate(eventsPerSecond: number | null | undefined): string {
     return "—";
   }
   return `${eventsPerSecond.toFixed(1)} events/s`;
+}
+
+/**
+ * Seconds since the worker last wrote progress. The UI must show a real heartbeat time
+ * instead of implying activity: a long catalog validation or merge legitimately writes
+ * few counters, but the heartbeat keeps moving.
+ */
+export function heartbeatAgeSeconds(
+  p: ReplayProgress | undefined,
+  now: number = Date.now(),
+): number | null {
+  const stamp = p?.last_progress_at;
+  if (!stamp) return null;
+  const at = Date.parse(stamp);
+  if (!Number.isFinite(at)) return null;
+  return Math.max(0, Math.round((now - at) / 1000));
+}
+
+export function formatHeartbeat(
+  p: ReplayProgress | undefined,
+  now: number = Date.now(),
+): string {
+  const age = heartbeatAgeSeconds(p, now);
+  if (age == null) return "—";
+  return `${formatDuration(age)} ago`;
+}
+
+/**
+ * How many of the scoped segments have an integrity verdict that still matches.
+ * The archive is never required to have been checked: "not checked" is a valid state.
+ */
+export function formatIntegrityScope(p: ReplayProgress | undefined): string {
+  if (p?.integrity_archive_checked === false) return "not checked";
+  const verified = p?.integrity_verified_files;
+  const unverified = p?.integrity_unverified_files;
+  if (verified == null && unverified == null) return "—";
+  return `${verified ?? 0} verified · ${unverified ?? 0} unverified`;
 }
 
 /**

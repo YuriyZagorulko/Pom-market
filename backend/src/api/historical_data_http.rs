@@ -64,6 +64,106 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/historical-data/recording/events",
             get(recording_events),
         )
+        .route("/api/v1/historical-data/integrity", get(integrity_status))
+        .route(
+            "/api/v1/historical-data/integrity/check",
+            post(integrity_check),
+        )
+        .route(
+            "/api/v1/historical-data/integrity/files",
+            get(integrity_files),
+        )
+        .route(
+            "/api/v1/historical-data/integrity/{id}/cancel",
+            post(integrity_cancel),
+        )
+}
+
+/// Current state of the explicit archive integrity check (never starts one).
+async fn integrity_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_historical_reader(&state, &headers)?;
+    let dir = capture_dir()?;
+    let catalog = tokio::task::spawn_blocking(move || load_catalog(&dir))
+        .await
+        .map_err(internal)?;
+    let summary =
+        crate::historical_data::integrity::integrity_summary(
+            &state.pool.get(),
+            Some(user.id),
+            user.role(),
+            &catalog,
+        )
+        .await
+        .map_err(bad)?;
+    Ok(Json(summary))
+}
+
+/// Queue a full archive integrity check. Runs in the worker, never in this request.
+async fn integrity_check(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_historical_reader(&state, &headers)?;
+    let id = crate::historical_data::integrity::request_integrity_check(
+        &state.pool.get(),
+        Some(user.id),
+        user.role(),
+    )
+    .await
+    .map_err(bad)?;
+    Ok(Json(json!({
+        "id": id,
+        "status": "queued",
+        "queued": true,
+        "message": "Integrity check queued; it runs in the worker and reports progress here.",
+    })))
+}
+
+async fn integrity_cancel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_historical_reader(&state, &headers)?;
+    let cancelled = crate::historical_data::integrity::cancel_integrity_check(
+        &state.pool.get(),
+        Some(user.id),
+        user.role(),
+        id,
+    )
+    .await
+    .map_err(bad)?;
+    if !cancelled {
+        return Err(bad("integrity check is not queued or running"));
+    }
+    Ok(Json(json!({ "id": id, "status": "cancelled" })))
+}
+
+#[derive(Deserialize)]
+struct IntegrityFileParams {
+    problems_only: Option<bool>,
+    limit: Option<i64>,
+}
+
+async fn integrity_files(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<IntegrityFileParams>,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_historical_reader(&state, &headers)?;
+    let rows = crate::historical_data::integrity::list_integrity_files(
+        &state.pool.get(),
+        Some(user.id),
+        user.role(),
+        query.problems_only.unwrap_or(true),
+        query.limit.unwrap_or(100),
+    )
+    .await
+    .map_err(bad)?;
+    Ok(Json(json!({ "items": rows })))
 }
 
 #[derive(Deserialize)]

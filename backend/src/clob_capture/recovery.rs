@@ -25,6 +25,15 @@ pub struct SegmentManifest {
     pub data_end_ms: Option<i64>,
     #[serde(default)]
     pub fact_keys: Vec<String>,
+    /// Per-kind row counts recorded at seal time. The capture catalog uses them to
+    /// answer "does this segment contain L2 snapshots?" without decoding the Parquet,
+    /// so a replay never has to read the archive just to describe it.
+    #[serde(default)]
+    pub books: u64,
+    #[serde(default)]
+    pub deltas: u64,
+    #[serde(default)]
+    pub trades: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

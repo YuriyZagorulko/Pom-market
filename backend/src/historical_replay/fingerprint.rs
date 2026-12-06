@@ -56,6 +56,8 @@ mod tests {
                     min_ts_ms: Some(0),
                     max_ts_ms: Some(10_000),
                 }],
+                content_verified: false,
+                verified_at_ms: None,
             },
         );
         catalog.markets = BTreeMap::new();

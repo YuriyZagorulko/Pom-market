@@ -27,12 +27,16 @@ Quick map for agents. Normative rules live in [SKILL.md](./SKILL.md).
 | Recording events DB | `backend/src/historical_data/recording_events.rs` |
 | Supervisor HTTP client | `backend/src/historical_data/supervisor_client.rs` |
 | HTTP routes | `backend/src/api/historical_data_http.rs`, `clob_capture_http.rs` |
-| Catalog walk | `backend/src/historical_backtest/catalog.rs` |
+| Catalog (metadata-only index) | `backend/src/historical_backtest/catalog.rs` |
+| Replay-scoped catalog validation | `backend/src/historical_backtest/catalog_validation.rs` |
+| Explicit archive integrity check | `backend/src/historical_data/integrity.rs` |
+| Streaming segment reader / identity | `backend/src/historical_backtest/segment_stream.rs` |
 | Event tape + order | `backend/src/historical_backtest/replay.rs` |
 | Replay integrity modes | `backend/src/historical_backtest/replay_integrity.rs` |
 | GDSM on tape | `backend/src/historical_backtest/execute.rs` |
 | Historical replay worker | `backend/src/historical_replay/worker.rs` |
 | Shared Admin UI | `packages/historical-data-ui/src/historical-data-app.tsx` |
+| Integrity UI panel | `packages/historical-data-ui/src/integrity-panel.tsx` |
 | Admin pages | `apps/admin/src/app/historical-data/` |
 
 ---
@@ -97,6 +101,10 @@ Migrations (linear): `0044_clob_capture.sql`, `0051_historical_data_catalog.sql`
 | GET | `/api/v1/historical-data/quality` | Per-market gap/segment stats |
 | GET | `/api/v1/historical-data/recording/events` | Interruption/recovery timeline |
 | GET | `/api/v1/historical-data/audit` | Catalog ops audit |
+| GET | `/api/v1/historical-data/integrity` | Integrity summary: status, progress, last full check, pending files, problems |
+| POST | `/api/v1/historical-data/integrity/check` | Queue a full archive integrity check (runs in the worker) |
+| POST | `/api/v1/historical-data/integrity/{id}/cancel` | Cancel a queued/running check |
+| GET | `/api/v1/historical-data/integrity/files` | Problem files (`problems_only` default true, `limit`) |
 | GET/POST | `/api/v1/admin/clob-capture` | Lower-level capture settings |
 | * | `/api/v1/historical-replay/*` | Replay runs; config `replay_integrity_mode` |
 | * | `/api/v1/historical-backtests/*` | Batch backtests on archive |

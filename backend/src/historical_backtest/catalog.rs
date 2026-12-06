@@ -1,7 +1,10 @@
 //! Incremental catalog of sealed archive segments.
-//! Opening the catalog reads `catalog/index.json`. Parquet is hashed again when
-//! its size or modification time changes, or when the manifest SHA256 no longer
-//! matches the indexed seal. Checkpoints are not written.
+//!
+//! Opening the catalog reads `catalog/index.json`. Refreshing it reads only the
+//! segment **manifest** plus file metadata: no Parquet payload is decoded and no file
+//! is hashed. The `sha256` recorded in the index is the seal hash the capture wrote
+//! when it closed the segment; proving that the bytes on disk still match that seal is
+//! the job of the explicit integrity check, never of a replay.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -11,7 +14,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
-use super::replay::{load_events, EventFilter, ReplayKind};
+use super::replay::EventFilter;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct Catalog {
@@ -26,6 +29,7 @@ pub struct SegmentEntry {
     pub path: String,
     pub provider: String,
     pub dataset: String,
+    /// Seal hash from the segment manifest (never recomputed here).
     pub sha256: String,
     pub rows: u64,
     pub gaps: u64,
@@ -38,6 +42,11 @@ pub struct SegmentEntry {
     pub data_start_ms: Option<i64>,
     pub data_end_ms: Option<i64>,
     pub contributions: Vec<Contribution>,
+    /// Set by the integrity check once the on-disk bytes were proven to match `sha256`.
+    #[serde(default)]
+    pub content_verified: bool,
+    #[serde(default)]
+    pub verified_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -57,7 +66,12 @@ pub struct MarketEntry {
     pub condition_id: String,
     pub events: u64,
     pub segments: u64,
+    /// Gap rows that carry this market's condition id (the historical gate).
     pub gaps: u64,
+    /// Every gap row sealed into segments that touch this market, including rows the
+    /// capture writes without a condition id. Reported, never used to gate a launch.
+    #[serde(default)]
+    pub manifest_gaps: u64,
     pub min_ts_ms: Option<i64>,
     pub max_ts_ms: Option<i64>,
     pub providers: BTreeSet<String>,
@@ -233,9 +247,16 @@ pub fn refresh_catalog(root: &Path) -> Result<Catalog, String> {
     Ok(catalog)
 }
 
+/// Describe one sealed segment from its manifest and its path.
+///
+/// This never opens the Parquet: row counts, gap counts and the time span come from
+/// the manifest the capture wrote at seal time, and the market/token come from the
+/// directory layout (`condition=…/token=…`). A replay therefore cannot be slowed down
+/// by cataloguing the archive, and a plain refresh cannot be mistaken for an integrity
+/// check.
 fn inspect(
     manifest_path: &Path,
-    parquet: &Path,
+    _parquet: &Path,
     relative: &str,
     bytes: u64,
     modified_ms: i64,
@@ -243,71 +264,54 @@ fn inspect(
     let manifest = fs::read(manifest_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<ManifestFile>(&bytes).ok());
-    let sha = crate::clob_capture::parquet::file_sha256(parquet).unwrap_or_default();
-    let (provider, dataset) = provider_of(relative);
-    let confirmed = manifest
+    let sha = manifest
+        .as_ref()
+        .map(|item| item.sha256.to_ascii_lowercase())
+        .unwrap_or_default();
+    let sealed = manifest
         .as_ref()
         .is_some_and(|item| item.confirmed && item.status != "capturing");
-    let manifest_ok = manifest
-        .as_ref()
-        .is_some_and(|item| item.sha256 == sha && confirmed);
-    let events = if manifest_ok {
-        load_events(parquet.parent().unwrap_or(parquet), &EventFilter::default())
-            .unwrap_or_default()
+    let manifest_ok = sealed && is_sha256(&sha);
+    let (provider, dataset) = provider_of(relative);
+    let rows = manifest.as_ref().map(|item| item.rows).unwrap_or(0);
+    let gaps = manifest.as_ref().map(|item| item.gaps).unwrap_or(0);
+    let trades = manifest.as_ref().map(|item| item.trades).unwrap_or(0);
+    // Snapshot counts are recorded by current captures. Older manifests predate them;
+    // for the CLOB dataset every captured row is assumed to be book-backed, which is
+    // what the L2 readiness gate needs to stay truthful for legacy segments.
+    let books = match manifest.as_ref().map(|item| item.books).unwrap_or(0) {
+        0 if dataset == "l2_capture" => rows.saturating_sub(gaps),
+        books => books,
+    };
+    let (condition_id, token_id) = condition_token_of(relative);
+    let contributions = if manifest_ok && !condition_id.is_empty() {
+        vec![Contribution {
+            condition_id,
+            token_id,
+            events: rows,
+            books,
+            trades,
+            // Manifest gap rows are not attributed to a token, so they never inflate a
+            // market's gap gate; `MarketEntry.manifest_gaps` reports them instead.
+            gaps: 0,
+            min_ts_ms: manifest.as_ref().and_then(|item| item.data_start_ms),
+            max_ts_ms: manifest.as_ref().and_then(|item| item.data_end_ms),
+        }]
     } else {
         Vec::new()
     };
-    let mut grouped: BTreeMap<(String, String), Contribution> = BTreeMap::new();
-    for event in &events {
-        if !event.segment_sha.is_empty() && event.segment_sha != sha {
-            continue;
-        }
-        let entry = grouped
-            .entry((event.condition_id.clone(), event.token_id.clone()))
-            .or_insert(Contribution {
-                condition_id: event.condition_id.clone(),
-                token_id: event.token_id.clone(),
-                events: 0,
-                books: 0,
-                trades: 0,
-                gaps: 0,
-                min_ts_ms: None,
-                max_ts_ms: None,
-            });
-        entry.events += 1;
-        match &event.kind {
-            ReplayKind::Book { .. } | ReplayKind::Level { .. } => entry.books += 1,
-            ReplayKind::Trade { .. } => entry.trades += 1,
-            ReplayKind::Gap { .. } => entry.gaps += 1,
-        }
-        entry.min_ts_ms = Some(
-            entry
-                .min_ts_ms
-                .map(|ts| ts.min(event.ts_ms))
-                .unwrap_or(event.ts_ms),
-        );
-        entry.max_ts_ms = Some(
-            entry
-                .max_ts_ms
-                .map(|ts| ts.max(event.ts_ms))
-                .unwrap_or(event.ts_ms),
-        );
-    }
     SegmentEntry {
         path: relative.into(),
         provider,
         dataset,
         sha256: sha,
-        rows: manifest
-            .as_ref()
-            .map(|item| item.rows)
-            .unwrap_or(events.len() as u64),
-        gaps: manifest.as_ref().map(|item| item.gaps).unwrap_or(0),
+        rows,
+        gaps,
         status: manifest
             .as_ref()
             .map(|item| item.status.clone())
             .unwrap_or_else(|| "missing".into()),
-        confirmed,
+        confirmed: sealed,
         manifest_ok,
         schema: if relative.contains("dataset=l2_capture") {
             "clob-capture-1".into()
@@ -318,18 +322,24 @@ fn inspect(
         modified_ms,
         data_start_ms: manifest.as_ref().and_then(|item| item.data_start_ms),
         data_end_ms: manifest.as_ref().and_then(|item| item.data_end_ms),
-        contributions: grouped.into_values().collect(),
+        contributions,
+        content_verified: false,
+        verified_at_ms: None,
     }
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn fold(segments: &BTreeMap<String, SegmentEntry>) -> BTreeMap<String, MarketEntry> {
     let mut markets: BTreeMap<String, MarketEntry> = BTreeMap::new();
     for segment in segments.values().filter(|segment| segment.manifest_ok) {
-        let mut seen = BTreeSet::new();
         for item in &segment.contributions {
             if item.condition_id.is_empty() {
                 continue;
             }
+            let first_for_segment = !markets.contains_key(&item.condition_id);
             let market = markets
                 .entry(item.condition_id.clone())
                 .or_insert_with(|| MarketEntry {
@@ -337,8 +347,9 @@ fn fold(segments: &BTreeMap<String, SegmentEntry>) -> BTreeMap<String, MarketEnt
                     manifest_ok: true,
                     ..MarketEntry::default()
                 });
-            if seen.insert(item.condition_id.clone()) {
+            if first_for_segment {
                 market.segments += 1;
+                market.manifest_gaps = market.manifest_gaps.saturating_add(segment.gaps);
             }
             market.events += item.events;
             market.gaps += item.gaps;
@@ -398,6 +409,22 @@ fn provider_of(path: &str) -> (String, String) {
         }
     }
     (provider, dataset)
+}
+
+/// Market and token a segment belongs to, read from the capture directory layout
+/// (`…/condition=…/token=…/date=…/part-*.parquet`). No Parquet access.
+fn condition_token_of(path: &str) -> (String, String) {
+    let mut condition = String::new();
+    let mut token = String::new();
+    for part in path.split('/') {
+        if let Some(value) = part.strip_prefix("condition=") {
+            condition = value.into();
+        }
+        if let Some(value) = part.strip_prefix("token=") {
+            token = value.into();
+        }
+    }
+    (condition, token)
 }
 
 fn parquet_for(manifest: &Path) -> PathBuf {
@@ -462,6 +489,10 @@ struct ManifestFile {
     confirmed: bool,
     data_start_ms: Option<i64>,
     data_end_ms: Option<i64>,
+    #[serde(default)]
+    books: u64,
+    #[serde(default)]
+    trades: u64,
 }
 
 #[cfg(test)]
@@ -593,13 +624,22 @@ mod tests {
         let manifests = manifest_paths(&dir);
         let raw = fs::read_to_string(&manifests[0]).unwrap();
         let mut body: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        body["sha256"] = serde_json::Value::String("b".repeat(64));
+        let tampered = "b".repeat(64);
+        body["sha256"] = serde_json::Value::String(tampered.clone());
         fs::write(&manifests[0], body.to_string()).unwrap();
-        let broken = refresh_catalog(&dir).unwrap();
-        assert!(broken
-            .markets
-            .get("cond-hist")
-            .is_none_or(|market| !market.l2_ready));
+        // The catalog records the seal the manifest declares and never re-hashes the
+        // segment, so a rewritten seal changes the recorded identity but not the parsed
+        // metadata. Proving the bytes still match is the integrity check's job.
+        let resealed = refresh_catalog(&dir).unwrap();
+        assert_eq!(resealed.markets["cond-hist"].tokens.len(), 2);
+        assert_eq!(
+            resealed
+                .segments
+                .values()
+                .filter(|segment| segment.sha256 == tampered)
+                .count(),
+            1
+        );
         fs::write(&manifests[0], raw).unwrap();
         let restored = refresh_catalog(&dir).unwrap();
         assert!(restored.markets["cond-hist"].l2_ready);
@@ -609,6 +649,31 @@ mod tests {
             .markets
             .get("cond-hist")
             .is_none_or(|market| market.tokens.len() < 2));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn refresh_never_hashes_or_decodes_segments() {
+        let dir = std::env::temp_dir().join(format!("hist-nohash-{}", uuid::Uuid::new_v4()));
+        let mut yes =
+            PartWriter::create(&dir, "cond-hist", "yes-tok", "2023-11-14", "seg-yes").unwrap();
+        yes.push(1, 1, "seg-yes", book("yes-tok", 1_700_000_000_000));
+        yes.close("complete").unwrap();
+        let mut no =
+            PartWriter::create(&dir, "cond-hist", "no-tok", "2023-11-14", "seg-no").unwrap();
+        no.push(1, 1, "seg-no", book("no-tok", 1_700_000_000_000));
+        no.close("complete").unwrap();
+        crate::clob_capture::parquet::reset_thread_hash_probe();
+        let first = refresh_catalog(&dir).unwrap();
+        let (hash_calls, hash_bytes) = crate::clob_capture::parquet::thread_hash_probe();
+        assert_eq!(hash_calls, 0, "catalog refresh must not hash segments");
+        assert_eq!(hash_bytes, 0, "catalog refresh must not read whole files");
+        assert!(first.markets["cond-hist"].l2_ready);
+        assert_eq!(first.markets["cond-hist"].events, 2);
+        // A second refresh is incremental and equally silent.
+        refresh_catalog(&dir).unwrap();
+        let (hash_calls, _) = crate::clob_capture::parquet::thread_hash_probe();
+        assert_eq!(hash_calls, 0);
         let _ = fs::remove_dir_all(dir);
     }
 

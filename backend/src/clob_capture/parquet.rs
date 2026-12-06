@@ -212,6 +212,9 @@ impl PartWriter {
                     data_start_ms,
                     data_end_ms,
                     fact_keys,
+                    books: snapshots,
+                    deltas,
+                    trades,
                 },
             )?;
         }
@@ -400,9 +403,71 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// Counters for archive hashing. Replay must never move these: only the explicit
+/// "Check data integrity" operation is allowed to read whole segments for a checksum.
+static HASH_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HASH_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn hash_probe() -> (u64, u64) {
+    (
+        HASH_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        HASH_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+pub(crate) fn reset_hash_probe() {
+    HASH_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+    HASH_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per-thread counters, so a unit test can prove that the call it just made on this
+    /// thread did not hash anything even while other tests run in parallel. Test-only:
+    /// release builds keep no thread-local state on the hashing path.
+    static THREAD_HASH_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static THREAD_HASH_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn thread_hash_probe() -> (u64, u64) {
+    (
+        THREAD_HASH_CALLS.with(|cell| cell.get()),
+        THREAD_HASH_BYTES.with(|cell| cell.get()),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn reset_thread_hash_probe() {
+    THREAD_HASH_CALLS.with(|cell| cell.set(0));
+    THREAD_HASH_BYTES.with(|cell| cell.set(0));
+}
+
+/// SHA-256 of a file, streamed in 1 MiB chunks so a large segment never becomes one
+/// allocation. Used by segment sealing and by the explicit integrity check.
 pub(crate) fn file_sha256(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|err| err.to_string())?;
-    Ok(sha256_hex(&bytes))
+    use std::io::Read;
+    const CHUNK: usize = 1024 * 1024;
+    let mut file = File::open(path).map_err(|err| err.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; CHUNK];
+    let mut total = 0u64;
+    loop {
+        let read = file.read(&mut buffer).map_err(|err| err.to_string())?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        total = total.saturating_add(read as u64);
+    }
+    HASH_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    HASH_BYTES.fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    {
+        THREAD_HASH_CALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
+        THREAD_HASH_BYTES.with(|cell| cell.set(cell.get().saturating_add(total)));
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 #[derive(Clone, Debug)]
@@ -562,6 +627,51 @@ mod tests {
             detail_raw: None,
             raw_payload: r#"{"event_type":"book"}"#.into(),
         }
+    }
+
+    #[test]
+    fn the_seal_hashes_the_final_parquet_content() {
+        // A manifest SHA-256 must describe the bytes that are actually on disk after the
+        // rename, not an in-memory buffer that could still change.
+        let dir = std::env::temp_dir().join(format!("seal-final-{}", uuid::Uuid::new_v4()));
+        let mut writer = PartWriter::create(&dir, "cond-seal", "tok-seal", "2023-11-14", "seal")
+            .expect("writer");
+        writer.push(
+            1,
+            1_700_000_000_000_000,
+            "seal",
+            CapturedRow {
+                event_kind: "book".into(),
+                exchange_ts_ms: Some(1_700_000_000_000),
+                condition_id: Some("cond-seal".into()),
+                token_id: Some("tok-seal".into()),
+                price_raw: None,
+                size_raw: None,
+                side: None,
+                source_hash: None,
+                best_bid_raw: None,
+                best_ask_raw: None,
+                bids_json: Some("[{\"price\":\"0.40\",\"size\":\"10\"}]".into()),
+                asks_json: Some("[{\"price\":\"0.42\",\"size\":\"10\"}]".into()),
+                tick_size_raw: Some("0.01".into()),
+                detail_raw: None,
+                raw_payload: "{}".into(),
+            },
+        );
+        let closed = writer.close("complete").expect("sealed segment");
+        let on_disk = file_sha256(&closed.path).expect("hash final file");
+        assert_eq!(on_disk, closed.sha256, "close() must return the final hash");
+        let manifest: crate::clob_capture::recovery::SegmentManifest = serde_json::from_slice(
+            &std::fs::read(crate::clob_capture::manifest_path(&closed.path)).expect("manifest"),
+        )
+        .expect("manifest json");
+        assert_eq!(
+            manifest.sha256, on_disk,
+            "the sealed manifest must describe the final on-disk content"
+        );
+        assert_eq!(manifest.bytes, closed.bytes);
+        assert_eq!(manifest.books, 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -58,5 +58,8 @@ jobs:
       - name: User dashboard — Vitest
         run: pnpm --filter @pom/user test
 
+      - name: Historical Data UI — Vitest
+        run: pnpm --filter @pom/historical-data-ui test
+
       - name: User dashboard — TypeScript
         run: pnpm --filter @pom/user exec tsc --noEmit

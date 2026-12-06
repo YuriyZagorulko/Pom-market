@@ -104,19 +104,47 @@ impl StreamBudget {
 
 pub fn tape_fingerprint(paths: &[PathBuf], filter: &EventFilter) -> String {
     use sha2::{Digest, Sha256};
-    let mut shas: Vec<String> = paths
-        .iter()
-        .map(|path| crate::clob_capture::parquet::file_sha256(path).unwrap_or_default())
-        .collect();
-    shas.sort();
+    // Segment identity comes from the seal manifest, so fingerprinting a tape never
+    // reads (let alone hashes) the Parquet payloads.
+    let mut ids: Vec<String> = paths.iter().map(|path| segment_identity(path)).collect();
+    ids.sort();
     let body = serde_json::json!({
-        "segments": shas,
+        "segments": ids,
         "from_ms": filter.from_ms,
         "to_ms": filter.to_ms,
         "conditions": filter.conditions,
         "providers": filter.providers,
     });
     hex::encode(Sha256::digest(body.to_string().as_bytes()))
+}
+
+/// Stable identity of one archive segment.
+///
+/// For a sealed segment this is the SHA-256 the capture wrote into the manifest when it
+/// closed the file: a real content hash, obtained from a few hundred bytes of metadata.
+/// Unsealed or synthetic segments fall back to a hash of the path, which is still a
+/// deterministic identity and still avoids reading the payload.
+///
+/// Replay uses this for event tie-breaking and for the resume cursor, so it must never
+/// require the file contents.
+pub fn segment_identity(path: &Path) -> String {
+    if let Some(sha) = sealed_manifest_sha(path) {
+        return sha;
+    }
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(path.to_string_lossy().as_bytes()))
+}
+
+fn sealed_manifest_sha(path: &Path) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Seal {
+        sha256: String,
+    }
+    let manifest = crate::clob_capture::manifest_path(path);
+    let bytes = std::fs::read(manifest).ok()?;
+    let seal: Seal = serde_json::from_slice(&bytes).ok()?;
+    let sha = seal.sha256.to_ascii_lowercase();
+    (sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(sha)
 }
 
 pub struct StreamingSegmentReader {
@@ -140,14 +168,19 @@ impl StreamingSegmentReader {
         filter: &EventFilter,
         budget: StreamBudget,
     ) -> Result<Self, String> {
-        let sha = crate::clob_capture::parquet::file_sha256(&path).unwrap_or_default();
-        let file = File::open(&path).map_err(|err| err.to_string())?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|err| err.to_string())?;
+        // Identity only: never hash the payload here. A damaged segment is detected by
+        // the decoder below (or by the explicit integrity check), and reported with the
+        // file, market and requested window attached.
+        let sha = segment_identity(&path);
+        let file = File::open(&path)
+            .map_err(|err| format!("cannot open segment {}: {err}", path.display()))?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|err| format!("unreadable parquet {}: {err}", path.display()))?;
         let format = parquet_segment_format(builder.schema().as_ref());
         let batches = builder
             .with_batch_size(budget.max_batch_rows)
             .build()
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| format!("unreadable parquet {}: {err}", path.display()))?;
         record_reader_opened();
         Ok(Self {
             path,
@@ -241,15 +274,22 @@ impl StreamingSegmentReader {
         let Some(batch) = self.batches.next() else {
             return Ok(false);
         };
-        let batch = batch.map_err(|err| err.to_string())?;
+        let batch = batch.map_err(|err| {
+            format!(
+                "corrupt parquet row group in {}: {err}",
+                self.describe()
+            )
+        })?;
         self.budget.check_before_batch(batch.num_rows())?;
         let row_start = self.row_in_file;
+        let context = self.describe();
         let mut decoded = match self.format {
-            ParquetSegmentFormat::Clob => events_from_clob_batch(&batch, &self.sha, row_start)?,
+            ParquetSegmentFormat::Clob => events_from_clob_batch(&batch, &self.sha, row_start),
             ParquetSegmentFormat::Archive => {
-                events_from_archive_batch(&batch, &self.sha, &mut self.row_in_file)?
+                events_from_archive_batch(&batch, &self.sha, &mut self.row_in_file)
             }
-        };
+        }
+        .map_err(|err| format!("unreadable parquet rows in {context}: {err}"))?;
         if matches!(self.format, ParquetSegmentFormat::Clob) {
             self.row_in_file += batch.num_rows() as u32;
         }
@@ -260,6 +300,23 @@ impl StreamingSegmentReader {
         }
         drop(batch);
         Ok(!self.pending.is_empty())
+    }
+
+    /// Segment plus the requested markets/window, so a damaged file is never reported
+    /// as a nameless error.
+    pub fn describe(&self) -> String {
+        let markets = if self.filter.conditions.is_empty() {
+            "any market".to_string()
+        } else {
+            self.filter.conditions.join(",")
+        };
+        let window = match (self.filter.from_ms, self.filter.to_ms) {
+            (Some(from), Some(to)) => format!("{from}..{to} ms"),
+            (Some(from), None) => format!("from {from} ms"),
+            (None, Some(to)) => format!("until {to} ms"),
+            (None, None) => "whole archive".into(),
+        };
+        format!("{} [{markets}, {window}]", self.path.display())
     }
 }
 

@@ -357,8 +357,7 @@ impl FanInMergedReplay {
             paths
                 .iter()
                 .map(|path| SegmentPosition {
-                    segment_sha: crate::clob_capture::parquet::file_sha256(path)
-                        .unwrap_or_default(),
+                    segment_sha: super::segment_stream::segment_identity(path),
                     next_row_index: 0,
                     exhausted: false,
                 })
@@ -526,8 +525,7 @@ impl DirectMergedReplay {
             paths
                 .iter()
                 .map(|path| SegmentPosition {
-                    segment_sha: crate::clob_capture::parquet::file_sha256(path)
-                        .unwrap_or_default(),
+                    segment_sha: super::segment_stream::segment_identity(path),
                     next_row_index: 0,
                     exhausted: false,
                 })

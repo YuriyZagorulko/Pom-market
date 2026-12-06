@@ -585,6 +585,21 @@ impl ArchiveSegment {
                 data_start_ms: self.rows.iter().find_map(|row| row.source_ts_ms),
                 data_end_ms: self.rows.iter().rev().find_map(|row| row.source_ts_ms),
                 fact_keys: keys.clone(),
+                books: self
+                    .rows
+                    .iter()
+                    .filter(|row| row.event_kind == "book")
+                    .count() as u64,
+                deltas: self
+                    .rows
+                    .iter()
+                    .filter(|row| row.event_kind == "price_change")
+                    .count() as u64,
+                trades: self
+                    .rows
+                    .iter()
+                    .filter(|row| row.event_kind == "last_trade_price" || row.event_kind == "trade")
+                    .count() as u64,
             },
         ) {
             if !super::recovery::manifest_path(&self.final_path).is_file() {
