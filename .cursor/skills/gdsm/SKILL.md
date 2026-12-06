@@ -70,8 +70,8 @@ GDSM implements a **dual-sided accumulation** strategy on **binary Polymarket ma
 | 10. Merge | Auto on each step after fills | `merge_ready` → `merge_market` |
 | 11. Persist | Project capital columns + full `engine_state` | `save_locked`; journal rows for fills/merges/steps |
 | 12. Stop | Cancel resting orders | `POST .../stop` → `release_orders` |
-| 12b. Delete | Soft-delete paper strategy (list hides row; journal retained) | `DELETE /api/v1/gdsm/{id}` → `delete_strategy` (paper only; rejects while `capital.invested` or market shares remain; stops + `release_orders` + clears pending repricing; `deleted_at`) |
-| 13. UI | Poll detail | `GET /api/v1/gdsm/{id}` includes `strategy` + `journal` (last 200) + `diagnostics` (lifecycle, residual evaluation, mid vs executable marks) |
+| 12b. Delete | Soft-delete (archive) paper strategy | `DELETE /api/v1/gdsm/{id}` → `delete_strategy` (paper only; stops + `release_orders` for this strategy only + clears pending repricing + idles selection scan flags; sets `deleted_at`; **preserves** invested capital, inventory, fills, merges, journal). Active list hides row; `GET /api/v1/gdsm/archived` and `GET /api/v1/gdsm/archived/{id}` serve read-only archived detail. |
+| 13. UI | Poll detail | `GET /api/v1/gdsm/{id}` includes `strategy` + `journal` (last 200) + `diagnostics` (lifecycle, residual evaluation, mid vs executable marks). Archived strategies use `?archived=1` on the GDSM detail page and the archived list API. |
 
 **Partial fills:** `OrderStatus::Partial` / `Filled`; inventory updated only on accepted fills.
 
@@ -240,7 +240,9 @@ Registered in `gdsm_http::routes()`:
 | GET | `/api/v1/gdsm/profile` | default `paper_10k()` config |
 | POST | `/api/v1/gdsm/scan` | Gamma metadata scan (`scan_gamma`) |
 | POST | `/api/v1/gdsm/compare` | Replay mode comparison (`compare_modes`) |
-| GET/PATCH | `/api/v1/gdsm/{id}` | detail (`get_strategy` + journal) / patch |
+| GET/PATCH/DELETE | `/api/v1/gdsm/{id}` | detail / patch / soft-delete (archive) |
+| GET | `/api/v1/gdsm/archived` | user — archived strategy summaries |
+| GET | `/api/v1/gdsm/archived/{id}` | user — archived read-only detail + journal + diagnostics |
 | POST | `/api/v1/gdsm/{id}/start` | run paper |
 | POST | `/api/v1/gdsm/{id}/stop` | stop + release orders |
 | POST | `/api/v1/gdsm/{id}/markets` | add market |
@@ -369,10 +371,34 @@ See `docs/qa/CI_GDSM_DB_RELEASE_GATING.md` for path lists and troubleshooting.
 
 ---
 
+## 12. Historical Replay lifecycle (cross-reference)
+
+Historical Replay runs the **same `gdsm::step`** on recorded CLOB tape in
+`pom-historical-replay-worker`; it is paper-only and never sends orders. Full
+operational detail lives in **`docs/deployment/HISTORICAL_REPLAY_WORKER.md`**.
+What GDSM owners must keep in mind:
+
+| Aspect | Rule |
+|--------|------|
+| Ledger | Replay uses `gdsm_replay_runs` / `gdsm_replay_journal` / `gdsm_replay_decisions`. It does **not** touch `gdsm_strategies` or `strategy_capital_accounts` (see migration `0048_gdsm.sql`). |
+| Shared capital | One run = one engine = one wallet funded with the configured capital, across every selected market. Capital must not be replicated per market. |
+| Decisions | Decision semantics come from `gdsm::step`; a replay fix must never change trading rules to make a run "look" better. |
+| Submission | `POST /api/v1/historical-replay/launch` is idempotent on `config_fingerprint` + partial unique index (migration `0068`). Duplicate active submissions return the existing run. |
+| Status/progress | Stages: `queued` → `claiming` → `catalog_validation` → (`tape_metrics_scan`) → `dataset_preparation` → `engine_initialization` → `gdsm_execution` → `finalization`. Catalog totals are estimates (`events_total_is_estimate`) until measured counters replace them. |
+| Heartbeat | `locked_at` is renewed by an independent worker thread; a run is **stalled** only when that lease expires, never because a progress counter paused. |
+| Checkpoint/resume | A checkpoint is `EngineState` + report series + `next_step` + `gaps`/integrity + snapshot + `tape_cursor` anchored on the **last applied** event (grouping look-ahead is rewound). A cursor-positioned stream starts the step counter at `next_step`; a cursor whose fingerprint no longer matches forces a full-tape replay. Resumed runs must reproduce the continuous report exactly — `cargo test --test gdsm_historical_replay_recovery`. |
+| Cancellation | Stop/pause is polled during tape scan, fan-in preparation and between batches; a stopped run never enters engine initialization or GDSM execution. Partial journals are preserved. |
+| Tests | `cargo test --test gdsm_replay_config_idempotency -- --ignored`, `--test gdsm_replay_catalog_first -- --ignored`, `--test gdsm_replay_cancellation`, `--test gdsm_shared_capital_replay`, plus `apps/user` Vitest (`historical-replay-*.test.ts`, `historical-replay.page.test.tsx`). |
+| Docs sync | Changing replay stages, phases or idempotency rules means updating `docs/deployment/HISTORICAL_REPLAY_WORKER.md` and this table. |
+
+---
+
 ## Change Log
 
 | Date | Change | Reason |
 |------|--------|--------|
+| 2026-12-06 | Resume fidelity: absolute step indexing for cursor-positioned streams, look-ahead rewind in history/cursor checkpoints, fan-in cursor advancement by segment sha, gap/integrity counters carried in `Resume`, cursor-positioned-when-fingerprint-matches worker rule; frontend `next build` CI workflow | Interrupted-and-resumed replay diverged from continuous replay (lost fills) and reused audit step indices |
+| 2026-12-06 | Historical Replay reliability audit: fingerprint-based launch idempotency with DB unique index (`0068`), independent lease heartbeat thread, cancellation across scan/preparation, catalog-first metrics proof (`tape_scan_probe`), health model (`active`/`slow_but_healthy`/`stalled`/`worker_lost`), accurate progress counters, frontend double-submit + timeout reconciliation | `0 / ?` progress, full pre-scan, duplicate active runs, false stalled detection, stop ignored during preparation |
 | 2026-12-05 | Residual policy engine (`WAIT_FOR_SECOND_LEG` / `CONTROLLED_UNWIND` / `MANUAL_REVIEW`); timeout is not liquidation; meaningful reprice + hysteresis; keep economic second-leg bids when post-only target is missing; second-leg size cap vs unpaired inventory; execution-readiness diagnostics; bid-side marks; second-leg timing fix | Production audit 2026-12-05: unpaired Netanyahu residual, 147 cancels, `no_post_only_price` churn, `unwind_enabled=false` capital trap |
 | 2026-12-04 | Per-market inventory lifecycle, paper sell simulation, first-leg feasibility gate, timeout → `ManualResidual`/`UnwindRequired` (not portfolio `ReduceOnly`), stale unfillable second-leg hold; `unwind_*` gated off by default | One-sided traps and hourly cap churn on strategy `68a1681a` pattern |
 | 2026-12-04 | Pre-CLOB shortlist ranks Gamma metadata and rotates coverage; admitted markets no longer fill the new-admission batch | Lexicographic `condition_id` + `take(25)` analyzed only the lowest ids (~25 of ~766) |

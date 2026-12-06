@@ -8,9 +8,9 @@ use chrono::Utc;
 use pommarket::db::{connect, migrate};
 use pommarket::gdsm::fixtures::rich_snap;
 use pommarket::gdsm::{
-    add_market, apply_snaps, create_strategy, delete_strategy, list_strategies, set_status,
-    CreateGdsm, EngineState, Inventory, Leg, ListedMarket, OrderStatus, Persisted, QuoteMode,
-    RestingOrder, SimMode,
+    add_market, apply_snaps, create_strategy, delete_strategy, get_archived_strategy,
+    list_archived_strategies, list_strategies, set_status, CreateGdsm, EngineState, Inventory,
+    Leg, ListedMarket, OrderStatus, Persisted, QuoteMode, RestingOrder, SimMode,
 };
 use rust_decimal::Decimal;
 use test_support::assert_all_test_database_urls;
@@ -292,10 +292,13 @@ fn engine_with_yes_inventory() -> Persisted {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL pointed at pommarket_test"]
-async fn delete_rejects_nonempty_inventory() {
+async fn delete_preserves_invested_and_inventory() {
     let (app, migration) = boot().await;
     let (user, id, _name) = seed_paper(&app, &migration, false).await;
-    let raw = serde_json::to_value(engine_with_yes_inventory()).unwrap();
+    let persisted = engine_with_yes_inventory();
+    let invested = persisted.engine.capital.invested;
+    let yes_shares = persisted.engine.markets.get("c-inv").unwrap().yes_shares;
+    let raw = serde_json::to_value(&persisted).unwrap();
     sqlx::query(
         "UPDATE gdsm_strategies SET engine_state = $2, invested_capital_usd = 5, available_cash_usd = 9995 WHERE id = $1",
     )
@@ -304,15 +307,31 @@ async fn delete_rejects_nonempty_inventory() {
     .execute(&migration)
     .await
     .unwrap();
-    let err = delete_strategy(&app, user, id).await.unwrap_err();
-    assert!(err.contains("inventory") || err.contains("invested"));
+    delete_strategy(&app, user, id).await.unwrap();
     let deleted_at: Option<chrono::DateTime<Utc>> =
         sqlx::query_scalar("SELECT deleted_at FROM gdsm_strategies WHERE id = $1")
             .bind(id)
             .fetch_one(&migration)
             .await
             .unwrap();
-    assert!(deleted_at.is_none());
+    assert!(deleted_at.is_some());
+    let (invested_db, engine_raw): (Decimal, serde_json::Value) = sqlx::query_as(
+        "SELECT invested_capital_usd, engine_state FROM gdsm_strategies WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&migration)
+    .await
+    .unwrap();
+    assert_eq!(invested_db, invested);
+    let loaded: Persisted = serde_json::from_value(engine_raw).unwrap();
+    assert_eq!(
+        loaded.engine.markets.get("c-inv").unwrap().yes_shares,
+        yes_shares
+    );
+    let archived = list_archived_strategies(&app, user).await.unwrap();
+    assert!(archived.iter().any(|r| r.id == id));
+    let detail = get_archived_strategy(&app, user, id).await.unwrap();
+    assert_eq!(detail.get("archived").and_then(|v| v.as_bool()), Some(true));
     cleanup_strategy(&migration, id).await;
 }
 
@@ -365,6 +384,71 @@ async fn delete_races_apply_snaps() {
     .await
     .unwrap();
     assert_eq!(live, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL pointed at pommarket_test"]
+async fn delete_preserves_paired_and_no_only_inventory() {
+    let (app, migration) = boot().await;
+    let (user, id, _name) = seed_paper(&app, &migration, false).await;
+    let mut engine = EngineState::new(Decimal::from(10_000));
+    engine.capital.invested = Decimal::from(12);
+    engine.capital.available = Decimal::from(9_988);
+    engine
+        .markets
+        .insert("c-pair".into(), Inventory::new("c-pair", "eg", "pair"));
+    let m = engine.markets.get_mut("c-pair").unwrap();
+    m.yes_shares = Decimal::from(5);
+    m.no_shares = Decimal::from(5);
+    m.yes_cost = Decimal::from(3);
+    m.no_cost = Decimal::from(2);
+    engine
+        .markets
+        .insert("c-no".into(), Inventory::new("c-no", "eg", "no leg"));
+    engine.markets.get_mut("c-no").unwrap().no_shares = Decimal::from(7);
+    engine.markets.get_mut("c-no").unwrap().no_cost = Decimal::from(7);
+    let raw = serde_json::to_value(Persisted {
+        engine,
+        universe: vec![],
+    })
+    .unwrap();
+    sqlx::query(
+        "UPDATE gdsm_strategies SET engine_state = $2, invested_capital_usd = 12, available_cash_usd = 9988 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(raw)
+    .execute(&migration)
+    .await
+    .unwrap();
+    delete_strategy(&app, user, id).await.unwrap();
+    let engine_raw: serde_json::Value =
+        sqlx::query_scalar("SELECT engine_state FROM gdsm_strategies WHERE id = $1")
+            .bind(id)
+            .fetch_one(&migration)
+            .await
+            .unwrap();
+    let loaded: Persisted = serde_json::from_value(engine_raw).unwrap();
+    assert_eq!(loaded.engine.capital.invested, Decimal::from(12));
+    assert_eq!(
+        loaded.engine.markets.get("c-pair").unwrap().yes_shares,
+        Decimal::from(5)
+    );
+    assert_eq!(
+        loaded.engine.markets.get("c-no").unwrap().no_shares,
+        Decimal::from(7)
+    );
+    cleanup_strategy(&migration, id).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL pointed at pommarket_test"]
+async fn archived_strategy_cannot_start() {
+    let (app, migration) = boot().await;
+    let (user, id, _name) = seed_paper(&app, &migration, true).await;
+    delete_strategy(&app, user, id).await.unwrap();
+    let err = set_status(&app, user, id, true).await.unwrap_err();
+    assert!(err.contains("not found"));
+    cleanup_strategy(&migration, id).await;
 }
 
 #[tokio::test]

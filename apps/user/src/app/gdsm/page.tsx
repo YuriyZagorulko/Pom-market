@@ -17,6 +17,16 @@ type Row = {
   available_cash_usd: string;
 };
 
+type ArchivedRow = {
+  id: string;
+  name: string;
+  status: string;
+  bankroll_usd: string;
+  invested_capital_usd: string;
+  realized_pnl_usd: string;
+  deleted_at: string;
+};
+
 type Account = { id: string; name: string; account_type?: string };
 
 export default function Page() {
@@ -29,6 +39,7 @@ export default function Page() {
 
 function List() {
   const { data, error, reload } = useResource<Row[]>("/api/v1/gdsm");
+  const archived = useResource<ArchivedRow[]>("/api/v1/gdsm/archived");
   const accounts = useResource<Account[]>("/api/v1/accounts");
   const { client } = useSession();
   const [name, setName] = useState("Geopolitical Dual-Sided + Merge");
@@ -74,6 +85,24 @@ function List() {
             <b>{row.name}</b>
             <div>{row.status} · {row.quote_mode} · {row.sim_mode}</div>
             <div className="muted">Bankroll {row.bankroll_usd} · realized {row.realized_pnl_usd}</div>
+          </Link>
+        ))}
+      </div>
+      <h2>Archived strategies</h2>
+      <p className="muted">
+        Archived strategies no longer trade or scan markets. Inventory, invested capital, and history are kept for review (read-only).
+      </p>
+      {archived.error && <p className="error">{archived.error}</p>}
+      {!archived.data?.length && <p className="muted">No archived strategies.</p>}
+      <div className="grid">
+        {(archived.data ?? []).map((row) => (
+          <Link key={row.id} href={`/gdsm/${row.id}?archived=1`} className="card">
+            <b>{row.name}</b>
+            <div>archived · was {row.status}</div>
+            <div className="muted">
+              Invested {row.invested_capital_usd} · realized {row.realized_pnl_usd} · archived{" "}
+              {new Date(row.deleted_at).toLocaleString()}
+            </div>
           </Link>
         ))}
       </div>

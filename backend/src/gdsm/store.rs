@@ -251,6 +251,87 @@ pub async fn get_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<Valu
     Ok(json!({ "strategy": row, "journal": journal, "diagnostics": diagnostics }))
 }
 
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct ArchivedStrategySummary {
+    pub id: Uuid,
+    pub name: String,
+    pub status: String,
+    pub bankroll_usd: Decimal,
+    pub invested_capital_usd: Decimal,
+    pub realized_pnl_usd: Decimal,
+    pub deleted_at: chrono::DateTime<Utc>,
+}
+
+pub async fn list_archived_strategies(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<Vec<ArchivedStrategySummary>, String> {
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
+    let rows = sqlx::query_as(
+        "SELECT id, name, status, bankroll_usd, invested_capital_usd, realized_pnl_usd, deleted_at
+         FROM gdsm_strategies
+         WHERE user_id = $1 AND deleted_at IS NOT NULL
+         ORDER BY deleted_at DESC",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(rows)
+}
+
+pub async fn get_archived_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<Value, String> {
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
+    let row: Option<StrategyRow> = sqlx::query_as(
+        "SELECT id, user_id, trading_account_id, name, profile, status, quote_mode, sim_mode, config,
+                bankroll_usd, available_cash_usd, reserved_cash_usd, invested_capital_usd,
+                realized_pnl_usd, peak_equity_usd, max_drawdown_usd, engine_state
+         FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NOT NULL",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(row) = row else {
+        return Err("archived strategy not found".into());
+    };
+    let deleted_at: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT deleted_at FROM gdsm_strategies WHERE id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    let journal: Vec<(String, Value, chrono::DateTime<Utc>)> = sqlx::query_as(
+        "SELECT kind, payload, created_at FROM gdsm_journal
+         WHERE strategy_id = $1 AND user_id = $2 ORDER BY created_at DESC LIMIT 200",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    let journal = journal
+        .into_iter()
+        .map(|(kind, payload, at)| json!({ "kind": kind, "payload": payload, "at": at }))
+        .collect::<Vec<_>>();
+    let diagnostics = diagnostics_from_row(&row);
+    Ok(json!({
+        "archived": true,
+        "deleted_at": deleted_at,
+        "strategy": row,
+        "journal": journal,
+        "diagnostics": diagnostics,
+    }))
+}
+
 fn diagnostics_from_row(row: &StrategyRow) -> Value {
     let cfg: GdsmConfig = serde_json::from_value(row.config.clone()).unwrap_or_else(|_| paper_10k());
     let persisted: Result<Persisted, _> = serde_json::from_value(row.engine_state.clone());
@@ -771,36 +852,19 @@ pub fn running_ids_sql() -> &'static str {
     "SELECT id FROM gdsm_strategies WHERE status = 'running' AND deleted_at IS NULL ORDER BY updated_at"
 }
 
-fn inventory_share_eps() -> Decimal {
-    Decimal::new(1, 6)
-}
-
-/// GDSM virtual inventory lives only in `engine_state`; soft delete hides the strategy from UI/API.
-/// Block delete while shares or invested capital remain so capital is not stranded in an archived row.
-pub(crate) fn delete_blocked_by_inventory(engine: &EngineState) -> Option<String> {
-    let eps = inventory_share_eps();
-    if engine.capital.invested > eps {
-        return Some(
-            "strategy still has invested capital; merge inventory or unwind positions before delete".into(),
-        );
-    }
-    for (condition_id, market) in &engine.markets {
-        if market.yes_shares > eps || market.no_shares > eps {
-            return Some(format!(
-                "market {condition_id} still holds inventory; merge or unwind before delete"
-            ));
-        }
-    }
-    None
-}
-
 fn shutdown_paper_engine_for_delete(engine: &mut EngineState) {
     release_orders(engine);
     engine.pending_replaces.clear();
     engine.reprice_trackers.clear();
 }
 
-/// Soft-delete a GDSM paper strategy: stop worker ticks, cancel resting paper orders, release reserves.
+fn idle_selection_lifecycle(lc: &mut SelectionLifecycleState) {
+    lc.scan_in_progress = false;
+    lc.scan_started_at = None;
+}
+
+/// Soft-delete a GDSM paper strategy: stop worker ticks, cancel resting paper orders for this strategy only,
+/// disable selection scans, and hide from active lists. Financial history and inventory are preserved.
 /// Idempotent when already deleted. Journal and selection history rows are retained.
 pub async fn delete_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<(), String> {
     let mut tx = begin_as(pool, Some(user_id), "user")
@@ -817,8 +881,14 @@ pub async fn delete_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<(
         return Err("strategy delete already in progress".into());
     }
 
-    let row: Option<(Option<chrono::DateTime<chrono::Utc>>, Value, String)> = sqlx::query_as(
-        "SELECT g.deleted_at, g.engine_state, a.account_type
+    let row: Option<(
+        Option<chrono::DateTime<chrono::Utc>>,
+        Value,
+        String,
+        String,
+        Value,
+    )> = sqlx::query_as(
+        "SELECT g.deleted_at, g.engine_state, a.account_type, g.status, COALESCE(g.selection_lifecycle, '{}'::jsonb)
          FROM gdsm_strategies g
          JOIN trading_accounts a ON a.id = g.trading_account_id AND a.user_id = g.user_id
          WHERE g.id = $1 AND g.user_id = $2
@@ -829,7 +899,7 @@ pub async fn delete_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<(
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
-    let Some((deleted_at, state_json, account_type)) = row else {
+    let Some((deleted_at, state_json, account_type, _status, lifecycle_json)) = row else {
         return Err("strategy not found".into());
     };
     if deleted_at.is_some() {
@@ -840,12 +910,21 @@ pub async fn delete_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<(
         return Err("only paper GDSM strategies can be deleted".into());
     }
 
-    let persisted = persisted_from_json(state_json)?;
-    if let Some(reason) = delete_blocked_by_inventory(&persisted.engine) {
-        return Err(reason);
-    }
-    let mut persisted = persisted;
+    let mut persisted = persisted_from_json(state_json)?;
     shutdown_paper_engine_for_delete(&mut persisted.engine);
+    let mut lifecycle: SelectionLifecycleState =
+        serde_json::from_value(lifecycle_json).unwrap_or_default();
+    idle_selection_lifecycle(&mut lifecycle);
+    let lifecycle_val = serde_json::to_value(&lifecycle).map_err(|e| e.to_string())?;
+    sqlx::query(
+        "UPDATE gdsm_strategies SET selection_lifecycle = $3, updated_at = now() WHERE id = $1 AND user_id = $2",
+    )
+    .bind(id)
+    .bind(user_id)
+    .bind(lifecycle_val)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
     save_locked(&mut tx, user_id, id, &persisted, "stopped").await?;
     let key = format!("delete:{id}");
     insert_journal(
@@ -1450,7 +1529,7 @@ mod paper_status_tests {
 mod delete_tests {
     use rust_decimal::Decimal;
 
-    use super::{delete_blocked_by_inventory, shutdown_paper_engine_for_delete};
+    use super::shutdown_paper_engine_for_delete;
     use crate::gdsm::engine::{EngineState, Inventory, Leg, OrderStatus, RestingOrder};
 
     #[test]
@@ -1496,18 +1575,19 @@ mod delete_tests {
     }
 
     #[test]
-    fn delete_blocked_when_invested_or_shares_present() {
+    fn shutdown_preserves_invested_and_inventory() {
         let mut state = EngineState::new(Decimal::from(10_000));
-        assert!(delete_blocked_by_inventory(&state).is_none());
-
-        state.capital.invested = Decimal::ONE;
-        assert!(delete_blocked_by_inventory(&state).is_some());
-        state.capital.invested = Decimal::ZERO;
-
+        state.capital.invested = Decimal::from(5);
+        state.capital.available = Decimal::from(9_995);
         state
             .markets
             .insert("c1".into(), Inventory::new("c1", "eg", "t"));
-        state.markets.get_mut("c1").unwrap().yes_shares = Decimal::ONE;
-        assert!(delete_blocked_by_inventory(&state).is_some());
+        state.markets.get_mut("c1").unwrap().yes_shares = Decimal::from(10);
+        shutdown_paper_engine_for_delete(&mut state);
+        assert_eq!(state.capital.invested, Decimal::from(5));
+        assert_eq!(
+            state.markets.get("c1").unwrap().yes_shares,
+            Decimal::from(10)
+        );
     }
 }

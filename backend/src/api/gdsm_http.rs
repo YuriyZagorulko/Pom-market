@@ -8,8 +8,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::gdsm::{
-    add_market, compare_modes, create_strategy, delete_strategy, get_selection_status,
-    get_strategy, list_admin, list_strategies, load_selection_context, normalize_scan_limits,
+    add_market, compare_modes, create_strategy, delete_strategy, get_archived_strategy,
+    get_selection_status, get_strategy, list_admin, list_archived_strategies, list_strategies,
+    load_selection_context, normalize_scan_limits,
     paper_10k, patch_strategy, remove_market, run_strategy_selection_scan, scan_gamma,
     selection_context_from_persisted, set_status, CreateGdsm, GdsmConfig, ListedMarket, MarketSnap,
     PatchGdsm, SelectionScanReport,
@@ -21,6 +22,8 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/admin/gdsm", get(admin_list))
         .route("/api/v1/gdsm", get(list).post(create))
+        .route("/api/v1/gdsm/archived", get(archived_list))
+        .route("/api/v1/gdsm/archived/{id}", get(archived_one))
         .route("/api/v1/gdsm/profile", get(profile))
         .route("/api/v1/gdsm/scan", post(scan))
         .route("/api/v1/gdsm/compare", post(compare))
@@ -58,6 +61,29 @@ async fn list(
         .await
         .map_err(bad)?;
     Ok(Json(rows))
+}
+
+async fn archived_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<crate::gdsm::ArchivedStrategySummary>>, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    let rows = list_archived_strategies(&state.pool.get(), user.id)
+        .await
+        .map_err(bad)?;
+    Ok(Json(rows))
+}
+
+async fn archived_one(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    let row = get_archived_strategy(&state.pool.get(), user.id, id)
+        .await
+        .map_err(bad)?;
+    Ok(Json(row))
 }
 
 async fn create(

@@ -76,6 +76,27 @@ File: **`.github/workflows/backend-image.yml`**
 | `workflow_dispatch` + `publish_registry: false` | Qualified build at optional `git_ref` + artifact |
 | `workflow_dispatch` + `publish_registry: true` | Publish (and deploy when not `publish_only`) after qualified build or `prior_run_id` artifact |
 
+### Frontend validation
+
+File: **`.github/workflows/frontend-build.yml`** (validation only — never publishes or deploys)
+
+| Step | Command |
+|------|---------|
+| Install | `pnpm install --frozen-lockfile` (pnpm 9.15.9 via `pnpm/action-setup`, Node 20) |
+| User dashboard build | `pnpm --filter @pom/user build` (`next build`) |
+| Admin console build | `pnpm --filter @pom/admin build` (`next build`) |
+| User dashboard tests | `pnpm --filter @pom/user test` (Vitest) |
+| TypeScript | `pnpm --filter @pom/user exec tsc --noEmit` |
+
+Triggers: `pull_request` for `apps/**`, `packages/**`, root package/lockfile, and this workflow; every `push` to `main`; `workflow_dispatch`. It is a validation gate only — the backend release pipeline above stays the sole publisher/deployer.
+
+Locally the same build can be run without touching a root-owned `.next` (Docker build artifact):
+
+```bash
+cd apps/user && NEXT_DIST_DIR=.next-user-build ./node_modules/.bin/next build
+cd apps/admin && NEXT_DIST_DIR=.next-admin-build ./node_modules/.bin/next build
+```
+
 **Checkout architecture (workflow_dispatch):**
 
 1. **CI tooling** — commit that contains this workflow (scripts, validators).  

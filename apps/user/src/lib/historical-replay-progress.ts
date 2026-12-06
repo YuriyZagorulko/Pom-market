@@ -1,8 +1,10 @@
 export type ReplayProgress = {
   status?: string;
   current_stage?: string;
+  current_operation?: string;
   progress_percent?: number | null;
   events_total?: number | null;
+  events_total_is_estimate?: boolean;
   events_processed?: number;
   chunks_total?: number | null;
   chunks_processed?: number;
@@ -16,23 +18,38 @@ export type ReplayProgress = {
   memory_limit_bytes?: number | null;
   disk_used_bytes?: number | null;
   last_checkpoint_at?: string | null;
+  last_progress_at?: string | null;
   error?: string | null;
   partial?: boolean;
   gaps?: number;
   last_ts?: number;
+  markets_total?: number;
+  markets_completed?: number;
+  decisions_evaluated?: number;
+  orders_generated?: number;
+  orders_filled?: number;
+  merges_performed?: number;
+  capital_available?: string;
+  current_market?: string;
+  current_market_ts?: number;
 };
 
 const STAGE_LABELS: Record<string, string> = {
   queued: "Queued",
+  claiming: "Claiming job",
   catalog_validation: "Catalog validation",
+  tape_metrics_scan: "Scanning historical data",
   dataset_preparation: "Dataset preparation",
   chunk_loading: "Chunk loading",
+  engine_initialization: "Engine initialization",
   historical_processing: "Historical processing",
   gdsm_execution: "GDSM execution",
   results_aggregation: "Results aggregation",
-  finalization: "Finalization",
+  finalization: "Finalizing report",
   completed: "Completed",
   failed: "Failed",
+  paused: "Paused",
+  stopped: "Stopped",
 };
 
 export function stageLabel(stage?: string): string {
@@ -40,14 +57,29 @@ export function stageLabel(stage?: string): string {
   return STAGE_LABELS[stage] ?? stage.replaceAll("_", " ");
 }
 
+/**
+ * Lease window after which a run is considered stalled. Mirrors the worker's
+ * `GDSM_REPLAY_LOCK_STALE_SECS` default: before that, a quiet progress counter is
+ * normal (long merge or a 120-step batch) and must not be shown as stalled.
+ */
+export const DEFAULT_RUN_STALE_SECS = 120;
+
 export function progressPercent(p: ReplayProgress | undefined): number | null {
   if (p?.progress_percent != null && Number.isFinite(p.progress_percent)) {
     return Math.min(100, Math.max(0, p.progress_percent));
   }
-  const total = p?.total_steps ?? p?.events_total;
-  const done = p?.completed_steps ?? p?.events_processed;
-  if (total != null && total > 0 && done != null) {
-    return Math.min(100, (done / total) * 100);
+  // Measured step basis first: this is the only honest denominator.
+  if (p?.total_steps != null && p.total_steps > 0) {
+    const done = p.completed_steps ?? 0;
+    return Math.min(100, Math.max(0, (done / p.total_steps) * 100));
+  }
+  if (p?.events_total_is_estimate) {
+    // Catalog estimates are a scale, not a measured denominator.
+    return null;
+  }
+  if (p?.events_total != null && p.events_total > 0) {
+    const done = p.events_processed ?? 0;
+    return Math.min(100, Math.max(0, (done / p.events_total) * 100));
   }
   return null;
 }
@@ -87,14 +119,47 @@ export function formatRate(eventsPerSecond: number | null | undefined): string {
   return `${eventsPerSecond.toFixed(1)} events/s`;
 }
 
+/**
+ * A run is stalled only when the worker's lease (`locked_at`) stopped being
+ * renewed. A quiet progress counter alone is never enough: long Parquet scans,
+ * dataset preparation and 120-step batches legitimately hold the counter still.
+ */
 export function isRunStalled(
   status: string,
-  lockedAt: string | null | undefined,
+  lockedAt?: string | null,
   stalled?: boolean,
+  now: number = Date.now(),
 ): boolean {
   if (status !== "running") return false;
-  if (stalled) return true;
+  if (stalled !== undefined) return stalled;
   if (!lockedAt) return false;
-  const ms = Date.now() - new Date(lockedAt).getTime();
-  return ms > 120_000;
+  const ageMs = now - new Date(lockedAt).getTime();
+  if (!Number.isFinite(ageMs)) return false;
+  return ageMs > DEFAULT_RUN_STALE_SECS * 1000;
+}
+
+/** Status text for the Runs table: queued ≠ running ≠ stalled. */
+export function runStatusLabel(status: string, stalled: boolean): string {
+  if (status === "running" && stalled) return "stalled";
+  if (status === "ready") return "queued";
+  return status;
+}
+
+export function formatEventsLine(p: ReplayProgress | undefined): string {
+  if (!p) return "—";
+  const done = p.events_processed ?? p.completed_steps ?? 0;
+  const total = p.events_total ?? p.total_steps;
+  if (total == null || total <= 0) {
+    return `${done.toLocaleString()} events processed`;
+  }
+  const approx = p.events_total_is_estimate ? "~" : "";
+  return `${done.toLocaleString()} / ${approx}${total.toLocaleString()} events`;
+}
+
+export function formatChunksLine(p: ReplayProgress | undefined): string {
+  if (!p) return "—";
+  const done = p.chunks_processed ?? 0;
+  const total = p.chunks_total;
+  if (total == null) return `${done.toLocaleString()} files processed`;
+  return `${done.toLocaleString()} / ${total.toLocaleString()} files`;
 }

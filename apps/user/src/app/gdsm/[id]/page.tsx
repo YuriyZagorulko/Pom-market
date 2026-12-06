@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useParams, useRouter } from "next/navigation";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { FormEvent, useState } from "react";
 import { Desk, useResource } from "@/components/desk";
 import {
@@ -42,6 +42,8 @@ type MarketDiag = {
 };
 
 type Detail = {
+  archived?: boolean;
+  deleted_at?: string;
   diagnostics?: {
     performance?: Record<string, unknown>;
     markets?: MarketDiag[];
@@ -149,12 +151,20 @@ export default function Page() {
 function Detail() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const archivedView = searchParams.get("archived") === "1";
   const id = params.id;
-  const { data, error, reload } = useResource<Detail>(`/api/v1/gdsm/${id}`, { refreshMs: 8000 });
+  const detailPath = archivedView ? `/api/v1/gdsm/archived/${id}` : `/api/v1/gdsm/${id}`;
+  const { data, error, reload } = useResource<Detail>(detailPath, { refreshMs: archivedView ? 0 : 8000 });
   const selectionMode = parseSelectionMode(data?.strategy.config);
   const { data: selectionStatus, reload: reloadSelection } = useResource<SelectionStatus>(
     `/api/v1/gdsm/${id}/selection`,
-    { refreshMs: 10000, enabled: selectionMode === "automatic" || isPaperRunning(data?.strategy.status ?? "") },
+    {
+      refreshMs: 10000,
+      enabled:
+        !archivedView
+        && (selectionMode === "automatic" || isPaperRunning(data?.strategy.status ?? "")),
+    },
   );
   const { client } = useSession();
   const [message, setMessage] = useState("");
@@ -196,12 +206,21 @@ function Detail() {
   }
 
   async function deleteStrategy() {
-    if (deleteBusy) return;
-    if (
-      !window.confirm(
-        "Delete this GDSM paper strategy from your list? Resting paper orders are cancelled and reserved cash released. You must have zero inventory and invested capital (merge or unwind first). Journal and selection history stay in the database for audit.",
-      )
-    ) {
+    if (deleteBusy || archivedView) return;
+    const s = data?.strategy;
+    const invested = Number(s?.invested_capital_usd ?? 0);
+    const engineMarkets = s?.engine_state.engine.markets ?? {};
+    const hasInventory = Object.values(engineMarkets).some(
+      (m) => Number(m.yes_shares) > 0 || Number(m.no_shares) > 0,
+    );
+    const reserved = Number(s?.reserved_cash_usd ?? 0);
+    let confirmText =
+      "Archive this GDSM paper strategy? It will disappear from the active list and cannot trade again. Resting paper orders on this strategy are cancelled and reserved cash is released back to available. Inventory, invested capital, fills, merges, and journal history stay in the archived record (nothing is liquidated).";
+    if (invested > 0 || hasInventory || reserved > 0) {
+      confirmText +=
+        "\n\nThis strategy still has invested capital and/or inventory. Archiving does not merge or sell positions — review them later under Archived strategies (read-only).";
+    }
+    if (!window.confirm(confirmText)) {
       return;
     }
     setMessage("");
@@ -266,31 +285,49 @@ function Detail() {
   const stopEnabled = canStopPaper(s.status, paperBusy);
   const showManualEmptyHint = !isPaperRunning(s.status) && universeLen === 0 && selectionModeLive !== "automatic";
   const showAutomaticEmptyHint = !isPaperRunning(s.status) && universeLen === 0 && selectionModeLive === "automatic";
-  const tradingStatusLabel = selectionStatus?.surface_label ?? s.status;
+  const tradingStatusLabel = archivedView
+    ? "Archived (read-only)"
+    : (selectionStatus?.surface_label ?? s.status);
 
   return (
     <section className="gdsm-detail">
       <p><Link href="/gdsm">← GDSM</Link></p>
       <h1>{s.name}</h1>
+      {archivedView && (
+        <p className="error" role="status">
+          Archived
+          {data.deleted_at ? ` · ${new Date(data.deleted_at).toLocaleString()}` : ""}
+          {" — "}
+          Read-only. Trading, scans, and edits are disabled; financial history and inventory are preserved.
+        </p>
+      )}
       <p className="gdsm-hero-meta">
         {tradingStatusLabel} · {selectionModeLive} selection · {s.quote_mode} · {s.sim_mode} · regime {engine.regime}
       </p>
-      <div className="gdsm-actions">
-        <button type="button" disabled={!startEnabled} onClick={() => void startPaper()}>
-          {startPaperLabel(s.status, paperBusy)}
-        </button>
-        <button type="button" className="danger" disabled={!stopEnabled} onClick={() => void stopPaper()}>
-          {stopPaperLabel(s.status, paperBusy)}
-        </button>
-        <button type="button" className="danger" disabled={deleteBusy} onClick={() => void deleteStrategy()}>
-          {deleteBusy ? "Deleting…" : "Delete strategy"}
-        </button>
-      </div>
-      {showManualEmptyHint && <p className="muted">{EMPTY_UNIVERSE_START_HINT}</p>}
-      {showAutomaticEmptyHint && <p className="muted">{AUTOMATIC_EMPTY_UNIVERSE_HINT}</p>}
-      <p className="muted">Stop Paper and Remove cancel all resting GDSM orders for this strategy. They do not cancel orders of other strategies.</p>
+      {!archivedView && (
+        <div className="gdsm-actions">
+          <button type="button" disabled={!startEnabled} onClick={() => void startPaper()}>
+            {startPaperLabel(s.status, paperBusy)}
+          </button>
+          <button type="button" className="danger" disabled={!stopEnabled} onClick={() => void stopPaper()}>
+            {stopPaperLabel(s.status, paperBusy)}
+          </button>
+          <button type="button" className="danger" disabled={deleteBusy} onClick={() => void deleteStrategy()}>
+            {deleteBusy ? "Archiving…" : "Delete strategy"}
+          </button>
+        </div>
+      )}
+      {!archivedView && showManualEmptyHint && <p className="muted">{EMPTY_UNIVERSE_START_HINT}</p>}
+      {!archivedView && showAutomaticEmptyHint && <p className="muted">{AUTOMATIC_EMPTY_UNIVERSE_HINT}</p>}
+      {!archivedView && (
+        <p className="muted">
+          Delete strategy archives the row (optional residual inventory stays). Stop Paper and Remove cancel resting orders on this strategy only — not other strategies.
+        </p>
+      )}
       {message && <p>{message}</p>}
 
+      {!archivedView && (
+      <>
       <h2>Market selection mode</h2>
       <div className="panel gdsm-section">
         <p className="muted">
@@ -403,6 +440,8 @@ function Detail() {
             ))}
           </ul>
         </>
+      )}
+      </>
       )}
 
       <h2>Portfolio</h2>
@@ -532,21 +571,25 @@ function Detail() {
               <span className="gdsm-row-main">
                 {m.title} · {m.event_group} · <code>{m.condition_id.slice(0, 12)}…</code>
               </span>
-              <button
-                type="button"
-                className="ghost danger"
-                onClick={() => {
-                  if (!window.confirm("Remove cancels every resting order on this strategy, including markets you are keeping.")) return;
-                  void client.request(`/api/v1/gdsm/${id}/markets/${m.condition_id}`, { method: "DELETE" }).then(() => reload());
-                }}
-              >
-                Remove
-              </button>
+              {!archivedView && (
+                <button
+                  type="button"
+                  className="ghost danger"
+                  onClick={() => {
+                    if (!window.confirm("Remove cancels every resting order on this strategy, including markets you are keeping.")) return;
+                    void client.request(`/api/v1/gdsm/${id}/markets/${m.condition_id}`, { method: "DELETE" }).then(() => reload());
+                  }}
+                >
+                  Remove
+                </button>
+              )}
             </li>
           ))}
         </ul>
       </div>
 
+      {!archivedView && (
+      <>
       <h2>Add market</h2>
       <form onSubmit={addMarket} className="panel gdsm-section form-grid">
         <div className="form-field">
@@ -812,6 +855,9 @@ function Detail() {
           </div>
         )}
       </div>
+
+      </>
+      )}
 
       <h2>Journal</h2>
       {data.journal.slice(0, 30).map((row, i) => (

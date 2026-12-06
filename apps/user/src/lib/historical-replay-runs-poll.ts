@@ -1,5 +1,5 @@
 /** Poll interval for replay run list while jobs are queued or in progress. */
-export const REPLAY_RUN_LIST_POLL_MS = 4_000;
+export const REPLAY_RUN_LIST_POLL_MS = 2_500;
 
 export type ReplayRunPollRow = { status: string };
 

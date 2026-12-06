@@ -7,12 +7,16 @@ use uuid::Uuid;
 
 use crate::db::begin_as;
 
+use super::config_hash::{config_fingerprint, CreateRunOutcome};
+use super::progress::{build_progress, ProgressInput, STAGE_QUEUED};
+
 #[derive(Clone, Debug, sqlx::FromRow, serde::Serialize)]
 pub struct ReplayRunRow {
     pub id: Uuid,
     pub user_id: Uuid,
     pub status: String,
     pub fingerprint: Option<String>,
+    pub config_fingerprint: Option<String>,
     pub config: Value,
     pub progress: Value,
     pub resume: Option<Value>,
@@ -35,22 +39,167 @@ pub struct WorkerClaim {
     pub progress: Value,
 }
 
+/// Statuses that block a second identical submission.
+pub const ACTIVE_REPLAY_STATUSES: [&str; 4] = ["draft", "ready", "running", "paused"];
+
+const RUN_COLUMNS: &str = "id, user_id, status, fingerprint, config_fingerprint, config, progress, resume, report, error,
+            worker_id, locked_at, created_at, started_at, finished_at, audit_summary, analytics_report";
+
+/// How [`create_or_get_active_run`] should treat a newly inserted row.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CreateRunOptions<'a> {
+    /// Insert as `ready` (queue for the worker) instead of an editable `draft`,
+    /// and promote an existing draft of the same config inside the same transaction.
+    pub queue_now: bool,
+    /// Catalog-derived tape identity stored on the row when queueing.
+    pub tape_fingerprint: Option<&'a str>,
+}
+
 pub async fn create_run(pool: &PgPool, user_id: Uuid, config: &Value) -> Result<Uuid, String> {
+    Ok(
+        create_or_get_active_run(pool, user_id, config, CreateRunOptions::default())
+            .await?
+            .id,
+    )
+}
+
+/// Insert a run (draft or ready) or return the existing active run with the same config fingerprint.
+///
+/// Concurrency: submissions for one user are serialized with a transaction-scoped
+/// advisory lock, so the read-then-insert below cannot race itself. The partial unique
+/// index `gdsm_replay_runs_active_config_fingerprint` is the database backstop; if it
+/// still rejects the insert (a writer outside this lock won), the winning row is
+/// re-read and returned instead of failing the caller.
+pub async fn create_or_get_active_run(
+    pool: &PgPool,
+    user_id: Uuid,
+    config: &Value,
+    options: CreateRunOptions<'_>,
+) -> Result<CreateRunOutcome, String> {
+    let fp = config_fingerprint(config)?;
     let mut tx = begin_as(pool, Some(user_id), "user")
         .await
         .map_err(|err| err.to_string())?;
-    let id = sqlx::query_scalar::<_, Uuid>(
-        "INSERT INTO gdsm_replay_runs (user_id, status, config)
-         VALUES ($1, 'draft', $2)
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('gdsm-replay-create'), hashtext($1::text))")
+        .bind(user_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| err.to_string())?;
+    if let Some((id, status)) = select_active_run(&mut *tx, user_id, &fp).await? {
+        let mut status = status;
+        if options.queue_now && status == "draft" {
+            if let Some(next) =
+                promote_draft(&mut *tx, user_id, id, options.tape_fingerprint).await?
+            {
+                status = next;
+            }
+        }
+        tx.commit().await.map_err(|err| err.to_string())?;
+        return Ok(CreateRunOutcome {
+            id,
+            status,
+            existing: true,
+        });
+    }
+    let initial_status = if options.queue_now { "ready" } else { "draft" };
+    let queued_progress = build_progress(&ProgressInput {
+        status: initial_status.into(),
+        current_stage: STAGE_QUEUED.into(),
+        ..ProgressInput::default()
+    });
+    let inserted = sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO gdsm_replay_runs
+            (user_id, status, config, config_fingerprint, fingerprint, progress)
+         VALUES ($1, $2, $3, $4, $5, $6)
          RETURNING id",
     )
     .bind(user_id)
+    .bind(initial_status)
     .bind(config)
+    .bind(&fp)
+    .bind(options.tape_fingerprint)
+    .bind(&queued_progress)
     .fetch_one(&mut *tx)
+    .await;
+    match inserted {
+        Ok(id) => {
+            tx.commit().await.map_err(|err| err.to_string())?;
+            Ok(CreateRunOutcome {
+                id,
+                status: initial_status.into(),
+                existing: false,
+            })
+        }
+        Err(err) => {
+            drop(tx);
+            if !is_unique_violation(&err) {
+                return Err(err.to_string());
+            }
+            let existing = select_active_run(pool, user_id, &fp)
+                .await?
+                .ok_or_else(|| {
+                    "replay submission conflicted with a concurrent launch; retry shortly"
+                        .to_string()
+                })?;
+            Ok(CreateRunOutcome {
+                id: existing.0,
+                status: existing.1,
+                existing: true,
+            })
+        }
+    }
+}
+
+async fn select_active_run<'c, E>(
+    executor: E,
+    user_id: Uuid,
+    fp: &str,
+) -> Result<Option<(Uuid, String)>, String>
+where
+    E: sqlx::Executor<'c, Database = sqlx::Postgres>,
+{
+    sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT id, status FROM gdsm_replay_runs
+         WHERE user_id = $1 AND config_fingerprint = $2
+           AND status IN ('draft', 'ready', 'running', 'paused')
+         ORDER BY created_at DESC
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(fp)
+    .fetch_optional(executor)
     .await
-    .map_err(|err| err.to_string())?;
-    tx.commit().await.map_err(|err| err.to_string())?;
-    Ok(id)
+    .map_err(|err| err.to_string())
+}
+
+async fn promote_draft<'c, E>(
+    executor: E,
+    user_id: Uuid,
+    id: Uuid,
+    tape_fingerprint: Option<&str>,
+) -> Result<Option<String>, String>
+where
+    E: sqlx::Executor<'c, Database = sqlx::Postgres>,
+{
+    sqlx::query_scalar::<_, String>(
+        "UPDATE gdsm_replay_runs
+         SET status = 'ready', fingerprint = COALESCE($3, fingerprint), worker_id = NULL, locked_at = NULL
+         WHERE id = $1 AND user_id = $2 AND status = 'draft'
+         RETURNING status",
+    )
+    .bind(id)
+    .bind(user_id)
+    .bind(tape_fingerprint)
+    .fetch_optional(executor)
+    .await
+    .map_err(|err| err.to_string())
+}
+
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .and_then(|db| db.code())
+        .map(|code| code == "23505")
+        .unwrap_or(false)
 }
 
 pub async fn get_run(
@@ -61,16 +210,13 @@ pub async fn get_run(
     let mut tx = begin_as(pool, Some(user_id), "user")
         .await
         .map_err(|err| err.to_string())?;
-    let row = sqlx::query_as::<_, ReplayRunRow>(
-        "SELECT id, user_id, status, fingerprint, config, progress, resume, report, error,
-                worker_id, locked_at, created_at, started_at, finished_at, audit_summary, analytics_report
-         FROM gdsm_replay_runs WHERE id = $1 AND user_id = $2",
-    )
-    .bind(id)
-    .bind(user_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|err| err.to_string())?;
+    let sql = format!("SELECT {RUN_COLUMNS} FROM gdsm_replay_runs WHERE id = $1 AND user_id = $2");
+    let row = sqlx::query_as::<_, ReplayRunRow>(&sql)
+        .bind(id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| err.to_string())?;
     tx.commit().await.map_err(|err| err.to_string())?;
     Ok(row)
 }
@@ -79,15 +225,12 @@ pub async fn get_run_worker(pool: &PgPool, id: Uuid) -> Result<Option<ReplayRunR
     let mut tx = begin_as(pool, None, "worker")
         .await
         .map_err(|err| err.to_string())?;
-    let row = sqlx::query_as::<_, ReplayRunRow>(
-        "SELECT id, user_id, status, fingerprint, config, progress, resume, report, error,
-                worker_id, locked_at, created_at, started_at, finished_at, audit_summary, analytics_report
-         FROM gdsm_replay_runs WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|err| err.to_string())?;
+    let sql = format!("SELECT {RUN_COLUMNS} FROM gdsm_replay_runs WHERE id = $1");
+    let row = sqlx::query_as::<_, ReplayRunRow>(&sql)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| err.to_string())?;
     tx.commit().await.map_err(|err| err.to_string())?;
     Ok(row)
 }
@@ -96,15 +239,14 @@ pub async fn list_runs(pool: &PgPool, user_id: Uuid) -> Result<Vec<ReplayRunRow>
     let mut tx = begin_as(pool, Some(user_id), "user")
         .await
         .map_err(|err| err.to_string())?;
-    let rows = sqlx::query_as::<_, ReplayRunRow>(
-        "SELECT id, user_id, status, fingerprint, config, progress, resume, report, error,
-                worker_id, locked_at, created_at, started_at, finished_at, audit_summary, analytics_report
-         FROM gdsm_replay_runs WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50",
-    )
-    .bind(user_id)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(|err| err.to_string())?;
+    let sql = format!(
+        "SELECT {RUN_COLUMNS} FROM gdsm_replay_runs WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50"
+    );
+    let rows = sqlx::query_as::<_, ReplayRunRow>(&sql)
+        .bind(user_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|err| err.to_string())?;
     tx.commit().await.map_err(|err| err.to_string())?;
     Ok(rows)
 }
@@ -117,6 +259,12 @@ pub async fn patch_run(
     config: Option<&Value>,
     fingerprint: Option<&str>,
 ) -> Result<bool, String> {
+    // The idempotency fingerprint must move with the config, otherwise an edited
+    // active run would no longer dedupe against an identical resubmission.
+    let config_fp = match config {
+        Some(cfg) => Some(config_fingerprint(cfg)?),
+        None => None,
+    };
     let mut tx = begin_as(pool, Some(user_id), "user")
         .await
         .map_err(|err| err.to_string())?;
@@ -124,7 +272,8 @@ pub async fn patch_run(
         "UPDATE gdsm_replay_runs SET
             status = COALESCE($3, status),
             config = COALESCE($4, config),
-            fingerprint = COALESCE($5, fingerprint)
+            fingerprint = COALESCE($5, fingerprint),
+            config_fingerprint = COALESCE($6, config_fingerprint)
          WHERE id = $1 AND user_id = $2",
     )
     .bind(id)
@@ -132,9 +281,17 @@ pub async fn patch_run(
     .bind(status)
     .bind(config)
     .bind(fingerprint)
+    .bind(config_fp.as_deref())
     .execute(&mut *tx)
     .await
-    .map_err(|err| err.to_string())?;
+    .map_err(|err| {
+        if is_unique_violation(&err) {
+            "another active replay already uses this configuration; stop or wait for it first"
+                .to_string()
+        } else {
+            err.to_string()
+        }
+    })?;
     tx.commit().await.map_err(|err| err.to_string())?;
     Ok(updated.rows_affected() > 0)
 }
@@ -241,6 +398,21 @@ pub async fn touch_lock(pool: &PgPool, id: Uuid, worker_id: &str) -> Result<(), 
     Ok(())
 }
 
+/// Current status of a run (worker role). Cheap enough to poll from a heartbeat thread.
+pub async fn run_status_worker(pool: &PgPool, id: Uuid) -> Result<Option<String>, String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
+    let status =
+        sqlx::query_scalar::<_, String>("SELECT status FROM gdsm_replay_runs WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| err.to_string())?;
+    tx.commit().await.map_err(|err| err.to_string())?;
+    Ok(status)
+}
+
 pub async fn save_checkpoint(
     pool: &PgPool,
     id: Uuid,
@@ -249,16 +421,7 @@ pub async fn save_checkpoint(
     resume: &Value,
     status: &str,
 ) -> Result<(), String> {
-    persist_progress_and_release(
-        pool,
-        id,
-        worker_id,
-        progress,
-        Some(resume),
-        status,
-        None,
-    )
-    .await
+    persist_progress_and_release(pool, id, worker_id, progress, Some(resume), status, None).await
 }
 
 /// Progress (and optional resume) while this worker still owns the batch — keeps the lease for finalization.
@@ -273,33 +436,29 @@ pub async fn checkpoint_in_batch(
         .await
         .map_err(|err| err.to_string())?;
     let rows = match resume {
-        Some(resume) => {
-            sqlx::query(
-                "UPDATE gdsm_replay_runs SET progress = $3, resume = $4, locked_at = now()
+        Some(resume) => sqlx::query(
+            "UPDATE gdsm_replay_runs SET progress = $3, resume = $4, locked_at = now()
                  WHERE id = $1 AND worker_id = $2 AND status = 'running'",
-            )
-            .bind(id)
-            .bind(worker_id)
-            .bind(progress)
-            .bind(resume)
-            .execute(&mut *tx)
-            .await
-            .map_err(|err| err.to_string())?
-            .rows_affected()
-        }
-        None => {
-            sqlx::query(
-                "UPDATE gdsm_replay_runs SET progress = $3, locked_at = now()
+        )
+        .bind(id)
+        .bind(worker_id)
+        .bind(progress)
+        .bind(resume)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| err.to_string())?
+        .rows_affected(),
+        None => sqlx::query(
+            "UPDATE gdsm_replay_runs SET progress = $3, locked_at = now()
                  WHERE id = $1 AND worker_id = $2 AND status = 'running'",
-            )
-            .bind(id)
-            .bind(worker_id)
-            .bind(progress)
-            .execute(&mut *tx)
-            .await
-            .map_err(|err| err.to_string())?
-            .rows_affected()
-        }
+        )
+        .bind(id)
+        .bind(worker_id)
+        .bind(progress)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| err.to_string())?
+        .rows_affected(),
     };
     if rows == 0 {
         return Err("checkpoint_in_batch: run not owned by worker".into());
@@ -342,6 +501,23 @@ async fn persist_progress_and_release(
     let mut tx = begin_as(pool, None, "worker")
         .await
         .map_err(|err| err.to_string())?;
+    // Fence the journal write: if another worker took the lease we must not mix
+    // our step rows into its run. A user pause/stop clears `worker_id`, so allow
+    // journal persistence for those statuses (the partial journal must be kept).
+    let owner: Option<(Option<String>, String)> =
+        sqlx::query_as("SELECT worker_id, status FROM gdsm_replay_runs WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| err.to_string())?;
+    let Some((owner_worker, current_status)) = owner else {
+        return Err("replay run no longer exists".into());
+    };
+    let owns_run = owner_worker.as_deref() == Some(worker_id);
+    let user_control = current_status == "stopped" || current_status == "paused";
+    if !owns_run && !user_control {
+        return Err("checkpoint rejected: run is owned by another worker".into());
+    }
     if let Some(rows) = journal_rows {
         for (step_index, event_ts, payload) in rows {
             sqlx::query(
@@ -393,7 +569,11 @@ async fn persist_progress_and_release(
     Ok(())
 }
 
-pub async fn release_claim_to_ready(pool: &PgPool, id: Uuid, worker_id: &str) -> Result<bool, String> {
+pub async fn release_claim_to_ready(
+    pool: &PgPool,
+    id: Uuid,
+    worker_id: &str,
+) -> Result<bool, String> {
     let mut tx = begin_as(pool, None, "worker")
         .await
         .map_err(|err| err.to_string())?;
@@ -469,7 +649,7 @@ pub async fn finish_run_with_journal(
         "UPDATE gdsm_replay_runs SET status = $3, progress = $4, report = $5, error = $6,
             fingerprint = COALESCE($7, fingerprint), finished_at = now(),
             worker_id = NULL, locked_at = NULL, resume = NULL
-         WHERE id = $1 AND worker_id = $2",
+         WHERE id = $1 AND worker_id = $2 AND status = 'running'",
     )
     .bind(id)
     .bind(worker_id)
@@ -483,7 +663,25 @@ pub async fn finish_run_with_journal(
     .map_err(|err| err.to_string())?
     .rows_affected();
     if updated == 0 {
-        return Err("finish_run_with_journal: run not owned by worker".into());
+        // The user stopped or paused the run while the last batch was finishing.
+        // Keep their status, but still persist the journal rows, report and the
+        // final progress snapshot so nothing is silently dropped.
+        let user_stopped = sqlx::query(
+            "UPDATE gdsm_replay_runs SET progress = $2, report = COALESCE($3, report),
+                error = COALESCE($4, error), finished_at = now()
+             WHERE id = $1 AND status IN ('stopped', 'paused')",
+        )
+        .bind(id)
+        .bind(progress)
+        .bind(report)
+        .bind(error)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| err.to_string())?
+        .rows_affected();
+        if user_stopped == 0 {
+            return Err("finish_run_with_journal: run not owned by worker".into());
+        }
     }
     tx.commit().await.map_err(|err| err.to_string())?;
     Ok(())

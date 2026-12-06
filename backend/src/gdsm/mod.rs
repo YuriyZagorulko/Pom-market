@@ -55,9 +55,10 @@ pub use selection::{
 pub use selection::{codes, fixtures};
 pub use store::{
     add_market, add_market_worker, apply_snaps, compare_modes, create_strategy, delete_strategy,
-    finish_selection_scan, get_selection_status, get_strategy, insert_selection_decision,
-    list_admin, list_strategies, load_selection_context, patch_strategy,
-    refresh_universe_metadata_worker, remove_market, remove_market_worker, running_ids_sql,
-    selection_run_owns_lock, set_status, try_begin_selection_scan, CreateGdsm, ListedMarket,
-    PatchGdsm, Persisted, SelectionLifecycleState, StrategyRow,
+    finish_selection_scan, get_archived_strategy, get_selection_status, get_strategy,
+    insert_selection_decision, list_admin, list_archived_strategies, list_strategies,
+    load_selection_context, patch_strategy, refresh_universe_metadata_worker, remove_market,
+    remove_market_worker, running_ids_sql, selection_run_owns_lock, set_status,
+    try_begin_selection_scan, ArchivedStrategySummary, CreateGdsm, ListedMarket, PatchGdsm,
+    Persisted, SelectionLifecycleState, StrategyRow,
 };

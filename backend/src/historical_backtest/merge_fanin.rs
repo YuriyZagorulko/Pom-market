@@ -1,7 +1,7 @@
 //! Hierarchical fan-in merge when leaf segment count exceeds `max_fan_in`.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -41,6 +41,9 @@ pub struct FanInPrepSnapshot {
 }
 
 pub type FanInPrepListener = Box<dyn FnMut(FanInPrepSnapshot)>;
+
+/// Error returned when a stop request interrupts dataset preparation.
+pub const CANCELLED_MSG: &str = "dataset preparation cancelled";
 
 fn dir_disk_bytes(dir: &Path) -> u64 {
     let Ok(read) = fs::read_dir(dir) else {
@@ -151,8 +154,12 @@ fn open_heads(
             Source::Parquet { paths, base_index } => {
                 for (offset, path) in paths.iter().enumerate() {
                     let leaf_index = base_index + offset;
-                    let mut reader =
-                        StreamingSegmentReader::open(path.clone(), leaf_index, filter, budget.clone())?;
+                    let mut reader = StreamingSegmentReader::open(
+                        path.clone(),
+                        leaf_index,
+                        filter,
+                        budget.clone(),
+                    )?;
                     if let Some(cursor) = cursor {
                         if leaf_index < cursor.segment_positions.len() {
                             let pos = &cursor.segment_positions[leaf_index];
@@ -198,10 +205,17 @@ fn merge_sources_to_jsonl(
     budget: &StreamBudget,
     cursor: Option<&TapeCursor>,
     out_path: &Path,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let (mut heap, mut heads) = open_heads(sources, filter, budget, cursor)?;
     let mut file = BufWriter::new(File::create(out_path).map_err(|e| e.to_string())?);
+    let mut written = 0u64;
     while let Some(entry) = heap.pop() {
+        // Preparation can run for minutes on a large tape; honour stop requests.
+        if written % 2048 == 0 && cancel() {
+            return Err(CANCELLED_MSG.into());
+        }
+        written += 1;
         let line = serde_json::to_string(&entry.event).map_err(|e| e.to_string())?;
         writeln!(file, "{line}").map_err(|e| e.to_string())?;
         let head_index = entry.head_index;
@@ -231,6 +245,7 @@ pub(crate) fn hierarchical_reduce(
     cursor: Option<&TapeCursor>,
     temp_disk_limit_bytes: u64,
     prep: &mut Option<FanInPrepListener>,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<Source, String> {
     if paths.is_empty() {
         return Ok(Source::Parquet {
@@ -265,14 +280,27 @@ pub(crate) fn hierarchical_reduce(
     emit_prep(segments_merged, intermediate_runs_created);
     let mut level = 0u32;
     while sources.len() > 1 {
+        if cancel() {
+            return Err(CANCELLED_MSG.into());
+        }
         let mut next = Vec::new();
         for (group, chunk) in sources.chunks(fan_in).enumerate() {
+            if cancel() {
+                return Err(CANCELLED_MSG.into());
+            }
             if chunk.len() == 1 {
                 next.push(chunk[0].clone());
                 continue;
             }
             let out = work_dir.join(format!("replay-l{level}-g{group}.jsonl"));
-            merge_sources_to_jsonl(chunk, filter, budget, if level == 0 { cursor } else { None }, &out)?;
+            merge_sources_to_jsonl(
+                chunk,
+                filter,
+                budget,
+                if level == 0 { cursor } else { None },
+                &out,
+                cancel,
+            )?;
             intermediate_runs_created += 1;
             segments_merged = segments_merged.saturating_add(chunk.len() as u64);
             check_disk_budget(work_dir, temp_disk_limit_bytes)?;
@@ -303,9 +331,14 @@ pub struct FanInMergedReplay {
     last_key: Option<EventOrderKey>,
     chunks_total: u64,
     leaf_positions: Vec<SegmentPosition>,
+    /// `segment_sha -> leaf_positions index`, so a merged (JSONL) head can still advance
+    /// the per-leaf resume positions. Without it a fan-in cursor never moves and every
+    /// resumed batch replays the tape from the same point.
+    leaf_index_by_sha: BTreeMap<String, usize>,
 }
 
 impl FanInMergedReplay {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         paths: Vec<PathBuf>,
         filter: &EventFilter,
@@ -315,6 +348,7 @@ impl FanInMergedReplay {
         cursor: Option<&TapeCursor>,
         temp_disk_limit_bytes: u64,
         prep: &mut Option<FanInPrepListener>,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<Self, String> {
         let chunks_total = paths.len() as u64;
         let leaf_positions = if let Some(cursor) = cursor {
@@ -323,7 +357,8 @@ impl FanInMergedReplay {
             paths
                 .iter()
                 .map(|path| SegmentPosition {
-                    segment_sha: crate::clob_capture::parquet::file_sha256(path).unwrap_or_default(),
+                    segment_sha: crate::clob_capture::parquet::file_sha256(path)
+                        .unwrap_or_default(),
                     next_row_index: 0,
                     exhausted: false,
                 })
@@ -331,7 +366,7 @@ impl FanInMergedReplay {
         };
         let work_dir = std::env::temp_dir().join(format!("replay-fanin-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
-        let final_source = hierarchical_reduce(
+        let final_source = match hierarchical_reduce(
             paths,
             filter,
             &budget,
@@ -340,13 +375,23 @@ impl FanInMergedReplay {
             cursor,
             temp_disk_limit_bytes,
             prep,
-        )?;
-        let (heap, heads) = open_heads(
-            std::slice::from_ref(&final_source),
-            filter,
-            &budget,
-            cursor,
-        )?;
+            cancel,
+        ) {
+            Ok(source) => source,
+            Err(err) => {
+                // Never leak a partially written preparation directory.
+                let _ = fs::remove_dir_all(&work_dir);
+                return Err(err);
+            }
+        };
+        let (heap, heads) =
+            open_heads(std::slice::from_ref(&final_source), filter, &budget, cursor)?;
+        let leaf_index_by_sha: BTreeMap<String, usize> = leaf_positions
+            .iter()
+            .enumerate()
+            .filter(|(_, pos)| !pos.segment_sha.is_empty())
+            .map(|(index, pos)| (pos.segment_sha.clone(), index))
+            .collect();
         Ok(Self {
             sources: vec![final_source],
             filter: filter.clone(),
@@ -360,6 +405,7 @@ impl FanInMergedReplay {
             last_key: cursor.map(|c| c.last_key.clone()),
             chunks_total,
             leaf_positions,
+            leaf_index_by_sha,
         })
     }
 
@@ -375,15 +421,12 @@ impl FanInMergedReplay {
         TapeCursor {
             tape_fingerprint,
             segment_positions: self.leaf_positions.clone(),
-            last_key: self
-                .last_key
-                .clone()
-                .unwrap_or(EventOrderKey {
-                    ts_ms: 0,
-                    ordinal: 0,
-                    segment_sha: String::new(),
-                    row_index: 0,
-                }),
+            last_key: self.last_key.clone().unwrap_or(EventOrderKey {
+                ts_ms: 0,
+                ordinal: 0,
+                segment_sha: String::new(),
+                row_index: 0,
+            }),
             events_consumed: self.events_yielded,
         }
     }
@@ -417,7 +460,15 @@ impl Iterator for FanInMergedReplay {
                 pos.next_row_index = event.row_index.saturating_add(1);
                 pos.segment_sha = event.segment_sha.clone();
             }
+        } else if let Some(leaf) = self.leaf_index_by_sha.get(&event.segment_sha).copied() {
+            // Merged (JSONL) or intermediate head: advance the *original* leaf position
+            // from the event's own segment identity so the cursor keeps moving.
+            if let Some(pos) = self.leaf_positions.get_mut(leaf) {
+                pos.next_row_index = event.row_index.saturating_add(1);
+                pos.exhausted = false;
+            }
         }
+
         self.events_yielded += 1;
         let head_index = entry.head_index;
         if let Some(head) = self.heads.get_mut(head_index).and_then(|h| h.as_mut()) {
@@ -475,7 +526,8 @@ impl DirectMergedReplay {
             paths
                 .iter()
                 .map(|path| SegmentPosition {
-                    segment_sha: crate::clob_capture::parquet::file_sha256(path).unwrap_or_default(),
+                    segment_sha: crate::clob_capture::parquet::file_sha256(path)
+                        .unwrap_or_default(),
                     next_row_index: 0,
                     exhausted: false,
                 })
@@ -505,15 +557,12 @@ impl DirectMergedReplay {
         TapeCursor {
             tape_fingerprint,
             segment_positions: self.leaf_positions.clone(),
-            last_key: self
-                .last_key
-                .clone()
-                .unwrap_or(EventOrderKey {
-                    ts_ms: 0,
-                    ordinal: 0,
-                    segment_sha: String::new(),
-                    row_index: 0,
-                }),
+            last_key: self.last_key.clone().unwrap_or(EventOrderKey {
+                ts_ms: 0,
+                ordinal: 0,
+                segment_sha: String::new(),
+                row_index: 0,
+            }),
             events_consumed: self.events_yielded,
         }
     }

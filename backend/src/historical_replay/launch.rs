@@ -4,18 +4,32 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::store::{create_run, set_user_status};
+use super::store::{create_or_get_active_run, CreateRunOptions};
 
-/// Create a draft run and mark it `ready` for `tick_replay_runs`.
+/// Create (or reuse) the active run for this config and make it claimable by the worker.
+///
+/// Idempotent: a duplicate submission returns the existing active run instead of
+/// inserting a second row.
 pub async fn queue_replay_from_config(
     pool: &PgPool,
     user_id: Uuid,
     config: &Value,
 ) -> Result<Uuid, String> {
-    let run_id = create_run(pool, user_id, config).await?;
-    let ok = set_user_status(pool, user_id, run_id, &["draft"], "ready").await?;
-    if !ok {
-        return Err("replay could not be queued (status)".into());
+    let outcome = create_or_get_active_run(
+        pool,
+        user_id,
+        config,
+        CreateRunOptions {
+            queue_now: true,
+            tape_fingerprint: None,
+        },
+    )
+    .await?;
+    if !outcome.existing && outcome.status != "ready" {
+        return Err(format!(
+            "replay could not be queued (status {})",
+            outcome.status
+        ));
     }
-    Ok(run_id)
+    Ok(outcome.id)
 }

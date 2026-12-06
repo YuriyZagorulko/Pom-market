@@ -16,6 +16,7 @@ use crate::gdsm::{
 
 use super::catalog::{Catalog, MarketEntry};
 use super::replay::{apply_book, sort_events, ReplayEvent, ReplayKind};
+use super::segment_stream::EventOrderKey;
 use super::TapeCursor;
 
 pub const STRATEGY_VERSION: &str = "gdsm-step-1";
@@ -191,6 +192,12 @@ pub struct Resume {
     pub daily_pnl: Vec<DailyPnl>,
     #[serde(default)]
     pub rejected_notes: BTreeSet<String>,
+    /// Gap rows seen before `next_step` (report `gaps` must not reset per batch).
+    #[serde(default)]
+    pub gaps: u64,
+    /// Integrity counters accumulated before `next_step`.
+    #[serde(default)]
+    pub integrity: super::replay_integrity::ReplayIntegrityReport,
     #[serde(default)]
     pub tape_cursor: Option<TapeCursor>,
     #[serde(default)]
@@ -219,6 +226,8 @@ impl Resume {
                 .collect(),
             tape_cursor: output.tape_cursor.clone(),
             replay_snapshot: output.replay_snapshot.clone(),
+            gaps: output.report.gaps,
+            integrity: output.integrity.clone(),
         }
     }
 }
@@ -235,6 +244,15 @@ pub struct RunOutput {
     pub state: EngineState,
     pub replay_snapshot: Option<ReplaySnapshot>,
     pub tape_cursor: Option<TapeCursor>,
+    /// Order key of the last event actually applied to the engine in this batch.
+    /// A caller that persists a tape cursor must anchor `last_key` here.
+    pub processed_through: Option<EventOrderKey>,
+    /// First event of the next step: pulled from the stream while detecting the group
+    /// boundary, but never applied. A cursor checkpoint must rewind it so the resumed
+    /// run replays it (otherwise the first event of every batch boundary is lost).
+    pub unprocessed_event: Option<ReplayEvent>,
+    /// Integrity counters for this batch (carried across resumes by `Resume`).
+    pub integrity: super::replay_integrity::ReplayIntegrityReport,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -467,11 +485,14 @@ where
     for market in &spec.markets {
         validate_market(market)?;
     }
-    let mut integrity =
-        integrity_seed.cloned().unwrap_or_default();
-    let snapshot_mode = resume
+    let snapshot_mode = resume.as_ref().and_then(|item| item.replay_snapshot.clone());
+    // A resume that carries both a snapshot and a tape cursor is fed a stream that has
+    // already been positioned at that cursor. Anything else (full-tape vector resume, or
+    // a cursor whose fingerprint no longer matches) starts at the beginning of the tape
+    // and the engine itself has to skip the already-processed steps.
+    let stream_at_cursor = resume
         .as_ref()
-        .and_then(|item| item.replay_snapshot.clone());
+        .is_some_and(|item| item.tape_cursor.is_some() && item.replay_snapshot.is_some());
     let carried = match resume {
         Some(item) => {
             if total_seconds_hint.is_some_and(|total| item.next_step > total) {
@@ -505,6 +526,8 @@ where
                 item.drawdown_curve,
                 daily,
                 item.rejected_notes,
+                item.gaps,
+                item.integrity,
             )
         }
         None => (
@@ -515,10 +538,24 @@ where
             Vec::new(),
             BTreeMap::new(),
             BTreeSet::new(),
+            0,
+            super::replay_integrity::ReplayIntegrityReport::default(),
         ),
     };
-    let (mut state, start, mut journal, mut equity, mut drawdown, mut daily, mut rejected_notes) =
-        carried;
+    let (
+        mut state,
+        start,
+        mut journal,
+        mut equity,
+        mut drawdown,
+        mut daily,
+        mut rejected_notes,
+        carried_gaps,
+        carried_integrity,
+    ) = carried;
+    let mut integrity = integrity_seed
+        .cloned()
+        .unwrap_or_else(|| carried_integrity.clone());
     let mut books: BTreeMap<String, TokenBook> = snapshot_mode
         .as_ref()
         .map(|snap| restore_books(&snap.books))
@@ -536,7 +573,7 @@ where
         .as_ref()
         .map(|snap| restore_mid_window(&snap.mid_window))
         .unwrap_or_default();
-    let mut gaps = 0u64;
+    let mut gaps = carried_gaps;
     let mut stopped = false;
     let mut next_step = total_seconds_hint.unwrap_or(0);
     let mut executed = 0usize;
@@ -549,7 +586,11 @@ where
         .map(|snap| snap.segment_refs.clone())
         .unwrap_or_default();
     let mut grouper = SecondGrouper::new(sorted_events);
-    let mut index = 0usize;
+    // Absolute step index. When the caller handed us a stream already positioned at the
+    // resume cursor, the first group *is* step `start`; starting the counter at zero
+    // would make the engine skip that many real steps (and reuse audit step indices).
+    let mut index = if stream_at_cursor { start } else { 0 };
+    let mut processed_through: Option<EventOrderKey> = None;
     while let Some((second, rows)) = grouper.next_group() {
         let skip_step = index < start;
         // Carried snapshot already reflects books through `start`; do not replay those seconds.
@@ -730,6 +771,9 @@ where
             });
         }
         index += 1;
+        // Every row of this step has been applied to the engine: this is the cursor
+        // anchor the caller must persist (not the look-ahead event below).
+        processed_through = rows.last().map(EventOrderKey::from_event);
         if spec.max_steps.is_some_and(|limit| executed >= limit) {
             stopped = true;
             next_step = index;
@@ -739,6 +783,10 @@ where
     if !stopped {
         next_step = index;
     }
+    // The grouping iterator peeks the first event of the next step to find the group
+    // boundary, so that event has been pulled off the stream but never applied. It is
+    // reported back so the caller can rewind the cursor and replay it on resume.
+    let unprocessed_event = grouper.pending().cloned();
     let initial = spec.capital;
     let final_capital = state.capital.equity();
     let net = final_capital - initial;
@@ -816,7 +864,7 @@ where
         gaps,
         stopped,
         next_step,
-        integrity_notes: integrity.notes,
+        integrity_notes: integrity.notes.clone(),
         integrity_gaps_seen: integrity.gaps_seen,
         integrity_snapshots_after_gap: integrity.snapshots_after_gap,
     };
@@ -825,6 +873,9 @@ where
         state,
         replay_snapshot,
         tape_cursor: None,
+        processed_through,
+        unprocessed_event,
+        integrity,
     })
 }
 
@@ -1071,6 +1122,13 @@ where
             rows.push(self.inner.next().expect("peeked event"));
         }
         Some((second, rows))
+    }
+
+    /// First event of the next step, if the iterator peeked one while looking for the
+    /// group boundary. Such an event has been pulled from the underlying stream but has
+    /// not been applied to the engine, so a cursor checkpoint must rewind it.
+    pub fn pending(&mut self) -> Option<&ReplayEvent> {
+        self.inner.peek()
     }
 }
 
@@ -1417,6 +1475,95 @@ pub fn write_stress_tape(dir: &std::path::Path, rows: usize) -> Result<(), Strin
     }
     writer.close("complete")?;
     Ok(())
+}
+/// Deterministic multi-market fixture: `markets` binary markets sharing one clock.
+///
+/// Used by the shared-capital regression test (one engine, one wallet across many
+/// markets). Each market writes four book seconds plus a trade print per token.
+pub fn write_multi_market_tape(
+    dir: &std::path::Path,
+    markets: usize,
+) -> Result<Vec<MarketSpec>, String> {
+    use crate::clob_capture::parquet::PartWriter;
+    use crate::clob_capture::CapturedRow;
+    std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    let base = 1_700_000_000_000i64;
+    let mut specs = Vec::with_capacity(markets);
+    for index in 0..markets {
+        let condition_id = format!("cond-{index:02}");
+        let yes_token = format!("yes-{index:02}");
+        let no_token = format!("no-{index:02}");
+        for (token, session, bid, ask) in [
+            (yes_token.as_str(), "yes", "0.40", "0.42"),
+            (no_token.as_str(), "no", "0.50", "0.52"),
+        ] {
+            let mut writer = PartWriter::create(dir, &condition_id, token, "2023-11-14", session)?;
+            for second in 0..4 {
+                let ts = base + second * 1_000;
+                writer.push(
+                    second,
+                    ts * 1000,
+                    session,
+                    CapturedRow {
+                        event_kind: "book".into(),
+                        exchange_ts_ms: Some(ts),
+                        condition_id: Some(condition_id.clone()),
+                        token_id: Some(token.to_string()),
+                        price_raw: None,
+                        size_raw: None,
+                        side: None,
+                        source_hash: None,
+                        best_bid_raw: None,
+                        best_ask_raw: None,
+                        bids_json: Some(format!("[{{\"price\":\"{bid}\",\"size\":\"1000\"}}]")),
+                        asks_json: Some(format!("[{{\"price\":\"{ask}\",\"size\":\"1000\"}}]")),
+                        tick_size_raw: Some("0.01".into()),
+                        detail_raw: None,
+                        raw_payload: "{}".into(),
+                    },
+                );
+            }
+            let print_ts = base + 2_000;
+            let (price, size) = if session == "yes" {
+                ("0.39", "100")
+            } else {
+                ("0.49", "80")
+            };
+            writer.push(
+                10,
+                print_ts * 1000,
+                session,
+                CapturedRow {
+                    event_kind: "last_trade_price".into(),
+                    exchange_ts_ms: Some(print_ts),
+                    condition_id: Some(condition_id.clone()),
+                    token_id: Some(token.to_string()),
+                    price_raw: Some(price.into()),
+                    size_raw: Some(size.into()),
+                    side: Some("SELL".into()),
+                    source_hash: Some(format!("print-{condition_id}-{token}-{print_ts}")),
+                    best_bid_raw: None,
+                    best_ask_raw: None,
+                    bids_json: None,
+                    asks_json: None,
+                    tick_size_raw: None,
+                    detail_raw: None,
+                    raw_payload: "{}".into(),
+                },
+            );
+            writer.close("complete")?;
+        }
+        specs.push(MarketSpec {
+            condition_id,
+            yes_token,
+            no_token,
+            title: format!("Market {index:02}"),
+            event_group: format!("group-{index:02}"),
+            end_ts: 1_700_000_000 + 30 * 86_400,
+            tags: vec![],
+        });
+    }
+    Ok(specs)
 }
 
 pub fn synthetic_spec(capital: Decimal, fee_bps: i32) -> RunSpec {

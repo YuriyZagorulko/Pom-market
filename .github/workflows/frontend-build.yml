@@ -1,0 +1,62 @@
+name: Frontend build
+
+# Validation-only workflow: it never publishes or deploys anything.
+# The backend release (and production deploy) stays in backend-image.yml; this workflow
+# exists so a broken `next build` in apps/user or apps/admin fails CI instead of only
+# failing the frontend Docker images at release time.
+
+on:
+  pull_request:
+    paths:
+      - "apps/**"
+      - "packages/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - ".github/workflows/frontend-build.yml"
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: frontend-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: next build + tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: User dashboard — next build
+        run: pnpm --filter @pom/user build
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+
+      - name: Admin console — next build
+        run: pnpm --filter @pom/admin build
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+
+      - name: User dashboard — Vitest
+        run: pnpm --filter @pom/user test
+
+      - name: User dashboard — TypeScript
+        run: pnpm --filter @pom/user exec tsc --noEmit

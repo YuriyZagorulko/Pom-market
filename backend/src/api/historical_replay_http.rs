@@ -4,8 +4,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rust_decimal::Decimal;
 use chrono::Utc;
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::str::FromStr;
@@ -15,11 +15,12 @@ use crate::historical_backtest::HistoricalReport;
 use crate::historical_backtest::{
     load_catalog, preflight, refresh_catalog, Coverage, EventFilter, MarketSpec,
 };
-use crate::historical_replay::{fingerprint_from_catalog, ReplayLimits};
 use crate::historical_replay::{
-    build_analytics_report, count_decisions, create_run, get_run, list_decisions, list_journal,
-    list_runs, patch_run, set_user_status,
+    assess_run_health, build_analytics_report, count_decisions, create_or_get_active_run, get_run,
+    list_decisions, list_journal, list_runs, patch_run, set_user_status, CreateRunOptions,
+    RunHealthInput, DEFAULT_LOCK_STALE_SECS,
 };
+use crate::historical_replay::{fingerprint_from_catalog, ReplayLimits};
 
 use super::{bad, require_user, ApiError, AppState};
 
@@ -28,6 +29,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/historical-replay/datasets", get(datasets))
         .route("/api/v1/historical-replay/preflight", post(check))
         .route("/api/v1/historical-replay", get(list).post(create))
+        .route("/api/v1/historical-replay/launch", post(launch))
         .route("/api/v1/historical-replay/{id}", get(one).patch(update))
         .route("/api/v1/historical-replay/{id}/status", get(status))
         .route("/api/v1/historical-replay/{id}/ready", post(ready))
@@ -188,10 +190,74 @@ async fn create(
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
     let config = build_config(&body)?;
-    let id = create_run(&state.pool.get(), user.id, &config)
-        .await
+    // Draft intent: reuse an active run with the same config instead of inserting a twin.
+    let outcome = create_or_get_active_run(
+        &state.pool.get(),
+        user.id,
+        &config,
+        CreateRunOptions::default(),
+    )
+    .await
+    .map_err(bad)?;
+    let message = if outcome.existing {
+        format!("Replay already exists ({})", outcome.status)
+    } else {
+        "Replay draft created".into()
+    };
+    Ok(Json(json!({
+        "id": outcome.id,
+        "status": outcome.status,
+        "existing": outcome.existing,
+        "created": !outcome.existing,
+        "message": message,
+    })))
+}
+
+async fn launch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateBody>,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    let config = build_config(&body)?;
+    preflight_run(&config)?;
+    ReplayLimits::from_env()
+        .validate_config(&config)
         .map_err(bad)?;
-    Ok(Json(json!({ "id": id, "status": "draft" })))
+    let tape_fingerprint = fingerprint_for_config(&config)?;
+    // Single atomic step: create-or-reuse plus queue. Concurrent identical
+    // submissions converge on one row; the database unique index is the backstop.
+    let outcome = create_or_get_active_run(
+        &state.pool.get(),
+        user.id,
+        &config,
+        CreateRunOptions {
+            queue_now: true,
+            tape_fingerprint: Some(&tape_fingerprint),
+        },
+    )
+    .await
+    .map_err(bad)?;
+    let status = outcome.status.clone();
+    let message = if outcome.existing {
+        match status.as_str() {
+            "running" => "Replay already exists and is running".to_string(),
+            "ready" => "Replay already queued".to_string(),
+            "paused" => "Replay already exists (paused); resume it from Runs".to_string(),
+            _ => format!("Replay already exists ({status})"),
+        }
+    } else {
+        "Replay submitted successfully".to_string()
+    };
+    Ok(Json(json!({
+        "id": outcome.id,
+        "status": status,
+        "existing": outcome.existing,
+        "created": !outcome.existing,
+        "queued": status == "ready" || status == "running",
+        "fingerprint": tape_fingerprint,
+        "message": message,
+    })))
 }
 
 async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
@@ -223,8 +289,23 @@ async fn status(
         .await
         .map_err(bad)?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "replay not found".into()))?;
-    let stalled = row.locked_at.map(|locked| {
-        Utc::now().signed_duration_since(locked).num_seconds() > 120
+    let stale_secs: i64 = std::env::var("GDSM_REPLAY_LOCK_STALE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_LOCK_STALE_SECS);
+    let last_progress_at = row
+        .progress
+        .get("last_progress_at")
+        .or_else(|| row.progress.get("last_checkpoint_at"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|ts| ts.with_timezone(&Utc));
+    let health = assess_run_health(RunHealthInput {
+        status: &row.status,
+        locked_at: row.locked_at,
+        last_progress_at,
+        now: Utc::now(),
+        stale_secs,
     });
     Ok(Json(json!({
         "id": row.id,
@@ -235,7 +316,12 @@ async fn status(
         "locked_at": row.locked_at,
         "started_at": row.started_at,
         "finished_at": row.finished_at,
-        "stalled": stalled.unwrap_or(false),
+        "stalled": health.stalled,
+        "worker_active": health.worker_active,
+        "health": health.health.as_str(),
+        "heartbeat_age_seconds": health.heartbeat_age_seconds,
+        "progress_age_seconds": health.progress_age_seconds,
+        "stale_after_seconds": health.stale_after_seconds,
     })))
 }
 
@@ -246,7 +332,17 @@ async fn update(
     Json(body): Json<CreateBody>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
+    let existing = get_run(&state.pool.get(), user.id, id)
+        .await
+        .map_err(bad)?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "replay not found".into()))?;
+    if existing.status == "running" {
+        return Err(bad(
+            "cannot edit the configuration of a running replay; pause or stop it first",
+        ));
+    }
     let config = build_config(&body)?;
+    // store::patch_run re-derives config_fingerprint so idempotency follows the edit.
     patch_run(&state.pool.get(), user.id, id, None, Some(&config), None)
         .await
         .map_err(bad)?;
@@ -264,7 +360,9 @@ async fn ready(
         .map_err(bad)?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "replay not found".into()))?;
     preflight_run(&row.config)?;
-    ReplayLimits::from_env().validate_config(&row.config).map_err(bad)?;
+    ReplayLimits::from_env()
+        .validate_config(&row.config)
+        .map_err(bad)?;
     let fingerprint = fingerprint_for_config(&row.config)?;
     patch_run(
         &state.pool.get(),

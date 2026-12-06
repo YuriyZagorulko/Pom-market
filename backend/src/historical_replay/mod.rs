@@ -4,33 +4,42 @@
 mod analytics;
 mod backfill;
 mod config;
+mod config_hash;
 mod fingerprint;
 mod launch;
 mod limits;
 mod progress;
 mod report;
+mod stall;
 mod store;
 mod worker;
 
 pub use analytics::summarize;
 pub use backfill::{count_runs_needing_backfill, rebuild_analytics_for_run};
 pub use config::apply_replay_gdsm_defaults;
-pub use launch::queue_replay_from_config;
-pub use report::{build_analytics_report, ANALYTICS_VERSION};
-pub use store::{
-    append_decisions, append_journal, claim_run, count_decisions, create_run, get_run,
-    get_run_worker, list_decisions, list_journal, list_runs, patch_run, set_analytics_report,
-    checkpoint_in_batch, finish_run_with_journal, persist_replay_batch, set_audit_summary,
-    set_user_status,
-    update_running_progress, ReplayRunRow, WorkerClaim,
-};
+pub use config_hash::{config_fingerprint, CreateRunOutcome};
 pub use fingerprint::fingerprint_from_catalog;
+pub use launch::queue_replay_from_config;
 pub use limits::ReplayLimits;
 pub use progress::{
     build_progress, estimate_eta_seconds, merge_stored_progress, process_rss_bytes, ProgressInput,
-    STAGE_CATALOG, STAGE_CHUNK_LOAD, STAGE_COMPLETED, STAGE_FAILED, STAGE_FINALIZE, STAGE_GDSM,
-    STAGE_HISTORICAL, STAGE_PREP, STAGE_QUEUED, STAGE_RESULTS,
+    STAGE_CATALOG, STAGE_CHUNK_LOAD, STAGE_CLAIMING, STAGE_COMPLETED, STAGE_ENGINE_INIT,
+    STAGE_FAILED, STAGE_FINALIZE, STAGE_GDSM, STAGE_HISTORICAL, STAGE_PREP, STAGE_QUEUED,
+    STAGE_RESULTS, STAGE_TAPE_SCAN,
 };
-pub use worker::{run_replay_worker_loop, tick_replay_runs, ReplayWorkerSettings};
+pub use report::{build_analytics_report, ANALYTICS_VERSION};
+pub use stall::{
+    assess_run_health, RunHealth, RunHealthInput, RunHealthReport, DEFAULT_LOCK_STALE_SECS,
+};
+pub use store::{
+    append_decisions, append_journal, checkpoint_in_batch, claim_run, count_decisions,
+    create_or_get_active_run, create_run, finish_run_with_journal, get_run, get_run_worker,
+    list_decisions, list_journal, list_runs, patch_run, persist_replay_batch, run_status_worker,
+    set_analytics_report, set_audit_summary, set_user_status, touch_lock, update_running_progress,
+    CreateRunOptions, ReplayRunRow, WorkerClaim, ACTIVE_REPLAY_STATUSES,
+};
+pub use worker::{
+    resolve_tape_metrics, run_replay_worker_loop, tick_replay_runs, ReplayWorkerSettings,
+};
 
 pub const BATCH_STEPS_DEFAULT: usize = 120;

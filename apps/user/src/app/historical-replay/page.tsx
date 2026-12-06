@@ -27,14 +27,18 @@ import {
 } from "@/lib/historical-replay-catalog";
 import {
   formatBytes,
+  formatChunksLine,
   formatDuration,
   formatEta,
+  formatEventsLine,
   formatRate,
   isRunStalled,
   progressPercent,
+  runStatusLabel,
   stageLabel,
   type ReplayProgress,
 } from "@/lib/historical-replay-progress";
+import { REPLAY_LAUNCH_TIMEOUT_MS, submitReplayLaunch } from "@/lib/historical-replay-submit";
 import {
   REPLAY_RUN_LIST_POLL_MS,
   ReplayRunsListPoller,
@@ -124,6 +128,8 @@ export default function HistoricalReplayPage() {
   const selectionRef = useRef({ selectionMode, selected });
   selectionRef.current = { selectionMode, selected };
   const runsPollerRef = useRef<ReplayRunsListPoller | null>(null);
+  const runsSectionRef = useRef<HTMLHeadingElement | null>(null);
+  const submitLockRef = useRef(false);
 
   const loadCatalog = useCallback(async () => {
     setCatalogLoading(true);
@@ -178,7 +184,7 @@ export default function HistoricalReplayPage() {
       await Promise.all(
         active.map(async (row) => {
           try {
-            const snap = await client.request<{ stalled?: boolean; locked_at?: string }>(
+            const snap = await client.request<{ stalled?: boolean; worker_active?: boolean; locked_at?: string }>(
               `/api/v1/historical-replay/${row.id}/status`,
             );
             stalled[row.id] = isRunStalled(row.status, snap.locked_at ?? row.locked_at, snap.stalled);
@@ -291,7 +297,7 @@ export default function HistoricalReplayPage() {
     };
   }, [capital, capitalMode, chosenRows.length, eligibility, periodSummary, submissionBlock.kind]);
 
-  async function queueRun(markets: ReturnType<typeof buildMarketBodies>, label: string) {
+  async function launchReplay(markets: ReturnType<typeof buildMarketBodies>, label: string) {
     const body = {
       capital,
       markets,
@@ -299,43 +305,55 @@ export default function HistoricalReplayPage() {
       to_ms: timeRange.to_ms,
       playback_speed: "max",
     };
-    const gate = await client.request<{ ready: boolean; reasons: string[] }>("/api/v1/historical-replay/preflight", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-    if (!gate.ready) {
-      throw new Error(`${label}: ${gate.reasons.join(" ")}`);
+    try {
+      const result = await submitReplayLaunch({
+        client,
+        body,
+        timeoutMs: REPLAY_LAUNCH_TIMEOUT_MS,
+      });
+      if (!result.id) {
+        throw new Error(`${label}: launch did not return a run id`);
+      }
+      return result;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`${label}: ${detail}`);
     }
-    const created = await client.request<{ id: string }>("/api/v1/historical-replay", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-    await client.request(`/api/v1/historical-replay/${created.id}/ready`, { method: "POST", body: "{}" });
-    await client.request(`/api/v1/historical-replay/${created.id}/run`, { method: "POST", body: "{}" });
-    return created.id;
   }
 
   async function createRun(event: FormEvent) {
     event.preventDefault();
+    if (submitLockRef.current) return;
     setMessage("");
     setBatchRuns([]);
     if (!summary.canSubmit) {
       setMessage(submitBlockedMessage ?? "Cannot start replay with the current settings.");
       return;
     }
+    submitLockRef.current = true;
     setSubmitting(true);
+    setMessage("Submitting historical replay…");
     try {
       if (capitalMode === "shared") {
         const markets = buildMarketBodies(chosenRows);
-        const id = await queueRun(markets, "Replay");
-        setActiveId(id);
-        setMessage(`Shared-capital replay queued (${markets.length} market(s)). Run ${id.slice(0, 8)}…`);
+        const launched = await launchReplay(markets, "Replay");
+        setActiveId(launched.id);
+        setExpandedRunId(launched.id);
+        const headline =
+          launched.message ??
+          (launched.existing ? `Replay already exists (${launched.status})` : "Replay submitted successfully");
+        setMessage(
+          `${headline} · Run ${launched.id}${
+            launched.existing ? "" : ` (${markets.length} markets, shared $${capital})`
+          }`,
+        );
       } else {
         const batch: BatchRow[] = [];
         for (const row of eligibility.eligible) {
           const markets = buildMarketBodies([row]);
           try {
-            const id = await queueRun(markets, row.condition_id);
+            const launched = await launchReplay(markets, row.condition_id);
+            const id = launched.id;
             batch.push({ id, condition_id: row.condition_id, title: row.question ?? undefined, status: "running" });
           } catch (err) {
             batch.push({
@@ -354,11 +372,14 @@ export default function HistoricalReplayPage() {
           `Per-market capital: queued ${batch.filter((b) => b.id).length} isolated replay(s). Each run uses $${capital} virtual capital.`,
         );
       }
+      await fetchAndApplyRunsList();
       refreshRunsList();
+      runsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (err) {
-      setMessage(err instanceof Error ? err.message : String(err));
+      setMessage(err instanceof Error ? err.message : `Submission failed: ${String(err)}`);
     } finally {
       setSubmitting(false);
+      submitLockRef.current = false;
     }
   }
 
@@ -600,7 +621,7 @@ export default function HistoricalReplayPage() {
             disabled={!summary.canSubmit || submitting}
             title={submitBlockedMessage ?? undefined}
           >
-            {submitting ? "Starting…" : "Validate & run replay"}
+            {submitting ? "Submitting historical replay…" : "Validate & run replay"}
           </button>
           <p className="muted small">
             Token IDs, condition metadata, and market end come from the dataset catalog.{" "}
@@ -613,7 +634,7 @@ export default function HistoricalReplayPage() {
         <BatchResultsPanel agg={batchAgg} batchRuns={batchRuns} onOpen={(id) => void loadJournal(id)} />
       ) : null}
 
-      <h2>Runs</h2>
+      <h2 ref={runsSectionRef}>Runs</h2>
       <div className="historical-replay-runs-scroll">
       <table className="data historical-replay-runs-table">
         <thead>
@@ -630,8 +651,7 @@ export default function HistoricalReplayPage() {
             const markets = parseRunMarkets(row.config);
             const pct = progressPercent(row.progress);
             const stalled = runStalled[row.id];
-            const statusLabel =
-              row.status === "running" && stalled ? "stalled" : row.status;
+            const statusLabel = runStatusLabel(row.status, !!stalled);
             return (
               <Fragment key={row.id}>
               <tr>
@@ -668,12 +688,12 @@ export default function HistoricalReplayPage() {
                     ) : (
                       <span className="muted small">—</span>
                     )}
-                    <span className="small">
-                      {row.progress?.completed_steps ?? row.progress?.events_processed ?? 0} /{" "}
-                      {row.progress?.total_steps ?? row.progress?.events_total ?? "?"}{" "}
-                      steps
-                    </span>
+                    <span className="small">{formatEventsLine(row.progress)}</span>
+                    <span className="muted small">{formatChunksLine(row.progress)}</span>
                     <span className="muted small">{stageLabel(row.progress?.current_stage)}</span>
+                    {row.progress?.current_operation ? (
+                      <span className="muted small">{row.progress.current_operation}</span>
+                    ) : null}
                   </div>
                 </td>
                 <td>{new Date(row.created_at).toLocaleString()}</td>
@@ -877,14 +897,13 @@ function ReplayRunDetails({ row, stalled }: { row: RunRow; stalled: boolean }) {
       <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fit,minmax(160px,1fr))", gap: 8 }}>
         <Metric label="Stage" value={stageLabel(p.current_stage)} />
         <Metric label="Progress" value={pct != null ? `${pct.toFixed(1)}%` : "—"} />
+        <Metric label="Events" value={formatEventsLine(p)} />
+        <Metric label="Files / chunks" value={formatChunksLine(p)} />
         <Metric
-          label="Events"
-          value={`${p.events_processed ?? p.completed_steps ?? 0} / ${p.events_total ?? p.total_steps ?? "?"}`}
+          label="GDSM"
+          value={`${p.decisions_evaluated ?? 0} decisions · ${p.orders_filled ?? 0} fills · ${p.merges_performed ?? 0} merges`}
         />
-        <Metric
-          label="Chunks"
-          value={`${p.chunks_processed ?? 0} / ${p.chunks_total ?? "?"}`}
-        />
+        <Metric label="Capital available" value={p.capital_available ?? "—"} />
         <Metric label="Elapsed" value={formatDuration(elapsed)} />
         <Metric label="ETA" value={formatEta(p.estimated_remaining_seconds)} />
         <Metric label="Speed" value={formatRate(p.events_per_second)} />
