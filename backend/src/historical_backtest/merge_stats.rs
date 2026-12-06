@@ -1,74 +1,53 @@
 //! Runtime counters for replay merge (tests and diagnostics).
+//!
+//! The counters are **per thread**. A merge runs on a single thread, and a unit test must
+//! be able to assert "this merge never held more than N readers" while other tests run in
+//! parallel — process-global counters made that assertion racy (parallel merges inflated
+//! the peak and the fan-in bound test failed intermittently in CI).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::cell::Cell;
 
-#[derive(Debug, Default)]
-pub struct MergeStats {
-    pub peak_open_readers: AtomicUsize,
-    pub open_readers: AtomicUsize,
-    pub peak_heap_entries: AtomicUsize,
-}
-
-static GLOBAL: OnceLock<Mutex<MergeStats>> = OnceLock::new();
-
-pub fn merge_stats() -> &'static Mutex<MergeStats> {
-    GLOBAL.get_or_init(|| Mutex::new(MergeStats::default()))
+thread_local! {
+    static OPEN_READERS: Cell<usize> = const { Cell::new(0) };
+    static PEAK_OPEN_READERS: Cell<usize> = const { Cell::new(0) };
+    static PEAK_HEAP_ENTRIES: Cell<usize> = const { Cell::new(0) };
 }
 
 pub fn reset_merge_stats() {
-    let guard = merge_stats().lock().unwrap();
-    guard.peak_open_readers.store(0, Ordering::Relaxed);
-    guard.open_readers.store(0, Ordering::Relaxed);
-    guard.peak_heap_entries.store(0, Ordering::Relaxed);
+    OPEN_READERS.with(|open| open.set(0));
+    PEAK_OPEN_READERS.with(|peak| peak.set(0));
+    PEAK_HEAP_ENTRIES.with(|peak| peak.set(0));
 }
 
 pub fn record_reader_opened() {
-    let guard = merge_stats().lock().unwrap();
-    let now = guard.open_readers.fetch_add(1, Ordering::Relaxed) + 1;
-    let mut peak = guard.peak_open_readers.load(Ordering::Relaxed);
-    while now > peak {
-        match guard.peak_open_readers.compare_exchange_weak(
-            peak,
-            now,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => break,
-            Err(current) => peak = current,
-        }
-    }
+    OPEN_READERS.with(|open| {
+        let now = open.get().saturating_add(1);
+        open.set(now);
+        PEAK_OPEN_READERS.with(|peak| {
+            if now > peak.get() {
+                peak.set(now);
+            }
+        });
+    });
 }
 
 pub fn record_reader_closed() {
-    merge_stats()
-        .lock()
-        .unwrap()
-        .open_readers
-        .fetch_sub(1, Ordering::Relaxed);
+    OPEN_READERS.with(|open| open.set(open.get().saturating_sub(1)));
 }
 
 pub fn record_heap_size(size: usize) {
-    let guard = merge_stats().lock().unwrap();
-    let mut peak = guard.peak_heap_entries.load(Ordering::Relaxed);
-    while size > peak {
-        match guard.peak_heap_entries.compare_exchange_weak(
-            peak,
-            size,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => break,
-            Err(current) => peak = current,
+    PEAK_HEAP_ENTRIES.with(|peak| {
+        if size > peak.get() {
+            peak.set(size);
         }
-    }
+    });
 }
 
+/// `(peak open readers, open readers now, peak heap entries)` for the calling thread.
 pub fn snapshot_merge_stats() -> (usize, usize, usize) {
-    let guard = merge_stats().lock().unwrap();
     (
-        guard.peak_open_readers.load(Ordering::Relaxed),
-        guard.open_readers.load(Ordering::Relaxed),
-        guard.peak_heap_entries.load(Ordering::Relaxed),
+        PEAK_OPEN_READERS.with(|peak| peak.get()),
+        OPEN_READERS.with(|open| open.get()),
+        PEAK_HEAP_ENTRIES.with(|peak| peak.get()),
     )
 }
