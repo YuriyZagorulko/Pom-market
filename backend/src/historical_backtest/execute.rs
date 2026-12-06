@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rust_decimal::prelude::MathematicalOps;
 use rust_decimal::Decimal;
-use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::str::FromStr;
 
 use crate::gdsm::{
     self, step, Aggressor, DecisionAudit, EngineState, EventTrigger, FillRecord, GdsmConfig, Leg,
@@ -65,6 +65,9 @@ pub struct DailyPnl {
     pub day: i64,
     pub pnl: Decimal,
 }
+
+/// Bound on persisted lifecycle events per run (keeps the report size sane).
+pub const MAX_ORDER_EVENTS: usize = 20_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct JournalEntry {
@@ -142,10 +145,18 @@ pub struct HistoricalReport {
     pub realized_pnl: Decimal,
     pub unrealized_pnl: Decimal,
     pub journal: Vec<JournalEntry>,
+    /// Every order-lifecycle transition the engine emitted (submitted / partially_filled /
+    /// filled / cancel_scheduled / cancelled / expired / repriced). Bounded to keep reports small.
+    #[serde(default)]
+    pub order_events: Vec<crate::gdsm::OrderEvent>,
     pub segments: Vec<SegmentRef>,
     pub fingerprint: String,
     pub assumptions: Vec<String>,
     pub gaps: u64,
+    /// Book-freshness attribution for every market-step of this run (fresh / stale / gap /
+    /// waiting for the first snapshot / expired). Additive and backward compatible.
+    #[serde(default)]
+    pub book_freshness: BookFreshnessCounters,
     pub stopped: bool,
     pub next_step: usize,
     #[serde(default)]
@@ -162,6 +173,10 @@ pub struct SerializableTokenBook {
     pub asks: Vec<(String, String)>,
     pub tick: String,
     pub snapshot_ms: Option<i64>,
+    /// Freshness of the last applied book-state event. Older checkpoints (written before this
+    /// field existed) deserialize as `None` and fall back to `snapshot_ms`.
+    #[serde(default)]
+    pub update_ms: Option<i64>,
     pub gap: bool,
 }
 
@@ -195,6 +210,9 @@ pub struct Resume {
     /// Gap rows seen before `next_step` (report `gaps` must not reset per batch).
     #[serde(default)]
     pub gaps: u64,
+    /// Book-freshness counters accumulated before `next_step`.
+    #[serde(default)]
+    pub book_freshness: BookFreshnessCounters,
     /// Integrity counters accumulated before `next_step`.
     #[serde(default)]
     pub integrity: super::replay_integrity::ReplayIntegrityReport,
@@ -228,6 +246,7 @@ impl Resume {
             replay_snapshot: output.replay_snapshot.clone(),
             gaps: output.report.gaps,
             integrity: output.integrity.clone(),
+            book_freshness: output.report.book_freshness,
         }
     }
 }
@@ -485,7 +504,9 @@ where
     for market in &spec.markets {
         validate_market(market)?;
     }
-    let snapshot_mode = resume.as_ref().and_then(|item| item.replay_snapshot.clone());
+    let snapshot_mode = resume
+        .as_ref()
+        .and_then(|item| item.replay_snapshot.clone());
     // A resume that carries both a snapshot and a tape cursor is fed a stream that has
     // already been positioned at that cursor. Anything else (full-tape vector resume, or
     // a cursor whose fingerprint no longer matches) starts at the beginning of the tape
@@ -528,6 +549,7 @@ where
                 item.rejected_notes,
                 item.gaps,
                 item.integrity,
+                item.book_freshness,
             )
         }
         None => (
@@ -540,6 +562,7 @@ where
             BTreeSet::new(),
             0,
             super::replay_integrity::ReplayIntegrityReport::default(),
+            BookFreshnessCounters::default(),
         ),
     };
     let (
@@ -552,7 +575,9 @@ where
         mut rejected_notes,
         carried_gaps,
         carried_integrity,
+        mut book_freshness,
     ) = carried;
+    let mut order_events: Vec<crate::gdsm::OrderEvent> = Vec::new();
     let mut integrity = integrity_seed
         .cloned()
         .unwrap_or_else(|| carried_integrity.clone());
@@ -604,9 +629,7 @@ where
             match &event.kind {
                 ReplayKind::Gap { .. } => {
                     gaps += 1;
-                    book.gap = true;
-                    book.bids.clear();
-                    book.asks.clear();
+                    book.invalidate();
                     super::replay_integrity::on_gap_event(&mut integrity, spec.integrity_mode);
                     if spec.integrity_mode
                         == super::replay_integrity::ReplayIntegrityMode::Diagnostic
@@ -620,6 +643,7 @@ where
                     size,
                     aggressor_sell,
                 } => {
+                    // Trades never refresh book freshness: they are not book state.
                     if book.gap {
                         continue;
                     }
@@ -643,18 +667,10 @@ where
                     );
                 }
                 other => {
-                    if matches!(other, ReplayKind::Book { .. }) {
-                        if book.gap {
-                            super::replay_integrity::on_snapshot_after_gap(&mut integrity);
-                        }
-                        book.gap = false;
-                        book.snapshot_ms = Some(event.ts_ms);
-                    }
-                    if !book.gap {
-                        apply_book(&mut book.bids, &mut book.asks, other);
-                        if let ReplayKind::Book { tick, .. } = other {
-                            book.tick = *tick;
-                        }
+                    let was_gap = book.gap;
+                    let snapshot = book.apply_book_event(other, event.ts_ms);
+                    if snapshot && was_gap {
+                        super::replay_integrity::on_snapshot_after_gap(&mut integrity);
                     }
                 }
             }
@@ -674,6 +690,36 @@ where
         if skip_step {
             index += 1;
             continue;
+        }
+        // Structured book-freshness diagnostics (one increment per market-step). Mirrors the
+        // engine's `detect_regime` inputs so a halted step can be attributed to a genuine
+        // stale feed, a gap, or a market that has not produced its first snapshot yet.
+        for market in &spec.markets {
+            if second >= market.end_ts {
+                book_freshness.expired += 1;
+                continue;
+            }
+            let (Some(yes), Some(no)) = (
+                visible.get(&market.yes_token),
+                visible.get(&market.no_token),
+            ) else {
+                book_freshness.waiting_snapshot += 1;
+                continue;
+            };
+            if yes.gap || no.gap {
+                book_freshness.invalid_gap += 1;
+                continue;
+            }
+            match (yes.book_ts_ms(), no.book_ts_ms()) {
+                (Some(yes_ts), Some(no_ts)) => {
+                    if second - yes_ts.min(no_ts) / 1000 > spec.config.book_stale_secs {
+                        book_freshness.stale += 1;
+                    } else {
+                        book_freshness.fresh += 1;
+                    }
+                }
+                _ => book_freshness.waiting_snapshot += 1,
+            }
         }
         let before_fills = state.fills.len();
         let before_realized = state.capital.realized;
@@ -736,6 +782,10 @@ where
             {
                 rejected_notes.insert(note.clone());
             }
+        }
+        if order_events.len() < MAX_ORDER_EVENTS {
+            let room = MAX_ORDER_EVENTS - order_events.len();
+            order_events.extend(report.order_events.iter().take(room).cloned());
         }
         if journal.last().map(|j| j.ts) != Some(second) {
             journal.push(JournalEntry {
@@ -857,11 +907,13 @@ where
             .collect(),
         realized_pnl: state.capital.realized,
         unrealized_pnl: state.unrealized_pair_pnl(&spec.config),
+        order_events,
         journal,
         segments,
         fingerprint,
         assumptions: assumptions(),
         gaps,
+        book_freshness,
         stopped,
         next_step,
         integrity_notes: integrity.notes.clone(),
@@ -888,7 +940,10 @@ fn snapshot_from_runtime(
     segment_refs: &[SegmentRef],
 ) -> ReplaySnapshot {
     ReplaySnapshot {
-        books: books.iter().map(|(k, v)| (k.clone(), serialize_book(v))).collect(),
+        books: books
+            .iter()
+            .map(|(k, v)| (k.clone(), serialize_book(v)))
+            .collect(),
         history: history
             .iter()
             .map(|(ts, map)| {
@@ -927,6 +982,7 @@ fn serialize_book(book: &TokenBook) -> SerializableTokenBook {
             .collect(),
         tick: book.tick.to_string(),
         snapshot_ms: book.snapshot_ms,
+        update_ms: book.update_ms,
         gap: book.gap,
     }
 }
@@ -963,9 +1019,7 @@ fn restore_mid_window(raw: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, V
         .map(|(k, v)| {
             (
                 k.clone(),
-                v.iter()
-                    .filter_map(|s| Decimal::from_str(s).ok())
-                    .collect(),
+                v.iter().filter_map(|s| Decimal::from_str(s).ok()).collect(),
             )
         })
         .collect()
@@ -975,6 +1029,9 @@ fn deserialize_book(raw: &SerializableTokenBook) -> TokenBook {
     let mut book = TokenBook::default();
     book.tick = Decimal::from_str(&raw.tick).unwrap_or_else(|_| Decimal::new(1, 2));
     book.snapshot_ms = raw.snapshot_ms;
+    // Backward compatible: a checkpoint written before `update_ms` existed restores the
+    // snapshot timestamp, which is the conservative pre-fix value.
+    book.update_ms = raw.update_ms.or(raw.snapshot_ms);
     book.gap = raw.gap;
     for (p, s) in &raw.bids {
         if let (Ok(price), Ok(size)) = (Decimal::from_str(p), Decimal::from_str(s)) {
@@ -998,8 +1055,93 @@ struct TokenBook {
     bids: BTreeMap<Decimal, Decimal>,
     asks: BTreeMap<Decimal, Decimal>,
     tick: Decimal,
+    /// Timestamp of the last applied **full snapshot** (the baseline).
     snapshot_ms: Option<i64>,
+    /// Timestamp of the last applied **book-state event**: the snapshot itself, or an
+    /// incremental level change applied on top of a valid baseline.
+    ///
+    /// This is what market-level `book_ts` must use. The capture emits a full `book` row only
+    /// every ~10 minutes (see the archive probe) but `price_change` rows every ~0.1 s, so
+    /// snapshot-only freshness falsely marks a continuously-updated book as stale.
+    update_ms: Option<i64>,
     gap: bool,
+}
+
+impl TokenBook {
+    /// Apply one book-state event, maintaining validity and both freshness timestamps.
+    ///
+    /// Returns `true` when a full snapshot was applied (i.e. a baseline was established).
+    /// Trades and gaps are handled by the caller and never refresh freshness here.
+    fn apply_book_event(&mut self, kind: &ReplayKind, ts_ms: i64) -> bool {
+        match kind {
+            ReplayKind::Book { tick, .. } => {
+                self.gap = false;
+                self.snapshot_ms = Some(ts_ms);
+                // Monotonic: a skewed (older) row must never move freshness backwards, and a
+                // future row cannot make an earlier step look fresh.
+                self.update_ms = Some(self.update_ms.map_or(ts_ms, |prior| prior.max(ts_ms)));
+                apply_book(&mut self.bids, &mut self.asks, kind);
+                self.tick = *tick;
+                true
+            }
+            ReplayKind::Level { .. } => {
+                if self.has_baseline() {
+                    apply_book(&mut self.bids, &mut self.asks, kind);
+                    self.update_ms = Some(self.update_ms.map_or(ts_ms, |prior| prior.max(ts_ms)));
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// A baseline exists and no gap has invalidated it since.
+    fn has_baseline(&self) -> bool {
+        self.snapshot_ms.is_some() && !self.gap
+    }
+
+    /// The reconstructed book is complete and trustworthy.
+    fn is_valid(&self) -> bool {
+        self.has_baseline() && self.update_ms.is_some()
+    }
+
+    /// Freshness timestamp for this token: the last applied book-state event.
+    fn book_ts_ms(&self) -> Option<i64> {
+        if self.is_valid() {
+            self.update_ms
+        } else {
+            None
+        }
+    }
+
+    /// Drop the baseline: the book cannot be trusted until a recovery snapshot arrives.
+    fn invalidate(&mut self) {
+        self.gap = true;
+        self.snapshot_ms = None;
+        self.update_ms = None;
+        self.bids.clear();
+        self.asks.clear();
+    }
+}
+
+/// Per-market book-freshness diagnostics for one replay batch (`HistoricalReport::book_freshness`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BookFreshnessCounters {
+    /// Market-steps whose reconstructed book was valid and inside the freshness window.
+    #[serde(default)]
+    pub fresh: u64,
+    /// Market-steps whose book was valid but older than `book_stale_secs`.
+    #[serde(default)]
+    pub stale: u64,
+    /// Market-steps whose book was invalidated by a gap (waiting for a recovery snapshot).
+    #[serde(default)]
+    pub invalid_gap: u64,
+    /// Market-steps with no baseline snapshot yet (waiting for the first snapshot).
+    #[serde(default)]
+    pub waiting_snapshot: u64,
+    /// Market-steps excluded because the market had expired.
+    #[serde(default)]
+    pub expired: u64,
 }
 
 fn triggers_from_rows(rows: &[ReplayEvent]) -> Vec<EventTrigger> {
@@ -1085,11 +1227,11 @@ fn book_history_window_ms(spec: &RunSpec) -> i64 {
     spec.latency_ms.max(0) + 120_000
 }
 
-fn trim_book_history(history: &mut VecDeque<(i64, BTreeMap<String, TokenBook>)>, keep_from_ms: i64) {
-    while history
-        .front()
-        .is_some_and(|(ts, _)| *ts < keep_from_ms)
-    {
+fn trim_book_history(
+    history: &mut VecDeque<(i64, BTreeMap<String, TokenBook>)>,
+    keep_from_ms: i64,
+) {
+    while history.front().is_some_and(|(ts, _)| *ts < keep_from_ms) {
         history.pop_front();
     }
 }
@@ -1189,18 +1331,15 @@ fn snaps_of(
                 last_mid.insert(market.condition_id.clone(), price);
             }
             let expired = now >= market.end_ts;
-            let data_ok = !expired
-                && !yes.gap
-                && !no.gap
-                && yes.snapshot_ms.is_some()
-                && no.snapshot_ms.is_some()
-                && yes_book.valid()
-                && no_book.valid();
-            let book_ts = yes
-                .snapshot_ms
-                .unwrap_or(0)
-                .min(no.snapshot_ms.unwrap_or(0))
-                / 1000;
+            let data_ok =
+                !expired && yes.is_valid() && no.is_valid() && yes_book.valid() && no_book.valid();
+            // Freshness is the last *applied book-state event* (snapshot or verified
+            // incremental), taking the older of the two legs. A token without a valid
+            // baseline contributes nothing, so `data_ok` is false and the regime halts.
+            let book_ts = match (yes.book_ts_ms(), no.book_ts_ms()) {
+                (Some(yes_ts), Some(no_ts)) => yes_ts.min(no_ts) / 1000,
+                _ => 0,
+            };
             Some(MarketSnap {
                 condition_id: market.condition_id.clone(),
                 event_group: market.event_group.clone(),
@@ -1614,6 +1753,374 @@ mod tests {
         Decimal::from_str(text).unwrap()
     }
 
+    // ---- Book freshness (replay reconstruction) -------------------------------------------
+
+    fn book_kind(bid: &str, ask: &str) -> ReplayKind {
+        ReplayKind::Book {
+            bids: vec![(dec(bid), dec("100"))],
+            asks: vec![(dec(ask), dec("100"))],
+            tick: dec("0.01"),
+        }
+    }
+
+    fn level_kind(price: &str, size: &str) -> ReplayKind {
+        ReplayKind::Level {
+            bid: true,
+            price: dec(price),
+            size: dec(size),
+        }
+    }
+
+    fn trade_kind() -> ReplayKind {
+        ReplayKind::Trade {
+            id: "t1".into(),
+            price: dec("0.40"),
+            size: dec("5"),
+            aggressor_sell: true,
+        }
+    }
+
+    fn gap_kind() -> ReplayKind {
+        ReplayKind::Gap {
+            reason: "stream_disconnect".into(),
+        }
+    }
+
+    /// 1 + 2: a snapshot establishes a valid, fresh book and a verified incremental update
+    /// refreshes freshness (this is the defect the fix addresses).
+    #[test]
+    fn snapshot_then_incremental_keeps_book_fresh() {
+        let mut book = TokenBook::default();
+        assert!(!book.is_valid());
+        assert_eq!(book.book_ts_ms(), None);
+
+        assert!(book.apply_book_event(&book_kind("0.40", "0.42"), 1_000));
+        assert!(book.is_valid());
+        assert_eq!(book.snapshot_ms, Some(1_000));
+        assert_eq!(book.book_ts_ms(), Some(1_000));
+
+        book.apply_book_event(&level_kind("0.41", "50"), 14_000);
+        assert!(book.is_valid());
+        assert_eq!(book.snapshot_ms, Some(1_000), "snapshot stays the baseline");
+        assert_eq!(
+            book.book_ts_ms(),
+            Some(14_000),
+            "incremental refreshes freshness"
+        );
+    }
+
+    /// 3 + 4: trades are not book state, so they never refresh freshness. The capture schema
+    /// has no heartbeat row (`clob_event` maps only book/price_change/last_trade_price/gap),
+    /// so any non book-state event must leave freshness untouched — the `_ => false` arm.
+    #[test]
+    fn trades_and_non_book_events_do_not_refresh_freshness() {
+        let mut book = TokenBook::default();
+        book.apply_book_event(&book_kind("0.40", "0.42"), 1_000);
+        assert!(!book.apply_book_event(&trade_kind(), 9_000));
+        assert_eq!(book.book_ts_ms(), Some(1_000));
+        assert!(book.is_valid());
+    }
+
+    /// 5: an incremental update without a baseline snapshot cannot make a book valid/fresh.
+    #[test]
+    fn incremental_without_snapshot_is_not_fresh() {
+        let mut book = TokenBook::default();
+        assert!(!book.apply_book_event(&level_kind("0.41", "50"), 5_000));
+        assert!(!book.is_valid());
+        assert_eq!(book.book_ts_ms(), None);
+        assert_eq!(book.update_ms, None);
+        assert!(book.bids.is_empty(), "unbaselined deltas are not applied");
+    }
+
+    /// 6 + 14: freshness is monotonic — an older (skewed) row cannot move it backwards, and a
+    /// future-dated row can only advance it to its own timestamp (the stream delivers it then).
+    #[test]
+    fn out_of_order_and_future_rows_cannot_rewrite_freshness() {
+        let mut book = TokenBook::default();
+        book.apply_book_event(&book_kind("0.40", "0.42"), 10_000);
+        book.apply_book_event(&level_kind("0.41", "50"), 9_000);
+        assert_eq!(book.book_ts_ms(), Some(10_000));
+
+        book.apply_book_event(&level_kind("0.415", "50"), 8_000_000);
+        assert_eq!(book.book_ts_ms(), Some(8_000_000));
+        assert_eq!(book.snapshot_ms, Some(10_000));
+    }
+
+    /// 7 + 8 + 9: a gap invalidates the book, later deltas cannot restore it, and only a
+    /// recovery snapshot makes it valid and fresh again.
+    #[test]
+    fn gap_invalidates_until_a_recovery_snapshot() {
+        let mut book = TokenBook::default();
+        book.apply_book_event(&book_kind("0.40", "0.42"), 1_000);
+
+        book.invalidate();
+        assert!(!book.is_valid());
+        assert_eq!(book.book_ts_ms(), None);
+        assert!(book.bids.is_empty() && book.asks.is_empty());
+        assert!(book.gap);
+
+        book.apply_book_event(&level_kind("0.41", "50"), 2_000);
+        assert!(
+            !book.is_valid(),
+            "delta after a gap must not restore validity"
+        );
+        assert_eq!(book.book_ts_ms(), None);
+
+        assert!(book.apply_book_event(&book_kind("0.40", "0.42"), 3_000));
+        assert!(book.is_valid());
+        assert_eq!(book.book_ts_ms(), Some(3_000));
+        assert!(!book.gap);
+    }
+
+    fn replay_event(ts_ms: i64, token: &str, kind: ReplayKind, ordinal: i64) -> ReplayEvent {
+        ReplayEvent {
+            ts_ms,
+            ordinal,
+            segment_sha: "seg".into(),
+            row_index: ordinal as u32,
+            condition_id: "c1".into(),
+            token_id: token.into(),
+            provider: "polymarket_clob".into(),
+            dataset: "l2_capture".into(),
+            kind,
+        }
+    }
+
+    fn freshness_spec(book_stale_secs: i64) -> RunSpec {
+        let mut config = paper_10k();
+        config.book_stale_secs = book_stale_secs;
+        RunSpec {
+            capital: dec("10000"),
+            markets: vec![MarketSpec {
+                condition_id: "c1".into(),
+                yes_token: "yes".into(),
+                no_token: "no".into(),
+                title: "c1".into(),
+                event_group: "c1".into(),
+                end_ts: 4_000_000_000,
+                tags: vec![],
+            }],
+            quote_mode: crate::gdsm::QuoteMode::Simultaneous,
+            sim_mode: crate::gdsm::SimMode::Conservative,
+            config,
+            slippage_bps: 0,
+            latency_ms: 0,
+            max_steps: None,
+            integrity_mode: super::super::replay_integrity::ReplayIntegrityMode::GapAware,
+        }
+    }
+
+    fn halt_count(audits: &[StepAuditEnvelope]) -> usize {
+        audits
+            .iter()
+            .flat_map(|envelope| envelope.decisions.iter())
+            .filter(|decision| decision.action == "REGIME_EVENT_HALT")
+            .count()
+    }
+
+    /// 12: a valid incremental update inside the 15 s window prevents a false stale halt.
+    #[test]
+    fn incremental_updates_prevent_false_stale_halt() {
+        let t0 = 1_000_000i64;
+        let mut events = vec![
+            replay_event(t0, "yes", book_kind("0.40", "0.42"), 0),
+            replay_event(t0, "no", book_kind("0.58", "0.60"), 1),
+        ];
+        // A delta for both legs every 5 s: the book is continuously maintained.
+        for step in 1..=2 {
+            let ts = t0 + step * 5_000;
+            events.push(replay_event(
+                ts,
+                "yes",
+                level_kind("0.40", "100"),
+                10 + step,
+            ));
+            events.push(replay_event(ts, "no", level_kind("0.58", "100"), 20 + step));
+        }
+        let spec = freshness_spec(15);
+        let mut audits = Some(Vec::new());
+        let mut records = None;
+        let out = super::run_gdsm_with_records(events, &spec, None, &mut records, &mut audits)
+            .expect("replay runs");
+        let audits = audits.unwrap_or_default();
+        assert_eq!(
+            halt_count(&audits),
+            0,
+            "a continuously updated book must not halt"
+        );
+        assert!(
+            out.report.book_freshness.fresh >= 3,
+            "{:?}",
+            out.report.book_freshness
+        );
+        assert_eq!(out.report.book_freshness.stale, 0);
+        assert_eq!(out.report.book_freshness.invalid_gap, 0);
+        assert!(out.state.capital.identity_ok());
+    }
+
+    /// 13 (+3 end-to-end): a genuinely stale book still halts, and the trade that arrives in
+    /// between does not make it look fresh.
+    #[test]
+    fn genuinely_stale_book_still_halts() {
+        let t0 = 1_000_000i64;
+        let events = vec![
+            replay_event(t0, "yes", book_kind("0.40", "0.42"), 0),
+            replay_event(t0, "no", book_kind("0.58", "0.60"), 1),
+            // 60 s later only a trade arrives: freshness must not advance.
+            replay_event(t0 + 60_000, "yes", trade_kind(), 2),
+        ];
+        let spec = freshness_spec(15);
+        let mut audits = Some(Vec::new());
+        let mut records = None;
+        let out = super::run_gdsm_with_records(events, &spec, None, &mut records, &mut audits)
+            .expect("replay runs");
+        let audits = audits.unwrap_or_default();
+        assert!(
+            halt_count(&audits) > 0,
+            "a stale book must still halt quoting"
+        );
+        assert!(
+            out.report.book_freshness.stale >= 1,
+            "{:?}",
+            out.report.book_freshness
+        );
+        // The first step (t0) is genuinely fresh; the second (t0+60s) is stale, proving the
+        // trade did not refresh freshness.
+        assert!(
+            out.report.book_freshness.fresh >= 1,
+            "{:?}",
+            out.report.book_freshness
+        );
+    }
+
+    /// 11: replay output is deterministic for equal timestamps regardless of input order.
+    #[test]
+    fn freshness_is_deterministic_for_equal_timestamps() {
+        let t0 = 1_000_000i64;
+        let base = vec![
+            replay_event(t0, "yes", book_kind("0.40", "0.42"), 0),
+            replay_event(t0, "no", book_kind("0.58", "0.60"), 1),
+            replay_event(t0 + 5_000, "yes", level_kind("0.40", "100"), 2),
+            replay_event(t0 + 5_000, "no", level_kind("0.58", "100"), 3),
+        ];
+        let mut shuffled = base.clone();
+        shuffled.reverse();
+        let spec = freshness_spec(15);
+
+        let mut run = |events: Vec<ReplayEvent>| {
+            let mut audits = Some(Vec::new());
+            let mut records = None;
+            let out = super::run_gdsm_with_records(events, &spec, None, &mut records, &mut audits)
+                .expect("replay runs");
+            (
+                out.report.next_step,
+                out.report.fills,
+                out.report.fingerprint.clone(),
+                out.report.book_freshness,
+            )
+        };
+        assert_eq!(run(base), run(shuffled));
+    }
+
+    /// Checkpoint round-trip: freshness must survive `ReplaySnapshot` serialization, otherwise
+    /// a resumed batch under-counts fresh steps (found by the worker-level parity run).
+    #[test]
+    fn checkpoint_round_trip_preserves_freshness() {
+        let mut book = TokenBook::default();
+        book.apply_book_event(&book_kind("0.40", "0.42"), 1_000);
+        book.apply_book_event(&level_kind("0.41", "50"), 14_000);
+
+        let mut books = BTreeMap::new();
+        books.insert("yes".to_string(), book);
+        let raw: BTreeMap<String, SerializableTokenBook> = books
+            .iter()
+            .map(|(k, v)| (k.clone(), serialize_book(v)))
+            .collect();
+        let restored = restore_books(&raw);
+        let yes = restored.get("yes").expect("restored book");
+        assert_eq!(yes.snapshot_ms, Some(1_000));
+        assert_eq!(
+            yes.update_ms,
+            Some(14_000),
+            "incremental freshness must survive resume"
+        );
+        assert_eq!(yes.book_ts_ms(), Some(14_000));
+        assert!(yes.is_valid());
+    }
+
+    /// A checkpoint written before `update_ms` existed restores the conservative snapshot value.
+    #[test]
+    fn legacy_checkpoint_without_update_ms_falls_back_to_snapshot() {
+        let raw = SerializableTokenBook {
+            bids: vec![("0.40".into(), "100".into())],
+            asks: vec![("0.42".into(), "100".into())],
+            tick: "0.01".into(),
+            snapshot_ms: Some(5_000),
+            update_ms: None,
+            gap: false,
+        };
+        let book = deserialize_book(&raw);
+        assert_eq!(book.update_ms, Some(5_000));
+        assert!(book.is_valid());
+    }
+
+    /// Reports written before `book_freshness` existed must still deserialize (default zeros).
+    #[test]
+    fn legacy_report_without_book_freshness_deserializes() {
+        // Minimal historical report shape without the new field.
+        let legacy = serde_json::json!({
+            "strategy_id": "gdsm",
+            "strategy_version": "v1",
+            "execution_model": "",
+            "fee_model": "",
+            "slippage_model": "",
+            "initial_capital": "10000",
+            "final_capital": "10000",
+            "net_pnl": "0",
+            "roi": "0",
+            "max_drawdown": "0",
+            "equity_curve": [],
+            "cumulative_pnl": [],
+            "drawdown_curve": [],
+            "daily_pnl": [],
+            "orders": 0,
+            "fills": 0,
+            "partial_fills": 0,
+            "rejected": 0,
+            "paired_markets": 0,
+            "merges": 0,
+            "fees": "0",
+            "open_inventory": [],
+            "realized_pnl": "0",
+            "unrealized_pnl": "0",
+            "journal": [],
+            "segments": [],
+            "fingerprint": "fp",
+            "assumptions": [],
+            "gaps": 0,
+            "stopped": false,
+            "next_step": 0,
+            "integrity_gaps_seen": 0,
+            "integrity_snapshots_after_gap": 0,
+            "integrity_notes": []
+        });
+        let report: HistoricalReport = serde_json::from_value(legacy).expect("legacy report");
+        assert_eq!(report.book_freshness, BookFreshnessCounters::default());
+    }
+
+    /// 10: tokens are isolated — invalidating one must not affect another.
+    #[test]
+    fn stale_token_does_not_invalidate_another_token() {
+        let mut yes = TokenBook::default();
+        let mut no = TokenBook::default();
+        yes.apply_book_event(&book_kind("0.40", "0.42"), 1_000);
+        no.apply_book_event(&book_kind("0.58", "0.60"), 1_000);
+        no.invalidate();
+        assert!(yes.is_valid());
+        assert_eq!(yes.book_ts_ms(), Some(1_000));
+        assert!(!no.is_valid());
+    }
+
     #[test]
     fn catalog_period_overlap_rejects_open_ended_before_catalog_start() {
         let entry = MarketEntry {
@@ -1622,11 +2129,7 @@ mod tests {
             max_ts_ms: Some(5_000),
             ..MarketEntry::default()
         };
-        assert!(!catalog_period_overlaps_request(
-            &entry,
-            Some(500),
-            None
-        ));
+        assert!(!catalog_period_overlaps_request(&entry, Some(500), None));
         assert!(catalog_period_overlaps_request(&entry, Some(1_000), None));
         assert!(!catalog_period_overlaps_request(&entry, None, Some(500)));
         assert!(catalog_period_overlaps_request(&entry, None, Some(4_999)));

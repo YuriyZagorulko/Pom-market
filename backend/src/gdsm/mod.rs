@@ -8,19 +8,20 @@ mod engine;
 mod execution;
 mod feasibility;
 mod inventory_lifecycle;
+mod orders;
 mod readiness;
 mod residual;
 mod runtime;
 mod selection;
 mod store;
 
-pub use audit::{
-    dec_str, fill_execution, leg_label, regime_label, AuditCheck, DecisionAudit, EventTrigger,
-    ExecutionAudit, MarketContext, PnlSlice, StateSlice, AUDIT_VERSION,
-};
 pub use analytics::{
     event_group_exposure, mark_inventory, remaining_second_leg_shares,
     snapshot as performance_snapshot, MarketMark, PerformanceSnapshot,
+};
+pub use audit::{
+    dec_str, fill_execution, leg_label, regime_label, AuditCheck, DecisionAudit, EventTrigger,
+    ExecutionAudit, MarketContext, PnlSlice, StateSlice, AUDIT_VERSION,
 };
 pub use engine::{
     friction, max_second_leg_price, normalize_engine_after_load, pair_ok, paper_10k, post_only_bid,
@@ -30,14 +31,16 @@ pub use engine::{
     QuoteMode, Regime, RestingOrder, RestingPairEconomics, SelectionMode, SimMode, StepInput,
     StepReport,
 };
+pub use engine::{OrderEvent, MAX_FIRST_LEG_PASSIVE_TICKS};
 pub use execution::{CancelClass, RepriceDecision};
+pub use feasibility::{
+    assess_second_leg_completion, assess_simultaneous_entry, SecondLegFeasibility,
+};
+pub use orders::{capital_summary, order_rows};
 pub use readiness::{assess_execution_readiness, ExecutionReadiness, ReadinessStatus};
 pub use residual::{
     effective_policy, evaluate as evaluate_residual, ResidualAction, ResidualEvaluation,
     ResidualPolicy,
-};
-pub use feasibility::{
-    assess_second_leg_completion, assess_simultaneous_entry, SecondLegFeasibility,
 };
 pub use runtime::{
     collect_snaps, scan_gamma, scan_gamma_detail, tick_running, CollectedSnaps, GammaScan,
@@ -57,8 +60,8 @@ pub use store::{
     add_market, add_market_worker, apply_snaps, compare_modes, create_strategy, delete_strategy,
     finish_selection_scan, get_archived_strategy, get_selection_status, get_strategy,
     insert_selection_decision, list_admin, list_archived_strategies, list_strategies,
-    load_selection_context, patch_strategy, refresh_universe_metadata_worker, remove_market,
-    remove_market_worker, running_ids_sql, selection_run_owns_lock, set_status,
+    load_engine_view, load_selection_context, patch_strategy, refresh_universe_metadata_worker,
+    remove_market, remove_market_worker, running_ids_sql, selection_run_owns_lock, set_status,
     try_begin_selection_scan, ArchivedStrategySummary, CreateGdsm, ListedMarket, PatchGdsm,
     Persisted, SelectionLifecycleState, StrategyRow,
 };

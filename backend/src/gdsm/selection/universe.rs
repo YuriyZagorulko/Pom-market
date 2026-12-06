@@ -234,6 +234,7 @@ mod tests {
             cancel_effective_ts: None,
             queue_ahead: None,
             queue_estimated: false,
+            ..Default::default()
         });
         let v = check_universe_remove_safe("c1", &state);
         assert!(!v.safe_to_remove);

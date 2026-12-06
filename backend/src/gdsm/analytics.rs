@@ -88,7 +88,12 @@ pub fn mid_price(snap: &MarketSnap, leg: Leg) -> Option<Decimal> {
     Some((bid + ask) / dec("2"))
 }
 
-pub fn mark_inventory(inv: &Inventory, snap: Option<&MarketSnap>, cfg: &GdsmConfig, now: i64) -> MarketMark {
+pub fn mark_inventory(
+    inv: &Inventory,
+    snap: Option<&MarketSnap>,
+    cfg: &GdsmConfig,
+    now: i64,
+) -> MarketMark {
     let Some(snap) = snap else {
         return MarketMark {
             unavailable: true,
@@ -101,10 +106,7 @@ pub fn mark_inventory(inv: &Inventory, snap: Option<&MarketSnap>, cfg: &GdsmConf
     let mut unwind = zero();
     let mut mid_ok = true;
     let mut exe_ok = true;
-    for (leg, shares) in [
-        (Leg::Yes, inv.yes_shares),
-        (Leg::No, inv.no_shares),
-    ] {
+    for (leg, shares) in [(Leg::Yes, inv.yes_shares), (Leg::No, inv.no_shares)] {
         if shares <= dec("0.0000001") {
             continue;
         }
@@ -112,11 +114,7 @@ pub fn mark_inventory(inv: &Inventory, snap: Option<&MarketSnap>, cfg: &GdsmConf
             Some(px) => mid += px * shares,
             None => mid_ok = false,
         }
-        let book = if leg == Leg::Yes {
-            &snap.yes
-        } else {
-            &snap.no
-        };
+        let book = if leg == Leg::Yes { &snap.yes } else { &snap.no };
         match bid_side_vwap(book, shares) {
             Some(px) => {
                 let notional = px * shares;
@@ -200,7 +198,12 @@ pub fn snapshot(
         let invested = inv.yes_cost + inv.no_cost;
         util_m.insert(inv.condition_id.clone(), invested);
         *util_e.entry(inv.event_group.clone()).or_insert(zero()) += invested;
-        let mark = mark_inventory(inv, snap_by.get(inv.condition_id.as_str()).copied(), cfg, now);
+        let mark = mark_inventory(
+            inv,
+            snap_by.get(inv.condition_id.as_str()).copied(),
+            cfg,
+            now,
+        );
         any_mark = true;
         match mark.mid_value {
             Some(v) => mid_sum += v,
@@ -318,7 +321,11 @@ pub fn snapshot(
         available_capital: state.capital.available,
         reserved_capital: state.capital.reserved,
         invested_cost_basis: state.capital.invested,
-        mark_to_market_mid: if mid_ok && any_mark { Some(mid_sum) } else { None },
+        mark_to_market_mid: if mid_ok && any_mark {
+            Some(mid_sum)
+        } else {
+            None
+        },
         executable_liquidation: if exe_ok && any_mark {
             Some(exe_sum)
         } else {
@@ -379,10 +386,7 @@ pub fn live_buy_remaining(state: &EngineState, condition_id: &str, leg: Leg) -> 
         .orders
         .iter()
         .filter(|o| {
-            o.condition_id == condition_id
-                && o.leg == leg
-                && o.side == OrderSide::Buy
-                && o.live()
+            o.condition_id == condition_id && o.leg == leg && o.side == OrderSide::Buy && o.live()
         })
         .map(|o| o.remaining())
         .sum()

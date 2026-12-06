@@ -555,7 +555,7 @@ async fn editing_a_draft_moves_its_fingerprint() {
 async fn park_claimable_runs(pool: &PgPool) -> Vec<Uuid> {
     let mut parked = Vec::new();
     for _ in 0..512 {
-        match claim_run(pool, "test-parker", DEFAULT_LOCK_STALE_SECS)
+        match claim_run(pool, "test-parker", DEFAULT_LOCK_STALE_SECS, usize::MAX)
             .await
             .unwrap()
         {
@@ -605,13 +605,13 @@ async fn claim_does_not_steal_a_run_whose_lease_is_fresh() {
     let run_id = queue_replay_from_config(&pool, user, &base_config())
         .await
         .unwrap();
-    let claim = claim_run(&pool, "worker-a", DEFAULT_LOCK_STALE_SECS)
+    let claim = claim_run(&pool, "worker-a", DEFAULT_LOCK_STALE_SECS, usize::MAX)
         .await
         .unwrap()
         .expect("worker-a claims the queued run");
     assert_eq!(claim.id, run_id);
     assert!(
-        claim_run(&pool, "worker-b", DEFAULT_LOCK_STALE_SECS)
+        claim_run(&pool, "worker-b", DEFAULT_LOCK_STALE_SECS, usize::MAX)
             .await
             .unwrap()
             .is_none(),
@@ -619,10 +619,12 @@ async fn claim_does_not_steal_a_run_whose_lease_is_fresh() {
     );
     // Heartbeats keep it that way.
     touch_lock(&pool, run_id, "worker-a").await.unwrap();
-    assert!(claim_run(&pool, "worker-b", DEFAULT_LOCK_STALE_SECS)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        claim_run(&pool, "worker-b", DEFAULT_LOCK_STALE_SECS, usize::MAX)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         run_status_worker(&pool, run_id).await.unwrap().as_deref(),
         Some("running")
@@ -656,10 +658,15 @@ async fn claim_reclaims_a_run_whose_lease_expired() {
     .execute(&pool)
     .await
     .unwrap();
-    let reclaimed = claim_run(&pool, "worker-recovery", DEFAULT_LOCK_STALE_SECS)
-        .await
-        .unwrap()
-        .expect("a stale lease must be reclaimable");
+    let reclaimed = claim_run(
+        &pool,
+        "worker-recovery",
+        DEFAULT_LOCK_STALE_SECS,
+        usize::MAX,
+    )
+    .await
+    .unwrap()
+    .expect("a stale lease must be reclaimable");
     assert_eq!(reclaimed.id, run_id);
     let owner: Option<String> =
         sqlx::query_scalar("SELECT worker_id FROM gdsm_replay_runs WHERE id = $1")

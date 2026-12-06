@@ -144,7 +144,8 @@ fn second_leg_quote_ok(
     };
     let ask = book.best_ask().map(|l| l.price);
     let flow = (snap.signed_flow.abs() / dec("1000")).min(dec("0.01"));
-    let post = post_only_bid(book, Regime::Quiet, zero(), flow).and_then(|px| buy_on_tick(book, px));
+    let post =
+        post_only_bid(book, Regime::Quiet, zero(), flow).and_then(|px| buy_on_tick(book, px));
     let Some(cap_px) = cap else {
         return (false, ask, None, None);
     };
@@ -316,36 +317,30 @@ pub fn evaluate(
                 action = ResidualAction::RequireManualReview;
                 reason = "residual_policy=manual_review; operator exit required".into();
             }
-            ResidualPolicy::ControlledUnwind => {
-                match (unwind_proceeds, unwind_pnl) {
-                    (None, _) => {
-                        action = ResidualAction::ContinueWaiting;
-                        reason =
-                            "controlled unwind unavailable: insufficient bid-side liquidity".into();
-                    }
-                    (Some(_), Some(pnl)) => {
-                        let loss = if pnl < zero() { -pnl } else { zero() };
-                        if cfg.unwind_max_loss_usd <= zero() {
-                            action = ResidualAction::RequireManualReview;
-                            reason = "controlled unwind requires unwind_max_loss_usd > 0".into();
-                        } else if loss > cfg.unwind_max_loss_usd {
-                            let available = heavy.map(|l| inv.unpaired(l)).unwrap_or(zero());
-                            let avg = avg_filled.max(dec("0.0001"));
-                            let max_loss_shares =
-                                (cfg.unwind_max_loss_usd / avg).min(available);
-                            if max_loss_shares > dec("0.01") && max_loss_shares < available {
-                                if let Some(s) = snap {
-                                    let (_, part_pnl) = unwind_preview(s, cfg, inv, max_loss_shares);
-                                    if part_pnl.is_some_and(|p| {
-                                        let l = if p < zero() { -p } else { zero() };
-                                        l <= cfg.unwind_max_loss_usd
-                                    }) {
-                                        action = ResidualAction::PartialUnwind;
-                                        reason = "full unwind exceeds max loss; partial reduction within budget".into();
-                                    } else {
-                                        action = ResidualAction::RequireManualReview;
-                                        reason = "unwind loss exceeds unwind_max_loss_usd".into();
-                                    }
+            ResidualPolicy::ControlledUnwind => match (unwind_proceeds, unwind_pnl) {
+                (None, _) => {
+                    action = ResidualAction::ContinueWaiting;
+                    reason =
+                        "controlled unwind unavailable: insufficient bid-side liquidity".into();
+                }
+                (Some(_), Some(pnl)) => {
+                    let loss = if pnl < zero() { -pnl } else { zero() };
+                    if cfg.unwind_max_loss_usd <= zero() {
+                        action = ResidualAction::RequireManualReview;
+                        reason = "controlled unwind requires unwind_max_loss_usd > 0".into();
+                    } else if loss > cfg.unwind_max_loss_usd {
+                        let available = heavy.map(|l| inv.unpaired(l)).unwrap_or(zero());
+                        let avg = avg_filled.max(dec("0.0001"));
+                        let max_loss_shares = (cfg.unwind_max_loss_usd / avg).min(available);
+                        if max_loss_shares > dec("0.01") && max_loss_shares < available {
+                            if let Some(s) = snap {
+                                let (_, part_pnl) = unwind_preview(s, cfg, inv, max_loss_shares);
+                                if part_pnl.is_some_and(|p| {
+                                    let l = if p < zero() { -p } else { zero() };
+                                    l <= cfg.unwind_max_loss_usd
+                                }) {
+                                    action = ResidualAction::PartialUnwind;
+                                    reason = "full unwind exceeds max loss; partial reduction within budget".into();
                                 } else {
                                     action = ResidualAction::RequireManualReview;
                                     reason = "unwind loss exceeds unwind_max_loss_usd".into();
@@ -354,23 +349,25 @@ pub fn evaluate(
                                 action = ResidualAction::RequireManualReview;
                                 reason = "unwind loss exceeds unwind_max_loss_usd".into();
                             }
-                        } else if unwind_cap_shares + dec("0.0000001")
-                            >= heavy.map(|l| inv.unpaired(l)).unwrap_or(zero())
-                        {
-                            action = ResidualAction::FullUnwind;
-                            reason = "controlled unwind: executable bid-side loss within budget"
-                                .into();
                         } else {
-                            action = ResidualAction::PartialUnwind;
-                            reason = "controlled unwind: reduce unpaired inventory within fraction and loss budget".into();
+                            action = ResidualAction::RequireManualReview;
+                            reason = "unwind loss exceeds unwind_max_loss_usd".into();
                         }
-                    }
-                    _ => {
-                        action = ResidualAction::ContinueWaiting;
-                        reason = "unwind mark unavailable".into();
+                    } else if unwind_cap_shares + dec("0.0000001")
+                        >= heavy.map(|l| inv.unpaired(l)).unwrap_or(zero())
+                    {
+                        action = ResidualAction::FullUnwind;
+                        reason = "controlled unwind: executable bid-side loss within budget".into();
+                    } else {
+                        action = ResidualAction::PartialUnwind;
+                        reason = "controlled unwind: reduce unpaired inventory within fraction and loss budget".into();
                     }
                 }
-            }
+                _ => {
+                    action = ResidualAction::ContinueWaiting;
+                    reason = "unwind mark unavailable".into();
+                }
+            },
         }
     }
 
@@ -565,7 +562,12 @@ mod tests {
         let inv = inv_no("10", "4");
         let s = uneconomic_yes("0.39", "0.41");
         let ev = evaluate(&cfg, &inv, Some(&s), 200_000);
-        assert_eq!(ev.action, ResidualAction::FullUnwind, "{}", ev.rejection_reason);
+        assert_eq!(
+            ev.action,
+            ResidualAction::FullUnwind,
+            "{}",
+            ev.rejection_reason
+        );
         assert!(ev.estimated_unwind_proceeds.is_some());
         assert!(ev.estimated_unwind_pnl.is_some());
     }
@@ -605,7 +607,12 @@ mod tests {
         let inv = inv_no("10", "4");
         let s = uneconomic_yes("0.39", "0.41");
         let ev = evaluate(&cfg, &inv, Some(&s), 200_000);
-        assert_eq!(ev.action, ResidualAction::PartialUnwind, "{}", ev.rejection_reason);
+        assert_eq!(
+            ev.action,
+            ResidualAction::PartialUnwind,
+            "{}",
+            ev.rejection_reason
+        );
         assert_eq!(ev.unwind_shares, dec("5"));
     }
 

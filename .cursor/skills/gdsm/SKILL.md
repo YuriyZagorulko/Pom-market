@@ -152,6 +152,8 @@ Defaults are from `gdsm::paper_10k()` in `engine.rs` unless the user passes cust
 
 **Quote modes** (`QuoteMode`): `simultaneous`, `asymmetric`, `sequential`, `hybrid` (migration `0049` added `sequential`). Asymmetric and sequential share one-leg-then-other logic; hybrid quotes both legs only when the simultaneous book pair is economic **and inventory is balanced** (no unpaired excess on either leg). With YES-only or NO-only inventory, or **partial imbalance** (e.g. YES 100 / NO 80), Hybrid switches to inventory-aware quoting on the deficit leg only: `max_second_leg_price = max_pair_cost - avg_filled_other - min_net_edge` (tightened for friction), candidate `min(post_only_bid, cap)`, never using a live other-leg bid as a stand-in for fill average. If the capped price is not a valid post-only bid, Hybrid waits. `place_leg_internal` and pending replaces re-check `pair_ok` against inventory average so fill, reprice, event restore, and worker restart cannot bypass the cap. Fill rejection via `pair_price_breaks` stays strict. Selection still uses book `resting_pair_economics` (unchanged thresholds).
 
+**Hybrid first-leg fallback** (`quote` → `record_hybrid_first_leg_fallback`): when the pair is economic (`pair_ok` on the tick-rounded bids) but `assess_simultaneous_entry` refuses it (either completion arm above `max_second_leg_price`), Hybrid records the simultaneous rejection as its own structured decision (`HYBRID_FIRST_LEG_FALLBACK`, with `simultaneous_entry` code/detail, the cheapest leg by best bid, its quote price and the second-leg cap) and then **falls through to the existing first-leg-only path** instead of returning `REJECT_QUOTE_SECOND_LEG_INFEASIBLE`. It is not an unconditional order: `place_leg_internal` still applies phase, `pair_ok` vs inventory average, max open orders/concurrent markets, reduce-only, clip/capital, `max_unpaired_per_market_usd`, `max_unpaired_total_usd`, event-group cap and — for an opening first leg — `assess_second_leg_completion`. So the fallback places the cheap leg only when its own completion is feasible, and otherwise rejects with the gate's precise code (`opposite_ask_above_cap`, `no_second_leg_cap`, ...). `QuoteMode::Simultaneous` keeps the immediate rejection; Asymmetric/Sequential were already one-leg paths and are unchanged.
+
 **Sim modes** (`SimMode`): `conservative` (ignores ambiguous/limit prints unless rules allow), `optimistic` (queue estimate at limit).
 
 UI editable limits: see form in `apps/user/src/app/gdsm/[id]/page.tsx` (subset of fields). **Known discrepancy:** the Limits form calls shared `act()` with **HTTP POST**, while API registers **`PATCH`** on `/api/v1/gdsm/{id}`. Save limits may fail until method is PATCH (other pages use `method: "PATCH"` correctly).
@@ -168,7 +170,9 @@ UI editable limits: see form in `apps/user/src/app/gdsm/[id]/page.tsx` (subset o
 | No merge if pair economics fail | `pair_ok(cfg, yes_avg, no_avg)` | Uses **average** costs, not marginal |
 | One-sided Hybrid second-leg cap | `max_second_leg_price` + `adjust_bid_for_inventory` | Live other-leg resting bid is not used as inventory cost |
 | Placement/reprice pair check | `placement_pair_economics_ok` in `place_leg_internal` and `apply_pending_replaces` | — |
-| First-leg second-leg feasibility | `feasibility::assess_second_leg_completion` / `assess_simultaneous_entry` in `place_leg_internal` and simultaneous quote | Post-only + `max_second_leg_price` + opposite depth; no fill-probability model |
+| First-leg second-leg feasibility | `feasibility::assess_second_leg_completion` / `assess_simultaneous_entry` / `assess_first_leg_only_entry` in `place_leg_internal` and the Hybrid quote path | Post-only + `max_second_leg_price` + opposite depth **and** executable ask depth for the actual clip; no fill-probability model |
+| Hybrid decision tree | `engine::hybrid_first_leg_fallback` → `feasibility::assess_first_leg_only_entry` | Codes `hybrid_simultaneous_feasible`, `hybrid_fallback_first_leg_allowed`, `hybrid_fallback_second_leg_economics_failed`, `hybrid_fallback_liquidity_failed`, `hybrid_fallback_exposure_limit`, `hybrid_fallback_residual_risk_failed`. The fallback is **gated, never automatic** |
+| Market quality vs execution suitability | `selection::execution::assess_execution_suitability`; `selection::lifecycle::auto_add_eligible` requires `execution_qualified` | Tier/score/tape answer "is the market good"; execution qualification answers "can a pair be completed". Auto-add skip reason `execution_not_qualified` |
 | Per-market inventory phase | `InventoryPhase` on `Inventory`; `inventory_lifecycle::sync_inventory_phases` | Survives in `engine_state` JSON (no new migration). New variants: `FirstLegPending`, `SecondLegPending`, `ResidualWaiting`, `ResidualClosed`, `MergePending`, `Merged`. Existing JSON names (`manual_residual`, `unwind_required`, …) still deserialize. |
 | Residual policy | `residual::evaluate` + `residual_policy` | Timeout changes policy, never auto-liquidates. Controlled unwind uses executable bid VWAP, fees, max loss, and partial clips. Admission-screen failures do **not** skip residual/unwind quoting when inventory already exists. |
 | Paper sell / unwind | `apply_sell_print`; `quote_unwind` | Buy-aggressor through resting ask; **no** LIVE sells |
@@ -190,7 +194,37 @@ UI editable limits: see form in `apps/user/src/app/gdsm/[id]/page.tsx` (subset o
 
 ---
 
+### Economic decision model (Hybrid entry + selection)
+
+**Simultaneous entry (branch A)** — both legs may be quoted only when
+`pair_ok(cfg, yes_bid, no_bid)` (all-in ≤ `max_pair_cost` and `1 - all_in ≥ min_net_edge`,
+including `friction` = fee on gross + capital cost + merge fee) **and**
+`assess_simultaneous_entry` passes, i.e. each direction can complete the opposite leg
+post-only at or below `max_second_leg_price(cfg, filled_limit)` with executable ask depth for
+the clip.
+
+**First-leg-only entry (branch B)** — permitted only when all of:
+1. `assess_second_leg_completion` passes for the *cheapest* leg (post-only, ask ≤ cap,
+   `pair_ok` at the capped economic bid, opposite bid depth ≥ `min_depth_usd`, and ask depth
+   inside the cap ≥ clip shares);
+2. projected unpaired (`market + pending + clip`) ≤ `max_unpaired_per_market_usd` **and**
+   book-wide projected unpaired ≤ `max_unpaired_total_usd`;
+3. the market phase does not block a new first leg and `end_ts - now > second_leg_timeout_secs`.
+Otherwise the quote is refused with an explicit `hybrid_fallback_*` code (branch C).
+
+**Second-leg cap** — `max_second_leg_price(cfg, avg_filled) = min(user_cap, pair_cap)` where
+`user_cap = max_pair_cost - avg_filled - min_net_edge` and
+`pair_cap = (min(max_pair_cost, 1 - min_net_edge) - const_friction) / (1 + fee_bps/1e4) - avg_filled`.
+It uses the filled-leg **average cost**, never a live resting bid, and it is recomputed on every
+reprice.
+
+**Residual exposure bound** — unpaired cost per market / book / event group is capped by
+`max_unpaired_*_usd`; timeout switches `residual_policy` (never auto-liquidation) and
+`residual::evaluate` owns unwind sizing (executable bid VWAP, fee, max loss, partial clips).
+
 ## 5. Data architecture
+
+
 
 ### Tables (GDSM live paper)
 
@@ -206,6 +240,42 @@ UI editable limits: see form in `apps/user/src/app/gdsm/[id]/page.tsx` (subset o
 
 - `markets: BTreeMap<condition_id, Inventory>` — yes/no shares, costs, `merged_shares`, `unpaired_since`.
 - `orders`, `fills`, `merges`, `capital`, `regime`, `stats`, dedup sets `fill_keys`, `merge_keys`, `settle_keys`.
+
+### Persistent limit-order lifecycle (`RestingOrder`)
+
+GDSM is a **passive quoting** strategy: every entry is a resting post-only limit bid that the
+engine owns, monitors and reprices. There is no other order store — `EngineState::orders` is the
+single source of truth, and `gdsm::order_rows` only *projects* it for the API/UI.
+
+| Field group | Fields |
+|---|---|
+| Identity | `id` (`ord-<market>-<leg>-<seq>`), `condition_id`, `leg`, `side` |
+| Pricing | `limit`, `filled_notional`, `filled_cost`, `average_fill_price()`, `average_fill_cost()` |
+| Quantity | `original_shares`, `filled_shares`, `remaining()`, `reserved_usd` |
+| Type/TIF | `order_type` (Limit), `time_in_force` (Gtc/Gtd/Ioc), `post_only`, `expiration_at` |
+| Lifecycle | `status`, `placed_ts`, `updated_at`, `last_repriced_at`, `reprice_count`, `replaces_order_id`, `cancellation_reason`, `leg_role` (FirstLeg/SecondLeg/Unwind) |
+| Queue | `queue_ahead`, `queue_estimated` |
+
+Statuses: `pending_submission`, `open`, `partially_filled`, `filled`, `cancel_pending`,
+`cancelled`, `expired`, `rejected`. Terminal states never change again (`RestingOrder::terminal`).
+
+**No artificial time cap.** `order_expiry_secs = 0` (default) means **GTC**: a first leg may rest
+for days until it fills, the economics stop working, or risk cancels it. `order_expiry_secs > 0`
+places **GTD** orders with `expiration_at`; `expire_due_orders` releases their collateral and
+marks them `expired` (reason `gtd_expired: …`). `max_order_age_secs` defaults to **0 = no age
+rail**; setting it re-enables a strategy-side age cancel. Long waits are the strategy's patience,
+never a defect.
+
+**Lifecycle audit.** Every step emits `StepReport.order_events` (`submitted`, `partially_filled`,
+`filled`, `cancel_scheduled`, `cancelled`, `expired`, `repriced`) with `limit`, `shares`, `price`
+and `reason`. They are persisted with the decision envelope, so replay and the UI can explain
+every transition. `cancel_meta` keeps the classification; the order itself keeps the reason.
+
+**Repricing** never chases the market: a replace happens only when the recomputed target is at
+least `min_reprice_ticks` away, the cooldown elapsed, the rolling `max_reprices_per_market` cap is
+not exhausted, `reprice_hysteresis_ticks` is satisfied for direction reversals, and the target pair
+still clears `max_pair_cost`. If the target pair fails `pair_ok`, the order is **cancelled**
+(`REPRICE_PAIR_FAIL`) instead of being repriced upward into a bad pair.
 
 ```mermaid
 erDiagram
@@ -247,6 +317,7 @@ Registered in `gdsm_http::routes()`:
 | POST | `/api/v1/gdsm/{id}/stop` | stop + release orders |
 | POST | `/api/v1/gdsm/{id}/markets` | add market |
 | DELETE | `/api/v1/gdsm/{id}/markets/{condition}` | remove market |
+| GET | `/api/v1/gdsm/{id}/orders` | persistent order book: `{ orders, capital, generated_at }` (read-only projection of `engine_state.orders`) |
 
 Create/stop/start responses include `"execution": "paper"`.
 
@@ -397,11 +468,13 @@ What GDSM owners must keep in mind:
 
 | Date | Change | Reason |
 |------|--------|--------|
+| 2026-12-06 | Hybrid decision tree with explicit reason codes (`hybrid_simultaneous_feasible` / `hybrid_fallback_first_leg_allowed` / `..._second_leg_economics_failed` / `..._liquidity_failed` / `..._exposure_limit` / `..._residual_risk_failed`); clip-aware executable-liquidity gate in `assess_second_leg_completion`; `selection::execution::assess_execution_suitability` + `execution_not_qualified` auto-add gate; `StepReport::funnel` counters and execution/quality funnel in `gdsm_selection_runs.stats` | Production audit 2026-12-06: six admitted heavily skewed markets, zero fills. Quality tiers (Excellent/Good) were being treated as execution suitability; a first leg could be opened without a completable second leg |
 | 2026-12-06 | Resume fidelity: absolute step indexing for cursor-positioned streams, look-ahead rewind in history/cursor checkpoints, fan-in cursor advancement by segment sha, gap/integrity counters carried in `Resume`, cursor-positioned-when-fingerprint-matches worker rule; frontend `next build` CI workflow | Interrupted-and-resumed replay diverged from continuous replay (lost fills) and reused audit step indices |
 | 2026-12-06 | Historical Replay reliability audit: fingerprint-based launch idempotency with DB unique index (`0068`), independent lease heartbeat thread, cancellation across scan/preparation, catalog-first metrics proof (`tape_scan_probe`), health model (`active`/`slow_but_healthy`/`stalled`/`worker_lost`), accurate progress counters, frontend double-submit + timeout reconciliation | `0 / ?` progress, full pre-scan, duplicate active runs, false stalled detection, stop ignored during preparation |
 | 2026-12-05 | Residual policy engine (`WAIT_FOR_SECOND_LEG` / `CONTROLLED_UNWIND` / `MANUAL_REVIEW`); timeout is not liquidation; meaningful reprice + hysteresis; keep economic second-leg bids when post-only target is missing; second-leg size cap vs unpaired inventory; execution-readiness diagnostics; bid-side marks; second-leg timing fix | Production audit 2026-12-05: unpaired Netanyahu residual, 147 cancels, `no_post_only_price` churn, `unwind_enabled=false` capital trap |
 | 2026-12-04 | Per-market inventory lifecycle, paper sell simulation, first-leg feasibility gate, timeout → `ManualResidual`/`UnwindRequired` (not portfolio `ReduceOnly`), stale unfillable second-leg hold; `unwind_*` gated off by default | One-sided traps and hourly cap churn on strategy `68a1681a` pattern |
 | 2026-12-04 | Pre-CLOB shortlist ranks Gamma metadata and rotates coverage; admitted markets no longer fill the new-admission batch | Lexicographic `condition_id` + `take(25)` analyzed only the lowest ids (~25 of ~766) |
+| 2026-12-06 | Hybrid first-leg fallback: when the simultaneous pair is economic but `assess_simultaneous_entry` fails, Hybrid records `HYBRID_FIRST_LEG_FALLBACK` and reuses the safeguarded first-leg-only path instead of returning `REJECT_QUOTE_SECOND_LEG_INFEASIBLE`; Simultaneous/Asymmetric/Sequential unchanged, defaults untouched | Production audit: four admitted markets never reached the first-leg path |
 | 2026-12-03 | Hybrid one-sided quoting uses inventory average + `max_second_leg_price`; reprice window expires without a successful replace; event mass-cancel drops pending replaces; unified `pair_ok` on place/reprice/replace | Production Hybrid simultaneous bids ignored filled-leg average (`geopolitical-gdsm-paper-10k`) |
 | 2026-12-05 | Resolve release source SHA, strict Postgres health, PR dedupe, publish gate semantic tests | git_ref/detector alignment; empty Docker health readiness edge |
 | 2026-12-05 | GDSM selection DB CI readiness contract, local commands, backend release gating via `backend-image.yml` | Postgres init race on GHA; publish was not gated on GDSM DB tests |

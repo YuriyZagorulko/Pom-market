@@ -80,7 +80,15 @@ function wire(handler: Handler) {
     if (path.startsWith("/api/v1/historical-replay/datasets")) return Promise.resolve(DATASETS);
     if (path.startsWith("/api/v1/historical-data/markets")) return Promise.resolve(META);
     if (path === "/api/v1/historical-replay/launch") return handler(path, init);
+    if (path === "/api/v1/historical-replay/bulk-delete") return handler(path, init);
+    if (path.startsWith("/api/v1/historical-replay?")) return handler(path, init);
     if (path === "/api/v1/historical-replay") return handler(path, init);
+    if (path.startsWith("/api/v1/historical-replay/")
+      && !path.endsWith("/status")
+      && !path.includes("/journal")
+      && !path.includes("/decisions")) {
+      return handler(path, init);
+    }
     if (path.endsWith("/status")) {
       return Promise.resolve({
         stalled: false,
@@ -206,5 +214,127 @@ describe("Historical Replay submission", () => {
     render(<HistoricalReplayPage />);
     await waitFor(() => expect(screen.getAllByText("running").length).toBeGreaterThan(0));
     expect(launchCalls()).toHaveLength(0);
+  });
+});
+
+function runRow(id: string, status: string) {
+  return {
+    id,
+    status,
+    progress: {},
+    config: { markets: [] },
+    created_at: "2024-01-01T00:00:00Z",
+  };
+}
+
+function listPage(rows: unknown[], page = 1, totalItems = rows.length, pageSize = 25) {
+  return {
+    runs: rows,
+    pagination: {
+      page,
+      page_size: pageSize,
+      total_items: totalItems,
+      total_pages: totalItems > 0 ? Math.ceil(totalItems / pageSize) : 0,
+    },
+  };
+}
+
+function listCalls() {
+  return hoisted.client.request.mock.calls.filter(([path]) =>
+    String(path).startsWith("/api/v1/historical-replay?"),
+  );
+}
+
+describe("Historical Replay run management", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("paginates on the server and navigates forward", async () => {
+    wire((path) => {
+      const requested = new URL(path, "http://local").searchParams.get("page");
+      return Promise.resolve(
+        listPage([runRow(`run-p${requested}`, "completed")], Number(requested), 60),
+      );
+    });
+    render(<HistoricalReplayPage />);
+    await screen.findByText(/Showing 1–25 of 60 Replay runs/);
+    expect(listCalls()[0][0]).toContain("page=1");
+
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    await waitFor(() => expect(listCalls().some(([path]) => String(path).includes("page=2"))).toBe(true));
+    await screen.findByText(/Showing 26–50 of 60 Replay runs/);
+  });
+
+  it("selects only deletable rows and posts a bulk delete", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    wire((path, init) => {
+      if (path === "/api/v1/historical-replay/bulk-delete") {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        return Promise.resolve({ requested: body.ids.length, deleted: body.ids, rejected: [] });
+      }
+      return Promise.resolve(
+        listPage([runRow("run-done", "completed"), runRow("run-live", "running")], 1, 2),
+      );
+    });
+    render(<HistoricalReplayPage />);
+    await screen.findByText(/Showing 1–2 of 2 Replay runs/);
+
+    fireEvent.click(screen.getByLabelText("Select all deletable replays on this page"));
+    const bulk = await screen.findByRole("button", { name: /Delete selected \(1\)/ });
+    fireEvent.click(bulk);
+
+    await waitFor(() =>
+      expect(
+        hoisted.client.request.mock.calls.some(
+          ([path, init]) =>
+            path === "/api/v1/historical-replay/bulk-delete" &&
+            String(init?.body ?? "").includes("run-done") &&
+            !String(init?.body ?? "").includes("run-live"),
+        ),
+      ).toBe(true),
+    );
+    await screen.findByText(/Replay deleted\./);
+  });
+
+  it("asks before deleting one replay and respects cancel", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    wire(() => Promise.resolve(listPage([runRow("run-done", "completed")], 1, 1)));
+    render(<HistoricalReplayPage />);
+    await screen.findByText(/Showing 1–1 of 1 Replay runs/);
+
+    const deleteButtons = screen.getAllByRole("button", { name: "Delete" });
+    fireEvent.click(deleteButtons[0]);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(
+      hoisted.client.request.mock.calls.some(([, init]) => init?.method === "DELETE"),
+    ).toBe(false);
+
+    confirm.mockReturnValue(true);
+    fireEvent.click(screen.getAllByRole("button", { name: "Delete" })[0]);
+    await waitFor(() =>
+      expect(
+        hoisted.client.request.mock.calls.some(
+          ([path, init]) => path === "/api/v1/historical-replay/run-done" && init?.method === "DELETE",
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("blocks selection and deletion for active replays", async () => {
+    wire(() => Promise.resolve(listPage([runRow("run-live", "running")], 1, 1)));
+    render(<HistoricalReplayPage />);
+    await screen.findByText(/Showing 1–1 of 1 Replay runs/);
+
+    const checkbox = screen.getByLabelText("Select replay run-live") as HTMLInputElement;
+    expect(checkbox.disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
+    expect(screen.getByText(/cannot be deleted — stop them first/i)).toBeInTheDocument();
+  });
+
+  it("shows an empty state when there are no runs", async () => {
+    wire(() => Promise.resolve(listPage([], 1, 0)));
+    render(<HistoricalReplayPage />);
+    await screen.findByText(/No Replay runs yet/);
   });
 });

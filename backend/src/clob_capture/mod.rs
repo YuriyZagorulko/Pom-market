@@ -2,6 +2,7 @@
 
 mod analytics;
 mod archive;
+mod audit;
 mod drive;
 mod gap_reasons;
 mod logic;
@@ -20,6 +21,7 @@ pub use archive::{
     run_rtds_archive, ApiCursor, ArchiveRow, ChainCursor, PolygonJob, DEFAULT_BLOCK_SPAN,
     DEFAULT_CONFIRMATIONS, LEADER_DATASET,
 };
+pub use audit::{audit_dir, AuditOptions, AuditReport, KindCounts, PartAudit};
 pub use drive::{run_drive, DriveEvent, DriveOptions, DriveReport, PartRecord, Progress};
 pub use gap_reasons::{event_label_for_gap, normalize_reason, NormalizedGapReason};
 pub use logic::{

@@ -33,12 +33,14 @@ fn derive_phase(
 ) -> InventoryPhase {
     let yes = inv.yes_shares;
     let no = inv.no_shares;
-    let live_buy = state.orders.iter().any(|o| {
-        o.condition_id == inv.condition_id && o.side == OrderSide::Buy && o.live()
-    });
-    let selling = state.orders.iter().any(|o| {
-        o.condition_id == inv.condition_id && o.side == OrderSide::Sell && o.live()
-    });
+    let live_buy = state
+        .orders
+        .iter()
+        .any(|o| o.condition_id == inv.condition_id && o.side == OrderSide::Buy && o.live());
+    let selling = state
+        .orders
+        .iter()
+        .any(|o| o.condition_id == inv.condition_id && o.side == OrderSide::Sell && o.live());
     if !has_inventory(yes) && !has_inventory(no) {
         if inv.phase == InventoryPhase::ResidualClosed {
             return InventoryPhase::ResidualClosed;
@@ -261,6 +263,11 @@ fn try_place_unwind_sell(
             .map(|l| l.size)
             .next(),
         queue_estimated: true,
+        // Unwind sells always rest passively and are never time-boxed by the strategy.
+        leg_role: crate::gdsm::engine::OrderLegRole::Unwind,
+        updated_at: now,
+        post_only: true,
+        ..Default::default()
     });
     if let Some(m) = state.markets.get_mut(&inv.condition_id) {
         m.phase = InventoryPhase::UnwindInProgress;
@@ -503,11 +510,13 @@ mod tests {
             signed_flow: zero(),
         };
         let mut report = super::super::engine::StepReport {
+            funnel: Default::default(),
             regime: Regime::Quiet,
             new_fills: vec![],
             new_merges: vec![],
             placed: vec![],
             cancelled: vec![],
+            order_events: vec![],
             notes: vec![],
             audits: vec![],
             audit_seq: 0,

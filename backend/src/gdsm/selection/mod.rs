@@ -4,6 +4,7 @@ pub mod codes;
 pub mod fixtures;
 
 mod evaluate;
+mod execution;
 mod lifecycle;
 mod metadata;
 mod rank;
@@ -19,6 +20,7 @@ pub use status::{
 };
 
 pub use evaluate::{evaluate_candidate, CandidateEvaluation, EvaluateInput};
+pub use execution::{assess_execution_suitability, ExecutionSuitability};
 pub use lifecycle::{auto_add_eligible, plan_lifecycle, LifecyclePlan};
 pub use metadata::merge_listing_metadata;
 pub use revalidate::{revalidate_auto_add, revalidate_snap, ApplyRevalidation};

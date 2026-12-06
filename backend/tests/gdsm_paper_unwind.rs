@@ -193,7 +193,8 @@ fn unwind_partial_fill_keeps_inventory_and_phase() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-    });
+                                                        ..Default::default()
+                                                    });
     state.markets.get_mut(CID).unwrap().phase = InventoryPhase::UnwindInProgress;
     let mut hit = rich_snap(now);
     hit.no = book("0.38", "200", "0.42", "200");
@@ -246,7 +247,8 @@ fn unwind_full_fill_flattens_inventory() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-    });
+                                                        ..Default::default()
+                                                    });
     state.markets.get_mut(CID).unwrap().phase = InventoryPhase::UnwindInProgress;
     let mut hit = rich_snap(now);
     hit.trades = vec![Print {
@@ -294,7 +296,8 @@ fn unwind_restart_does_not_duplicate_sell_order() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-    });
+                                                        ..Default::default()
+                                                    });
     state.markets.get_mut(CID).unwrap().phase = InventoryPhase::UnwindInProgress;
     let raw = serde_json::to_vec(&state).unwrap();
     let mut restored: EngineState = serde_json::from_slice(&raw).unwrap();

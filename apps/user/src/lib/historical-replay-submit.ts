@@ -142,7 +142,11 @@ async function reconcileLaunch(
   client: ReplayRequestClient,
   body: ReplayLaunchBody,
 ): Promise<ReplayLaunchResult | undefined> {
-  const list = await client.request<{ runs?: ReplayRunSummary[] }>("/api/v1/historical-replay");
+  const list = await client.request<{ runs?: ReplayRunSummary[] }>(
+    // Ask for the largest supported page: reconciliation only needs to find the active run,
+    // which may be older than the first page of runs.
+    "/api/v1/historical-replay?page=1&page_size=100",
+  );
   const match = findMatchingActiveRun(list?.runs, body);
   if (!match) return undefined;
   return {

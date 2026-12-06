@@ -27,9 +27,9 @@ pub use catalog_validation::{
 pub use execute::{
     assumptions, catalog_period_overlaps_request, group_seconds, idempotency_key, preflight,
     run_gdsm, run_gdsm_streaming, run_gdsm_with_records, synthetic_spec, write_multi_market_tape,
-    write_stress_tape, write_synthetic_tape, Coverage, ExecutionModel, HistoricalReport, MarketSpec,
-    Preflight, ReplayExecutionProgress, ReplaySnapshot, Resume, RunOutput, RunSpec, SecondGrouper,
-    StepAuditEnvelope, StepRecord, STRATEGY_VERSION,
+    write_stress_tape, write_synthetic_tape, BookFreshnessCounters, Coverage, ExecutionModel,
+    HistoricalReport, MarketSpec, Preflight, ReplayExecutionProgress, ReplaySnapshot, Resume,
+    RunOutput, RunSpec, SecondGrouper, StepAuditEnvelope, StepRecord, STRATEGY_VERSION,
 };
 pub use merge_fanin::{
     FanInPrepListener, FanInPrepSnapshot, CANCELLED_MSG as REPLAY_PREP_CANCELLED,

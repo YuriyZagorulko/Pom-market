@@ -283,7 +283,40 @@ pub async fn list_archived_strategies(
     Ok(rows)
 }
 
-pub async fn get_archived_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<Value, String> {
+/// Loads the persisted engine state and universe for a strategy.
+///
+/// Read-only projection for the order ledger endpoint: `EngineState::orders` is the single
+/// source of truth for the order book, so the API never keeps a second order store.
+pub async fn load_engine_view(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<(super::engine::EngineState, Vec<ListedMarket>), String> {
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
+    let raw: Option<Value> = sqlx::query_scalar(
+        "SELECT engine_state FROM gdsm_strategies
+          WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    let Some(raw) = raw else {
+        return Err("strategy not found".into());
+    };
+    let persisted: Persisted = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+    Ok((persisted.engine, persisted.universe))
+}
+
+pub async fn get_archived_strategy(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<Value, String> {
     let mut tx = begin_as(pool, Some(user_id), "user")
         .await
         .map_err(|e| e.to_string())?;
@@ -333,7 +366,8 @@ pub async fn get_archived_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Re
 }
 
 fn diagnostics_from_row(row: &StrategyRow) -> Value {
-    let cfg: GdsmConfig = serde_json::from_value(row.config.clone()).unwrap_or_else(|_| paper_10k());
+    let cfg: GdsmConfig =
+        serde_json::from_value(row.config.clone()).unwrap_or_else(|_| paper_10k());
     let persisted: Result<Persisted, _> = serde_json::from_value(row.engine_state.clone());
     let Ok(p) = persisted else {
         return json!({ "available": false });
@@ -1549,6 +1583,7 @@ mod delete_tests {
             cancel_effective_ts: None,
             queue_ahead: None,
             queue_estimated: false,
+            ..Default::default()
         });
         state.capital.reserved = Decimal::ONE;
         state.capital.available = Decimal::from(9_999);

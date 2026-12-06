@@ -45,6 +45,11 @@ pub fn auto_add_eligible(ev: &CandidateEvaluation) -> Option<&'static str> {
     if !ev.pair_ok {
         return Some("pair_not_ok");
     }
+    // Quality is not execution: a market admitted here must be able to complete a pair (or a
+    // gated first leg) on the current books, otherwise it stays out of the auto universe.
+    if !ev.execution_qualified {
+        return Some("execution_not_qualified");
+    }
     if ev.tape_quality != "dual_confirmed" {
         return Some("tape_not_dual_confirmed");
     }
@@ -202,6 +207,33 @@ mod tests {
         assert_eq!(auto_add_eligible(&md), Some("tier_not_auto"));
         let rj = eval(&rejected_thin_snap(now), now);
         assert!(auto_add_eligible(&rj).is_some());
+    }
+
+    #[test]
+    fn quality_tier_without_execution_is_not_auto_added() {
+        let now = 1_700_000_000i64;
+        let ev = eval(
+            &crate::gdsm::selection::fixtures::skewed_execution_infeasible_snap(now),
+            now,
+        );
+        // The old gate (tier + pair_ok at resting bids + tape) would have admitted it.
+        assert!(ev.pair_ok, "skewed books pass pair_ok at resting bids");
+        assert!(
+            matches!(ev.tier, Tier::Excellent | Tier::Good | Tier::Moderate),
+            "quality tier: {:?}",
+            ev.tier
+        );
+        assert!(!ev.execution_qualified, "{}", ev.execution_detail);
+        assert!(
+            ev.execution_codes.iter().any(|c| c.starts_with("exec_")),
+            "{:?}",
+            ev.execution_codes
+        );
+        assert_eq!(
+            auto_add_eligible(&ev),
+            Some("execution_not_qualified"),
+            "a market that cannot complete a pair must not be auto-added"
+        );
     }
 
     #[test]

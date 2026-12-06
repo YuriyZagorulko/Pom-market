@@ -389,7 +389,8 @@ async fn remove_market_worker_rejects_open_orders() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-    });
+                                        ..Default::default()
+                                    });
     let persisted = pommarket::gdsm::Persisted {
         engine,
         universe: vec![ListedMarket {

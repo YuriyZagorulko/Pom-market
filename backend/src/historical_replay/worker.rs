@@ -22,11 +22,11 @@ use crate::historical_backtest::FanInPrepSnapshot;
 use crate::historical_backtest::{
     list_sorted_parquet_paths_for_filter, load_catalog, run_gdsm_streaming,
     scan_tape_metrics_with_progress, tape_fingerprint, Catalog, CatalogValidation, EventFilter,
-    FallibleMerge, FanInPrepListener, MarketSpec, MergedReplayEvents, ReplayIntegrityMode, Resume,
-    RunSpec, StepAuditEnvelope, StreamBudget, TapeScanMetrics, TapeScanProgress,
-    REPLAY_PREP_CANCELLED,
+    FallibleMerge, FanInPrepListener, HistoricalReport, MarketSpec, MergedReplayEvents,
+    ReplayIntegrityMode, Resume, RunSpec, StepAuditEnvelope, StreamBudget, TapeScanMetrics,
+    TapeScanProgress, REPLAY_PREP_CANCELLED,
 };
-use crate::historical_replay::limits::{count_active_replay_jobs, ReplayLimits};
+use crate::historical_replay::limits::ReplayLimits;
 use crate::historical_replay::progress::{
     build_progress, estimate_eta_seconds, merge_stored_progress, process_rss_bytes, ProgressInput,
     STAGE_CATALOG, STAGE_CHUNK_LOAD, STAGE_CLAIMING, STAGE_ENGINE_INIT, STAGE_FINALIZE, STAGE_GDSM,
@@ -35,8 +35,64 @@ use crate::historical_replay::progress::{
 use crate::historical_replay::store::{self, WorkerClaim};
 use crate::historical_replay::BATCH_STEPS_DEFAULT;
 use crate::historical_replay::{
-    append_decisions, build_analytics_report, set_analytics_report, set_audit_summary, summarize,
+    append_decisions, set_analytics_report, set_audit_summary, AnalyticsBuilder, SummaryBuilder,
 };
+
+/// A replay batch phase slower than this is logged at `warn` with pool occupancy, which
+/// separates a genuinely slow batch from connection-pool starvation / DB contention.
+const SLOW_PHASE_WARN: Duration = Duration::from_secs(30);
+
+/// Per-phase timing plus connection-pool occupancy for one replay batch.
+///
+/// Emitted as structured fields so an operator can tell these apart at a batch boundary:
+/// a slow batch (`phase=engine_batch, elapsed_ms` high, `pool_idle` normal), DB contention
+/// (`pool_idle=0` while a phase stalls), pool starvation (`pool_size` reached, `pool_idle=0`),
+/// and a blocked synchronization (`lease heartbeat … did not stop in time` warning).
+/// Never includes connection strings, credentials or DSNs.
+struct PhaseTimer {
+    run_id: Uuid,
+    phase: &'static str,
+    started: std::time::Instant,
+}
+
+impl PhaseTimer {
+    fn start(run_id: Uuid, phase: &'static str) -> Self {
+        Self {
+            run_id,
+            phase,
+            started: std::time::Instant::now(),
+        }
+    }
+
+    /// Records the phase result. `rows` is the number of records the phase persisted.
+    fn finish(self, pool: &PgPool, rows: usize) {
+        let elapsed = self.started.elapsed();
+        let elapsed_ms = elapsed.as_millis() as u64;
+        let pool_size = pool.size() as u32;
+        let pool_idle = pool.num_idle() as u32;
+        if elapsed >= SLOW_PHASE_WARN {
+            tracing::warn!(
+                run_id = %self.run_id,
+                phase = self.phase,
+                elapsed_ms,
+                rows,
+                pool_size,
+                pool_idle,
+                "replay phase is slow (DB contention or pool starvation?)"
+            );
+        } else {
+            tracing::debug!(
+                run_id = %self.run_id,
+                phase = self.phase,
+                elapsed_ms,
+                rows,
+                pool_size,
+                pool_idle,
+                "replay phase"
+            );
+        }
+    }
+}
 
 #[derive(Clone, Debug, Deserialize)]
 struct ReplayConfig {
@@ -295,10 +351,31 @@ pub(crate) struct RunLease {
     reason: Arc<AtomicU8>,
     handle: Option<std::thread::JoinHandle<()>>,
     waker: Option<std::sync::mpsc::Sender<()>>,
+    /// Signalled by the heartbeat thread as its very last action, so `shutdown()` can wait a
+    /// *bounded* time instead of joining a thread that may be blocked in a DB acquire.
+    done: Option<std::sync::mpsc::Receiver<()>>,
 }
+
+/// How long `shutdown()` waits for the heartbeat thread to observe `stop`.
+///
+/// The heartbeat may be inside a DB call while the batch still holds pool connections.
+/// Joining it unconditionally there deadlocks the batch (the batch cannot release its
+/// connection because it is blocked in `drop`). After this bound the thread is detached:
+/// it owns only `Arc`s and its own runtime, exits on its next `stop` check, and cannot
+/// touch the finished batch's state.
+const LEASE_SHUTDOWN_WAIT: Duration = Duration::from_millis(500);
+
+/// Client-side bound for one heartbeat DB call. It sits **above** the 5 s server-side
+/// `statement_timeout` the heartbeat sets on its own connection, so the server always aborts a
+/// stuck statement first and the client never has to cancel a statement mid-flight.
+const LEASE_BEAT_DB_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One heartbeat beat: renew the lease (or publish preparation progress) and
 /// translate a user pause/stop/terminal status into a stop reason.
+///
+/// Every DB call is bounded by [`LEASE_BEAT_DB_TIMEOUT`]: connection-pool contention while a
+/// batch holds connections must degrade to a skipped beat (with a diagnostic), never to a
+/// heartbeat thread parked forever — that is what made a batch boundary deadlock.
 async fn lease_beat(
     pool: &PgPool,
     run_id: Uuid,
@@ -307,9 +384,26 @@ async fn lease_beat(
     snapshot: Option<FanInPrepSnapshot>,
     publish_prep: bool,
 ) -> Option<u8> {
-    match store::run_status_worker(pool, run_id).await {
-        Ok(Some(status)) if status == "running" => {
-            let wrote = match snapshot {
+    let status = match tokio::time::timeout(
+        LEASE_BEAT_DB_TIMEOUT,
+        store::run_status_worker(pool, run_id),
+    )
+    .await
+    {
+        Ok(Ok(status)) => status,
+        Ok(Err(_)) => return None,
+        Err(_) => {
+            tracing::warn!(
+                run_id = %run_id,
+                timeout_ms = LEASE_BEAT_DB_TIMEOUT.as_millis() as u64,
+                "lease status query timed out; skipping this heartbeat"
+            );
+            return None;
+        }
+    };
+    match status {
+        Some(status) if status == "running" => {
+            let renew = match snapshot {
                 Some(snap) if publish_prep => {
                     let progress = build_progress(&fan_in_prep_shell(
                         base.started_at,
@@ -321,30 +415,44 @@ async fn lease_beat(
                         base.disk_limit_bytes,
                         base.locked_at,
                     ));
-                    store::update_running_progress(pool, run_id, worker_id, &progress)
-                        .await
-                        .is_ok()
+                    tokio::time::timeout(
+                        LEASE_BEAT_DB_TIMEOUT,
+                        store::update_running_progress(pool, run_id, worker_id, &progress),
+                    )
+                    .await
                 }
-                _ => store::touch_lock(pool, run_id, worker_id).await.is_ok(),
+                _ => {
+                    tokio::time::timeout(
+                        LEASE_BEAT_DB_TIMEOUT,
+                        store::touch_lock(pool, run_id, worker_id),
+                    )
+                    .await
+                }
             };
-            if wrote {
-                None
-            } else {
-                Some(STOP_LOST)
+            match renew {
+                Ok(Ok(())) => None,
+                Ok(Err(_)) => Some(STOP_LOST),
+                Err(_) => {
+                    tracing::warn!(
+                        run_id = %run_id,
+                        timeout_ms = LEASE_BEAT_DB_TIMEOUT.as_millis() as u64,
+                        "lease renewal timed out; skipping this heartbeat"
+                    );
+                    None
+                }
             }
         }
-        Ok(Some(status)) if status == "paused" => Some(STOP_PAUSED),
-        Ok(Some(status)) if status == "stopped" => Some(STOP_STOPPED),
+        Some(status) if status == "paused" => Some(STOP_PAUSED),
+        Some(status) if status == "stopped" => Some(STOP_STOPPED),
         // Terminal or missing row: this worker no longer owns the batch.
-        Ok(Some(_)) | Ok(None) => Some(STOP_LOST),
-        // Transient DB error: skip this beat; the next one renews the lease.
-        Err(_) => None,
+        Some(_) | None => Some(STOP_LOST),
     }
 }
 
 impl RunLease {
     pub(crate) fn start(
         pool: PgPool,
+        lease_url: Option<String>,
         run_id: Uuid,
         worker_id: String,
         base: LeaseBase,
@@ -356,6 +464,7 @@ impl RunLease {
         let latest: Arc<Mutex<Option<FanInPrepSnapshot>>> = Arc::new(Mutex::new(None));
         let reason = Arc::new(AtomicU8::new(STOP_NONE));
         let (waker, wake_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let thread_stop = stop.clone();
         let thread_cancel = cancel.clone();
         let thread_publish = publish_prep.clone();
@@ -371,6 +480,40 @@ impl RunLease {
                 else {
                     return;
                 };
+                // The heartbeat must never perform I/O on a connection created by another
+                // runtime. A tokio `TcpStream` is bound to the reactor that created it; using a
+                // pooled connection from this thread delivers the readiness wakeup to the wrong
+                // driver, so a *later* borrower of that connection (here: the batch persisting
+                // decisions) waits forever for a response the server already sent. That is the
+                // observed batch-boundary hang. The heartbeat therefore owns a dedicated
+                // single-connection pool created **inside this runtime**.
+                let beat_pool = match lease_url {
+                    Some(url) => match rt.block_on(
+                        sqlx::postgres::PgPoolOptions::new()
+                            .max_connections(1)
+                            .min_connections(0)
+                            .acquire_timeout(LEASE_BEAT_DB_TIMEOUT)
+                            .connect(&url),
+                    ) {
+                        Ok(dedicated) => {
+                            // Server-side bound: a stuck statement errors out instead of parking
+                            // the heartbeat thread forever.
+                            let _ = rt.block_on(
+                                sqlx::query("SET statement_timeout = 5000").execute(&dedicated),
+                            );
+                            dedicated
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                run_id = %run_id,
+                                error = %err,
+                                "lease heartbeat could not open its dedicated connection;                                  falling back to the shared pool"
+                            );
+                            pool
+                        }
+                    },
+                    None => pool,
+                };
                 loop {
                     match wake_rx.recv_timeout(interval) {
                         Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -382,13 +525,15 @@ impl RunLease {
                     let snapshot = thread_latest.lock().ok().and_then(|slot| slot.clone());
                     let publish = thread_publish.load(Ordering::Relaxed);
                     let outcome = rt.block_on(lease_beat(
-                        &pool, run_id, &worker_id, &base, snapshot, publish,
+                        &beat_pool, run_id, &worker_id, &base, snapshot, publish,
                     ));
                     if let Some(code) = outcome {
                         thread_cancel.store(true, Ordering::Relaxed);
                         thread_reason.store(code, Ordering::Relaxed);
                     }
                 }
+                // Tell `shutdown()` we are out; it never blocks on us indefinitely.
+                let _ = done_tx.send(());
             })
             .ok();
         Self {
@@ -399,6 +544,7 @@ impl RunLease {
             reason,
             handle,
             waker: Some(waker),
+            done: Some(done_rx),
         }
     }
 
@@ -439,15 +585,40 @@ impl RunLease {
         }
     }
 
-    /// Stops the heartbeat thread and waits for it to exit (bounded by the interval).
+    /// Stops the heartbeat thread and waits for it **at most** [`LEASE_SHUTDOWN_WAIT`].
+    ///
+    /// A batch boundary must never block on the heartbeat: while the batch still owns pool
+    /// connections the thread can be parked in a DB acquire, and an unbounded `join()` there
+    /// deadlocks the batch (observed as a `futex_wait` stall with an `idle in transaction`
+    /// connection). If the thread does not acknowledge in time it is detached — it only owns
+    /// `Arc`s plus its own runtime, checks `stop` on every beat, and exits on its own.
     fn shutdown(&mut self) {
+        let started = std::time::Instant::now();
         self.stop.store(true, Ordering::Relaxed);
         if let Some(waker) = self.waker.take() {
             let _ = waker.send(());
         }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        let mut detached = false;
+        if let Some(done) = self.done.take() {
+            match done.recv_timeout(LEASE_SHUTDOWN_WAIT) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    detached = true;
+                    tracing::warn!(
+                        wait_ms = LEASE_SHUTDOWN_WAIT.as_millis() as u64,
+                        "lease heartbeat did not stop in time; detaching the thread"
+                    );
+                }
+            }
         }
+        // Dropping a `JoinHandle` detaches instead of blocking.
+        self.handle.take();
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            detached,
+            "lease heartbeat stopped"
+        );
     }
 }
 
@@ -830,13 +1001,25 @@ pub async fn tick_replay_runs_with(
     limits: &ReplayLimits,
     settings: &ReplayWorkerSettings,
 ) -> Result<(), String> {
-    let active = count_active_replay_jobs(pool).await?;
-    if active >= limits.max_concurrent_jobs as i64 {
-        return Ok(());
-    }
+    // Fast path only: occupancy of *executing* jobs owned by other workers. Queued `ready` rows
+    // are never counted (a deep queue can no longer block admission) and neither is a run this
+    // worker already owns (a batch continuation). The authoritative limit is enforced atomically
+    // inside `store::claim_run` (advisory lock + capacity check + claim in one transaction).
     let worker_id = std::env::var("GDSM_REPLAY_WORKER_ID")
         .unwrap_or_else(|_| format!("replay-{}", std::process::id()));
-    let Some(claim) = store::claim_run(pool, &worker_id, settings.lock_stale_secs).await? else {
+    let running =
+        store::count_foreign_active_replay_jobs(pool, settings.lock_stale_secs, &worker_id).await?;
+    if running >= limits.max_concurrent_jobs as i64 {
+        return Ok(());
+    }
+    let Some(claim) = store::claim_run(
+        pool,
+        &worker_id,
+        settings.lock_stale_secs,
+        limits.max_concurrent_jobs,
+    )
+    .await?
+    else {
         return Ok(());
     };
     let run_id = claim.id;
@@ -1243,6 +1426,7 @@ async fn process_claim(
     }
     let lease = RunLease::start(
         pool.clone(),
+        std::env::var("WORKER_DATABASE_URL").ok(),
         run_id,
         worker_id.to_string(),
         LeaseBase {
@@ -1378,6 +1562,7 @@ async fn process_claim(
     } else {
         None
     };
+    let engine_phase = PhaseTimer::start(run_id, "engine_batch");
     let output = run_gdsm_streaming(
         &mut fallible,
         total_seconds_hint,
@@ -1390,6 +1575,7 @@ async fn process_claim(
         return Err(err);
     }
     let records = records.unwrap_or_default();
+    engine_phase.finish(pool, records.len());
     let report = serde_json::to_value(&output.report).unwrap_or(json!({}));
     let fingerprint = output.report.fingerprint.clone();
     let completed_steps = output.report.next_step as i64;
@@ -1506,7 +1692,10 @@ async fn process_claim(
         obj.insert("decisions_evaluated".into(), json!(decision_count));
     }
     if let Some(envelopes) = audit_envelopes {
+        let decision_phase = PhaseTimer::start(run_id, "persist_decisions");
+        let decision_rows = envelopes.len();
         persist_decisions(pool, run_id, &envelopes).await?;
+        decision_phase.finish(pool, decision_rows);
     }
 
     let resume_value = serde_json::to_value(&checkpoint).unwrap_or(json!({}));
@@ -1548,6 +1737,7 @@ async fn process_claim(
     // step total, so comparing against `total_steps` would silently truncate a
     // multi-batch run and mark it completed.
     if output.report.stopped {
+        let commit_phase = PhaseTimer::start(run_id, "checkpoint_commit");
         store::persist_replay_batch(
             pool,
             run_id,
@@ -1558,6 +1748,7 @@ async fn process_claim(
             &journal_rows,
         )
         .await?;
+        commit_phase.finish(pool, journal_rows.len());
         if let (Some(first), Some(last)) = (records.first(), records.last()) {
             let delay = playback_delay(&replay_cfg, records.len(), last.ts, first.ts);
             if !delay.is_zero() {
@@ -1568,6 +1759,7 @@ async fn process_claim(
     }
 
     let progress_completed = progress_with_status(&progress, "completed");
+    let finalize_phase = PhaseTimer::start(run_id, "finalize_report");
     store::finish_run_with_journal(
         pool,
         run_id,
@@ -1580,17 +1772,62 @@ async fn process_claim(
         Some(&journal_rows),
     )
     .await?;
-    if let Ok(rows) = store::list_all_decisions_worker(pool, run_id).await {
-        let summary = summarize(&rows);
-        let _ = set_audit_summary(pool, run_id, &summary).await;
-        let decisions: Vec<(String, String, i64, Value)> = rows
-            .into_iter()
-            .map(|(id, action, ts, payload)| (id, action, ts, payload))
-            .collect();
-        let analytics =
-            build_analytics_report(&output.report, &progress_completed, &summary, &decisions);
-        let _ = set_analytics_report(pool, run_id, &analytics).await;
+    finalize_phase.finish(pool, journal_rows.len());
+    if let Err(err) = finalize_analytics(pool, run_id, &output.report, &progress_completed).await {
+        tracing::warn!(run_id = %run_id, error = %err, "replay analytics finalization skipped");
     }
+    Ok(())
+}
+
+/// Decisions read per page while building the finalization analytics.
+///
+/// The analytics documents are derived from **every** persisted decision, but the decisions are
+/// streamed: materializing all payloads at once needed ~4.7 GiB at 13 markets x 6 h (125k rows),
+/// which is what pushed finalization past the memory budget.
+const ANALYTICS_PAGE_ROWS: i64 = 1_000;
+
+/// Streams persisted decisions into the audit summary and analytics builders page by page, so peak
+/// finalization memory is bounded by the page plus the derived series (not by every payload).
+async fn finalize_analytics(
+    pool: &PgPool,
+    run_id: Uuid,
+    report: &HistoricalReport,
+    progress: &Value,
+) -> Result<(), String> {
+    let mut summary = SummaryBuilder::new();
+    let mut analytics = AnalyticsBuilder::new();
+    let mut after_step = i64::MIN;
+    let mut after_id = String::new();
+    let phase = PhaseTimer::start(run_id, "finalize_analytics");
+    let mut rows = 0usize;
+    loop {
+        let page = store::list_decisions_page_worker(
+            pool,
+            run_id,
+            after_step,
+            &after_id,
+            ANALYTICS_PAGE_ROWS,
+        )
+        .await?;
+        if page.is_empty() {
+            break;
+        }
+        for (step_index, decision_id, action, historical_ts, payload) in &page {
+            summary.push(action, payload);
+            analytics.push(decision_id, action, *historical_ts, payload);
+        }
+        if let Some((step_index, decision_id, _, _, _)) = page.last() {
+            after_step = *step_index;
+            after_id = decision_id.clone();
+        }
+        rows += page.len();
+        drop(page);
+    }
+    let summary_doc = summary.finish();
+    set_audit_summary(pool, run_id, &summary_doc).await?;
+    let analytics_doc = analytics.finish(report, progress, &summary_doc);
+    set_analytics_report(pool, run_id, &analytics_doc).await?;
+    phase.finish(pool, rows);
     Ok(())
 }
 
@@ -1804,5 +2041,99 @@ mod tests {
         assert!(!replay_batch_error_is_transient(
             "loaded tape 999 events exceeds limit 100"
         ));
+    }
+
+    /// Regression for the batch-boundary hang (`futex_wait`, `idle in transaction`).
+    ///
+    /// The heartbeat thread is made to park inside a DB acquire: the listener accepts the TCP
+    /// connection and never answers, so `pool.acquire()` blocks exactly like the observed
+    /// deadlock — a heartbeat waiting for a connection while the batch task is inside
+    /// `drop`. Shutting the lease down must be **bounded**; the previous implementation
+    /// joined the thread unconditionally and deadlocked the batch forever.
+    #[test]
+    fn lease_shutdown_does_not_block_when_heartbeat_is_stuck_in_db() {
+        use super::{LeaseBase, RunLease, LEASE_SHUTDOWN_WAIT};
+        use crate::historical_backtest::TapeScanMetrics;
+        use std::time::{Duration, Instant};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind silent listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let url = format!("postgres://user:pass@127.0.0.1:{port}/pommarket");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let pool = rt.block_on(async {
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .min_connections(0)
+                .acquire_timeout(Duration::from_secs(60))
+                .connect_lazy(&url)
+                .expect("lazy pool")
+        });
+
+        let base = LeaseBase {
+            metrics: TapeScanMetrics::default(),
+            total_steps: 1,
+            completed_steps: 0,
+            memory_limit_bytes: 1 << 20,
+            disk_limit_bytes: 1 << 20,
+            locked_at: None,
+            started_at: None,
+        };
+        let lease = RunLease::start(
+            pool,
+            None,
+            uuid::Uuid::new_v4(),
+            "worker-lock".into(),
+            base,
+            Duration::from_millis(50),
+        );
+        // Give the heartbeat thread time to enter the blocked DB call.
+        std::thread::sleep(Duration::from_millis(400));
+
+        let started = Instant::now();
+        drop(lease);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < LEASE_SHUTDOWN_WAIT + Duration::from_secs(2),
+            "lease shutdown must be bounded, took {elapsed:?}"
+        );
+        // Closing the socket lets the leaked heartbeat observe `stop` and exit.
+        drop(listener);
+    }
+
+    /// A single heartbeat beat is bounded: an unreachable database is a *skipped* beat, never
+    /// a heartbeat thread parked forever, and never a false "lease lost".
+    #[tokio::test]
+    async fn lease_beat_is_bounded_when_db_is_unreachable() {
+        use super::{lease_beat, LeaseBase, LEASE_BEAT_DB_TIMEOUT};
+        use crate::historical_backtest::TapeScanMetrics;
+        use std::time::Duration;
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .min_connections(0)
+            .connect_lazy("postgres://user:pass@127.0.0.1:1/pommarket")
+            .expect("lazy pool");
+        let base = LeaseBase {
+            metrics: TapeScanMetrics::default(),
+            total_steps: 1,
+            completed_steps: 0,
+            memory_limit_bytes: 1 << 20,
+            disk_limit_bytes: 1 << 20,
+            locked_at: None,
+            started_at: None,
+        };
+        let outcome = tokio::time::timeout(
+            LEASE_BEAT_DB_TIMEOUT + Duration::from_secs(3),
+            lease_beat(&pool, uuid::Uuid::new_v4(), "worker-x", &base, None, true),
+        )
+        .await
+        .expect("a beat must never block indefinitely");
+        assert_eq!(
+            outcome, None,
+            "an unreachable DB skips the beat instead of cancelling the batch"
+        );
     }
 }

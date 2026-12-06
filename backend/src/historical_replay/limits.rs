@@ -1,7 +1,6 @@
 //! Hard limits for historical replay jobs (env-configurable).
 
 use serde_json::Value;
-use sqlx::PgPool;
 
 #[derive(Clone, Debug)]
 pub struct ReplayLimits {
@@ -41,9 +40,15 @@ impl ReplayLimits {
         let d = Self::default();
         Self {
             max_events_per_job: env_usize("GDSM_REPLAY_MAX_EVENTS_PER_JOB", d.max_events_per_job),
-            max_markets_per_job: env_usize("GDSM_REPLAY_MAX_MARKETS_PER_JOB", d.max_markets_per_job),
+            max_markets_per_job: env_usize(
+                "GDSM_REPLAY_MAX_MARKETS_PER_JOB",
+                d.max_markets_per_job,
+            ),
             max_window_ms: env_i64("GDSM_REPLAY_MAX_WINDOW_MS", d.max_window_ms),
-            max_concurrent_jobs: env_usize("GDSM_REPLAY_MAX_CONCURRENT_JOBS", d.max_concurrent_jobs),
+            max_concurrent_jobs: env_usize(
+                "GDSM_REPLAY_MAX_CONCURRENT_JOBS",
+                d.max_concurrent_jobs,
+            ),
             max_wall_clock_secs: env_u64("GDSM_REPLAY_MAX_WALL_CLOCK_SECS", d.max_wall_clock_secs),
             max_batch_steps: env_usize("GDSM_REPLAY_MAX_BATCH_STEPS", d.max_batch_steps),
             max_tape_cache_runs: env_usize("GDSM_REPLAY_TAPE_CACHE_RUNS", d.max_tape_cache_runs),
@@ -103,25 +108,16 @@ impl ReplayLimits {
         }
         if let Some(batch) = config.get("batch_steps").and_then(|v| v.as_u64()) {
             if batch as usize > self.max_batch_steps {
-                return Err(format!(
-                    "batch_steps exceeds max {}",
-                    self.max_batch_steps
-                ));
+                return Err(format!("batch_steps exceeds max {}", self.max_batch_steps));
             }
         }
         Ok(())
     }
 }
 
-pub async fn count_active_replay_jobs(pool: &PgPool) -> Result<i64, String> {
-    let count = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM gdsm_replay_runs WHERE status IN ('ready', 'running')",
-    )
-    .fetch_one(pool)
-    .await
-    .map_err(|err| err.to_string())?;
-    Ok(count)
-}
+/// Admission gate helper. Moved to [`crate::historical_replay::store::count_active_replay_jobs`],
+/// which counts only **live `running`** jobs so queued `ready` jobs never consume a slot.
+pub use crate::historical_replay::store::count_active_replay_jobs;
 
 fn env_usize(key: &str, default: usize) -> usize {
     std::env::var(key)

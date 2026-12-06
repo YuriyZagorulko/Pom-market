@@ -10,6 +10,12 @@ use crate::db::begin_as;
 use super::config_hash::{config_fingerprint, CreateRunOutcome};
 use super::progress::{build_progress, ProgressInput, STAGE_QUEUED};
 
+/// Returned by fenced writes (`touch_lock`, `update_running_progress`) when the run is no longer
+/// owned by the calling worker — i.e. another worker reclaimed an expired lease. The heartbeat
+/// turns this into "lease lost" so a fenced worker stops instead of believing it still owns the
+/// run (and so it can never overwrite the new owner's state).
+pub const LEASE_LOST_ERROR: &str = "replay run is not owned by worker (lease lost)";
+
 #[derive(Clone, Debug, sqlx::FromRow, serde::Serialize)]
 pub struct ReplayRunRow {
     pub id: Uuid,
@@ -251,6 +257,89 @@ pub async fn list_runs(pool: &PgPool, user_id: Uuid) -> Result<Vec<ReplayRunRow>
     Ok(rows)
 }
 
+/// One page of runs plus the total row count for that user.
+pub struct ReplayPage {
+    pub rows: Vec<ReplayRunRow>,
+    pub total: i64,
+}
+
+/// Server-side page of replay runs, newest first with a deterministic tie-break.
+///
+/// Only `page_size` rows leave PostgreSQL; the total is a separate `COUNT(*)` executed in the
+/// same transaction (user-scoped by RLS), so the client always sees a consistent pair of
+/// values. `page` beyond the last page returns an empty `rows` with an accurate `total`.
+pub async fn list_runs_page(
+    pool: &PgPool,
+    user_id: Uuid,
+    page: i64,
+    page_size: i64,
+) -> Result<ReplayPage, String> {
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|err| err.to_string())?;
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM gdsm_replay_runs WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| err.to_string())?;
+    let sql = format!(
+        "SELECT {RUN_COLUMNS} FROM gdsm_replay_runs WHERE user_id = $1 \
+         ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3"
+    );
+    let rows = sqlx::query_as::<_, ReplayRunRow>(&sql)
+        .bind(user_id)
+        .bind(page_size)
+        .bind((page - 1).max(0) * page_size)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|err| err.to_string())?;
+    tx.commit().await.map_err(|err| err.to_string())?;
+    Ok(ReplayPage { rows, total })
+}
+
+/// Delete one run and its exclusively owned rows (`gdsm_replay_journal`, `gdsm_replay_decisions`
+/// cascade). Shared Historical Capture data, Parquet segments and integrity records are never
+/// touched — no replay run owns any of them.
+///
+/// The row is locked `FOR UPDATE` before the status check so a worker that is claiming the run
+/// either finishes first (we then see the new status) or waits behind us and finds no row.
+/// Active runs (`ready`, `running`, `paused`) are refused, never cancelled implicitly.
+pub async fn delete_run(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<super::deletion::DeleteOutcome, String> {
+    use super::deletion::{is_active, DeleteOutcome};
+
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|err| err.to_string())?;
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM gdsm_replay_runs WHERE id = $1 AND user_id = $2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    let Some(status) = status else {
+        tx.commit().await.map_err(|err| err.to_string())?;
+        return Ok(DeleteOutcome::NotFound);
+    };
+    if is_active(&status) {
+        tx.commit().await.map_err(|err| err.to_string())?;
+        return Ok(DeleteOutcome::Active { status });
+    }
+    sqlx::query("DELETE FROM gdsm_replay_runs WHERE id = $1 AND user_id = $2")
+        .bind(id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| err.to_string())?;
+    tx.commit().await.map_err(|err| err.to_string())?;
+    Ok(DeleteOutcome::Deleted { status })
+}
+
 pub async fn patch_run(
     pool: &PgPool,
     user_id: Uuid,
@@ -322,23 +411,56 @@ pub async fn set_user_status(
     Ok(updated.rows_affected() > 0)
 }
 
+/// Claim the next eligible replay job **atomically with global admission**.
+///
+/// Admission and claiming are one transaction guarded by a transaction-scoped advisory
+/// lock, so any number of worker processes/containers share one global execution limit:
+///
+/// * `pg_advisory_xact_lock` serializes every claim attempt (no count-then-claim race).
+/// * Only **live** `running` rows (a lease refreshed within `stale_secs`) consume capacity.
+///   A crashed worker's lease ages out, so its slot is reclaimable and never leaks.
+/// * Queued `ready` rows never consume a slot: 1 running + N ready is admitted one at a time.
+/// * Ordering stays FIFO (`created_at, id`), and the row is locked `FOR UPDATE SKIP LOCKED`
+///   so two workers can never claim the same row.
+///
+/// `max_running` is the global execution limit (`GDSM_REPLAY_MAX_CONCURRENT_JOBS`).
 pub async fn claim_run(
     pool: &PgPool,
     worker_id: &str,
     stale_secs: i64,
+    max_running: usize,
 ) -> Result<Option<WorkerClaim>, String> {
     let mut tx = begin_as(pool, None, "worker")
         .await
         .map_err(|err| err.to_string())?;
+    // Global admission mutex: held until this transaction ends, so capacity is evaluated
+    // and consumed atomically with respect to every other worker process.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('gdsm-replay-admission'))")
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| err.to_string())?;
+    // Capacity counts *other* workers' live jobs: a run this worker already owns (a batch
+    // continuation) must not block its own next claim.
+    let running = count_foreign_running_jobs(&mut *tx, stale_secs, worker_id).await?;
+    // `usize::MAX` (tests / "unlimited") must not overflow into a negative limit.
+    let limit = i64::try_from(max_running).unwrap_or(i64::MAX);
+    if running >= limit {
+        tx.commit().await.map_err(|err| err.to_string())?;
+        return Ok(None);
+    }
     let row = sqlx::query_as::<_, (Uuid, Uuid, Value, Option<Value>, Value)>(
         "UPDATE gdsm_replay_runs SET worker_id = $1, locked_at = now(),
             status = 'running',
             started_at = COALESCE(started_at, now())
          WHERE id = (
             SELECT id FROM gdsm_replay_runs
-            WHERE status IN ('ready', 'running')
-              AND (worker_id IS NULL OR locked_at < now() - make_interval(secs => $2))
-            ORDER BY created_at
+            WHERE status = 'ready'
+               OR (status = 'running'
+                   AND (worker_id = $1
+                        OR worker_id IS NULL
+                        OR locked_at IS NULL
+                        OR locked_at < now() - make_interval(secs => $2)))
+            ORDER BY created_at, id
             FOR UPDATE SKIP LOCKED
             LIMIT 1
          )
@@ -361,6 +483,62 @@ pub async fn claim_run(
     )
 }
 
+/// Jobs that are actively executing: `running` with a lease refreshed within `stale_secs`.
+///
+/// Rows whose lease has expired are reclaimable, so they must not hold a concurrency slot.
+async fn count_live_running_jobs<'c, E>(executor: E, stale_secs: i64) -> Result<i64, String>
+where
+    E: sqlx::Executor<'c, Database = sqlx::Postgres>,
+{
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM gdsm_replay_runs
+          WHERE status = 'running'
+            AND locked_at IS NOT NULL
+            AND locked_at >= now() - make_interval(secs => $1)",
+    )
+    .bind(stale_secs)
+    .fetch_one(executor)
+    .await
+    .map_err(|err| err.to_string())
+}
+
+/// Live `running` jobs owned by someone else: what a claim attempt must fit within.
+async fn count_foreign_running_jobs<'c, E>(
+    executor: E,
+    stale_secs: i64,
+    worker_id: &str,
+) -> Result<i64, String>
+where
+    E: sqlx::Executor<'c, Database = sqlx::Postgres>,
+{
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM gdsm_replay_runs
+          WHERE status = 'running'
+            AND locked_at IS NOT NULL
+            AND locked_at >= now() - make_interval(secs => $1)
+            AND worker_id IS DISTINCT FROM $2",
+    )
+    .bind(stale_secs)
+    .bind(worker_id)
+    .fetch_one(executor)
+    .await
+    .map_err(|err| err.to_string())
+}
+
+/// Global execution occupancy for diagnostics (live `running` jobs only).
+pub async fn count_active_replay_jobs(pool: &PgPool, stale_secs: i64) -> Result<i64, String> {
+    count_live_running_jobs(pool, stale_secs).await
+}
+
+/// Execution occupancy that counts against this worker (`max_concurrent_jobs` fast path).
+pub async fn count_foreign_active_replay_jobs(
+    pool: &PgPool,
+    stale_secs: i64,
+    worker_id: &str,
+) -> Result<i64, String> {
+    count_foreign_running_jobs(pool, stale_secs, worker_id).await
+}
+
 pub async fn update_running_progress(
     pool: &PgPool,
     id: Uuid,
@@ -370,7 +548,7 @@ pub async fn update_running_progress(
     let mut tx = begin_as(pool, None, "worker")
         .await
         .map_err(|err| err.to_string())?;
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE gdsm_replay_runs SET progress = $3, locked_at = now()
          WHERE id = $1 AND worker_id = $2 AND status = 'running'",
     )
@@ -380,20 +558,30 @@ pub async fn update_running_progress(
     .execute(&mut *tx)
     .await
     .map_err(|err| err.to_string())?;
+    if updated.rows_affected() == 0 {
+        return Err(LEASE_LOST_ERROR.into());
+    }
     tx.commit().await.map_err(|err| err.to_string())?;
     Ok(())
 }
 
+/// Renew the lease. Fails (instead of silently succeeding) when this worker no longer owns the
+/// run, so the heartbeat detects a stolen lease rather than believing it still holds it.
 pub async fn touch_lock(pool: &PgPool, id: Uuid, worker_id: &str) -> Result<(), String> {
     let mut tx = begin_as(pool, None, "worker")
         .await
         .map_err(|err| err.to_string())?;
-    sqlx::query("UPDATE gdsm_replay_runs SET locked_at = now() WHERE id = $1 AND worker_id = $2")
-        .bind(id)
-        .bind(worker_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| err.to_string())?;
+    let updated = sqlx::query(
+        "UPDATE gdsm_replay_runs SET locked_at = now() WHERE id = $1 AND worker_id = $2",
+    )
+    .bind(id)
+    .bind(worker_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    if updated.rows_affected() == 0 {
+        return Err(LEASE_LOST_ERROR.into());
+    }
     tx.commit().await.map_err(|err| err.to_string())?;
     Ok(())
 }
@@ -537,8 +725,12 @@ async fn persist_progress_and_release(
     match resume {
         Some(resume) => {
             sqlx::query(
+                // A batch continuation (`running`) keeps ownership: the job is still executing, so
+                // it must keep its global slot and its lease. Only user-driven stops (paused /
+                // stopped) release the run. The worker re-claims its *own* row on the next tick.
                 "UPDATE gdsm_replay_runs SET progress = $3, resume = $4, status = $5,
-                    worker_id = NULL, locked_at = NULL
+                    worker_id = CASE WHEN $5 = 'running' THEN worker_id ELSE NULL END,
+                    locked_at = CASE WHEN $5 = 'running' THEN now() ELSE NULL END
                  WHERE id = $1 AND worker_id = $2",
             )
             .bind(id)
@@ -553,7 +745,8 @@ async fn persist_progress_and_release(
         None => {
             sqlx::query(
                 "UPDATE gdsm_replay_runs SET progress = $3, status = $4,
-                    worker_id = NULL, locked_at = NULL
+                    worker_id = CASE WHEN $4 = 'running' THEN worker_id ELSE NULL END,
+                    locked_at = CASE WHEN $4 = 'running' THEN now() ELSE NULL END
                  WHERE id = $1 AND worker_id = $2",
             )
             .bind(id)
@@ -850,6 +1043,39 @@ pub async fn list_decisions(
         .await
         .map_err(|err| err.to_string())?
     };
+    tx.commit().await.map_err(|err| err.to_string())?;
+    Ok(rows)
+}
+
+/// One page of decisions for the finalization analytics, ordered by `(step_index, decision_id)`.
+///
+/// Finalization must not materialize every decision payload: at 13 markets x 6 h that is ~125k
+/// rows and several GiB of `serde_json::Value` (the observed 4.7 GiB peak). Callers stream pages
+/// with [`list_decisions_page_worker`] and aggregate incrementally instead.
+pub async fn list_decisions_page_worker(
+    pool: &PgPool,
+    run_id: Uuid,
+    after_step: i64,
+    after_id: &str,
+    limit: i64,
+) -> Result<Vec<(i64, String, String, i64, Value)>, String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|err| err.to_string())?;
+    let rows = sqlx::query_as::<_, (i64, String, String, i64, Value)>(
+        "SELECT step_index, decision_id, action, historical_ts, payload
+           FROM gdsm_replay_decisions
+          WHERE run_id = $1 AND (step_index, decision_id) > ($2, $3)
+          ORDER BY step_index, decision_id
+          LIMIT $4",
+    )
+    .bind(run_id)
+    .bind(after_step)
+    .bind(after_id)
+    .bind(limit)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|err| err.to_string())?;
     tx.commit().await.map_err(|err| err.to_string())?;
     Ok(rows)
 }

@@ -114,6 +114,43 @@ Recording should run continuously and **resume automatically** after transient f
 
 ## 5. Data integrity (non-negotiable)
 
+### 5.1 What the archive actually contains (measured, not declared)
+
+Audited with `clob_capture::audit_dir` / `cargo run --example capture_audit -- <dir> [parts]`
+on the read-only validation copy (`/tmp/gdsm-validation/archive`, 2,000 parts / 130,729 rows /
+2 tokens / 471 sessions):
+
+| Metric | Measured |
+|---|---|
+| `book` snapshots | 935 |
+| `price_change` (aggregate level updates) | 127,967 |
+| `last_trade_price` prints | **9** (≈0.007 %) |
+| `best_bid_ask` | 20 |
+| `tick_size_change` | 0 in sample |
+| `gap` markers written by capture | 1,798 |
+| duplicate fact keys | 0 |
+| malformed rows (book without levels) | 0 |
+| exchange-ts regressions (non-monotonic) | 932 |
+| receive-vs-exchange skew | p50 **79.8 s**, p95 254 s, max 1,334 s |
+| parts starting without a snapshot | 1,079 / 2,000 |
+
+**Consequences that must never be forgotten:**
+
+* Polymarket publishes **aggregated price-level** updates (`price_change` = absolute size at that
+  price), not individual resting orders. There is **no public order id, no per-order queue
+  position, no trader identity**. Exact queue reconstruction is therefore impossible; the engine
+  uses `queue_ahead = best_bid().size` as a conservative proxy.
+* **Trades are extremely sparse** (`last_trade_price` fires on price change, not per fill). A
+  passive fill model cannot depend on prints alone; book-level disappearance is the primary
+  observable. Any fill inferred without a print must stay labelled estimated.
+* **Exchange timestamps are unreliable for ordering** (p50 skew ≈80 s, thousands of regressions).
+  Ordering must use `receive_ordinal`/`received_at_us`; the replay sort key
+  `(ts, ordinal, sha, row)` keeps determinism, and the audit exposes the regression count.
+* A part that does not start with a `book` cannot be applied standalone — reconstruction needs the
+  session-opening snapshot, otherwise the token must stay `AwaitingSnapshot` (no cross-gap book).
+
+### 5.2 Integrity rules
+
 | Rule | Implementation hint |
 |------|-------------------|
 | Confirmed data never silently dropped | Segments sealed only after fsync + manifest `confirmed: true` |
@@ -123,6 +160,7 @@ Recording should run continuously and **resume automatically** after transient f
 | Incomplete files detected on startup | `reconcile_capture` → `unfinished_segment`, etc. |
 | Dedup on ingest | `fact_keys` in manifests + drive dedup |
 | Preserve exchange / receive timestamps | Parquet columns; replay sort key `(ts, ordinal, sha, row)` |
+| Audit is read-only and reproducible | `clob_capture::audit_dir` (no socket, no write, no delete) |
 | Preserve event order | `historical_backtest::sort_events` |
 | Distinguish ORIGINAL vs BACKFILLED vs MISSING | WS L2 gaps: **MISSING** for outage window; archive datasets may backfill with provenance in manifest `backfill` field |
 
@@ -248,6 +286,77 @@ Progress exposes `integrity_verified_files`, `integrity_unverified_files`, `inte
 
 Seal integrity on write: `PartWriter::close` fsyncs the temp file, reads the final bytes back, hashes them, renames, then `seal_segment` → `seal_verified` recomputes `file_sha256` on the renamed file and refuses to publish a manifest on mismatch. Archive datasets go through `seal_verified` the same way. So a manifest SHA-256 always describes the final on-disk Parquet content.
 
+
+### 9.4 Run catalog: pagination, deletion and what a run owns
+
+**Listing** — `GET /api/v1/historical-replay?page=&page_size=` returns `{ runs, pagination }`
+(unchanged `runs` key for old clients). `page_size` ∈ {10, 25, 50, 100} (default 25), page ≥ 1.
+Ordering is `created_at DESC, id DESC` (deterministic across identical requests) with
+`LIMIT`/`OFFSET` plus a `COUNT(*)`, both inside one user-scoped transaction. Index
+`gdsm_replay_runs_user_created_id` (migration `0070`) covers that order. A page beyond the end
+returns an empty `runs` with an accurate `total_items`.
+
+**Deletion** — `DELETE /api/v1/historical-replay/{id}` and `POST /api/v1/historical-replay/bulk-delete`
+(`{ "ids": [...] }`, max **100** per request). Each run is deleted in its own transaction after a
+`SELECT … FOR UPDATE` on the row:
+
+| Status | Delete |
+|---|---|
+| `draft`, `completed`, `failed`, `stopped` | allowed |
+| `ready`, `running`, `paused` | **409 conflict** (`replay is <status>; stop it before deleting`) — deletion never cancels a job |
+
+**What a run owns (and only this):** `gdsm_replay_journal` and `gdsm_replay_decisions`
+(`ON DELETE CASCADE`). `gdsm_strategy_experiment_variants.replay_run_id` is `ON DELETE SET NULL`,
+so a Strategy Lab variant survives with a null link.
+
+**What a run never owns — must never be deleted with it:**
+
+* Historical Capture segments, Parquet files, manifests and datasets (read-only inputs referenced
+  by absolute paths in the run `config`; shared by many runs and strategies).
+* `historical_integrity_runs` / `historical_integrity_files` (they describe the archive).
+* Anything belonging to another user or strategy.
+
+Replay writes **no run-specific files** (the module only reads `/proc/self/statm`), so deletion
+performs **no filesystem cleanup at all** — that is why no cleanup outbox exists. If a future
+change introduces per-run artifacts, it must add an ownership table plus a retryable cleanup
+record before the delete is exposed.
+
+Bulk deletion reports `deleted`, `rejected[{id, reason, status, message}]` (reasons:
+`invalid_id`, `not_found`, `active`, `delete_failed`), `invalid`, `duplicates`. Duplicate ids are
+collapsed, invalid UUIDs are reported instead of skipped, and repeating a request is safe
+(already-deleted ids come back as `not_found`).
+
+### 9.5 Worker reliability rules (lease runtime, queue admission, finalization memory)
+
+These rules are load-bearing; violating them reintroduces real production defects.
+
+* **The lease heartbeat must own its DB connection.** `RunLease` keeps the lease fresh from a
+  dedicated OS thread with its **own** `current_thread` runtime. A tokio `TcpStream` is bound to the
+  reactor that created it, so a pooled connection created by the main runtime must never be used
+  from that thread: the readiness wakeup goes to the wrong driver and a **later borrower of that
+  connection waits forever** for a reply the server already sent (observed as an `idle in
+  transaction` connection, 0 % CPU, `futex_wait`, restart required). The thread therefore opens a
+  single-connection pool on `WORKER_DATABASE_URL` inside its own runtime and sets
+  `statement_timeout` so a stuck beat errors instead of parking. The batch never waits on the
+  heartbeat: `RunLease::shutdown` is bounded (detach after 500 ms, never an unbounded `join`).
+* **Admission counts running jobs only.** `GDSM_REPLAY_MAX_CONCURRENT_JOBS` limits *live
+  `running`* jobs (`status='running'` with a lease refreshed inside `lock_stale_secs`) owned by
+  **other** workers. Queued `ready` jobs never consume a slot, a worker's own batch continuation
+  does not block its next claim, and an expired lease is reclaimable (a crashed worker cannot leak
+  a slot). `store::claim_run` performs admission + claim in **one transaction** guarded by
+  `pg_advisory_xact_lock(hashtext('gdsm-replay-admission'))`, then claims FIFO
+  (`ORDER BY created_at, id`) with `FOR UPDATE SKIP LOCKED`. Never split capacity check from claim.
+* **A batch continuation keeps ownership.** A `running` checkpoint (`persist_replay_batch`) keeps
+  `worker_id`/`locked_at`; only `paused`/`stopped` release the run. The worker re-claims its own row
+  (`worker_id = $1`) on the next tick. Fenced writes (`touch_lock`, `update_running_progress`)
+  return `LEASE_LOST_ERROR` instead of silently succeeding when the worker no longer owns the run.
+* **Finalization streams decisions.** Never materialize every decision payload to build the audit
+  summary/analytics (`list_all_decisions_worker` did: ~4.7 GiB at 13 markets × 6 h). Page with
+  `list_decisions_page_worker` (keyset on `(step_index, decision_id)`) and feed `SummaryBuilder` /
+  `AnalyticsBuilder` incrementally. Measured peak with streaming: ~0.8 GiB execution, ~1.31 GiB
+  including the 52 MB analytics document, inside a 3 GiB budget.
+
+---
 
 ---
 
@@ -377,6 +486,7 @@ When implementing new fault-tolerance features, update this table and the Change
 
 | Date | Change | Reason |
 |------|--------|--------|
+| 2026-12-06 | Replay catalog management (§9.4): server-side pagination (`page`/`page_size`, `pagination` block, index `0070`), `DELETE /api/v1/historical-replay/{id}`, `POST /api/v1/historical-replay/bulk-delete` (max 100, per-run transactions, structured rejections), active-run protection (`ready`/`running`/`paused` → 409), and the explicit "a run owns only its journal + decisions" rule | Replay runs accumulated forever (no delete endpoint) and the list was capped at a hard-coded `LIMIT 50` |
 | 2025-12-01 | Initial skill | Agent source of truth for Historical Data Recording architecture and rules |
 | 2025-12-02 | Self-healing supervisor + fast reconcile | PG retry, status health, single drive reconcile, disk cache |
 | 2025-12-03 | Capture scope vs copy strategies | `desired_tokens()` is watchlist-only; `strategy_market_tokens()` for catalog; `sync_subscriptions` filters out of scope; Historical Markets API `scope=watchlist\|archive\|all` (default watchlist) |

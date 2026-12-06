@@ -16,9 +16,10 @@ use crate::historical_backtest::{
     load_catalog, preflight, refresh_catalog, Coverage, EventFilter, MarketSpec,
 };
 use crate::historical_replay::{
-    assess_run_health, build_analytics_report, count_decisions, create_or_get_active_run, get_run,
-    list_decisions, list_journal, list_runs, patch_run, set_user_status, CreateRunOptions,
-    RunHealthInput, DEFAULT_LOCK_STALE_SECS,
+    assess_run_health, build_analytics_report, count_decisions, create_or_get_active_run,
+    delete_run, get_run, list_decisions, list_journal, list_runs_page, normalize_bulk_ids,
+    normalize_page_query, pagination_meta, patch_run, set_user_status, BulkDeleteReport,
+    CreateRunOptions, DeleteOutcome, RunHealthInput, DEFAULT_LOCK_STALE_SECS, MAX_BULK_DELETE,
 };
 use crate::historical_replay::{fingerprint_from_catalog, ReplayLimits};
 
@@ -30,7 +31,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/historical-replay/preflight", post(check))
         .route("/api/v1/historical-replay", get(list).post(create))
         .route("/api/v1/historical-replay/launch", post(launch))
-        .route("/api/v1/historical-replay/{id}", get(one).patch(update))
+        .route("/api/v1/historical-replay/bulk-delete", post(bulk_delete))
+        .route(
+            "/api/v1/historical-replay/{id}",
+            get(one).patch(update).delete(delete_one),
+        )
         .route("/api/v1/historical-replay/{id}/status", get(status))
         .route("/api/v1/historical-replay/{id}/ready", post(ready))
         .route("/api/v1/historical-replay/{id}/run", post(run))
@@ -349,10 +354,102 @@ async fn launch(
     })))
 }
 
-async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+#[derive(Deserialize)]
+struct ListQuery {
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+async fn list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let rows = list_runs(&state.pool.get(), user.id).await.map_err(bad)?;
-    Ok(Json(json!({ "runs": rows })))
+    let page = normalize_page_query(query.page, query.page_size)
+        .map_err(|message| ApiError(StatusCode::BAD_REQUEST, message.into()))?;
+    let result = list_runs_page(&state.pool.get(), user.id, page.page, page.page_size)
+        .await
+        .map_err(bad)?;
+    Ok(Json(json!({
+        "runs": result.rows,
+        "pagination": pagination_meta(page, result.total),
+    })))
+}
+
+/// `DELETE /api/v1/historical-replay/{id}` — remove one finished run.
+///
+/// 404 when the run does not exist for this user, 409 while it is `ready`/`running`/`paused`
+/// (the caller must stop it first; deletion never cancels a job).
+async fn delete_one(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<uuid::Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    match delete_run(&state.pool.get(), user.id, id)
+        .await
+        .map_err(bad)?
+    {
+        DeleteOutcome::Deleted { status } => Ok(Json(json!({
+            "ok": true,
+            "deleted": true,
+            "id": id,
+            "status": status,
+        }))),
+        DeleteOutcome::NotFound => Err(ApiError(StatusCode::NOT_FOUND, "replay not found".into())),
+        DeleteOutcome::Active { status } => Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("replay is {status}; stop it before deleting"),
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct BulkDeleteBody {
+    #[serde(default)]
+    ids: Vec<String>,
+}
+
+/// `POST /api/v1/historical-replay/bulk-delete` — delete several finished runs.
+///
+/// Each id is deleted in its own transaction, so one rejection never rolls back the others and
+/// never leaves a half-deleted row (the cascade is atomic per run). The response reports
+/// exactly which ids were deleted and why the rest were not. Batch limit: [`MAX_BULK_DELETE`].
+async fn bulk_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<BulkDeleteBody>,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    if body.ids.is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "ids must contain at least one replay id".into(),
+        ));
+    }
+    if body.ids.len() > MAX_BULK_DELETE {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "at most {MAX_BULK_DELETE} replays can be deleted per request (got {})",
+                body.ids.len()
+            ),
+        ));
+    }
+    let selection = normalize_bulk_ids(&body.ids);
+    let mut report = BulkDeleteReport::new(body.ids.len());
+    report.duplicates = selection.duplicates;
+    for invalid in &selection.invalid {
+        report.push_invalid(invalid);
+    }
+    for id in selection.ids {
+        match delete_run(&state.pool.get(), user.id, id).await {
+            Ok(outcome) => report.push_outcome(id, outcome),
+            Err(err) => report.push_failed(id, err),
+        }
+    }
+    Ok(Json(json!(report)))
 }
 
 async fn one(

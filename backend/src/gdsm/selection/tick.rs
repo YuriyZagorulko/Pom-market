@@ -96,6 +96,40 @@ async fn tick_strategy_selection(
             &plan,
         )
         .await?;
+        // Execution funnel: quality tiers say the market is worth looking at; these counters
+        // say whether a pair could actually be executed on the observed books.
+        let quality_qualified = report
+            .candidates
+            .iter()
+            .filter(|c| matches!(c.tier, super::score::Tier::Excellent | super::score::Tier::Good))
+            .count();
+        let exec_qualified = report
+            .candidates
+            .iter()
+            .filter(|c| c.execution_qualified)
+            .count();
+        let dual_sided = report
+            .candidates
+            .iter()
+            .filter(|c| c.dual_sided_executable)
+            .count();
+        let first_leg_only = report
+            .candidates
+            .iter()
+            .filter(|c| c.first_leg_only_executable)
+            .count();
+        let mut rejection_reasons: std::collections::BTreeMap<String, u32> =
+            std::collections::BTreeMap::new();
+        for ev in report.candidates.iter().filter(|c| !c.execution_qualified) {
+            for code in &ev.execution_codes {
+                *rejection_reasons.entry(code.clone()).or_insert(0) += 1;
+            }
+        }
+        let adds_skipped_execution = plan
+            .adds
+            .iter()
+            .filter(|a| a.skip_reason == Some("execution_not_qualified"))
+            .count();
         let stats = json!({
             "discovered": report.stats.discovered,
             "analyzed": report.stats.analyzed,
@@ -103,6 +137,13 @@ async fn tick_strategy_selection(
             "good": report.stats.good,
             "moderate": report.stats.moderate,
             "rejected": report.stats.rejected,
+            "markets_quality_qualified": quality_qualified,
+            "markets_execution_qualified": exec_qualified,
+            "simultaneous_opportunities": dual_sided,
+            "first_leg_only_opportunities": first_leg_only,
+            "execution_rejected": report.candidates.len().saturating_sub(exec_qualified),
+            "execution_rejection_reasons": rejection_reasons,
+            "adds_skipped_execution": adds_skipped_execution,
             "gamma_error": report.gamma.error,
             "clob_misses": report.clob.misses.len(),
             "universe_metadata_updates": meta_updates,

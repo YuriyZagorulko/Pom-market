@@ -164,7 +164,8 @@ async fn delete_running_releases_reserved_capital() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-    });
+                                        ..Default::default()
+                                    });
     engine.capital.reserved = Decimal::ONE;
     engine.capital.available = Decimal::from(9_999);
     let persisted = Persisted {

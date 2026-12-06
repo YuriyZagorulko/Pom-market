@@ -45,6 +45,29 @@ import {
   REPLAY_RUN_LIST_POLL_MS,
   ReplayRunsListPoller,
 } from "@/lib/historical-replay-runs-poll";
+import {
+  activeRunsOnPage,
+  clampPage,
+  DEFAULT_PAGE_SIZE,
+  DELETE_ONE_CONFIRM,
+  deleteManyConfirm,
+  isRunDeletable,
+  normalizePagination,
+  pageAfterDelete,
+  pageNumbers,
+  pageRange,
+  pageSelectionState,
+  PAGE_SIZE_OPTIONS,
+  runsListQuery,
+  selectedCount,
+  selectedIds,
+  setPageSelection,
+  summarizeDeleteResult,
+  toggleRunSelection,
+  type DeleteFeedback,
+  type ReplayBulkDeleteResult,
+  type ReplayPagination,
+} from "@/lib/replay-run-pagination";
 import { useSession } from "@/lib/session";
 
 type RunRow = {
@@ -127,6 +150,19 @@ export default function HistoricalReplayPage() {
   const [batchRuns, setBatchRuns] = useState<BatchRow[]>([]);
   const [expandedRunId, setExpandedRunId] = useState("");
   const [runStalled, setRunStalled] = useState<Record<string, boolean>>({});
+  const [runsPagination, setRunsPagination] = useState<ReplayPagination>({
+    page: 1,
+    page_size: DEFAULT_PAGE_SIZE,
+    total_items: 0,
+    total_pages: 0,
+  });
+  const [runsLoading, setRunsLoading] = useState(true);
+  const [selectedRunIds, setSelectedRunIds] = useState<Set<string>>(() => new Set());
+  const [deletingRuns, setDeletingRuns] = useState(false);
+  const [deleteFeedback, setDeleteFeedback] = useState<DeleteFeedback | null>(null);
+  /** Latest page/page-size for the poller callback (it is created once, not per page). */
+  const runsPageRef = useRef(1);
+  const runsPageSizeRef = useRef(DEFAULT_PAGE_SIZE);
   const selectionRef = useRef({ selectionMode, selected });
   selectionRef.current = { selectionMode, selected };
   const runsPollerRef = useRef<ReplayRunsListPoller | null>(null);
@@ -177,9 +213,20 @@ export default function HistoricalReplayPage() {
   }, [client]);
 
   const fetchAndApplyRunsList = useCallback(async (): Promise<RunRow[]> => {
-    const list = await client.request<{ runs: RunRow[] }>("/api/v1/historical-replay");
+    const list = await client.request<{
+      runs?: RunRow[];
+      pagination?: Partial<ReplayPagination>;
+    }>(`/api/v1/historical-replay${runsListQuery(runsPageRef.current, runsPageSizeRef.current)}`);
     const rows = list.runs ?? [];
     setRuns(rows);
+    setRunsLoading(false);
+    setRunsPagination(normalizePagination(list.pagination, runsPageRef.current, runsPageSizeRef.current));
+    // Selection never survives a page change: only ids visible right now stay selected.
+    const visible = new Set(rows.map((row) => row.id));
+    setSelectedRunIds((prev) => {
+      const next = new Set([...prev].filter((id) => visible.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
     const active = rows.filter((row) => row.status === "running");
     if (active.length > 0) {
       const stalled: Record<string, boolean> = {};
@@ -434,6 +481,107 @@ export default function HistoricalReplayPage() {
     refreshRunsList();
   }
 
+  /** Pages are fetched from the server; never slice the current page in memory. */
+  function goToRunsPage(next: number) {
+    const target = clampPage(next, {
+      total_items: runsPagination.total_items,
+      page_size: runsPagination.page_size,
+    });
+    if (target === runsPageRef.current) return;
+    runsPageRef.current = target;
+    setRunsPagination((prev) => ({ ...prev, page: target }));
+    setSelectedRunIds(new Set());
+    setDeleteFeedback(null);
+    refreshRunsList();
+  }
+
+  function changeRunsPageSize(size: number) {
+    if (size === runsPageSizeRef.current) return;
+    runsPageSizeRef.current = size;
+    runsPageRef.current = 1;
+    setRunsPagination((prev) => ({ ...prev, page: 1, page_size: size }));
+    setSelectedRunIds(new Set());
+    setDeleteFeedback(null);
+    refreshRunsList();
+  }
+
+  function toggleRunSelected(id: string, checked?: boolean) {
+    setSelectedRunIds((prev) => toggleRunSelection(prev, id, checked));
+  }
+
+  /** Select-all only covers the rows visible on this page that the server will accept. */
+  function toggleSelectAllOnPage(checked: boolean) {
+    const pageIds = runs.filter((row) => isRunDeletable(row.status)).map((row) => row.id);
+    setSelectedRunIds((prev) => setPageSelection(prev, pageIds, checked));
+  }
+
+  async function afterDeletion(deletedCount: number) {
+    const remaining = Math.max(0, runsPagination.total_items - deletedCount);
+    const target = pageAfterDelete(runsPageRef.current, runsPageSizeRef.current, remaining);
+    runsPageRef.current = target;
+    setRunsPagination((prev) => ({ ...prev, page: target, total_items: remaining }));
+    refreshRunsList();
+  }
+
+  async function deleteOneRun(id: string) {
+    if (deletingRuns) return;
+    if (typeof window !== "undefined" && !window.confirm(DELETE_ONE_CONFIRM)) return;
+    setDeletingRuns(true);
+    setDeleteFeedback(null);
+    try {
+      await client.request(`/api/v1/historical-replay/${id}`, { method: "DELETE" });
+      const feedback = summarizeDeleteResult({ deleted: [id] });
+      setDeleteFeedback(feedback);
+      setMessage(feedback.message);
+      await afterDeletion(1);
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      setDeleteFeedback({
+        deletedCount: 0,
+        rejectedCount: 1,
+        partial: true,
+        message: `Replay was not deleted: ${text}`,
+      });
+    } finally {
+      setDeletingRuns(false);
+    }
+  }
+
+  async function deleteSelectedRuns() {
+    if (deletingRuns) return;
+    const ids = selectedIds(selectedRunIds);
+    if (ids.length === 0) return;
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm(deleteManyConfirm(ids.length))
+    ) {
+      return;
+    }
+    setDeletingRuns(true);
+    setDeleteFeedback(null);
+    try {
+      const result = await client.request<ReplayBulkDeleteResult>(
+        "/api/v1/historical-replay/bulk-delete",
+        { method: "POST", body: JSON.stringify({ ids }) },
+      );
+      const feedback = summarizeDeleteResult(result);
+      setDeleteFeedback(feedback);
+      setMessage(feedback.message);
+      setSelectedRunIds(new Set());
+      await afterDeletion(feedback.deletedCount);
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      setDeleteFeedback({
+        deletedCount: 0,
+        rejectedCount: ids.length,
+        partial: true,
+        message: `Nothing deleted: ${text}`,
+      });
+    } finally {
+      setDeletingRuns(false);
+    }
+  }
+
   async function loadJournal(id: string) {
     setActiveId(id);
     const page = await client.request<{ items: JournalItem[] }>(`/api/v1/historical-replay/${id}/journal?limit=300`);
@@ -637,10 +785,84 @@ export default function HistoricalReplayPage() {
       ) : null}
 
       <h2 ref={runsSectionRef}>Runs</h2>
+      <div className="historical-replay-runs-toolbar">
+        <span className="small muted">
+          {runsPagination.total_items > 0
+            ? `Showing ${pageRange(runsPagination.page, runsPagination.page_size, runsPagination.total_items).from}–${pageRange(runsPagination.page, runsPagination.page_size, runsPagination.total_items).to} of ${runsPagination.total_items} Replay runs`
+            : runsLoading
+              ? "Loading Replay runs…"
+              : `${runsPagination.total_items} Replay runs`}
+        </span>
+        {selectedRunIds.size > 0 ? (
+          <span className="historical-replay-bulk-actions">
+            <strong>{selectedCount(selectedRunIds)} selected</strong>
+            <button
+              type="button"
+              className="danger"
+              onClick={() => void deleteSelectedRuns()}
+              disabled={deletingRuns}
+            >
+              {deletingRuns ? "Deleting…" : `Delete selected (${selectedCount(selectedRunIds)})`}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedRunIds(new Set())}
+              disabled={deletingRuns}
+            >
+              Clear selection
+            </button>
+          </span>
+        ) : null}
+        <label className="historical-replay-page-size small">
+          Page size:{" "}
+          <select
+            value={runsPagination.page_size}
+            onChange={(event) => changeRunsPageSize(Number(event.target.value))}
+            disabled={deletingRuns}
+          >
+            {PAGE_SIZE_OPTIONS.map((size) => (
+              <option key={size} value={size}>
+                {size}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      {activeRunsOnPage(runs.map((row) => row.status)) > 0 ? (
+        <p className="muted small historical-replay-runs-hint">
+          Running, queued and paused replays cannot be deleted — stop them first. Their run
+          history stays available.
+        </p>
+      ) : null}
+      {deleteFeedback?.partial ? (
+        <p className="notice error small">{deleteFeedback.message}</p>
+      ) : null}
       <div className="historical-replay-runs-scroll">
       <table className="data historical-replay-runs-table">
         <thead>
           <tr>
+            <th className="historical-replay-select-cell">
+              <input
+                type="checkbox"
+                aria-label="Select all deletable replays on this page"
+                checked={
+                  pageSelectionState(
+                    selectedRunIds,
+                    runs.filter((row) => isRunDeletable(row.status)).map((row) => row.id),
+                  ) === "all"
+                }
+                ref={(element) => {
+                  if (!element) return;
+                  element.indeterminate =
+                    pageSelectionState(
+                      selectedRunIds,
+                      runs.filter((row) => isRunDeletable(row.status)).map((row) => row.id),
+                    ) === "some";
+                }}
+                onChange={(event) => toggleSelectAllOnPage(event.target.checked)}
+                disabled={deletingRuns || runs.every((row) => !isRunDeletable(row.status))}
+              />
+            </th>
             <th>Status</th>
             <th>Markets</th>
             <th>Progress / stage</th>
@@ -657,6 +879,20 @@ export default function HistoricalReplayPage() {
             return (
               <Fragment key={row.id}>
               <tr>
+                <td className="historical-replay-select-cell">
+                  <input
+                    type="checkbox"
+                    aria-label={`Select replay ${row.id}`}
+                    checked={selectedRunIds.has(row.id)}
+                    onChange={(event) => toggleRunSelected(row.id, event.target.checked)}
+                    disabled={deletingRuns || !isRunDeletable(row.status)}
+                    title={
+                      isRunDeletable(row.status)
+                        ? "Select for bulk actions"
+                        : `A ${row.status} replay cannot be deleted — stop it first`
+                    }
+                  />
+                </td>
                 <td>
                   <div className="historical-replay-run-status-cell">
                     <button type="button" className="linkish" onClick={() => void loadJournal(row.id)}>
@@ -715,11 +951,29 @@ export default function HistoricalReplayPage() {
                       Stop
                     </button>
                   )}
+                  {isRunDeletable(row.status) ? (
+                    <button
+                      type="button"
+                      className="danger"
+                      onClick={() => void deleteOneRun(row.id)}
+                      disabled={deletingRuns}
+                    >
+                      Delete
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled
+                      title={`A ${row.status} replay cannot be deleted — stop it first`}
+                    >
+                      Delete
+                    </button>
+                  )}
                 </td>
               </tr>
               {expandedRunId === row.id ? (
                 <tr key={`${row.id}-details`}>
-                  <td colSpan={5}>
+                  <td colSpan={6}>
                     <ReplayRunDetails row={row} stalled={!!stalled} />
                   </td>
                 </tr>
@@ -730,6 +984,52 @@ export default function HistoricalReplayPage() {
         </tbody>
       </table>
       </div>
+
+      {runs.length === 0 && !runsLoading ? (
+        <p className="muted small">
+          No Replay runs yet. Validate and run a replay to see it listed here.
+        </p>
+      ) : null}
+
+      {runsPagination.total_pages > 1 ? (
+        <nav className="historical-replay-pagination" aria-label="Replay runs pagination">
+          <button
+            type="button"
+            onClick={() => goToRunsPage(runsPagination.page - 1)}
+            disabled={deletingRuns || runsPagination.page <= 1}
+          >
+            Previous
+          </button>
+          {pageNumbers(runsPagination.page, runsPagination.total_pages).map((page, index) =>
+            page === null ? (
+              <span key={`gap-${index}`} className="muted small">
+                …
+              </span>
+            ) : (
+              <button
+                key={page}
+                type="button"
+                className={page === runsPagination.page ? "active" : undefined}
+                aria-current={page === runsPagination.page ? "page" : undefined}
+                onClick={() => goToRunsPage(page)}
+                disabled={deletingRuns}
+              >
+                {page}
+              </button>
+            ),
+          )}
+          <button
+            type="button"
+            onClick={() => goToRunsPage(runsPagination.page + 1)}
+            disabled={deletingRuns || runsPagination.page >= runsPagination.total_pages}
+          >
+            Next
+          </button>
+          <span className="muted small">
+            Page {runsPagination.page} of {runsPagination.total_pages}
+          </span>
+        </nav>
+      ) : null}
 
       {active?.report && (
         <div className="panel inset">

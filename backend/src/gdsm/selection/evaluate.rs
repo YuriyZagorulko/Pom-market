@@ -55,6 +55,14 @@ pub struct CandidateEvaluation {
     pub readiness: String,
     pub readiness_structural: bool,
     pub readiness_summary: String,
+    /// Execution suitability (independent of quality tier): can a GDSM pair be executed?
+    pub execution_qualified: bool,
+    /// Both legs executable simultaneously inside pair economics.
+    pub dual_sided_executable: bool,
+    /// A first-leg-only entry passes the Hybrid fallback gate.
+    pub first_leg_only_executable: bool,
+    pub execution_codes: Vec<String>,
+    pub execution_detail: String,
 }
 
 pub struct EvaluateInput<'a> {
@@ -201,13 +209,8 @@ pub fn evaluate_candidate(input: EvaluateInput<'_>) -> CandidateEvaluation {
         hard_reject = true;
         reason_codes.push(codes::SCREEN_FAILED.into());
         let econ = economics_for_selection(snap, input.cfg, input.state);
-        let ready = crate::gdsm::readiness::assess_execution_readiness(
-            snap,
-            input.cfg,
-            &econ,
-            true,
-            false,
-        );
+        let ready =
+            crate::gdsm::readiness::assess_execution_readiness(snap, input.cfg, &econ, true, false);
         let mut ev = base_eval(
             input.market,
             in_universe,
@@ -242,11 +245,7 @@ pub fn evaluate_candidate(input: EvaluateInput<'_>) -> CandidateEvaluation {
         hard_reject = true;
         reason_codes.push(codes::ECON_NO_POST_ONLY.into());
         let ready = crate::gdsm::readiness::assess_execution_readiness(
-            snap,
-            input.cfg,
-            &econ,
-            false,
-            false,
+            snap, input.cfg, &econ, false, false,
         );
         let mut ev = base_eval(
             input.market,
@@ -321,24 +320,33 @@ pub fn evaluate_candidate(input: EvaluateInput<'_>) -> CandidateEvaluation {
     let pair_headroom = econ
         .all_in_resting
         .map(|all_in| dec_str(input.cfg.max_pair_cost - all_in));
-    let ready = crate::gdsm::readiness::assess_execution_readiness(
-        snap,
-        input.cfg,
-        &econ,
-        false,
-        false,
-    );
+    let ready =
+        crate::gdsm::readiness::assess_execution_readiness(snap, input.cfg, &econ, false, false);
+    // Quality and execution are separate questions: the tier above is data/liquidity quality,
+    // this assessment is whether the pair can actually be executed at these books.
+    let suitability =
+        super::execution::assess_execution_suitability(snap, input.cfg, &econ, input.now);
+    for code in &suitability.codes {
+        if !reason_codes.iter().any(|c| c == code) {
+            reason_codes.push(code.clone());
+        }
+    }
     let summary = match tier {
-        Tier::Excellent => "Excellent dual-sided opportunity at resting bids",
-        Tier::Good => "Good economics; meets pair_ok",
-        Tier::Moderate => "Moderate score; review execution and capital before add",
+        Tier::Excellent => "Excellent dual-sided opportunity at resting bids".to_string(),
+        Tier::Good => "Good economics; meets pair_ok".to_string(),
+        Tier::Moderate => "Moderate score; review execution and capital before add".to_string(),
         Tier::Rejected => {
             if !econ.pair_ok {
-                "Rejected: pair economics fail at resting bids".into()
+                "Rejected: pair economics fail at resting bids".to_string()
             } else {
-                "Rejected: score or tier thresholds".into()
+                "Rejected: score or tier thresholds".to_string()
             }
         }
+    };
+    let summary = if suitability.executable {
+        summary
+    } else {
+        format!("{summary}; execution not qualified: {}", suitability.detail)
     };
 
     CandidateEvaluation {
@@ -377,6 +385,11 @@ pub fn evaluate_candidate(input: EvaluateInput<'_>) -> CandidateEvaluation {
         readiness: ready.status.as_str().into(),
         readiness_structural: ready.structural,
         readiness_summary: ready.summary,
+        execution_qualified: suitability.executable,
+        dual_sided_executable: suitability.dual_sided,
+        first_leg_only_executable: suitability.first_leg_only,
+        execution_codes: suitability.codes,
+        execution_detail: suitability.detail,
     }
 }
 
@@ -440,6 +453,11 @@ fn base_eval(
         },
         readiness_structural: hard_reject && !mandatory_data_missing,
         readiness_summary: summary,
+        execution_qualified: false,
+        dual_sided_executable: false,
+        first_leg_only_executable: false,
+        execution_codes: Vec::new(),
+        execution_detail: String::new(),
     }
 }
 

@@ -315,7 +315,8 @@ fn scenario_partial_second_leg_no_overbuy() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-    });
+                                       ..Default::default()
+                                   });
     let need = pommarket::gdsm::remaining_second_leg_shares(
         &state.markets[NETANYAHU_CID],
         dec("50"),
@@ -346,7 +347,8 @@ fn scenario_correlated_event_group_exposure() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-    });
+                                       ..Default::default()
+                                   });
     let exposure = pommarket::gdsm::event_group_exposure(&state, "netanyahu");
     let target = dec("64.35") + dec("8") + dec("4");
     assert!(
@@ -376,7 +378,8 @@ fn scenario_restart_unwind_no_duplicate_sell() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-    });
+                                       ..Default::default()
+                                   });
     let raw = serde_json::to_value(&state).unwrap();
     let mut restored: EngineState = serde_json::from_value(raw).unwrap();
     normalize_engine_after_load(&mut restored);

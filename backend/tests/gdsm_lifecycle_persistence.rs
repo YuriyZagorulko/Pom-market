@@ -127,7 +127,8 @@ fn order_side_buy_and_sell_round_trip() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-    });
+                                       ..Default::default()
+                                   });
     state.orders.push(RestingOrder {
         id: "sell-1".into(),
         condition_id: "c1".into(),
@@ -142,7 +143,8 @@ fn order_side_buy_and_sell_round_trip() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-    });
+                                       ..Default::default()
+                                   });
     state.capital.reserved = dec("4");
     state.capital.available = dec("9996");
     let restored = round_trip_engine(state);
@@ -176,7 +178,8 @@ fn legacy_engine_json_defaults_phase_and_side() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-    });
+                                       ..Default::default()
+                                   });
     state.capital.reserved = dec("4");
     state.capital.available = dec("9980");
     state.capital.invested = dec("16");
@@ -217,7 +220,8 @@ fn persisted_wrapper_round_trip_matches_store_path() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-    });
+                                                  ..Default::default()
+                                              });
     let restored = round_trip_persisted(persisted);
     assert_eq!(
         restored.engine.markets["c1"].phase,
@@ -260,7 +264,8 @@ fn restart_preserves_resting_sell_without_duplicating_on_next_step() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-    });
+                                                  ..Default::default()
+                                              });
     persisted.engine.capital.invested = dec("10");
     persisted.engine.capital.available = dec("9990");
     let mut restored = round_trip_persisted(persisted);

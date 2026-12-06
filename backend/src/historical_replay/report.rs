@@ -31,38 +31,63 @@ fn pnl_realized_delta(payload: &Value) -> Option<Decimal> {
         .and_then(|s| s.parse().ok())
 }
 
-pub fn build_analytics_report(
-    report: &HistoricalReport,
-    progress: &Value,
-    audit_summary: &Value,
-    decisions: &[(String, String, i64, Value)],
-) -> Value {
-    let mut by_action: BTreeMap<String, u64> = BTreeMap::new();
-    let mut merge_pnl = Decimal::ZERO;
-    let mut fill_pnl = Decimal::ZERO;
-    let mut fill_notional = Decimal::ZERO;
-    let mut risk_events: Vec<Value> = Vec::new();
-    let mut capital_series: Vec<Value> = Vec::new();
-    let mut inventory_series: Vec<Value> = Vec::new();
-    let mut execution_orders: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    let mut max_reserved = Decimal::ZERO;
+/// Incremental analytics builder. Decisions are fed one at a time and their payloads are never
+/// retained, so finalization memory is bounded by the derived series instead of by every
+/// persisted decision payload (which is several GiB at 13 markets x 6 h).
+pub struct AnalyticsBuilder {
+    by_action: BTreeMap<String, u64>,
+    merge_pnl: Decimal,
+    fill_pnl: Decimal,
+    fill_notional: Decimal,
+    risk_events: Vec<Value>,
+    capital_series: Vec<Value>,
+    inventory_series: Vec<Value>,
+    execution_orders: BTreeMap<String, Vec<Value>>,
+    max_reserved: Decimal,
+    stats: Value,
+    decisions: u64,
+}
 
-    let mut stats = json!({
-        "total_decisions": 0,
-        "place_bids": 0,
-        "fills_ok": 0,
-        "fills_rejected": 0,
-        "cancels": 0,
-        "merges_ok": 0,
-        "merges_rejected": 0,
-        "merges_skipped": 0,
-        "holds": 0,
-        "rejects": 0,
-        "regime_halts": 0,
-    });
+impl Default for AnalyticsBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-    for (decision_id, action, historical_ts, payload) in decisions {
-        *by_action.entry(action.clone()).or_insert(0) += 1;
+impl AnalyticsBuilder {
+    pub fn new() -> Self {
+        Self {
+            by_action: BTreeMap::new(),
+            merge_pnl: Decimal::ZERO,
+            fill_pnl: Decimal::ZERO,
+            fill_notional: Decimal::ZERO,
+            risk_events: Vec::new(),
+            capital_series: Vec::new(),
+            inventory_series: Vec::new(),
+            execution_orders: BTreeMap::new(),
+            max_reserved: Decimal::ZERO,
+            stats: json!({
+                "total_decisions": 0,
+                "place_bids": 0,
+                "fills_ok": 0,
+                "fills_rejected": 0,
+                "cancels": 0,
+                "merges_ok": 0,
+                "merges_rejected": 0,
+                "merges_skipped": 0,
+                "holds": 0,
+                "rejects": 0,
+                "regime_halts": 0,
+            }),
+            decisions: 0,
+        }
+    }
+
+    /// Feeds one persisted decision. The payload is not retained after this call.
+    pub fn push(&mut self, decision_id: &str, action: &str, historical_ts: i64, payload: &Value) {
+        self.decisions += 1;
+
+        *self.by_action.entry(action.to_string()).or_insert(0) += 1;
         let step_index = decision_id
             .split(':')
             .next()
@@ -70,43 +95,47 @@ pub fn build_analytics_report(
             .unwrap_or(0);
 
         if action.starts_with("PLACE_BID") {
-            stats["place_bids"] = json!(stats["place_bids"].as_u64().unwrap_or(0) + 1);
+            self.stats["place_bids"] = json!(self.stats["place_bids"].as_u64().unwrap_or(0) + 1);
         } else if action.starts_with("FILL_") {
-            stats["fills_ok"] = json!(stats["fills_ok"].as_u64().unwrap_or(0) + 1);
+            self.stats["fills_ok"] = json!(self.stats["fills_ok"].as_u64().unwrap_or(0) + 1);
             if let Some(delta) = pnl_realized_delta(payload) {
-                fill_pnl += delta;
+                self.fill_pnl += delta;
             }
             if let (Some(sh), Some(px)) = (
                 payload_str(payload, &["execution", "executed_shares"]),
                 payload_str(payload, &["execution", "fill_price"]),
             ) {
                 if let (Ok(a), Ok(b)) = (sh.parse::<Decimal>(), px.parse::<Decimal>()) {
-                    fill_notional += a * b;
+                    self.fill_notional += a * b;
                 }
             }
         } else if action.starts_with("REJECT_FILL_") {
-            stats["fills_rejected"] = json!(stats["fills_rejected"].as_u64().unwrap_or(0) + 1);
+            self.stats["fills_rejected"] =
+                json!(self.stats["fills_rejected"].as_u64().unwrap_or(0) + 1);
         } else if action.starts_with("CANCEL_") {
-            stats["cancels"] = json!(stats["cancels"].as_u64().unwrap_or(0) + 1);
+            self.stats["cancels"] = json!(self.stats["cancels"].as_u64().unwrap_or(0) + 1);
         } else if action == "MERGE" {
-            stats["merges_ok"] = json!(stats["merges_ok"].as_u64().unwrap_or(0) + 1);
+            self.stats["merges_ok"] = json!(self.stats["merges_ok"].as_u64().unwrap_or(0) + 1);
             if let Some(text) = payload_str(payload, &["execution", "merge_pnl"]) {
                 if let Ok(v) = text.parse::<Decimal>() {
-                    merge_pnl += v;
+                    self.merge_pnl += v;
                 }
             } else if let Some(delta) = pnl_realized_delta(payload) {
-                merge_pnl += delta;
+                self.merge_pnl += delta;
             }
         } else if action == "MERGE_REJECT" {
-            stats["merges_rejected"] = json!(stats["merges_rejected"].as_u64().unwrap_or(0) + 1);
+            self.stats["merges_rejected"] =
+                json!(self.stats["merges_rejected"].as_u64().unwrap_or(0) + 1);
         } else if action.starts_with("MERGE_SKIP") {
-            stats["merges_skipped"] = json!(stats["merges_skipped"].as_u64().unwrap_or(0) + 1);
+            self.stats["merges_skipped"] =
+                json!(self.stats["merges_skipped"].as_u64().unwrap_or(0) + 1);
         } else if action == "HOLD" {
-            stats["holds"] = json!(stats["holds"].as_u64().unwrap_or(0) + 1);
+            self.stats["holds"] = json!(self.stats["holds"].as_u64().unwrap_or(0) + 1);
         } else if action == "REJECT" || action.starts_with("REJECT_") {
-            stats["rejects"] = json!(stats["rejects"].as_u64().unwrap_or(0) + 1);
+            self.stats["rejects"] = json!(self.stats["rejects"].as_u64().unwrap_or(0) + 1);
         } else if action.starts_with("REGIME_") {
-            stats["regime_halts"] = json!(stats["regime_halts"].as_u64().unwrap_or(0) + 1);
+            self.stats["regime_halts"] =
+                json!(self.stats["regime_halts"].as_u64().unwrap_or(0) + 1);
         }
 
         if action.starts_with("REGIME_")
@@ -114,7 +143,7 @@ pub fn build_analytics_report(
             || action.starts_with("REJECT_FILL_PAIR")
             || action == "MERGE_REJECT"
         {
-            risk_events.push(json!({
+            self.risk_events.push(json!({
                 "decision_id": decision_id,
                 "step_index": step_index,
                 "historical_ts": historical_ts,
@@ -139,10 +168,10 @@ pub fn build_analytics_report(
                 .and_then(|v| v.as_str())
                 .and_then(|s| s.parse::<Decimal>().ok())
                 .unwrap_or(Decimal::ZERO);
-            if reserved > max_reserved {
-                max_reserved = reserved;
+            if reserved > self.max_reserved {
+                self.max_reserved = reserved;
             }
-            capital_series.push(json!({
+            self.capital_series.push(json!({
                 "step_index": step_index,
                 "historical_ts": historical_ts,
                 "decision_id": decision_id,
@@ -152,7 +181,7 @@ pub fn build_analytics_report(
             }));
         }
         if let Some(inv) = payload.get("state_after").and_then(|s| s.get("inventory")) {
-            inventory_series.push(json!({
+            self.inventory_series.push(json!({
                 "step_index": step_index,
                 "historical_ts": historical_ts,
                 "yes_shares": inv.get("yes_shares"),
@@ -166,7 +195,7 @@ pub fn build_analytics_report(
             .or_else(|| payload.get("execution").and_then(|e| e.get("order_id")))
             .and_then(|v| v.as_str())
         {
-            execution_orders
+            self.execution_orders
                 .entry(order_id.to_string())
                 .or_default()
                 .push(json!({
@@ -180,135 +209,146 @@ pub fn build_analytics_report(
         }
     }
 
-    stats["total_decisions"] = json!(decisions.len());
+    /// Builds the persisted analytics document from everything fed so far.
+    pub fn finish(
+        &self,
+        report: &HistoricalReport,
+        progress: &Value,
+        audit_summary: &Value,
+    ) -> Value {
+        let mut stats = self.stats.clone();
+        stats["total_decisions"] = json!(self.decisions);
 
-    let inventory = report.open_inventory.first();
-    let paired = inventory
-        .map(|v| dec_str(v.paired))
-        .unwrap_or_else(|| "0".into());
-    let residual_yes = inventory
-        .map(|v| dec_str(v.residual_yes))
-        .unwrap_or_else(|| "0".into());
-    let residual_no = inventory
-        .map(|v| dec_str(v.residual_no))
-        .unwrap_or_else(|| "0".into());
+        let inventory = report.open_inventory.first();
+        let paired = inventory
+            .map(|v| dec_str(v.paired))
+            .unwrap_or_else(|| "0".into());
+        let residual_yes = inventory
+            .map(|v| dec_str(v.residual_yes))
+            .unwrap_or_else(|| "0".into());
+        let residual_no = inventory
+            .map(|v| dec_str(v.residual_no))
+            .unwrap_or_else(|| "0".into());
 
-    let reconciliation_delta = report.final_capital - report.initial_capital;
-    let reconciliation_ok = (reconciliation_delta - report.net_pnl).abs() <= Decimal::new(1, 2);
+        let reconciliation_delta = report.final_capital - report.initial_capital;
+        let reconciliation_ok = (reconciliation_delta - report.net_pnl).abs() <= Decimal::new(1, 2);
 
-    let per_market_inventory: Vec<Value> = report
-        .open_inventory
-        .iter()
-        .map(|row| {
-            json!({
-                "condition_id": row.condition_id,
-                "yes_shares": dec_str(row.yes_shares),
-                "no_shares": dec_str(row.no_shares),
-                "paired": dec_str(row.paired),
-                "residual_yes": dec_str(row.residual_yes),
-                "residual_no": dec_str(row.residual_no),
+        let per_market_inventory: Vec<Value> = report
+            .open_inventory
+            .iter()
+            .map(|row| {
+                json!({
+                    "condition_id": row.condition_id,
+                    "yes_shares": dec_str(row.yes_shares),
+                    "no_shares": dec_str(row.no_shares),
+                    "paired": dec_str(row.paired),
+                    "residual_yes": dec_str(row.residual_yes),
+                    "residual_no": dec_str(row.residual_no),
+                })
             })
+            .collect();
+
+        let mut unavailable = vec![
+            "per_market_pnl_breakdown".to_string(),
+            "measured_historical_slippage".to_string(),
+            "queue_position".to_string(),
+        ];
+        if per_market_inventory.len() > 1 {
+            unavailable.push("per_market_isolated_pnl".to_string());
+        }
+        if self.fill_notional <= Decimal::ZERO {
+            unavailable.push("total_volume_traded".to_string());
+        }
+
+        let journal_len = report.journal.len();
+        let ts_min = report.journal.first().map(|j| j.ts);
+        let ts_max = report.journal.last().map(|j| j.ts);
+
+        let execution: Vec<Value> = self
+            .execution_orders
+            .clone()
+            .into_iter()
+            .map(|(order_id, events)| json!({ "order_id": order_id, "events": events }))
+            .collect();
+
+        json!({
+            "version": ANALYTICS_VERSION,
+            "overview": {
+                "starting_capital": dec_str(report.initial_capital),
+                "ending_capital": dec_str(report.final_capital),
+                "total_pnl": dec_str(report.net_pnl),
+                "realized_pnl": dec_str(report.realized_pnl),
+                "unrealized_pnl": dec_str(report.unrealized_pnl),
+                "roi": dec_str(report.roi),
+                "fees": dec_str(report.fees),
+                "total_volume_traded": if self.fill_notional > Decimal::ZERO { Some(dec_str(self.fill_notional)) } else { None },
+                "merge_proceeds_count": report.merges,
+                "final_yes_inventory": residual_yes,
+                "final_no_inventory": residual_no,
+                "paired_inventory": paired,
+                "orders_placed": report.orders,
+                "fills": report.fills,
+                "partial_fills": report.partial_fills,
+                "rejected_quotes": report.rejected,
+                "gaps": report.gaps,
+                "max_drawdown": dec_str(report.max_drawdown),
+                "fingerprint": report.fingerprint,
+                "strategy_version": report.strategy_version,
+                "market_count": report.open_inventory.len(),
+                "per_market_inventory": per_market_inventory,
+            },
+            "decision_stats": stats,
+            "by_action": self.by_action,
+            "audit_summary": audit_summary,
+            "series": {
+                "equity_curve": report.equity_curve,
+                "cumulative_pnl": report.cumulative_pnl,
+                "drawdown_curve": report.drawdown_curve,
+                "daily_pnl": report.daily_pnl,
+                "capital_from_audit": self.capital_series,
+                "inventory_from_audit": self.inventory_series,
+            },
+            "data_quality": {
+                "journal_steps": journal_len,
+                "historical_ts_min": ts_min,
+                "historical_ts_max": ts_max,
+                "gaps": report.gaps,
+                "stopped_partial": report.stopped,
+                "events_loaded": progress.get("events_loaded"),
+                "total_steps": progress.get("total_steps"),
+                "completed_steps": progress.get("completed_steps"),
+                "notes": [
+                    "Gap and stale detection follow GDSM replay rules; worker does not scan Parquet for duplicate row hashes.",
+                    "Event-type histogram requires a dedicated Parquet pass (not run on every replay)."
+                ],
+                "unavailable_checks": ["duplicate_events", "unsupported_event_types", "parquet_row_histogram"],
+            },
+            "pnl_attribution": {
+                "net_pnl": dec_str(report.net_pnl),
+                "realized_pnl": dec_str(report.realized_pnl),
+                "unrealized_pnl": dec_str(report.unrealized_pnl),
+                "fees": dec_str(report.fees),
+                "merge_pnl_from_audit": dec_str(self.merge_pnl),
+                "fill_realized_delta_from_audit": dec_str(self.fill_pnl),
+                "explanation": "net_pnl and realized/unrealized come from the saved HistoricalReport (authoritative). Merge and fill deltas from audit pnl_delta are supplementary attribution, not a second ledger.",
+            },
+            "reconciliation": {
+                "starting_capital": dec_str(report.initial_capital),
+                "ending_capital": dec_str(report.final_capital),
+                "capital_delta": dec_str(reconciliation_delta),
+                "reported_net_pnl": dec_str(report.net_pnl),
+                "matches": reconciliation_ok,
+                "formula": "ending_capital - starting_capital = reported_net_pnl (within $0.01)",
+            },
+            "efficiency": {
+                "max_reserved_capital_observed": dec_str(self.max_reserved),
+                "capital_utilization_note": "Max reserved from audit state_after; max deployed USD from config is not replayed step-by-step.",
+            },
+            "risk_events": self.risk_events,
+            "execution": { "orders": execution },
+            "unavailable_metrics": unavailable,
         })
-        .collect();
-
-    let mut unavailable = vec![
-        "per_market_pnl_breakdown".to_string(),
-        "measured_historical_slippage".to_string(),
-        "queue_position".to_string(),
-    ];
-    if per_market_inventory.len() > 1 {
-        unavailable.push("per_market_isolated_pnl".to_string());
     }
-    if fill_notional <= Decimal::ZERO {
-        unavailable.push("total_volume_traded".to_string());
-    }
-
-    let journal_len = report.journal.len();
-    let ts_min = report.journal.first().map(|j| j.ts);
-    let ts_max = report.journal.last().map(|j| j.ts);
-
-    let execution: Vec<Value> = execution_orders
-        .into_iter()
-        .map(|(order_id, events)| json!({ "order_id": order_id, "events": events }))
-        .collect();
-
-    json!({
-        "version": ANALYTICS_VERSION,
-        "overview": {
-            "starting_capital": dec_str(report.initial_capital),
-            "ending_capital": dec_str(report.final_capital),
-            "total_pnl": dec_str(report.net_pnl),
-            "realized_pnl": dec_str(report.realized_pnl),
-            "unrealized_pnl": dec_str(report.unrealized_pnl),
-            "roi": dec_str(report.roi),
-            "fees": dec_str(report.fees),
-            "total_volume_traded": if fill_notional > Decimal::ZERO { Some(dec_str(fill_notional)) } else { None },
-            "merge_proceeds_count": report.merges,
-            "final_yes_inventory": residual_yes,
-            "final_no_inventory": residual_no,
-            "paired_inventory": paired,
-            "orders_placed": report.orders,
-            "fills": report.fills,
-            "partial_fills": report.partial_fills,
-            "rejected_quotes": report.rejected,
-            "gaps": report.gaps,
-            "max_drawdown": dec_str(report.max_drawdown),
-            "fingerprint": report.fingerprint,
-            "strategy_version": report.strategy_version,
-            "market_count": report.open_inventory.len(),
-            "per_market_inventory": per_market_inventory,
-        },
-        "decision_stats": stats,
-        "by_action": by_action,
-        "audit_summary": audit_summary,
-        "series": {
-            "equity_curve": report.equity_curve,
-            "cumulative_pnl": report.cumulative_pnl,
-            "drawdown_curve": report.drawdown_curve,
-            "daily_pnl": report.daily_pnl,
-            "capital_from_audit": capital_series,
-            "inventory_from_audit": inventory_series,
-        },
-        "data_quality": {
-            "journal_steps": journal_len,
-            "historical_ts_min": ts_min,
-            "historical_ts_max": ts_max,
-            "gaps": report.gaps,
-            "stopped_partial": report.stopped,
-            "events_loaded": progress.get("events_loaded"),
-            "total_steps": progress.get("total_steps"),
-            "completed_steps": progress.get("completed_steps"),
-            "notes": [
-                "Gap and stale detection follow GDSM replay rules; worker does not scan Parquet for duplicate row hashes.",
-                "Event-type histogram requires a dedicated Parquet pass (not run on every replay)."
-            ],
-            "unavailable_checks": ["duplicate_events", "unsupported_event_types", "parquet_row_histogram"],
-        },
-        "pnl_attribution": {
-            "net_pnl": dec_str(report.net_pnl),
-            "realized_pnl": dec_str(report.realized_pnl),
-            "unrealized_pnl": dec_str(report.unrealized_pnl),
-            "fees": dec_str(report.fees),
-            "merge_pnl_from_audit": dec_str(merge_pnl),
-            "fill_realized_delta_from_audit": dec_str(fill_pnl),
-            "explanation": "net_pnl and realized/unrealized come from the saved HistoricalReport (authoritative). Merge and fill deltas from audit pnl_delta are supplementary attribution, not a second ledger.",
-        },
-        "reconciliation": {
-            "starting_capital": dec_str(report.initial_capital),
-            "ending_capital": dec_str(report.final_capital),
-            "capital_delta": dec_str(reconciliation_delta),
-            "reported_net_pnl": dec_str(report.net_pnl),
-            "matches": reconciliation_ok,
-            "formula": "ending_capital - starting_capital = reported_net_pnl (within $0.01)",
-        },
-        "efficiency": {
-            "max_reserved_capital_observed": dec_str(max_reserved),
-            "capital_utilization_note": "Max reserved from audit state_after; max deployed USD from config is not replayed step-by-step.",
-        },
-        "risk_events": risk_events,
-        "execution": { "orders": execution },
-        "unavailable_metrics": unavailable,
-    })
 }
 
 #[cfg(test)]
@@ -348,10 +388,12 @@ mod tests {
             realized_pnl: dec("9.6"),
             unrealized_pnl: Decimal::ZERO,
             journal: vec![],
+            order_events: vec![],
             segments: vec![],
             fingerprint: "fp".into(),
             assumptions: vec![],
             gaps: 0,
+            book_freshness: Default::default(),
             stopped: false,
             next_step: 1,
             integrity_gaps_seen: 0,
@@ -393,4 +435,19 @@ mod tests {
         assert_eq!(snap["decision_stats"]["fills_ok"], 1);
         assert_eq!(snap["overview"]["total_volume_traded"], "39");
     }
+}
+
+/// Aggregate persisted decisions into the analytics document (in-memory convenience wrapper used
+/// by tests and backfills; the worker streams pages into [`AnalyticsBuilder`] instead).
+pub fn build_analytics_report(
+    report: &HistoricalReport,
+    progress: &Value,
+    audit_summary: &Value,
+    decisions: &[(String, String, i64, Value)],
+) -> Value {
+    let mut builder = AnalyticsBuilder::new();
+    for (decision_id, action, historical_ts, payload) in decisions {
+        builder.push(decision_id, action, *historical_ts, payload);
+    }
+    builder.finish(report, progress, audit_summary)
 }

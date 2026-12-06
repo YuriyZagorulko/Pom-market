@@ -171,6 +171,7 @@ fn safe_remove_requires_closed_and_flat_inventory() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
+        ..Default::default()
     });
     let safe = check_universe_remove_safe(&closed.condition_id, &state_busy);
     assert!(!safe.safe_to_remove);

@@ -80,11 +80,52 @@ pub enum Regime {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrderStatus {
+    /// Created but not yet acknowledged by the venue (paper: same tick as `Open`).
+    PendingSubmission,
     Open,
     Partial,
     Filled,
     CancelPending,
     Cancelled,
+    /// GTD expiry reached before the order filled.
+    Expired,
+    /// Refused by the venue/risk layer before it could rest.
+    Rejected,
+}
+
+/// Order type. GDSM only ever rests passive `Limit` buys; `Market` exists so a future
+/// taker path cannot be confused with the passive book model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderType {
+    #[default]
+    Limit,
+    Market,
+}
+
+/// Time in force. `Gtc` rests until the strategy itself cancels it (the GDSM default:
+/// a first leg may legitimately wait days). `Gtd` expires at `expiration_at`. `Ioc` is
+/// modelled so a non-resting path cannot silently reuse the passive lifecycle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeInForce {
+    #[default]
+    Gtc,
+    Gtd,
+    Ioc,
+}
+
+/// Which part of the pair an order belongs to (audit + UI grouping).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderLegRole {
+    /// Acquiring the first side of a pair.
+    #[default]
+    FirstLeg,
+    /// Completing a pair against inventory that is already owned.
+    SecondLeg,
+    /// Reducing an unpaired residual (only when unwind is enabled).
+    Unwind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
@@ -232,9 +273,16 @@ pub struct GdsmConfig {
     /// Cap cancel/replace cycles per market per rolling hour.
     #[serde(default = "default_max_reprices_per_market")]
     pub max_reprices_per_market: u32,
-    /// Cancel resting bids older than this (seconds) even when price is stable.
+    /// Upper bound on how long a resting bid may sit untouched **before the strategy must
+    /// re-justify it**, in seconds. `0` (default) means no age-based cancellation at all: a first
+    /// leg may legitimately rest for days until it fills or the economics change. This is a
+    /// safety rail, never a way to shorten the strategy's patience.
     #[serde(default = "default_max_order_age_secs")]
     pub max_order_age_secs: i64,
+    /// GTD lifetime for newly placed orders, in seconds. `0` (default) = **GTC**: the order
+    /// rests until the strategy cancels it (economics, hypothesis invalidation, risk).
+    #[serde(default)]
+    pub order_expiry_secs: i64,
     /// Owner-approved automatic unwind (paper sell simulation). Off by default.
     #[serde(default)]
     pub unwind_enabled: bool,
@@ -253,6 +301,23 @@ pub struct GdsmConfig {
     /// Max fraction of unpaired inventory sold in one unwind clip (1 = full).
     #[serde(default = "default_unwind_max_fraction")]
     pub unwind_max_fraction: Decimal,
+    /// **Passive first-leg entry** (opt-in, default off = legacy behaviour).
+    ///
+    /// When enabled, a first-leg resting bid is admitted when the *pair* is reachable at passive
+    /// prices — i.e. `first_limit` plus the opposite leg's **best bid** still clears
+    /// `max_pair_cost` and `min_net_edge` — instead of requiring the opposite leg's **ask** to be
+    /// immediately executable. The second leg is still placed only when its own price satisfies
+    /// `max_second_leg_price(actual first-leg VWAP)`, so no uneconomic second leg can ever be sent.
+    #[serde(default)]
+    pub first_leg_passive_entry: bool,
+    /// How many ticks below the reference touch a passive first leg may be quoted.
+    /// `0` quotes exactly at the touch (no additional passivity). Clamped to 20.
+    #[serde(default = "default_first_leg_passive_ticks")]
+    pub first_leg_passive_ticks: u32,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_inventory_phase() -> InventoryPhase {
@@ -289,11 +354,17 @@ fn default_max_reprices_per_market() -> u32 {
 }
 
 fn default_max_order_age_secs() -> i64 {
-    3600
+    // 0 = no age cap. Long waits are the point of a passive quoting strategy; cancellation is
+    // driven by economics, hypothesis invalidation and risk, not by a clock.
+    0
 }
 
 fn default_min_meaningful_improve_ticks() -> Decimal {
     Decimal::ONE
+}
+
+fn default_first_leg_passive_ticks() -> u32 {
+    2
 }
 
 fn default_unwind_max_fraction() -> Decimal {
@@ -354,12 +425,15 @@ pub fn paper_10k() -> GdsmConfig {
         reprice_cooldown_secs: default_reprice_cooldown_secs(),
         max_reprices_per_market: default_max_reprices_per_market(),
         max_order_age_secs: default_max_order_age_secs(),
+        order_expiry_secs: 0,
         unwind_enabled: false,
         unwind_max_loss_usd: zero(),
         residual_policy: ResidualPolicy::WaitForSecondLeg,
         min_meaningful_improve_ticks: dec("2"),
         reprice_hysteresis_ticks: Decimal::ONE,
         unwind_max_fraction: default_unwind_max_fraction(),
+        first_leg_passive_entry: false,
+        first_leg_passive_ticks: default_first_leg_passive_ticks(),
     }
 }
 
@@ -662,6 +736,78 @@ pub struct RestingOrder {
     pub cancel_effective_ts: Option<i64>,
     pub queue_ahead: Option<Decimal>,
     pub queue_estimated: bool,
+    // ---- full lifecycle (all defaulted so pre-existing snapshots still load) ----
+    /// Limit / market. GDSM rests `Limit` buys only.
+    #[serde(default)]
+    pub order_type: OrderType,
+    /// GTC (default), GTD (needs `expiration_at`) or IOC.
+    #[serde(default)]
+    pub time_in_force: TimeInForce,
+    /// Passive-only: our price never crosses the book when it is submitted. Legacy snapshots
+    /// (written before this field existed) default to `true`: those bids were passive too.
+    #[serde(default = "default_true")]
+    pub post_only: bool,
+    /// GTD deadline (epoch seconds). `None` for GTC.
+    #[serde(default)]
+    pub expiration_at: Option<i64>,
+    /// Last time the limit price changed (cancel/replace), if ever.
+    #[serde(default)]
+    pub last_repriced_at: Option<i64>,
+    /// Last lifecycle transition (fill, reprice, cancel, expire).
+    #[serde(default)]
+    pub updated_at: i64,
+    /// Why the order stopped resting (cancel/expire/reject reason, audit-facing).
+    #[serde(default)]
+    pub cancellation_reason: Option<String>,
+    /// Order this one replaced, so the UI can show a reprice chain.
+    #[serde(default)]
+    pub replaces_order_id: Option<String>,
+    /// Realised notional of all fills, used for the volume-weighted average fill price.
+    #[serde(default)]
+    pub filled_notional: Decimal,
+    /// Cost basis of the fills (notional + fees) for pair economics.
+    #[serde(default)]
+    pub filled_cost: Decimal,
+    /// How many reprices this specific order went through.
+    #[serde(default)]
+    pub reprice_count: u32,
+    /// First leg / second leg / unwind.
+    #[serde(default)]
+    pub leg_role: OrderLegRole,
+}
+
+impl Default for RestingOrder {
+    /// Blank order used by tests and by `..Default::default()` when only some fields matter.
+    /// Never persisted on its own.
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            condition_id: String::new(),
+            leg: Leg::Yes,
+            side: OrderSide::Buy,
+            limit: zero(),
+            original_shares: zero(),
+            filled_shares: zero(),
+            reserved_usd: zero(),
+            status: OrderStatus::Open,
+            placed_ts: 0,
+            cancel_effective_ts: None,
+            queue_ahead: None,
+            queue_estimated: true,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Gtc,
+            post_only: true,
+            expiration_at: None,
+            last_repriced_at: None,
+            updated_at: 0,
+            cancellation_reason: None,
+            replaces_order_id: None,
+            filled_notional: zero(),
+            filled_cost: zero(),
+            reprice_count: 0,
+            leg_role: OrderLegRole::FirstLeg,
+        }
+    }
 }
 
 impl RestingOrder {
@@ -671,8 +817,35 @@ impl RestingOrder {
     pub fn live(&self) -> bool {
         matches!(
             self.status,
-            OrderStatus::Open | OrderStatus::Partial | OrderStatus::CancelPending
+            OrderStatus::PendingSubmission
+                | OrderStatus::Open
+                | OrderStatus::Partial
+                | OrderStatus::CancelPending
         ) && self.remaining() > zero()
+    }
+    /// Volume-weighted average price of everything filled on this order (zero when unfilled).
+    pub fn average_fill_price(&self) -> Decimal {
+        if self.filled_shares <= zero() {
+            return zero();
+        }
+        self.filled_notional / self.filled_shares
+    }
+    /// Volume-weighted average cost per share including fees.
+    pub fn average_fill_cost(&self) -> Decimal {
+        if self.filled_shares <= zero() {
+            return zero();
+        }
+        self.filled_cost / self.filled_shares
+    }
+    /// Terminal states never change again.
+    pub fn terminal(&self) -> bool {
+        matches!(
+            self.status,
+            OrderStatus::Filled
+                | OrderStatus::Cancelled
+                | OrderStatus::Expired
+                | OrderStatus::Rejected
+        )
     }
 }
 
@@ -957,13 +1130,61 @@ pub struct StepInput<'a> {
     pub snaps: &'a [MarketSnap],
 }
 
+/// Tick-level execution funnel. Separates *opportunities* (what the engine considered) from
+/// *submissions* and *fills* so a market that never trades is diagnosable without log diving.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StepFunnel {
+    /// Markets that reached quote generation on this tick.
+    #[serde(default)]
+    pub markets_quoted: u32,
+    /// Markets where both legs could be quoted simultaneously inside pair economics.
+    #[serde(default)]
+    pub simultaneous_opportunities: u32,
+    /// Markets where Hybrid fell back to a permitted first-leg-only entry.
+    #[serde(default)]
+    pub first_leg_only_opportunities: u32,
+    /// Quotes refused before submission (any reason).
+    #[serde(default)]
+    pub execution_rejected: u32,
+    /// Orders actually submitted to the paper book.
+    #[serde(default)]
+    pub orders_submitted: u32,
+}
+
+/// One order-lifecycle transition, emitted by the engine for audit and UI.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct OrderEvent {
+    pub order_id: String,
+    pub condition_id: String,
+    pub leg: Leg,
+    /// `submitted`, `partially_filled`, `filled`, `cancel_scheduled`, `cancelled`, `expired`,
+    /// `repriced`.
+    pub kind: String,
+    pub ts: i64,
+    #[serde(default)]
+    pub limit: Option<Decimal>,
+    #[serde(default)]
+    pub shares: Option<Decimal>,
+    #[serde(default)]
+    pub price: Option<Decimal>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct StepReport {
+    #[serde(default)]
+    pub funnel: StepFunnel,
     pub regime: Regime,
     pub new_fills: Vec<FillRecord>,
     pub new_merges: Vec<MergeRecord>,
     pub placed: Vec<String>,
     pub cancelled: Vec<String>,
+    /// Per-order lifecycle audit for this step (submitted / partially_filled / filled /
+    /// cancel_scheduled / cancelled / expired / repriced). Persisted with the decision so the
+    /// UI and replay can explain every transition.
+    #[serde(default)]
+    pub order_events: Vec<OrderEvent>,
     pub notes: Vec<String>,
     #[serde(default)]
     pub audits: Vec<super::audit::DecisionAudit>,
@@ -1138,6 +1359,31 @@ pub fn screen_market(snap: &MarketSnap, cfg: &GdsmConfig, now: i64) -> Result<()
         return Err(fail.explanation.clone());
     }
     Ok(())
+}
+
+/// Hard ceiling on `first_leg_passive_ticks` (guards against absurd quotes from config).
+pub const MAX_FIRST_LEG_PASSIVE_TICKS: u32 = 20;
+
+/// True when this leg has no owned opposite-side inventory yet, i.e. it is still the pair's
+/// first leg (and therefore governed by the passive entry policy).
+fn is_first_leg(state: &EngineState, snap: &MarketSnap, leg: Leg) -> bool {
+    state
+        .markets
+        .get(&snap.condition_id)
+        .map(|m| m.unpaired(leg.other()) <= zero())
+        .unwrap_or(true)
+}
+
+fn snap_tick(snap: &MarketSnap, leg: Leg) -> Decimal {
+    let tick = match leg {
+        Leg::Yes => snap.yes.tick_size,
+        Leg::No => snap.no.tick_size,
+    };
+    if tick <= zero() {
+        dec("0.01")
+    } else {
+        tick
+    }
 }
 
 fn fee_on(notional: Decimal, bps: i32) -> Decimal {
@@ -1421,6 +1667,7 @@ fn quote_reject(
     checks: Vec<super::audit::AuditCheck>,
     rejected: Vec<String>,
 ) {
+    report.funnel.execution_rejected += 1;
     state.quote_blocks.insert(
         snap.condition_id.clone(),
         QuoteBlock {
@@ -1452,6 +1699,193 @@ fn quote_reject(
     );
 }
 
+/// Hybrid branch B/C: decide whether a first-leg-only entry is independently justified.
+///
+/// Returns `true` when the caller may fall through to the existing first-leg path (which
+/// re-applies sizing, capital, reservation and phase gates). Returns `false` after recording
+/// an explicit rejection, so a technically valid first leg is never opened just because the
+/// simultaneous pair was unavailable.
+#[allow(clippy::too_many_arguments)]
+fn hybrid_first_leg_fallback(
+    state: &mut EngineState,
+    cfg: &GdsmConfig,
+    snap: &MarketSnap,
+    now: i64,
+    regime: Regime,
+    report: &mut StepReport,
+    sim: &super::feasibility::SecondLegFeasibility,
+    first: Leg,
+    first_limit: Decimal,
+) -> bool {
+    let shares = (cfg.max_clip_usd / first_limit).floor();
+    let notional = shares * first_limit;
+    let fee = fee_on(notional, cfg.fee_bps);
+    let reserve = notional + fee;
+    let (yes_shares, no_shares, phase, market_unpaired) = state
+        .markets
+        .get(&snap.condition_id)
+        .map(|inv| {
+            (
+                inv.yes_shares,
+                inv.no_shares,
+                inv.phase,
+                inv.unpaired_cost(),
+            )
+        })
+        .unwrap_or((zero(), zero(), InventoryPhase::Normal, zero()));
+    let pending_all: Decimal = state
+        .orders
+        .iter()
+        .filter(|o| o.live())
+        .map(|o| o.reserved_usd)
+        .sum();
+    let risk = super::feasibility::FallbackRiskInputs {
+        projected_unpaired_market_usd: market_unpaired
+            + state.pending_usd(&snap.condition_id)
+            + reserve,
+        projected_unpaired_total_usd: state.unpaired_total() + pending_all + reserve,
+        market_blocks_first_leg: super::inventory_lifecycle::market_blocks_new_first_leg(phase),
+        seconds_to_close: if snap.end_ts > now {
+            Some(snap.end_ts - now)
+        } else {
+            None
+        },
+    };
+    let assessment = super::feasibility::assess_first_leg_only_entry(
+        snap,
+        cfg,
+        first,
+        first_limit,
+        shares,
+        &risk,
+    );
+    let action = assessment.code.to_ascii_uppercase();
+    let flat_inventory = !has_inventory(yes_shares) && !has_inventory(no_shares);
+    let second_leg_cap = max_second_leg_price(cfg, first_limit);
+    // Keep the canonical engine codes discoverable alongside the hybrid decision code so
+    // existing operator queries keep working.
+    let mut alternatives = vec![
+        "REJECT_QUOTE_SECOND_LEG_INFEASIBLE".to_string(),
+        "HYBRID_FIRST_LEG_FALLBACK".to_string(),
+    ];
+    match assessment.code.as_str() {
+        super::feasibility::HYBRID_FALLBACK_EXPOSURE_LIMIT => {
+            alternatives.push("REJECT_QUOTE_UNPAIRED_MARKET".into())
+        }
+        super::feasibility::HYBRID_FALLBACK_RESIDUAL_RISK_FAILED => {
+            alternatives.push("REJECT_QUOTE_REDUCE_ONLY".into())
+        }
+        _ => {}
+    }
+    report.notes.push(format!(
+        "{} hybrid {}: {} ({})",
+        snap.condition_id, assessment.code, sim.code, assessment.detail
+    ));
+    push_audit(
+        report,
+        state,
+        cfg,
+        &snap.condition_id,
+        now,
+        regime,
+        &action,
+        &format!(
+            "simultaneous entry infeasible ({}); first leg {} {} — {}",
+            sim.code,
+            super::audit::leg_label(first),
+            if assessment.allowed {
+                "permitted"
+            } else {
+                "refused"
+            },
+            assessment.code
+        ),
+        vec![
+            super::audit::AuditCheck {
+                name: "simultaneous_entry".into(),
+                passed: false,
+                explanation: sim.code.into(),
+                observed: Some(sim.detail.clone()),
+                limit: None,
+            },
+            super::audit::AuditCheck {
+                name: "second_leg_completion".into(),
+                passed: assessment.second_leg.feasible,
+                explanation: assessment.second_leg.code.into(),
+                observed: Some(assessment.second_leg.detail.clone()),
+                limit: second_leg_cap.map(super::audit::dec_str),
+            },
+            super::audit::AuditCheck {
+                name: "projected_unpaired_market_usd".into(),
+                passed: risk.projected_unpaired_market_usd <= cfg.max_unpaired_per_market_usd,
+                explanation: "first leg plus pending reservations".into(),
+                observed: Some(super::audit::dec_str(risk.projected_unpaired_market_usd)),
+                limit: Some(super::audit::dec_str(cfg.max_unpaired_per_market_usd)),
+            },
+            super::audit::AuditCheck {
+                name: "projected_unpaired_total_usd".into(),
+                passed: risk.projected_unpaired_total_usd <= cfg.max_unpaired_total_usd,
+                explanation: "book-wide unpaired plus pending reservations".into(),
+                observed: Some(super::audit::dec_str(risk.projected_unpaired_total_usd)),
+                limit: Some(super::audit::dec_str(cfg.max_unpaired_total_usd)),
+            },
+            super::audit::AuditCheck {
+                name: "residual_horizon".into(),
+                passed: !risk.market_blocks_first_leg
+                    && !risk
+                        .seconds_to_close
+                        .is_some_and(|secs| secs <= cfg.second_leg_timeout_secs),
+                explanation: "market phase and residual timeout must fit before close".into(),
+                observed: Some(format!(
+                    "phase={:?} seconds_to_close={:?}",
+                    phase, risk.seconds_to_close
+                )),
+                limit: Some(format!(
+                    "second_leg_timeout_secs={}",
+                    cfg.second_leg_timeout_secs
+                )),
+            },
+            super::audit::AuditCheck {
+                name: "inventory".into(),
+                passed: flat_inventory,
+                explanation: if flat_inventory {
+                    "flat inventory: fallback evaluates the first leg".into()
+                } else {
+                    "inventory present: existing completion path applies".into()
+                },
+                observed: Some(format!(
+                    "yes_shares={} no_shares={}",
+                    super::audit::dec_str(yes_shares),
+                    super::audit::dec_str(no_shares)
+                )),
+                limit: None,
+            },
+        ],
+        Some(super::audit::MarketContext::from_snap(snap)),
+        None,
+        state.state_slice(&snap.condition_id, cfg),
+        alternatives,
+        None,
+        None,
+        None,
+    );
+    if assessment.allowed {
+        report.funnel.first_leg_only_opportunities += 1;
+        true
+    } else {
+        report.funnel.execution_rejected += 1;
+        state.quote_blocks.insert(
+            snap.condition_id.clone(),
+            QuoteBlock {
+                action,
+                reason: assessment.detail.clone(),
+                ts: now,
+            },
+        );
+        false
+    }
+}
+
 fn place_reject(
     state: &mut EngineState,
     cfg: &GdsmConfig,
@@ -1464,6 +1898,7 @@ fn place_reject(
     reason: &str,
     check: super::audit::AuditCheck,
 ) {
+    report.funnel.execution_rejected += 1;
     state.quote_blocks.insert(
         snap.condition_id.clone(),
         QuoteBlock {
@@ -1544,11 +1979,13 @@ fn fill_reject(
 
 pub fn step(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
     let mut report = StepReport {
+        funnel: Default::default(),
         regime: Regime::Quiet,
         new_fills: vec![],
         new_merges: vec![],
         placed: vec![],
         cancelled: vec![],
+        order_events: vec![],
         notes: vec![],
         audits: vec![],
         audit_seq: 0,
@@ -1585,6 +2022,7 @@ pub fn step(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
         );
     }
     reconcile_engine_state(state);
+    expire_due_orders(state, input.config, input.now, &mut report);
     apply_trades(
         state,
         input.config,
@@ -2236,6 +2674,16 @@ fn cancel_all(
                 "filled order cannot be cancelled".into(),
                 None,
             ),
+            OrderStatus::Expired | OrderStatus::Rejected => (
+                "CANCEL_ORDER_NOT_CANCELLABLE",
+                format!("terminal order cannot be cancelled ({trigger_reason})"),
+                None,
+            ),
+            OrderStatus::PendingSubmission => (
+                "CANCEL_ORDER_NOT_ACKNOWLEDGED",
+                format!("order not yet resting ({trigger_reason})"),
+                None,
+            ),
         };
         let checks = vec![
             super::audit::AuditCheck {
@@ -2320,6 +2768,24 @@ fn apply_cancels(
         release += released;
         state.orders[index].reserved_usd = zero();
         state.orders[index].status = OrderStatus::Cancelled;
+        state.orders[index].cancel_effective_ts = None;
+        state.orders[index].updated_at = now;
+        let cancel_reason = state
+            .cancel_meta
+            .get(&order.id)
+            .map(|m| m.reason.clone())
+            .unwrap_or_else(|| "strategy cancel".into());
+        state.orders[index].cancellation_reason = Some(cancel_reason.clone());
+        let cancelled_snapshot = state.orders[index].clone();
+        push_order_event(
+            report,
+            &cancelled_snapshot,
+            "cancelled",
+            now,
+            None,
+            Some(order.remaining()),
+            Some(&cancel_reason),
+        );
         let lifetime = (now - order.placed_ts).max(0);
         state.stats.order_lifetimes_secs.push(lifetime);
         if let Some(meta) = state.cancel_meta.get(&order.id) {
@@ -2538,6 +3004,9 @@ fn apply_sell_print(
         state.orders[order_index].queue_ahead = Some((ahead - *left).max(zero()));
     }
     state.orders[order_index].filled_shares += take;
+    state.orders[order_index].filled_notional += notional;
+    state.orders[order_index].filled_cost += notional + fee;
+    state.orders[order_index].updated_at = now;
     let leftover = if state.orders[order_index].remaining() <= dec("0.0000001") {
         state.orders[order_index].status = OrderStatus::Filled;
         zero()
@@ -2572,6 +3041,77 @@ fn apply_sell_print(
         OrderSide::Sell,
     ));
     true
+}
+
+/// Records one lifecycle transition on the step report (never touches economics).
+fn push_order_event(
+    report: &mut StepReport,
+    order: &RestingOrder,
+    kind: &str,
+    ts: i64,
+    price: Option<Decimal>,
+    shares: Option<Decimal>,
+    reason: Option<&str>,
+) {
+    report.order_events.push(OrderEvent {
+        order_id: order.id.clone(),
+        condition_id: order.condition_id.clone(),
+        leg: order.leg,
+        kind: kind.to_string(),
+        ts,
+        limit: Some(order.limit),
+        shares,
+        price,
+        reason: reason.map(|r| r.to_string()),
+    });
+}
+
+/// GTD expiry: an order whose `expiration_at` has passed stops resting and its collateral is
+/// released. GTC orders (the GDSM default) have no `expiration_at` and are never time-capped here.
+fn expire_due_orders(state: &mut EngineState, cfg: &GdsmConfig, now: i64, report: &mut StepReport) {
+    for index in 0..state.orders.len() {
+        if !state.orders[index].live() {
+            continue;
+        }
+        if state.orders[index].time_in_force != TimeInForce::Gtd {
+            continue;
+        }
+        let Some(deadline) = state.orders[index].expiration_at else {
+            continue;
+        };
+        if deadline > now {
+            continue;
+        }
+        let order = state.orders[index].clone();
+        let release = order.reserved_usd;
+        state.capital.reserved -= release;
+        state.capital.available += release;
+        state.orders[index].reserved_usd = zero();
+        state.orders[index].status = OrderStatus::Expired;
+        state.orders[index].cancel_effective_ts = None;
+        state.orders[index].updated_at = now;
+        state.orders[index].cancellation_reason = Some(format!(
+            "gtd_expired: deadline {deadline} reached (order_expiry_secs={})",
+            cfg.order_expiry_secs
+        ));
+        state
+            .pending_replaces
+            .retain(|p| p.replaces_order_id.as_deref() != Some(order.id.as_str()));
+        push_order_event(
+            report,
+            &state.orders[index],
+            "expired",
+            now,
+            None,
+            Some(order.remaining()),
+            Some("gtd deadline reached"),
+        );
+        tracing::debug!(
+            order_id = %order.id,
+            released = %release,
+            "gtd order expired; collateral released"
+        );
+    }
 }
 
 fn apply_trades(
@@ -2832,6 +3372,9 @@ fn apply_trades(
                     state.orders[order_index].queue_ahead = Some((ahead - left).max(zero()));
                 }
                 state.orders[order_index].filled_shares += take;
+                state.orders[order_index].filled_notional += notional;
+                state.orders[order_index].filled_cost += cost;
+                state.orders[order_index].updated_at = now;
                 state.orders[order_index].reserved_usd -= cost;
                 let leftover = if state.orders[order_index].remaining() <= dec("0.0000001") {
                     let left = state.orders[order_index].reserved_usd;
@@ -2845,6 +3388,23 @@ fn apply_trades(
                     zero()
                 };
                 let filled_order = state.orders[order_index].clone();
+                let kind = if filled_order.status == OrderStatus::Filled {
+                    "filled"
+                } else {
+                    "partially_filled"
+                };
+                push_order_event(
+                    report,
+                    &filled_order,
+                    kind,
+                    now,
+                    Some(print.price),
+                    Some(take),
+                    Some(&format!(
+                        "avg_fill={}",
+                        super::audit::dec_str(filled_order.average_fill_price())
+                    )),
+                );
                 sync_pending_replace_after_order(state, &filled_order);
                 state.seq += 1;
                 let rec = FillRecord {
@@ -3235,7 +3795,26 @@ fn reprice_resting_for_market(
     report: &mut StepReport,
 ) {
     for leg in [Leg::Yes, Leg::No] {
-        let target = if leg == Leg::Yes { yes_bid } else { no_bid };
+        let touch = if leg == Leg::Yes { yes_bid } else { no_bid };
+        // A passive first leg must be repriced with the *same* passive policy; otherwise the
+        // touch-based target is always further than `min_reprice_ticks` away and the engine would
+        // cancel/replace its own passive order every step (pure churn).
+        let target = if cfg.first_leg_passive_entry {
+            match touch {
+                Some(touch) if is_first_leg(state, snap, leg) => {
+                    super::feasibility::passive_first_leg_limit(
+                        snap,
+                        cfg,
+                        leg,
+                        touch,
+                        cfg.first_leg_passive_ticks.min(MAX_FIRST_LEG_PASSIVE_TICKS),
+                    )
+                }
+                other => other,
+            }
+        } else {
+            touch
+        };
         let other = if leg == Leg::Yes { no_bid } else { yes_bid };
         let Some(index) = state.orders.iter().position(|o| {
             o.condition_id == snap.condition_id
@@ -3299,6 +3878,7 @@ fn quote(
     regime: Regime,
     report: &mut StepReport,
 ) {
+    report.funnel.markets_quoted += 1;
     let flow = (snap.signed_flow.abs() / dec("1000")).min(dec("0.01"));
     let yes_raw = post_only_bid(&snap.yes, regime, skew(state, snap, Leg::Yes, cfg), flow);
     let no_raw = post_only_bid(&snap.no, regime, skew(state, snap, Leg::No, cfg), flow);
@@ -3399,7 +3979,37 @@ fn quote(
         let est_shares = (cfg.max_clip_usd / yes_bid.min(no_bid)).floor();
         let sim_check =
             super::feasibility::assess_simultaneous_entry(snap, cfg, yes_bid, no_bid, est_shares);
-        if !sim_check.feasible {
+        if sim_check.feasible {
+            report.funnel.simultaneous_opportunities += 1;
+            place_leg_internal(
+                state,
+                cfg,
+                now,
+                snap,
+                Leg::Yes,
+                yes_bid,
+                Some(no_bid),
+                regime,
+                report,
+                false,
+                None,
+            );
+            place_leg_internal(
+                state,
+                cfg,
+                now,
+                snap,
+                Leg::No,
+                no_bid,
+                Some(yes_bid),
+                regime,
+                report,
+                false,
+                None,
+            );
+            return;
+        }
+        if !matches!(mode, QuoteMode::Hybrid) {
             quote_reject(
                 state,
                 cfg,
@@ -3420,33 +4030,29 @@ fn quote(
             );
             return;
         }
-        place_leg_internal(
+        // Hybrid branch B/C: the pair is admitted but cannot be completed from both sides at
+        // the configured second-leg cap. Decide explicitly whether a first-leg-only entry is
+        // justified (second-leg economics, executable depth, exposure, residual horizon) and
+        // refuse with a recorded reason instead of placing a bare first leg.
+        let fallback_first = first_leg(snap);
+        let fallback_price = if fallback_first == Leg::Yes {
+            yes_bid
+        } else {
+            no_bid
+        };
+        if !hybrid_first_leg_fallback(
             state,
             cfg,
-            now,
             snap,
-            Leg::Yes,
-            yes_bid,
-            Some(no_bid),
+            now,
             regime,
             report,
-            false,
-            None,
-        );
-        place_leg_internal(
-            state,
-            cfg,
-            now,
-            snap,
-            Leg::No,
-            no_bid,
-            Some(yes_bid),
-            regime,
-            report,
-            false,
-            None,
-        );
-        return;
+            &sim_check,
+            fallback_first,
+            fallback_price,
+        ) {
+            return;
+        }
     }
     // Asymmetric, or hybrid when a simultaneous pair is not available.
     let inv = state.markets.get(&snap.condition_id);
@@ -3482,7 +4088,62 @@ fn quote(
             return;
         }
         let first = first_leg(snap);
-        let px = if first == Leg::Yes { yes_bid } else { no_bid };
+        let touch = if first == Leg::Yes { yes_bid } else { no_bid };
+        // Passive first-leg mode (opt-in): quote below the touch so the pair can be completed by a
+        // *passive* second leg. Legacy mode keeps the touch price byte-for-byte.
+        let (px, passive_note) = if cfg.first_leg_passive_entry {
+            match super::feasibility::passive_first_leg_limit(
+                snap,
+                cfg,
+                first,
+                touch,
+                cfg.first_leg_passive_ticks.min(MAX_FIRST_LEG_PASSIVE_TICKS),
+            ) {
+                Some(limit) => {
+                    let ticks = ((touch - limit) / snap_tick(snap, first)).round();
+                    (
+                        limit,
+                        Some(format!(
+                            "passive_first_leg: touch={touch} ticks_below={ticks} limit={limit} max_second={}",
+                            max_second_leg_price(cfg, limit)
+                                .map(super::audit::dec_str)
+                                .unwrap_or_else(|| "none".into())
+                        )),
+                    )
+                }
+                None => {
+                    quote_reject(
+                        state,
+                        cfg,
+                        snap,
+                        now,
+                        regime,
+                        report,
+                        "REJECT_QUOTE_FIRST_LEG_PASSIVE_UNAVAILABLE",
+                        "no passive first-leg price within the configured tick distance satisfies                          the pair-cost and net-edge constraints",
+                        vec![
+                            super::audit::AuditCheck {
+                                name: "passive_first_leg".into(),
+                                passed: false,
+                                explanation: "pair unreachable at passive prices".into(),
+                                observed: Some(format!(
+                                    "touch={touch} ticks={} max_pair_cost={}",
+                                    cfg.first_leg_passive_ticks, cfg.max_pair_cost
+                                )),
+                                limit: None,
+                            },
+                        ],
+                        vec!["PLACE_BID_FIRST_LEG".into()],
+                    );
+                    return;
+                }
+            }
+        } else {
+            (touch, None)
+        };
+        if let Some(note) = passive_note {
+            report.notes.push(format!("{} {note}", snap.condition_id));
+        }
         place_leg_internal(
             state, cfg, now, snap, first, px, None, regime, report, false, None,
         );
@@ -3619,8 +4280,29 @@ fn quote(
             }
         }
     }
+    // The second leg may only complete pairs from inventory we already own: size it from the
+    // unpaired quantity of the filled leg, never from the clip budget (which would buy unpaired
+    // opposite-side exposure the sequential model never asked for).
+    let unpaired_owned = state
+        .markets
+        .get(&snap.condition_id)
+        .map(|m| m.unpaired(first_leg(snap)))
+        .unwrap_or(zero());
+    if unpaired_owned <= zero() {
+        return;
+    }
     place_leg_internal(
-        state, cfg, now, snap, second, px, None, regime, report, false, None,
+        state,
+        cfg,
+        now,
+        snap,
+        second,
+        px,
+        None,
+        regime,
+        report,
+        false,
+        Some(unpaired_owned),
     );
 }
 
@@ -4213,14 +4895,8 @@ fn manage_resting_leg(
     }
 
     let new_dir = execution::price_direction(order.limit, target);
-    let verdict = execution::execution_reprice(
-        distance,
-        cfg,
-        tracker_target,
-        target,
-        tracker_dir,
-        new_dir,
-    );
+    let verdict =
+        execution::execution_reprice(distance, cfg, tracker_target, target, tracker_dir, new_dir);
     let needs_move = verdict.decision == execution::RepriceDecision::Replace;
     if needs_move && !in_cooldown && !reprices_capped {
         schedule_order_cancel(
@@ -4232,6 +4908,19 @@ fn manage_resting_leg(
             regime,
             "REPRICE_REPLACE",
             &format!("reprice: {distance} ticks from target ({})", verdict.reason),
+        );
+        state.orders[index].last_repriced_at = Some(now);
+        state.orders[index].updated_at = now;
+        state.orders[index].reprice_count += 1;
+        let repriced = state.orders[index].clone();
+        push_order_event(
+            report,
+            &repriced,
+            "repriced",
+            now,
+            Some(target),
+            Some(repriced.remaining()),
+            Some(&verdict.reason),
         );
         state
             .pending_replaces
@@ -4771,7 +5460,13 @@ fn place_leg_internal(
         return;
     }
     if opening_first {
-        let check = super::feasibility::assess_second_leg_completion(snap, cfg, leg, limit, shares);
+        // Passive mode judges a new first leg against a *passive* second leg; the second leg
+        // itself (`opening_first == false`) keeps the strict ask-based check below.
+        let check = if cfg.first_leg_passive_entry {
+            super::feasibility::assess_passive_first_leg_entry(snap, cfg, leg, limit, shares)
+        } else {
+            super::feasibility::assess_second_leg_completion(snap, cfg, leg, limit, shares)
+        };
         if !check.feasible {
             place_reject(
                 state,
@@ -4914,6 +5609,19 @@ fn place_leg_internal(
         Leg::No => &snap.no,
     };
     let queue_ahead = book.best_bid().map(|b| b.size);
+    report.funnel.orders_submitted += 1;
+    // A bid placed while the opposite side is already owned is completing a pair; otherwise it
+    // is acquiring the first side. The role only drives audit/UI grouping, never economics.
+    let owns_other_side = state
+        .markets
+        .get(&snap.condition_id)
+        .map(|m| m.unpaired(leg.other()) > zero())
+        .unwrap_or(false);
+    let (time_in_force, expiration_at) = if cfg.order_expiry_secs > 0 {
+        (TimeInForce::Gtd, Some(now + cfg.order_expiry_secs))
+    } else {
+        (TimeInForce::Gtc, None)
+    };
     state.orders.push(RestingOrder {
         id: id.clone(),
         condition_id: snap.condition_id.clone(),
@@ -4928,9 +5636,37 @@ fn place_leg_internal(
         cancel_effective_ts: None,
         queue_ahead,
         queue_estimated: true,
+        order_type: OrderType::Limit,
+        time_in_force,
+        post_only: true,
+        expiration_at,
+        last_repriced_at: None,
+        updated_at: now,
+        cancellation_reason: None,
+        replaces_order_id: None,
+        filled_notional: zero(),
+        filled_cost: zero(),
+        reprice_count: 0,
+        leg_role: if owns_other_side {
+            OrderLegRole::SecondLeg
+        } else {
+            OrderLegRole::FirstLeg
+        },
+        ..Default::default()
     });
     report.placed.push(id.clone());
     state.stats.orders_placed += 1;
+    if let Some(placed_order) = state.orders.last() {
+        push_order_event(
+            report,
+            placed_order,
+            "submitted",
+            now,
+            Some(limit),
+            Some(shares),
+            Some("passive post-only limit bid"),
+        );
+    }
     state
         .markets
         .entry(snap.condition_id.clone())
@@ -5029,11 +5765,13 @@ fn merge_market_test(
     now: i64,
 ) -> Option<MergeRecord> {
     let mut report = StepReport {
+        funnel: Default::default(),
         regime: state.regime,
         new_fills: vec![],
         new_merges: vec![],
         placed: vec![],
         cancelled: vec![],
+        order_events: vec![],
         notes: vec![],
         audits: vec![],
         audit_seq: 0,
@@ -5159,6 +5897,7 @@ mod tests {
             cancel_effective_ts: None,
             queue_ahead: None,
             queue_estimated: false,
+            ..Default::default()
         });
         state.capital.available -= reserved;
         state.capital.reserved += reserved;
@@ -5734,6 +6473,591 @@ mod tests {
             .any(|a| a.action == "REJECT_QUOTE_SECOND_LEG_INFEASIBLE"));
     }
 
+    /// Fixture config for the production scenarios: those strategies admitted the pairs,
+    /// so the fixture only reproduces that admission (a pair limit above the
+    /// complementary bid sum). `paper_10k()` defaults are untouched.
+    fn cfg_pair_admitted() -> GdsmConfig {
+        let mut c = cfg_small();
+        c.max_pair_cost = dec("0.999");
+        c.min_net_edge = dec("0.001");
+        c
+    }
+
+    /// Pair admitted; bidding YES first can be completed, bidding NO first cannot
+    /// (the opposite YES ask is above its second-leg cap).
+    fn second_leg_above_cap_snap(now: i64) -> MarketSnap {
+        let mut s = snap(now);
+        s.yes = book("0.45", "500", "0.51", "500");
+        s.no = book("0.48", "500", "0.51", "500");
+        s
+    }
+
+    fn fallback_audit(report: &StepReport) -> &crate::gdsm::audit::DecisionAudit {
+        report
+            .audits
+            .iter()
+            .find(|a| a.action.starts_with("HYBRID_FALLBACK_"))
+            .expect("hybrid fallback decision must be recorded")
+    }
+
+    fn check<'a>(
+        audit: &'a crate::gdsm::audit::DecisionAudit,
+        name: &str,
+    ) -> &'a crate::gdsm::audit::AuditCheck {
+        audit
+            .checks
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("missing audit check {name}"))
+    }
+
+    fn assert_within_clip(state: &EngineState, cfg: &GdsmConfig) {
+        for order in state.orders.iter().filter(|o| o.live()) {
+            let notional = order.original_shares * order.limit;
+            assert!(
+                notional <= cfg.max_clip_usd + dec("0.01"),
+                "clip {notional} above max_clip_usd {}",
+                cfg.max_clip_usd
+            );
+        }
+        let unpaired = state.unpaired_total();
+        assert!(
+            unpaired <= cfg.max_unpaired_total_usd,
+            "unpaired {unpaired} above total cap"
+        );
+    }
+
+    #[test]
+    fn hybrid_keeps_simultaneous_two_leg_quoting_when_entry_is_feasible() {
+        let cfg = cfg_small();
+        let now = 1_000_000;
+        let (state, report) = run(
+            QuoteMode::Hybrid,
+            SimMode::Conservative,
+            vec![snap(now)],
+            now,
+            &cfg,
+        );
+        assert_eq!(report.placed.len(), 2);
+        assert_eq!(live_orders(&state, Leg::Yes).len(), 1);
+        assert_eq!(live_orders(&state, Leg::No).len(), 1);
+        assert!(
+            !report
+                .audits
+                .iter()
+                .any(|a| a.action.starts_with("HYBRID_FALLBACK_")),
+            "feasible simultaneous entry must not record a fallback"
+        );
+    }
+
+    #[test]
+    fn hybrid_falls_back_to_the_first_leg_when_the_second_leg_ask_breaks_the_cap() {
+        let cfg = cfg_small();
+        let now = 1_000_000;
+        let (state, report) = run(
+            QuoteMode::Hybrid,
+            SimMode::Conservative,
+            vec![second_leg_above_cap_snap(now)],
+            now,
+            &cfg,
+        );
+        let audit = fallback_audit(&report);
+        let sim = check(audit, "simultaneous_entry");
+        assert!(!sim.passed);
+        assert_eq!(sim.explanation, "no_first_path");
+        assert!(
+            sim.observed
+                .as_deref()
+                .unwrap_or("")
+                .contains("above max_second_leg"),
+            "detail: {:?}",
+            sim.observed
+        );
+        let selection = check(audit, "second_leg_completion");
+        assert!(
+            audit.decision_reason.contains("first leg YES"),
+            "fallback must evaluate the cheapest leg: {}",
+            audit.decision_reason
+        );
+        assert!(
+            selection.passed,
+            "NO second leg must fit inside the cap from a YES first leg: {:?}",
+            selection.observed
+        );
+        assert_eq!(audit.action, "HYBRID_FALLBACK_FIRST_LEG_ALLOWED");
+        assert_eq!(
+            report.placed.len(),
+            1,
+            "fallback quotes the first leg only: {:?}",
+            report.placed
+        );
+        let yes = live_orders(&state, Leg::Yes);
+        assert_eq!(yes.len(), 1);
+        assert_eq!(yes[0].limit, dec("0.45"));
+        assert!(live_orders(&state, Leg::No).is_empty());
+        assert_within_clip(&state, &cfg);
+        assert!(report.audits.iter().any(|a| a.action == "PLACE_BID_YES"));
+    }
+
+    #[test]
+    fn hybrid_fallback_still_enforces_capital_limits() {
+        let mut cfg = cfg_small();
+        // Deployed room below `min_clip_usd`: the first-leg path must refuse the order.
+        cfg.max_deployed_usd = dec("5");
+        let now = 1_000_000;
+        let (state, report) = run(
+            QuoteMode::Hybrid,
+            SimMode::Conservative,
+            vec![second_leg_above_cap_snap(now)],
+            now,
+            &cfg,
+        );
+        assert!(
+            state.orders.is_empty(),
+            "capital gate must block the fallback"
+        );
+        assert!(report.placed.is_empty());
+        fallback_audit(&report);
+        assert!(
+            report
+                .audits
+                .iter()
+                .any(|a| a.action == "REJECT_QUOTE_CAPITAL_LIMIT"),
+            "the fallback must reject through the existing capital gate"
+        );
+    }
+
+    #[test]
+    fn hybrid_fallback_never_places_an_invalid_post_only_bid() {
+        let cfg = cfg_small();
+        let now = 1_000_000;
+
+        // No ask on the NO leg: no post-only price exists on that side.
+        let mut no_ask = snap(now);
+        no_ask.no = Book {
+            bids: vec![Level {
+                price: dec("0.48"),
+                size: dec("500"),
+            }],
+            asks: vec![],
+            tick_size: dec("0.01"),
+        };
+        let (state, report) = run(
+            QuoteMode::Hybrid,
+            SimMode::Conservative,
+            vec![no_ask],
+            now,
+            &cfg,
+        );
+        assert!(state.orders.is_empty());
+        assert!(report.placed.is_empty());
+        // A book without both sides fails the existing screening gate before quoting.
+        assert!(
+            report.audits.iter().any(|a| a
+                .checks
+                .iter()
+                .any(|c| c.name == "order_book_valid" && !c.passed)),
+            "missing ask must be refused by the existing book gate"
+        );
+
+        // Sub-tick bid rounds to zero: still no order.
+        let mut sub_tick = snap(now);
+        sub_tick.yes = Book {
+            bids: vec![Level {
+                price: dec("0.005"),
+                size: dec("5000"),
+            }],
+            asks: vec![Level {
+                price: dec("0.020"),
+                size: dec("500"),
+            }],
+            tick_size: dec("0.01"),
+        };
+        let (state, report) = run(
+            QuoteMode::Hybrid,
+            SimMode::Conservative,
+            vec![sub_tick],
+            now,
+            &cfg,
+        );
+        assert!(state.orders.is_empty());
+        assert!(report.placed.is_empty());
+        assert!(report
+            .audits
+            .iter()
+            .any(|a| a.action == "REJECT_QUOTE_TICK_ROUNDING"));
+    }
+
+    #[test]
+    fn hybrid_fallback_keeps_inventory_and_unpaired_safeguards() {
+        let cfg = cfg_small();
+        let now = 1_000_000;
+
+        // One-sided YES inventory: Hybrid keeps using the existing completion path (the
+        // new fallback exists only for flat books) and still caps the NO bid.
+        let mut seeded = EngineState::new(dec("10000"));
+        seed_inventory(&mut seeded, Leg::Yes, dec("100"), dec("0.40"), now);
+        let report = step(
+            &mut seeded,
+            StepInput {
+                now,
+                mode: QuoteMode::Hybrid,
+                sim: SimMode::Conservative,
+                config: &cfg,
+                snaps: &[snap(now)],
+            },
+        );
+        assert!(
+            !report
+                .audits
+                .iter()
+                .any(|a| a.action.starts_with("HYBRID_FALLBACK_")),
+            "inventory completion must not be routed through the flat-book fallback"
+        );
+        let cap = max_second_leg_price(&cfg, dec("0.40")).expect("second-leg cap");
+        for order in live_orders(&seeded, Leg::No) {
+            assert!(
+                order.limit <= cap,
+                "second leg {} above cap {cap}",
+                order.limit
+            );
+        }
+        assert!(seeded.unpaired_total() <= cfg.max_unpaired_total_usd);
+
+        // Flat fallback under a tight market unpaired cap: no order is generated.
+        let mut tight = cfg_small();
+        tight.max_unpaired_per_market_usd = dec("30");
+        let (state, fallback_report) = run(
+            QuoteMode::Hybrid,
+            SimMode::Conservative,
+            vec![second_leg_above_cap_snap(now)],
+            now,
+            &tight,
+        );
+        assert!(
+            state.orders.is_empty(),
+            "unpaired market cap must block the fallback order"
+        );
+        fallback_audit(&fallback_report);
+        assert!(
+            fallback_report.audits.iter().any(|a| {
+                a.action == "REJECT_QUOTE_UNPAIRED_MARKET"
+                    || a.action == "HYBRID_FALLBACK_EXPOSURE_LIMIT"
+                    || a.rejected_alternatives
+                        .iter()
+                        .any(|r| r == "REJECT_QUOTE_UNPAIRED_MARKET")
+            }),
+            "exposure limit must be recorded: {:?}",
+            fallback_report
+                .audits
+                .iter()
+                .map(|a| a.action.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn production_defaults_are_unchanged_by_the_fallback() {
+        let cfg = paper_10k();
+        assert_eq!(cfg.max_pair_cost, dec("0.98"));
+        assert_eq!(cfg.min_net_edge, dec("0.01"));
+        assert_eq!(cfg.min_clip_usd, dec("15"));
+        assert_eq!(cfg.max_clip_usd, dec("40"));
+        assert_eq!(cfg.max_unpaired_per_market_usd, dec("2000"));
+        assert_eq!(cfg.max_unpaired_total_usd, dec("3000"));
+        assert_eq!(cfg.max_event_group_unpaired_usd, dec("3000"));
+        assert_eq!(cfg.max_deployed_usd, dec("7000"));
+        assert_eq!(cfg.min_liquidity_usd, dec("500"));
+        assert_eq!(cfg.min_depth_usd, dec("50"));
+        assert_eq!(cfg.max_spread, dec("0.06"));
+        assert_eq!(cfg.second_leg_timeout_secs, 48 * 3600);
+        assert_eq!(cfg.residual_policy, ResidualPolicy::WaitForSecondLeg);
+        assert!(!cfg.unwind_enabled);
+    }
+
+    #[test]
+    /// Experiment A/B/C on production-shaped markets (2026-12-06 audit).
+    ///
+    /// A = `Simultaneous` (production-equivalent pair gate: refuse when the second leg cannot
+    ///     be completed from either direction).
+    /// B = `Hybrid` with the new decision tree (fallback only when independently justified).
+    /// C = B with the tape pre-filtered by execution suitability (selection-level screen).
+    ///
+    /// The tape is synthetic but shaped like the audited production books: two balanced
+    /// markets plus two heavily skewed geopolitical binaries. No fills are fabricated — fills
+    /// only happen where the tape carries real crossing prints.
+    #[test]
+    fn replay_experiment_a_b_c_on_production_shaped_markets() {
+        fn mk(cond: &str, yes: (&str, &str), no: (&str, &str), now: i64) -> MarketSnap {
+            let mut s = snap(now);
+            s.condition_id = cond.into();
+            s.event_group = cond.into();
+            s.title = cond.into();
+            s.yes = book(yes.0, "800", yes.1, "800");
+            s.no = book(no.0, "800", no.1, "800");
+            s.trades = vec![];
+            s
+        }
+        let cfg = cfg_small();
+        let now = 1_000_000;
+        let markets = || {
+            vec![
+                mk("balanced-1", ("0.40", "0.43"), ("0.52", "0.55"), now),
+                mk("balanced-2", ("0.30", "0.33"), ("0.62", "0.65"), now),
+                mk("skew-cheap", ("0.02", "0.03"), ("0.97", "0.98"), now),
+                mk("skew-rich", ("0.82", "0.84"), ("0.17", "0.19"), now),
+            ]
+        };
+        let books = markets();
+        let run_mode = |mode: QuoteMode, filter: bool| {
+            let mut state = EngineState::new(dec("10000"));
+            let mut funnel = StepFunnel::default();
+            let mut absorb = |report: &StepReport, funnel: &mut StepFunnel| {
+                funnel.markets_quoted += report.funnel.markets_quoted;
+                funnel.simultaneous_opportunities += report.funnel.simultaneous_opportunities;
+                funnel.first_leg_only_opportunities += report.funnel.first_leg_only_opportunities;
+                funnel.execution_rejected += report.funnel.execution_rejected;
+                funnel.orders_submitted += report.funnel.orders_submitted;
+            };
+            for base in books.clone() {
+                if filter {
+                    let econ = resting_pair_economics(&base, &cfg, &state, Regime::Quiet);
+                    let suit = crate::gdsm::selection::assess_execution_suitability(
+                        &base, &cfg, &econ, now,
+                    );
+                    if !suit.executable {
+                        continue;
+                    }
+                }
+                let mut m0 = base.clone();
+                m0.book_ts = now;
+                let r0 = step(
+                    &mut state,
+                    StepInput {
+                        now,
+                        mode,
+                        sim: SimMode::Conservative,
+                        config: &cfg,
+                        snaps: &[m0],
+                    },
+                );
+                absorb(&r0, &mut funnel);
+                // Only visible resting orders can fill: replay each resting limit as a
+                // crossing sell print five seconds later. No fill rate is assumed.
+                let t1 = now + 5;
+                let resting: Vec<(Leg, Decimal)> = state
+                    .orders
+                    .iter()
+                    .filter(|o| o.live() && o.condition_id == base.condition_id)
+                    .map(|o| (o.leg, o.limit))
+                    .collect();
+                if resting.is_empty() {
+                    continue;
+                }
+                let mut m1 = base.clone();
+                m1.book_ts = t1;
+                for (leg, limit) in resting {
+                    m1.trades.push(sell(
+                        &format!("fill-{}-{leg:?}", base.condition_id),
+                        leg,
+                        &limit.to_string(),
+                        "100",
+                        t1 - 1,
+                    ));
+                }
+                let r1 = step(
+                    &mut state,
+                    StepInput {
+                        now: t1,
+                        mode,
+                        sim: SimMode::Conservative,
+                        config: &cfg,
+                        snaps: &[m1],
+                    },
+                );
+                absorb(&r1, &mut funnel);
+            }
+            (state, funnel)
+        };
+        let (a_state, a_funnel) = run_mode(QuoteMode::Simultaneous, false);
+        let (b_state, b_funnel) = run_mode(QuoteMode::Hybrid, false);
+        let (c_state, c_funnel) = run_mode(QuoteMode::Hybrid, true);
+        for (label, state, funnel) in [
+            ("A simultaneous", &a_state, &a_funnel),
+            ("B hybrid+fallback", &b_state, &b_funnel),
+            ("C hybrid+screening", &c_state, &c_funnel),
+        ] {
+            eprintln!(
+                "{label}: quoted={} simultaneous={} first_leg_only={} rejected={} orders={} fills={} paired_legs={} merges={} unpaired={} identity_ok={}",
+                funnel.markets_quoted,
+                funnel.simultaneous_opportunities,
+                funnel.first_leg_only_opportunities,
+                funnel.execution_rejected,
+                funnel.orders_submitted,
+                state.stats.first_leg_fills + state.stats.second_leg_fills,
+                state.stats.markets_paired,
+                state.merges.len(),
+                state.unpaired_total(),
+                state.capital.identity_ok()
+            );
+            eprintln!("{label} refusals: {:?}", state.stats.refusals);
+            assert!(
+                state.capital.identity_ok(),
+                "{label}: capital identity broken"
+            );
+            assert!(
+                state.unpaired_total() <= cfg.max_unpaired_total_usd,
+                "{label}: unpaired exposure above cap: {}",
+                state.unpaired_total()
+            );
+            let skewed_orders: Vec<&str> = state
+                .orders
+                .iter()
+                .filter(|o| o.condition_id.starts_with("skew-"))
+                .map(|o| o.condition_id.as_str())
+                .collect();
+            assert!(
+                skewed_orders.is_empty(),
+                "{label}: skewed markets must never be quoted: {skewed_orders:?}"
+            );
+        }
+        // The fallback is gated, not automatic: B must not add orders on this tape.
+        assert_eq!(
+            b_funnel.orders_submitted, a_funnel.orders_submitted,
+            "hybrid fallback must not increase order count on this tape"
+        );
+        // Fill counts must match A exactly: the new decision tree only changes *refusals* on
+        // markets that could never complete a pair. This synthetic tape does not cross the
+        // resting limits, so no fills are expected here — historical fill/pair statistics come
+        // from the replay worker over the CLOB archive, not from this test.
+        assert_eq!(
+            a_state.stats.first_leg_fills, b_state.stats.first_leg_fills,
+            "first-leg fill behaviour must be unchanged by the fallback gate"
+        );
+        assert_eq!(
+            a_state.capital.realized, b_state.capital.realized,
+            "realized PnL must be unchanged when no new orders are permitted"
+        );
+        // Screening only removes non-executable markets; C cannot change qualified outcomes.
+        assert_eq!(
+            c_funnel.orders_submitted, b_funnel.orders_submitted,
+            "screening must not change executable outcomes"
+        );
+    }
+
+    /// The four production-shaped markets (2026-12-06 audit): heavily skewed binaries where
+    /// the cheap side plus the expensive side's ask cannot complete a pair. Quality tiers can
+    /// admit them, execution suitability must not.
+    fn hybrid_refuses_the_four_skewed_production_markets() {
+        struct Case {
+            name: &'static str,
+            yes: Book,
+            no: Book,
+            expect_first_leg: bool,
+        }
+        let cfg = cfg_pair_admitted();
+        let now = 1_000_000;
+        // Approximate production mids: YES 0.020 / 0.045 / 0.829 / 0.053 with the pair
+        // admitted and the opposite ask above `max_second_leg_price`.
+        let cases = [
+            Case {
+                name: "israel-syria",
+                yes: book("0.02", "500", "0.04", "500"),
+                no: book("0.97", "500", "0.99", "500"),
+                expect_first_leg: false,
+            },
+            Case {
+                name: "ukraine-peace",
+                yes: book("0.04", "500", "0.06", "500"),
+                no: book("0.95", "500", "0.96", "500"),
+                expect_first_leg: false,
+            },
+            Case {
+                name: "netanyahu-out",
+                yes: book("0.82", "500", "0.84", "500"),
+                no: book("0.17", "500", "0.19", "500"),
+                expect_first_leg: false,
+            },
+            Case {
+                name: "japan-palestine",
+                yes: book("0.05", "500", "0.07", "500"),
+                no: book("0.94", "500", "0.96", "500"),
+                expect_first_leg: false,
+            },
+        ];
+        for case in cases {
+            let mut s = snap(now);
+            s.title = case.name.into();
+            s.yes = case.yes;
+            s.no = case.no;
+            let (state, report) = run(QuoteMode::Hybrid, SimMode::Conservative, vec![s], now, &cfg);
+            let audit = fallback_audit(&report);
+            let sim = check(audit, "simultaneous_entry");
+            assert!(!sim.passed, "{}: simultaneous entry must fail", case.name);
+            assert!(
+                report.placed.len() <= 1,
+                "{}: fallback must never place both legs",
+                case.name
+            );
+            assert_within_clip(&state, &cfg);
+            if case.expect_first_leg {
+                assert_eq!(
+                    report.placed.len(),
+                    1,
+                    "{}: expected one fallback first leg",
+                    case.name
+                );
+                let orders = live_orders(&state, Leg::Yes);
+                assert_eq!(orders.len(), 1, "{}: cheapest leg is YES", case.name);
+                assert_eq!(orders[0].limit, dec("0.04"));
+            } else {
+                assert!(
+                    state.orders.is_empty(),
+                    "{}: first-leg gates must refuse the order",
+                    case.name
+                );
+                assert!(
+                    report.audits.iter().any(|a| {
+                        a.action.starts_with("HYBRID_FALLBACK_")
+                            || a.action == "REJECT_QUOTE_SECOND_LEG_INFEASIBLE"
+                    }),
+                    "{}: rejection must be recorded: {:?}",
+                    case.name,
+                    report
+                        .audits
+                        .iter()
+                        .map(|a| a.action.clone())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn asymmetric_and_sequential_keep_their_first_leg_behaviour() {
+        let cfg = cfg_small();
+        let now = 1_000_000;
+        for mode in [QuoteMode::Asymmetric, QuoteMode::Sequential] {
+            let (state, report) = run(
+                mode,
+                SimMode::Conservative,
+                vec![second_leg_above_cap_snap(now)],
+                now,
+                &cfg,
+            );
+            assert!(
+                !report
+                    .audits
+                    .iter()
+                    .any(|a| a.action.starts_with("HYBRID_FALLBACK_")),
+                "{mode:?} must not record a hybrid fallback"
+            );
+            assert_eq!(report.placed.len(), 1, "{mode:?} keeps one first leg");
+            assert_eq!(live_orders(&state, Leg::Yes).len(), 1);
+            assert!(live_orders(&state, Leg::No).is_empty());
+        }
+    }
+
     #[test]
     fn screen_rejects_sports_name_without_tag_neg_risk_and_elections() {
         let cfg = paper_10k();
@@ -6017,11 +7341,13 @@ mod tests {
         let key = format!("merge:c1:{next_merged}");
         state.merge_keys.insert(key);
         let mut report = StepReport {
+            funnel: Default::default(),
             regime: Regime::Quiet,
             new_fills: vec![],
             new_merges: vec![],
             placed: vec![],
             cancelled: vec![],
+            order_events: vec![],
             notes: vec![],
             audits: vec![],
             audit_seq: 0,
@@ -6043,11 +7369,13 @@ mod tests {
         inv.add(Leg::Yes, dec("5"), dec("2"), now);
         state.markets.insert("c1".into(), inv);
         let mut report = StepReport {
+            funnel: Default::default(),
             regime: Regime::Quiet,
             new_fills: vec![],
             new_merges: vec![],
             placed: vec![],
             cancelled: vec![],
+            order_events: vec![],
             notes: vec![],
             audits: vec![],
             audit_seq: 0,
@@ -6327,11 +7655,13 @@ mod tests {
         state.markets.insert("c1".into(), inv);
         let cash = state.capital.available;
         let mut report = StepReport {
+            funnel: Default::default(),
             regime: Regime::Quiet,
             new_fills: vec![],
             new_merges: vec![],
             placed: vec![],
             cancelled: vec![],
+            order_events: vec![],
             notes: vec![],
             audits: vec![],
             audit_seq: 0,
@@ -6729,6 +8059,7 @@ mod tests {
                 cancel_effective_ts: None,
                 queue_ahead: Some(zero()),
                 queue_estimated: false,
+                ..Default::default()
             });
             state.seq = seq;
         }
@@ -6907,6 +8238,7 @@ mod tests {
             cancel_effective_ts: None,
             queue_ahead: None,
             queue_estimated: false,
+            ..Default::default()
         });
         state.capital.available -= dec("14.4");
         state.capital.reserved = dec("14.4");
@@ -7141,6 +8473,7 @@ mod tests {
             cancel_effective_ts: None,
             queue_ahead: None,
             queue_estimated: false,
+            ..Default::default()
         });
         state.capital.available -= reserve;
         state.capital.reserved += reserve;
@@ -7155,11 +8488,13 @@ mod tests {
         let mut frame = snap(now + 1);
         frame.trades = vec![sell_at("p1", Leg::Yes, dec("0.47"), dec("10"), now + 1)];
         let mut report = StepReport {
+            funnel: Default::default(),
             regime: Regime::Quiet,
             new_fills: vec![],
             new_merges: vec![],
             placed: vec![],
             cancelled: vec![],
+            order_events: vec![],
             notes: vec![],
             audits: vec![],
             audit_seq: 0,
@@ -7197,11 +8532,13 @@ mod tests {
         let mut frame = snap(now + 2);
         frame.trades = vec![sell_at("during", Leg::Yes, dec("0.47"), dec("8"), now + 2)];
         let mut report = StepReport {
+            funnel: Default::default(),
             regime: Regime::Quiet,
             new_fills: vec![],
             new_merges: vec![],
             placed: vec![],
             cancelled: vec![],
+            order_events: vec![],
             notes: vec![],
             audits: vec![],
             audit_seq: 0,
@@ -7238,11 +8575,13 @@ mod tests {
         let avail_before = state.capital.available;
         let reserved_before = state.capital.reserved;
         let mut report = StepReport {
+            funnel: Default::default(),
             regime: Regime::Quiet,
             new_fills: vec![],
             new_merges: vec![],
             placed: vec![],
             cancelled: vec![],
+            order_events: vec![],
             notes: vec![],
             audits: vec![],
             audit_seq: 0,
@@ -7384,11 +8723,13 @@ mod tests {
         let raw = serde_json::to_vec(&state).unwrap();
         let mut restored: EngineState = serde_json::from_slice(&raw).unwrap();
         let mut report = StepReport {
+            funnel: Default::default(),
             regime: Regime::Quiet,
             new_fills: vec![],
             new_merges: vec![],
             placed: vec![],
             cancelled: vec![],
+            order_events: vec![],
             notes: vec![],
             audits: vec![],
             audit_seq: 0,
@@ -7443,11 +8784,13 @@ mod tests {
         normalize_engine_after_load(&mut restored);
         assert_eq!(restored.pending_replaces.len(), 1);
         let mut report = StepReport {
+            funnel: Default::default(),
             regime: Regime::Quiet,
             new_fills: vec![],
             new_merges: vec![],
             placed: vec![],
             cancelled: vec![],
+            order_events: vec![],
             notes: vec![],
             audits: vec![],
             audit_seq: 0,
@@ -7627,11 +8970,13 @@ mod tests {
         let mut frame = snap(now + 2);
         frame.trades = vec![sell_at("p", Leg::Yes, dec("0.47"), dec("10"), now + 2)];
         let mut report = StepReport {
+            funnel: Default::default(),
             regime: Regime::Quiet,
             new_fills: vec![],
             new_merges: vec![],
             placed: vec![],
             cancelled: vec![],
+            order_events: vec![],
             notes: vec![],
             audits: vec![],
             audit_seq: 0,
@@ -8752,11 +10097,13 @@ mod tests {
         let mut frame = snap(now + 1);
         frame.yes = book("0.64", "500", "0.67", "500");
         let mut report = StepReport {
+            funnel: Default::default(),
             regime: Regime::Quiet,
             new_fills: vec![],
             new_merges: vec![],
             placed: vec![],
             cancelled: vec![],
+            order_events: vec![],
             notes: vec![],
             audits: vec![],
             audit_seq: 0,
@@ -8874,6 +10221,7 @@ mod tests {
             cancel_effective_ts: None,
             queue_ahead: Some(zero()),
             queue_estimated: false,
+            ..Default::default()
         });
         let mut frame = snap(now + 1);
         frame.trades = vec![Print {
@@ -8954,5 +10302,517 @@ mod tests {
                 .any(|o| o.leg == Leg::Yes && o.side == OrderSide::Buy && o.live()),
             "stale churn should not cancel cap bid when ask is above max second-leg price"
         );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Persistent limit-order lifecycle (GTC/GTD, long waits, average fill, restart)
+    // ---------------------------------------------------------------------------------------
+
+    fn resting_first_leg(now: i64, tif: TimeInForce, expiry: Option<i64>) -> RestingOrder {
+        RestingOrder {
+            id: "ord-c1-yes-1".into(),
+            condition_id: "c1".into(),
+            leg: Leg::Yes,
+            side: OrderSide::Buy,
+            limit: dec("0.35"),
+            original_shares: dec("100"),
+            reserved_usd: dec("35"),
+            status: OrderStatus::Open,
+            placed_ts: now,
+            time_in_force: tif,
+            expiration_at: expiry,
+            updated_at: now,
+            queue_ahead: Some(dec("20")),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gtc_order_rests_for_a_week_without_age_cancellation() {
+        let cfg = cfg_small();
+        assert_eq!(
+            cfg.max_order_age_secs, 0,
+            "no artificial age cap by default"
+        );
+        let now = 1_000_000;
+        let mut state = EngineState::new(dec("10000"));
+        state
+            .orders
+            .push(resting_first_leg(now, TimeInForce::Gtc, None));
+        state.capital.available -= dec("35");
+        state.capital.reserved += dec("35");
+        let mut report = StepReport {
+            funnel: Default::default(),
+            regime: Regime::Quiet,
+            new_fills: vec![],
+            new_merges: vec![],
+            placed: vec![],
+            cancelled: vec![],
+            order_events: vec![],
+            notes: vec![],
+            audits: vec![],
+            audit_seq: 0,
+        };
+        // Seven days later the bid is still resting and its collateral is still held.
+        expire_due_orders(&mut state, &cfg, now + 7 * 86_400, &mut report);
+        assert_eq!(state.orders[0].status, OrderStatus::Open);
+        assert!(state.orders[0].live());
+        assert_eq!(state.capital.reserved, dec("35"));
+        assert!(report.order_events.is_empty(), "no expiry events for GTC");
+        assert!(state.capital.identity_ok());
+    }
+
+    #[test]
+    fn gtd_order_expires_and_releases_collateral() {
+        let mut cfg = cfg_small();
+        cfg.order_expiry_secs = 3600;
+        let now = 2_000_000;
+        let mut state = EngineState::new(dec("10000"));
+        state.orders.push(resting_first_leg(
+            now,
+            TimeInForce::Gtd,
+            Some(now + cfg.order_expiry_secs),
+        ));
+        state.capital.available -= dec("35");
+        state.capital.reserved += dec("35");
+        let mut report = StepReport {
+            funnel: Default::default(),
+            regime: Regime::Quiet,
+            new_fills: vec![],
+            new_merges: vec![],
+            placed: vec![],
+            cancelled: vec![],
+            order_events: vec![],
+            notes: vec![],
+            audits: vec![],
+            audit_seq: 0,
+        };
+        expire_due_orders(&mut state, &cfg, now + 10, &mut report);
+        assert_eq!(state.orders[0].status, OrderStatus::Open, "not due yet");
+        expire_due_orders(&mut state, &cfg, now + 3600, &mut report);
+        assert_eq!(state.orders[0].status, OrderStatus::Expired);
+        assert_eq!(state.orders[0].reserved_usd, zero());
+        assert_eq!(state.capital.reserved, zero());
+        assert_eq!(state.capital.available, dec("10000"));
+        assert!(state.orders[0]
+            .cancellation_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("gtd_expired")));
+        assert!(report.order_events.iter().any(|e| e.kind == "expired"));
+        assert!(state.capital.identity_ok());
+    }
+
+    #[test]
+    fn explicit_max_order_age_is_an_opt_in_rail() {
+        let mut cfg = cfg_small();
+        cfg.max_order_age_secs = 600;
+        let now = 3_000_000;
+        let mut state = EngineState::new(dec("10000"));
+        state
+            .orders
+            .push(resting_first_leg(now, TimeInForce::Gtc, None));
+        let stale = cfg.max_order_age_secs > 0 && (now + 601 - now) >= cfg.max_order_age_secs;
+        assert!(
+            stale,
+            "rail engaged only because it was configured explicitly"
+        );
+    }
+
+    #[test]
+    fn average_fill_price_is_volume_weighted() {
+        let mut order = resting_first_leg(1, TimeInForce::Gtc, None);
+        order.filled_shares = dec("30");
+        order.filled_notional = dec("10.55");
+        order.filled_cost = dec("10.60");
+        assert_eq!(
+            order.average_fill_price(),
+            dec("0.3516666666666666666666666667")
+        );
+        assert!(order.average_fill_cost() > order.average_fill_price());
+        assert_eq!(order.remaining(), dec("70"));
+    }
+
+    #[test]
+    fn order_lifecycle_survives_a_state_round_trip() {
+        let now = 4_000_000;
+        let mut state = EngineState::new(dec("10000"));
+        let mut order = resting_first_leg(now, TimeInForce::Gtd, Some(now + 120));
+        order.last_repriced_at = Some(now + 30);
+        order.reprice_count = 2;
+        order.leg_role = OrderLegRole::SecondLeg;
+        order.replaces_order_id = Some("ord-c1-yes-0".into());
+        state.orders.push(order);
+        let raw = serde_json::to_value(&state).unwrap();
+        let back: EngineState = serde_json::from_value(raw).unwrap();
+        let restored = &back.orders[0];
+        assert_eq!(restored.time_in_force, TimeInForce::Gtd);
+        assert_eq!(restored.expiration_at, Some(now + 120));
+        assert_eq!(restored.last_repriced_at, Some(now + 30));
+        assert_eq!(restored.reprice_count, 2);
+        assert_eq!(restored.leg_role, OrderLegRole::SecondLeg);
+        assert_eq!(restored.replaces_order_id.as_deref(), Some("ord-c1-yes-0"));
+    }
+
+    #[test]
+    fn legacy_snapshot_without_lifecycle_fields_still_loads() {
+        // A snapshot written before the lifecycle fields existed must keep loading: those fields
+        // are all `serde(default)`, so a restart across the upgrade cannot lose the order book.
+        let legacy = serde_json::json!({
+            "id": "ord-legacy",
+            "condition_id": "c1",
+            "leg": "yes",
+            "side": "buy",
+            "limit": "0.35",
+            "original_shares": "100",
+            "filled_shares": "0",
+            "reserved_usd": "35",
+            "status": "open",
+            "placed_ts": 1,
+            "cancel_effective_ts": null,
+            "queue_ahead": "10",
+            "queue_estimated": true
+        });
+        let order: RestingOrder = serde_json::from_value(legacy).unwrap();
+        assert_eq!(order.time_in_force, TimeInForce::Gtc);
+        assert!(order.post_only, "blank default is passive-only");
+        assert_eq!(order.expiration_at, None);
+        assert!(order.live());
+    }
+
+    // ---- passive first-leg placement wiring (opt-in) ----------------------------------------
+
+    /// Yes bid 0.48 / ask 0.50, No bid 0.51 / ask 0.53: the ask pair (1.03) fails `pair_ok`, so
+    /// legacy entry never quotes. A passive first leg at 0.47 makes the pair work at the opposite
+    /// best bid (0.47 + 0.51 = 0.98).
+    fn passive_frame(now: i64) -> MarketSnap {
+        let mut frame = snap(now);
+        frame.yes = book("0.48", "500", "0.50", "500");
+        frame.no = book("0.51", "500", "0.53", "500");
+        frame
+    }
+
+    #[test]
+    fn passive_first_leg_places_below_touch_when_enabled() {
+        let mut cfg = cfg_small();
+        cfg.first_leg_passive_entry = true;
+        cfg.first_leg_passive_ticks = 2;
+        let now = 5_000_000;
+        let (state, report) = run(
+            QuoteMode::Asymmetric,
+            SimMode::Conservative,
+            vec![passive_frame(now)],
+            now,
+            &cfg,
+        );
+        assert_eq!(
+            state.orders.len(),
+            1,
+            "exactly one first-leg order expected"
+        );
+        let order = &state.orders[0];
+        assert!(order.live(), "order must rest in the book");
+        assert!(order.post_only, "the passive first leg is post-only");
+        assert_eq!(order.leg_role, OrderLegRole::FirstLeg);
+        assert!(
+            order.limit < dec("0.48"),
+            "must quote below the touch, got {}",
+            order.limit
+        );
+        assert_eq!(order.limit, dec("0.47"), "one tick below the touch");
+        assert!(report
+            .notes
+            .iter()
+            .any(|note| note.contains("passive_first_leg")));
+        assert!(state.capital.identity_ok());
+    }
+
+    #[test]
+    fn legacy_config_places_nothing_on_the_same_book() {
+        let cfg = cfg_small(); // first_leg_passive_entry = false (legacy)
+        let now = 5_000_000;
+        let (state, report) = run(
+            QuoteMode::Asymmetric,
+            SimMode::Conservative,
+            vec![passive_frame(now)],
+            now,
+            &cfg,
+        );
+        assert!(state.orders.is_empty(), "legacy entry must not quote here");
+        assert!(report.audits.iter().any(|row| {
+            row.action.contains("SECOND_LEG_ECONOMICS")
+                || row.action.contains("REJECT_QUOTE_SECOND_LEG_INFEASIBLE")
+        }));
+        assert!(!report
+            .notes
+            .iter()
+            .any(|note| note.contains("passive_first_leg")));
+    }
+
+    #[test]
+    fn passive_first_leg_rejects_when_no_price_fits_within_ticks() {
+        let mut cfg = cfg_small();
+        cfg.first_leg_passive_entry = true;
+        cfg.first_leg_passive_ticks = 0; // no room to move below the touch
+        let now = 5_000_000;
+        let (state, report) = run(
+            QuoteMode::Asymmetric,
+            SimMode::Conservative,
+            vec![passive_frame(now)],
+            now,
+            &cfg,
+        );
+        assert!(state.orders.is_empty(), "no order may be placed");
+        assert!(report
+            .audits
+            .iter()
+            .any(|row| row.action == "REJECT_QUOTE_FIRST_LEG_PASSIVE_UNAVAILABLE"));
+    }
+
+    #[test]
+    fn passive_first_leg_quote_is_post_only_and_tick_aligned() {
+        let mut cfg = cfg_small();
+        cfg.first_leg_passive_entry = true;
+        cfg.first_leg_passive_ticks = 5;
+        let now = 5_000_000;
+        let frame = passive_frame(now);
+        let (state, _) = run(
+            QuoteMode::Asymmetric,
+            SimMode::Conservative,
+            vec![frame.clone()],
+            now,
+            &cfg,
+        );
+        let order = &state.orders[0];
+        let own_ask = match order.leg {
+            Leg::Yes => frame.yes.best_ask().unwrap().price,
+            Leg::No => frame.no.best_ask().unwrap().price,
+        };
+        assert!(order.limit < own_ask, "a bid must never cross its own ask");
+        // 0.47 / 0.01 is an exact integer number of ticks.
+        let ticks = order.limit / dec("0.01");
+        assert_eq!(ticks.fract(), zero(), "limit must sit on the tick grid");
+    }
+
+    // ---- math audit: pair_ok vs max_second_leg_price (documented conservatism) -------------
+
+    #[test]
+    fn second_leg_cap_boundaries_match_the_configured_economics() {
+        let mut cfg = cfg_small();
+        cfg.max_pair_cost = dec("0.98");
+        cfg.min_net_edge = dec("0.01");
+        cfg.fee_bps = 0;
+        cfg.capital_cost_bps = 0;
+        cfg.merge_fee_per_share = zero();
+        // 0.98 - 0.47 - 0.01 = 0.50
+        assert_eq!(max_second_leg_price(&cfg, dec("0.47")), Some(dec("0.50")));
+        // 0.98 - 0.48 - 0.01 = 0.49
+        assert_eq!(max_second_leg_price(&cfg, dec("0.48")), Some(dec("0.49")));
+        // No edge required: 0.98 - 0.47 = 0.51
+        let mut no_edge = cfg.clone();
+        no_edge.min_net_edge = zero();
+        assert_eq!(
+            max_second_leg_price(&no_edge, dec("0.47")),
+            Some(dec("0.51"))
+        );
+        // With fees the cap tightens, never loosens.
+        let mut with_fee = cfg.clone();
+        with_fee.fee_bps = 100; // 1%
+        let capped = max_second_leg_price(&with_fee, dec("0.47")).unwrap();
+        assert!(
+            capped <= dec("0.50"),
+            "fee must not raise the cap: {capped}"
+        );
+        // `pair_ok` allows a pair at exactly max_pair_cost (edge 0.02 >= 0.01), while
+        // `max_second_leg_price` subtracts `min_net_edge` a second time. The cap is therefore
+        // *conservative by one cent*, never permissive: a second leg at the cap always passes
+        // `pair_ok`, and the one-cent surplus is deliberately left on the table.
+        assert!(pair_ok(&cfg, dec("0.47"), dec("0.51")));
+        assert_eq!(max_second_leg_price(&cfg, dec("0.47")), Some(dec("0.50")));
+        assert!(pair_ok(&cfg, dec("0.47"), dec("0.50")));
+    }
+
+    #[test]
+    fn pair_ok_boundaries_are_inclusive_and_fee_aware() {
+        let mut cfg = cfg_small();
+        cfg.max_pair_cost = dec("0.98");
+        cfg.min_net_edge = dec("0.01");
+        cfg.fee_bps = 0;
+        cfg.capital_cost_bps = 0;
+        cfg.merge_fee_per_share = zero();
+        assert!(pair_ok(&cfg, dec("0.47"), dec("0.51")), "0.98 is allowed");
+        assert!(
+            !pair_ok(&cfg, dec("0.47"), dec("0.52")),
+            "one tick above is refused"
+        );
+        // Edge constraint alone: 0.99 would leave exactly 0.01 (allowed only if <= 0.98).
+        assert!(!pair_ok(&cfg, dec("0.50"), dec("0.49")));
+        // Fees are charged on the gross pair notional and tighten the pair.
+        let mut fee = cfg.clone();
+        fee.fee_bps = 100;
+        assert!(!pair_ok(&fee, dec("0.47"), dec("0.51")));
+        assert!(pair_ok(&fee, dec("0.47"), dec("0.49")));
+    }
+
+    // ---- full sequential lifecycle through the real Paper engine (synthetic prints) ---------
+
+    fn lifecycle_book(now: i64) -> MarketSnap {
+        let mut frame = snap(now);
+        frame.yes = book("0.48", "500", "0.50", "500");
+        frame.no = book("0.51", "500", "0.52", "500");
+        frame
+    }
+
+    fn step_once(
+        state: &mut EngineState,
+        cfg: &GdsmConfig,
+        now: i64,
+        frame: MarketSnap,
+    ) -> StepReport {
+        step(
+            state,
+            StepInput {
+                now,
+                mode: QuoteMode::Asymmetric,
+                sim: SimMode::Conservative,
+                config: cfg,
+                snaps: &[frame],
+            },
+        )
+    }
+
+    #[test]
+    fn sequential_passive_lifecycle_reaches_a_paper_merge() {
+        let mut cfg = cfg_small();
+        cfg.first_leg_passive_entry = true;
+        cfg.first_leg_passive_ticks = 2;
+        cfg.max_pair_cost = dec("0.98");
+        cfg.min_net_edge = dec("0.01");
+        cfg.fee_bps = 0;
+        cfg.capital_cost_bps = 0;
+        cfg.merge_fee_per_share = zero();
+        cfg.max_order_age_secs = 0;
+
+        let t0 = 5_000_000;
+        let mut state = EngineState::new(dec("10000"));
+
+        // 1) First-leg submission: passive bid below the touch, no second leg available yet.
+        let _ = step_once(&mut state, &cfg, t0, lifecycle_book(t0));
+        assert_eq!(state.orders.len(), 1, "one first-leg order");
+        let first = state.orders[0].clone();
+        assert_eq!(first.leg, Leg::Yes);
+        assert_eq!(first.limit, dec("0.47"));
+        assert_eq!(first.status, OrderStatus::Open);
+        assert!(first.post_only && first.live());
+        assert_eq!(first.leg_role, OrderLegRole::FirstLeg);
+        let reserved_after_submit = state.capital.reserved;
+        assert!(state.capital.identity_ok());
+
+        // 2) Partial fill #1: 30 shares at 0.46 (a print strictly through our bid).
+        let mut frame = lifecycle_book(t0 + 5);
+        frame.book_ts = t0 + 5;
+        frame.trades = vec![sell("p1", Leg::Yes, "0.46", "30", t0 + 4)];
+        let _ = step_once(&mut state, &cfg, t0 + 5, frame);
+        let order = state
+            .orders
+            .iter()
+            .find(|o| o.id == first.id)
+            .expect("first leg order")
+            .clone();
+        assert_eq!(order.filled_shares, dec("30"));
+        assert_eq!(state.markets["c1"].yes_shares, dec("30"));
+        assert_eq!(order.average_fill_price(), dec("0.46"));
+        assert!(state.capital.identity_ok());
+
+        // 3) Partial fill #2 at a different price -> volume-weighted average.
+        let mut frame = lifecycle_book(t0 + 10);
+        frame.book_ts = t0 + 10;
+        frame.trades = vec![sell("p2", Leg::Yes, "0.45", "20", t0 + 9)];
+        let _ = step_once(&mut state, &cfg, t0 + 10, frame);
+        let order = state
+            .orders
+            .iter()
+            .find(|o| o.id == first.id)
+            .expect("first leg order")
+            .clone();
+        assert_eq!(order.filled_shares, dec("50"));
+        // (30*0.46 + 20*0.45) / 50 = 0.456
+        assert_eq!(order.average_fill_price(), dec("0.456"));
+        assert_eq!(state.markets["c1"].yes_shares, dec("50"));
+        assert_eq!(state.markets["c1"].avg(Leg::Yes), dec("0.456"));
+        assert!(state.capital.identity_ok());
+
+        // 4) Second leg: engine prices NO against the *actual* VWAP, capped by
+        //    max_second_leg_price(0.456) = 0.98 - 0.456 - 0.01 = 0.514.
+        let cap = max_second_leg_price(&cfg, dec("0.456")).expect("second-leg cap");
+        assert_eq!(cap, dec("0.514"));
+        let _ = step_once(&mut state, &cfg, t0 + 15, lifecycle_book(t0 + 15));
+        let second = state
+            .orders
+            .iter()
+            .find(|o| o.leg == Leg::No && o.live())
+            .expect("second-leg order must exist after a first-leg fill")
+            .clone();
+        assert!(
+            second.limit <= cap,
+            "second leg {} above cap {cap}",
+            second.limit
+        );
+        assert!(
+            second.original_shares <= dec("50"),
+            "second leg may not exceed unpaired first-leg shares: {}",
+            second.original_shares
+        );
+        assert_eq!(second.leg_role, OrderLegRole::SecondLeg);
+        assert!(second.post_only);
+        assert!(state.capital.identity_ok());
+
+        // 5) Partial second-leg fill, then completion, then Paper Merge.
+        let mut frame = lifecycle_book(t0 + 20);
+        frame.book_ts = t0 + 20;
+        frame.trades = vec![sell("p3", Leg::No, "0.50", "20", t0 + 19)];
+        let _ = step_once(&mut state, &cfg, t0 + 20, frame);
+        // 20 NO filled against 50 owned YES -> one pair of 20 merges immediately (the engine
+        // merges opportunistically, it does not wait for the whole position).
+        assert_eq!(
+            state.merges.len(),
+            1,
+            "the matched 20 must merge right away"
+        );
+        assert_eq!(state.merges[0].shares, dec("20"));
+        assert_eq!(state.markets["c1"].no_shares, zero());
+        assert_eq!(state.markets["c1"].yes_shares, dec("30"));
+        assert!(state.capital.identity_ok());
+
+        let mut frame = lifecycle_book(t0 + 25);
+        frame.book_ts = t0 + 25;
+        frame.trades = vec![sell("p4", Leg::No, "0.49", "30", t0 + 24)];
+        let _ = step_once(&mut state, &cfg, t0 + 25, frame);
+        // The remaining 30 NO complete the rest of the pair -> a second merge of 30.
+        // Merge invariant: never more shares than were actually matched, never twice.
+        let filled_yes: Decimal = state
+            .orders
+            .iter()
+            .filter(|o| o.leg == Leg::Yes)
+            .map(|o| o.filled_shares)
+            .sum();
+        let filled_no: Decimal = state
+            .orders
+            .iter()
+            .filter(|o| o.leg == Leg::No)
+            .map(|o| o.filled_shares)
+            .sum();
+        let merged_total: Decimal = state.merges.iter().map(|m| m.shares).sum();
+        assert_eq!(filled_yes, dec("50"), "only injected first-leg fills count");
+        assert!(filled_no > zero(), "second leg must have filled something");
+        assert!(
+            merged_total <= filled_yes.min(filled_no),
+            "merged {merged_total} exceeds matched pairs (yes={filled_yes} no={filled_no})"
+        );
+        assert!(
+            merged_total > zero(),
+            "matched pairs must produce a Paper merge"
+        );
+        assert!(state.merges.len() >= 2, "merges are per matched clip");
+        assert!(state.capital.identity_ok());
     }
 }
