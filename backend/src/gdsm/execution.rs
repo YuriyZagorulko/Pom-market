@@ -128,6 +128,35 @@ pub fn execution_reprice(
     }
 }
 
+/// Keep a resting bid instead of cancelling or chasing a lower touch.
+///
+/// A bid at or through the ask is never kept. With `hold_competitive`, a missing
+/// target or a lower target does not pull a still-post-only bid off the book.
+/// `min_life_secs` blocks early replaces the same way, and does not protect a cross.
+pub fn keep_resting_bid(
+    hold_competitive: bool,
+    min_life_secs: i64,
+    age_secs: i64,
+    limit: Decimal,
+    target: Option<Decimal>,
+    ask: Option<Decimal>,
+) -> bool {
+    if ask.is_some_and(|ask| limit >= ask) {
+        return false;
+    }
+    if min_life_secs > 0 && age_secs < min_life_secs {
+        return true;
+    }
+    if !hold_competitive {
+        return false;
+    }
+    match target {
+        None => true,
+        Some(target) if target < limit => true,
+        Some(_) => false,
+    }
+}
+
 pub fn price_direction(from: Decimal, to: Decimal) -> i8 {
     if to > from {
         1
@@ -170,6 +199,20 @@ mod tests {
         let v = execution_reprice(dec("2"), &cfg, Some(dec("0.40")), dec("0.42"), 1, -1);
         assert_eq!(v.decision, RepriceDecision::Hold);
         assert!(v.reason.contains("oscillat"));
+    }
+
+    #[test]
+    fn competitive_bid_is_kept_when_the_touch_drops_or_disappears() {
+        let limit = dec("0.028");
+        let ask = Some(dec("0.04"));
+        assert!(keep_resting_bid(true, 0, 5_000, limit, Some(dec("0.021")), ask));
+        assert!(keep_resting_bid(true, 0, 5_000, limit, None, ask));
+        assert!(keep_resting_bid(true, 0, 5_000, limit, None, None));
+        assert!(!keep_resting_bid(true, 0, 5_000, limit, Some(dec("0.030")), ask));
+        assert!(!keep_resting_bid(false, 0, 5_000, limit, Some(dec("0.021")), ask));
+        assert!(!keep_resting_bid(true, 0, 5_000, dec("0.04"), Some(dec("0.03")), ask));
+        assert!(keep_resting_bid(false, 120, 40, limit, Some(dec("0.030")), ask));
+        assert!(!keep_resting_bid(false, 120, 121, limit, Some(dec("0.030")), ask));
     }
 
     #[test]

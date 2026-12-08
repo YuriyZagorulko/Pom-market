@@ -66,7 +66,7 @@ pub fn assess_execution_suitability(
             codes::EXEC_NO_POST_ONLY_BID,
         );
     };
-    if !econ.pair_ok {
+    if !econ.pair_ok && !cfg.first_leg_passive_entry {
         return ExecutionSuitability::blocked(
             "resting post-only bids break pair economics",
             codes::EXEC_NO_SIMULTANEOUS_PAIR,
@@ -210,13 +210,17 @@ mod tests {
         );
         let econ = resting_pair_economics(&s, &cfg, &state, Regime::Quiet);
         let out = assess_execution_suitability(&s, &cfg, &econ, now);
-        assert!(!out.executable, "{}", out.detail);
         assert!(!out.dual_sided, "{}", out.detail);
-        assert!(!out.first_leg_only, "{}", out.detail);
         assert!(
-            !out.codes.is_empty(),
-            "a non-executable market must carry a reason code"
+            out.first_leg_only,
+            "the cheap leg is a passive entry: {}",
+            out.detail
         );
+        assert!(out.executable, "{}", out.detail);
+        let mut legacy = cfg.clone();
+        legacy.first_leg_passive_entry = false;
+        let blocked = assess_execution_suitability(&s, &legacy, &econ, now);
+        assert!(!blocked.executable, "{}", blocked.detail);
     }
 
     #[test]

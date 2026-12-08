@@ -524,7 +524,29 @@ fn capital_limits_do_not_spend_more_than_cash() {
 }
 
 #[test]
-fn optimistic_fills_at_the_touch_and_conservative_does_not() {
+fn a_touch_fills_only_the_size_beyond_the_displayed_bid() {
+    let mut small = Vec::new();
+    small.extend(pair_books(0));
+    small.extend(pair_books(1));
+    small.push(trade(
+        "yes-tok",
+        BASE_MS + 1_000,
+        9,
+        "touch-small",
+        "0.40",
+        "40",
+        true,
+    ));
+    let missed = run(small, &spec("10000", 0, SimMode::Conservative));
+    assert!(
+        missed
+            .state
+            .fills
+            .iter()
+            .all(|fill| fill.price != dec("0.40")),
+        "40 shares do not clear a displayed bid of 1000"
+    );
+
     let mut events = Vec::new();
     events.extend(pair_books(0));
     events.extend(pair_books(1));
@@ -539,23 +561,16 @@ fn optimistic_fills_at_the_touch_and_conservative_does_not() {
     ));
     let conservative = run(events.clone(), &spec("10000", 0, SimMode::Conservative));
     let optimistic = run(events, &spec("10000", 0, SimMode::Optimistic));
-    assert!(conservative
-        .state
-        .fills
-        .iter()
-        .all(|fill| fill.price != dec("0.40")));
-    let fill = optimistic
-        .state
-        .fills
-        .iter()
-        .find(|fill| fill.price == dec("0.40"))
-        .unwrap();
-    assert_eq!(fill.shares, dec("100"));
-    assert_eq!(fill.quality, crate::gdsm::FillQuality::EstimatedQueue);
-    assert_ne!(
-        conservative.report.fingerprint,
-        optimistic.report.fingerprint
-    );
+    for output in [&conservative, &optimistic] {
+        let fill = output
+            .state
+            .fills
+            .iter()
+            .find(|fill| fill.price == dec("0.40"))
+            .expect("the 100 shares past the displayed bid are a maker fill");
+        assert_eq!(fill.shares, dec("100"));
+        assert_eq!(fill.quality, crate::gdsm::FillQuality::EstimatedQueue);
+    }
 }
 
 #[test]

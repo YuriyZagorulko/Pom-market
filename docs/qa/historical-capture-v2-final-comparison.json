@@ -1,0 +1,71 @@
+{
+  "generated_on": "2026-12-08",
+  "head": "f22e206f2ff17a7dc095adc1a1a8c7fe8aa638e8",
+  "branch": "feature/gdsm-adaptive-unpaired",
+  "v1_l2_capture": {
+    "status": "NOT_TESTED",
+    "discrepancies": [],
+    "missing_prerequisite": "/mnt/pommarket-clob is not mounted. pom-clob-capture requires CLOB_CAPTURE_DATA_DIR, and the mount guard accepts only ext4 with production disk UUID 2074496e-f50e-431a-a74d-1abe609ee656 plus the host marker. This machine's root filesystem is ext4 on /dev/nvme0n1p5. No local l2_capture tree is present. The production mount was not started and no V1 compatibility layer was added."
+  },
+  "v2_uncompacted_vs_compacted": {
+    "status": "PASS",
+    "left": "/tmp/capture-v2-hour-gdsm",
+    "right": "/tmp/capture-v2-hour-gdsm-compact",
+    "left_events": 1318649,
+    "right_events": 1318649,
+    "mismatches": 0,
+    "first_mismatch": null,
+    "seq_contiguous": true,
+    "seq_min": 0,
+    "seq_max": 1318648,
+    "seq_unique": 1318649,
+    "books": 26641,
+    "books_without_levels": 0,
+    "trades": 33300,
+    "price_change": 1258708,
+    "other": 0,
+    "markets": ["0xcond"],
+    "tokens": ["yes", "no"],
+    "from_us": 1700000000000098,
+    "to_us": 1700003599979268,
+    "fields": [
+      "event_id",
+      "ingest_seq",
+      "timestamp_received_us",
+      "event_type",
+      "condition_id",
+      "token_id",
+      "price",
+      "size",
+      "side",
+      "bids_json",
+      "asks_json",
+      "raw_payload"
+    ],
+    "known_representation_differences": [
+      "catalog.jsonl has 1399 lines on the uncompacted tree and 2 lines on the compacted tree",
+      "directory size is 89 MB uncompacted and 71 MB compacted",
+      "CompactReport.rows summed 2933555 across passes; the unique loaded count is 1318649"
+    ]
+  },
+  "gdsm_replay": {
+    "status": "PASS",
+    "path": "run_gdsm_v2 -> execute::run_gdsm -> gdsm::step",
+    "events": [1318649, 1318649],
+    "seals_read": [1399, 2],
+    "fingerprint_eq": true,
+    "same_report": true,
+    "fills": [0, 0],
+    "partial_fills": [0, 0],
+    "orders": [0, 0],
+    "merges": [0, 0],
+    "paired_markets": [0, 0],
+    "realized_pnl": [0, 0],
+    "unrealized_pnl": [0, 0],
+    "final_capital": [10000, 10000],
+    "bankroll": [10000, 10000],
+    "second_invocation_same_record": true,
+    "orders_and_fills_exercised": false,
+    "note": "paper_10k produced no orders on this spread. Both replays agree, including a second process invocation. Fill and position-change paths inside gdsm::step were not exercised."
+  }
+}

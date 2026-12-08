@@ -54,6 +54,7 @@ fn sample_inventory(phase: InventoryPhase) -> Inventory {
         InventoryPhase::ManualResidual
         | InventoryPhase::UnwindRequired
         | InventoryPhase::ResidualWaiting
+        | InventoryPhase::ResidualReview
         | InventoryPhase::ResidualClosed
         | InventoryPhase::FirstLegPending
         | InventoryPhase::SecondLegPending

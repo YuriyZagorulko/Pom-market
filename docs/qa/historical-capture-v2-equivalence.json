@@ -1,0 +1,46 @@
+{
+  "generated": "2026-12-08",
+  "v1_l2_capture": {
+    "status": "BLOCKED",
+    "searched": [
+      "/mnt/pommarket-clob/market_capture",
+      "/home/yuri",
+      "/home/yuri/Desktop",
+      "/opt",
+      "/srv",
+      "/var/lib/docker/volumes"
+    ],
+    "found": false,
+    "reason": "The production capture mount is not present on this machine, and no local dataset=l2_capture directory or parquet archive was found. No synthetic tape was substituted."
+  },
+  "v2_hour_uncompacted_vs_compacted": {
+    "status": "equal",
+    "kind": "synthetic ingestprobe capture from a previous build, not a Polymarket l2_capture tape",
+    "left": "/tmp/capture-v2-hour-postfix",
+    "right": "/tmp/capture-v2-hour-compact",
+    "events": 1353576,
+    "equal_identity_order_payload": true,
+    "books": 27346,
+    "books_without_levels": 27346,
+    "trades": 34182,
+    "price_change": 1292047,
+    "other": 1,
+    "markets_with_condition_id": 1,
+    "tokens": 31,
+    "from_us": 1700000000000000,
+    "to_us": 1700000001367246,
+    "gdsm": {
+      "status": "FAILED_CONVERSION",
+      "left": "ev-0 has no book levels",
+      "right": "ev-0 has no book levels"
+    }
+  },
+  "v2_180s_after_compaction": {
+    "status": "equal_to_itself",
+    "kind": "synthetic ingestprobe, this build, debug",
+    "root": "/tmp/capture-v2-final-latency",
+    "accepted_before_shutdown": 100341,
+    "events_loaded_after_compaction": 100341,
+    "books_without_levels": 2028
+  }
+}

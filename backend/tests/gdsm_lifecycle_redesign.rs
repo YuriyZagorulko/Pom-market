@@ -76,7 +76,10 @@ fn timeout_wait_policy_is_not_liquidation() {
             snaps: &[snap],
         },
     );
-    assert_eq!(state.markets["c1"].phase, InventoryPhase::ResidualWaiting);
+    assert_eq!(
+        state.markets["c1"].phase,
+        InventoryPhase::SecondLegCompletion
+    );
     assert!(state.orders.iter().all(|o| o.side != pommarket::gdsm::OrderSide::Sell));
 }
 

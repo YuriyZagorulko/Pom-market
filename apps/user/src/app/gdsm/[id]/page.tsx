@@ -32,7 +32,7 @@ type MarketDiag = {
   unpaired_cost?: string;
   residual_age_secs?: number | null;
   quote_block?: { action?: string; reason?: string } | null;
-  last_residual?: { action?: string; rejection_reason?: string; policy?: string } | null;
+  last_residual?: { action?: string; decision?: string; rejection_reason?: string; policy?: string; sim_mode?: string; estimated_pair_cost?: string; expected_pair_profit?: string; estimated_unwind_pnl?: string; sell_roi?: string; rejected?: string[]; next_review_secs?: number } | null;
   mark?: {
     mid_value?: string | null;
     executable_bid_value?: string | null;
@@ -77,7 +77,7 @@ type Detail = {
           realized: string;
           unpaired_since: number | null;
           phase?: string;
-          last_residual?: { action?: string; rejection_reason?: string; policy?: string } | null;
+          last_residual?: { action?: string; decision?: string; rejection_reason?: string; policy?: string; sim_mode?: string; estimated_pair_cost?: string; expected_pair_profit?: string; estimated_unwind_pnl?: string; sell_roi?: string; rejected?: string[]; next_review_secs?: number } | null;
         }>;
         quote_blocks?: Record<string, { action?: string; reason?: string }>;
         marks?: Record<string, {
@@ -486,7 +486,11 @@ function Detail() {
             <details className="gdsm-diag">
               <summary>Diagnostics</summary>
               <div>Why not quoting: {block ? `${block.action ?? ""} — ${block.reason ?? ""}` : "no quote block this tick"}</div>
-              <div>Residual: {residual ? `${residual.action ?? "—"} (${residual.policy ?? ""}) ${residual.rejection_reason ?? ""}` : "n/a"}</div>
+              <div>Residual: {residual ? `${residual.decision ?? residual.action ?? "—"} (${residual.sim_mode ?? s.sim_mode}) ${residual.rejection_reason ?? ""}` : "n/a"}</div>
+              {residual?.estimated_pair_cost != null && <div>Pair cost {String(residual.estimated_pair_cost)} · merge profit {String(residual.expected_pair_profit ?? "—")}</div>}
+              {residual?.estimated_unwind_pnl != null && <div>Sell pnl {String(residual.estimated_unwind_pnl)} · roi {String(residual.sell_roi ?? "—")}</div>}
+              {residual?.rejected?.length ? <div className="muted">Rejected: {residual.rejected.join(" | ")}</div> : null}
+              {residual?.next_review_secs ? <div className="muted">Next review hint {residual.next_review_secs}s. The paper tick still re-reads the book every cycle.</div> : null}
               <div>
                 Marks:
                 {" "}

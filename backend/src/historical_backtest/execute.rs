@@ -316,11 +316,34 @@ pub fn preflight(
     {
         reasons.push("the requested period ends before it starts".into());
     }
-    let wants_l2 = sources.is_empty() || sources.iter().any(|source| source.contains("l2_capture"));
-    if !wants_l2 {
-        reasons.push(
-            "GDSM needs the CLOB L2 capture. Trade-only sources do not restore the book.".into(),
-        );
+    let source_class = crate::historical_backtest::v2_source::classify(sources);
+    let v2_only = matches!(
+        source_class,
+        Ok(crate::historical_backtest::v2_source::ReplaySource::V2Only)
+    );
+    match source_class {
+        Err(message) => reasons.push(message),
+        Ok(crate::historical_backtest::v2_source::ReplaySource::V2Only) => {
+            reasons.extend(crate::historical_backtest::v2_source::explain(
+                sources, markets, coverage,
+            ));
+        }
+        Ok(_) => {
+            let wants_l2 = sources.is_empty() || sources.iter().any(|source| source.contains("l2_capture"));
+            if !wants_l2 {
+                reasons.push(
+                    "GDSM needs the CLOB L2 capture. Trade-only sources do not restore the book.".into(),
+                );
+            }
+        }
+    }
+    if v2_only {
+        return Preflight {
+            ready: reasons.is_empty(),
+            reasons,
+            markets: markets.len(),
+            assumptions: assumptions(),
+        };
     }
     for market in markets {
         if let Err(err) = validate_market(market) {

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::engine::{
     buy_on_tick, dec, friction, max_second_leg_price, pair_ok, post_only_bid, Book, EngineState,
-    GdsmConfig, Inventory, InventoryPhase, Leg, MarketSnap, Regime,
+    GdsmConfig, Inventory, InventoryPhase, Leg, MarketSnap, Regime, SimMode,
 };
 
 fn zero() -> Decimal {
@@ -48,6 +48,8 @@ pub enum ResidualPolicy {
 pub enum ResidualAction {
     ContinueWaiting,
     QuoteSecondLeg,
+    /// Sell some or all of the unpaired first leg into the bid, including a justified loss.
+    SellFirstLeg,
     PartialUnwind,
     FullUnwind,
     RequireManualReview,
@@ -82,6 +84,20 @@ pub struct ResidualEvaluation {
     pub action: ResidualAction,
     pub rejection_reason: String,
     pub ts: i64,
+    /// `hold` | `sell` | `buy_second_leg`. Present on every evaluation, including holds.
+    #[serde(default)]
+    pub decision: String,
+    /// Why the other two actions were not taken.
+    #[serde(default)]
+    pub rejected: Vec<String>,
+    /// Fill-sim mode used as the management profile when `adaptive_unpaired` is on.
+    #[serde(default)]
+    pub sim_mode: String,
+    #[serde(default)]
+    pub sell_roi: Option<String>,
+    /// Hint for the next review. The paper tick still re-reads the book every cycle.
+    #[serde(default)]
+    pub next_review_secs: i64,
 }
 
 impl ResidualPolicy {
@@ -238,8 +254,20 @@ fn pair_preview(
 }
 
 /// Evaluate one residual market. Pure: does not mutate engine state.
+/// `sim` is the fill model. It also selects adaptive thresholds when
+/// `config.adaptive_unpaired` is set. Existing callers keep today's actions.
 pub fn evaluate(
     cfg: &GdsmConfig,
+    inv: &Inventory,
+    snap: Option<&MarketSnap>,
+    now: i64,
+) -> ResidualEvaluation {
+    evaluate_for(cfg, SimMode::Conservative, inv, snap, now)
+}
+
+pub fn evaluate_for(
+    cfg: &GdsmConfig,
+    sim: SimMode,
     inv: &Inventory,
     snap: Option<&MarketSnap>,
     now: i64,
@@ -371,7 +399,7 @@ pub fn evaluate(
         }
     }
 
-    ResidualEvaluation {
+    let mut ev = ResidualEvaluation {
         condition_id: inv.condition_id.clone(),
         event_group: inv.event_group.clone(),
         yes_shares: inv.yes_shares,
@@ -399,7 +427,282 @@ pub fn evaluate(
         action,
         rejection_reason: reason,
         ts: now,
+        decision: String::new(),
+        rejected: Vec::new(),
+        sim_mode: sim_label(sim).into(),
+        sell_roi: None,
+        next_review_secs: 0,
+    };
+    if cfg.adaptive_unpaired {
+        apply_adaptive(&mut ev, cfg, sim, inv, snap, now);
+    } else {
+        ev.decision = decision_label(ev.action).into();
     }
+    ev
+}
+
+fn sim_label(sim: SimMode) -> &'static str {
+    match sim {
+        SimMode::Conservative => "conservative",
+        SimMode::Optimistic => "optimistic",
+    }
+}
+
+fn decision_label(action: ResidualAction) -> &'static str {
+    match action {
+        ResidualAction::QuoteSecondLeg => "buy_second_leg",
+        ResidualAction::SellFirstLeg
+        | ResidualAction::PartialUnwind
+        | ResidualAction::FullUnwind => "sell",
+        ResidualAction::ContinueWaiting | ResidualAction::RequireManualReview => "hold",
+    }
+}
+
+struct AdaptiveLimits {
+    min_roi: Decimal,
+    min_pnl: Decimal,
+    loss_fraction: Decimal,
+    loss_horizon_secs: i64,
+    next_review_secs: i64,
+}
+
+fn adaptive_limits(sim: SimMode) -> AdaptiveLimits {
+    match sim {
+        SimMode::Optimistic => AdaptiveLimits {
+            min_roi: dec("0.04"),
+            min_pnl: dec("0.50"),
+            loss_fraction: dec("0.35"),
+            loss_horizon_secs: 14 * 86_400,
+            next_review_secs: 300,
+        },
+        SimMode::Conservative => AdaptiveLimits {
+            min_roi: dec("0.12"),
+            min_pnl: dec("2"),
+            loss_fraction: dec("0.55"),
+            loss_horizon_secs: 3 * 86_400,
+            next_review_secs: 900,
+        },
+    }
+}
+
+/// Shares the book can actually take, and the volume-weighted price.
+fn take_levels(levels: &[super::engine::Level], shares: Decimal, bids: bool) -> Option<(Decimal, Decimal)> {
+    if shares <= zero() {
+        return None;
+    }
+    let mut ranked = levels.to_vec();
+    if bids {
+        ranked.sort_by(|a, b| b.price.cmp(&a.price));
+    } else {
+        ranked.sort_by(|a, b| a.price.cmp(&b.price));
+    }
+    let mut left = shares;
+    let mut notional = zero();
+    let mut taken = zero();
+    for level in ranked {
+        if level.size <= zero() || level.price <= zero() {
+            continue;
+        }
+        let take = min_d(left, level.size);
+        notional += take * level.price;
+        taken += take;
+        left -= take;
+        if left <= dec("0.0000001") {
+            break;
+        }
+    }
+    if taken <= dec("0.0000001") {
+        return None;
+    }
+    Some((taken, notional / taken))
+}
+
+fn apply_adaptive(
+    ev: &mut ResidualEvaluation,
+    cfg: &GdsmConfig,
+    sim: SimMode,
+    inv: &Inventory,
+    snap: Option<&MarketSnap>,
+    now: i64,
+) {
+    let limits = adaptive_limits(sim);
+    ev.next_review_secs = limits.next_review_secs;
+    ev.sim_mode = sim_label(sim).into();
+    // The residual quote that ran before this overlay prices a capped bid.
+    // Pair cost and pair profit below must describe the ask the decision uses.
+    ev.estimated_pair_cost = None;
+    ev.expected_pair_profit = None;
+    let Some(heavy) = heavy_leg(inv) else {
+        ev.decision = "hold".into();
+        return;
+    };
+    let Some(snap) = snap else {
+        ev.action = ResidualAction::ContinueWaiting;
+        ev.rejection_reason = "market data unavailable; hold, no sell and no second-leg bid".into();
+        ev.rejected = vec![
+            "sell: no executable bid".into(),
+            "buy_second_leg: no executable ask".into(),
+        ];
+        ev.decision = "hold".into();
+        return;
+    };
+    if snap.book_ts + cfg.book_stale_secs < now {
+        ev.action = ResidualAction::ContinueWaiting;
+        ev.rejection_reason = "quotes are stale; hold until the book is fresh".into();
+        ev.rejected = vec![
+            "sell: stale bid".into(),
+            "buy_second_leg: stale ask".into(),
+        ];
+        ev.decision = "hold".into();
+        return;
+    }
+    let unpaired = inv.unpaired(heavy);
+    let avg = inv.avg(heavy);
+    let (own_book, other_book) = match heavy {
+        Leg::Yes => (&snap.yes, &snap.no),
+        Leg::No => (&snap.no, &snap.yes),
+    };
+    let sell = take_levels(&own_book.bids, unpaired, true);
+    let buy = take_levels(&other_book.asks, unpaired, false);
+
+    let mut sell_ok = false;
+    let mut sell_loss_ok = false;
+    let mut sell_pnl = None;
+    let mut sell_shares = zero();
+    let mut sell_reject = "sell: bid does not clear the profit rule or the loss rule".to_string();
+    if let Some((taken, vwap)) = sell {
+        let notional = vwap * taken;
+        let fee = fee_on(notional, cfg.fee_bps);
+        let pnl = notional - fee - taken * avg;
+        let cost = taken * avg;
+        let roi = if cost > zero() { pnl / cost } else { zero() };
+        sell_pnl = Some(pnl);
+        sell_shares = taken;
+        ev.sell_roi = Some(roi.to_string());
+        ev.estimated_unwind_proceeds = Some(notional - fee);
+        ev.estimated_unwind_pnl = Some(pnl);
+        ev.unwind_shares = taken;
+        if pnl >= limits.min_pnl && roi >= limits.min_roi {
+            sell_ok = true;
+            sell_reject = format!("sell available: pnl {pnl} roi {roi} on {taken} @ {vwap}");
+        } else {
+            let loss_frac = if pnl < zero() && cost > zero() {
+                (-pnl) / cost
+            } else {
+                zero()
+            };
+            let life = (snap.end_ts - now).max(0);
+            let second_blocked = match buy {
+                Some((b_taken, ask_vwap)) => {
+                    let (yes, no) = match heavy {
+                        Leg::Yes => (avg, ask_vwap),
+                        Leg::No => (ask_vwap, avg),
+                    };
+                    !pair_ok(cfg, yes, no) || b_taken <= zero()
+                }
+                None => true,
+            };
+            if loss_frac >= limits.loss_fraction
+                && life <= limits.loss_horizon_secs
+                && life > 0
+                && second_blocked
+            {
+                sell_loss_ok = true;
+                sell_reject = format!(
+                    "loss exit: fraction {loss_frac} with {life}s to resolution and no economic second leg"
+                );
+            } else {
+                sell_reject = format!(
+                    "sell rejected: pnl {pnl} roi {roi}; loss fraction {loss_frac}; {life}s to resolution"
+                );
+            }
+        }
+    } else {
+        sell_reject = "sell rejected: visible bid depth cannot take any of the position".into();
+    }
+
+    let mut buy_ok = false;
+    let mut buy_profit_per = None;
+    let mut buy_reject = "buy_second_leg: opposite ask is not inside pair economics".to_string();
+    if let Some((taken, ask_vwap)) = buy {
+        let (yes, no) = match heavy {
+            Leg::Yes => (avg, ask_vwap),
+            Leg::No => (ask_vwap, avg),
+        };
+        let all_in = yes + no + friction(cfg, yes, no);
+        let profit = taken * (one() - all_in);
+        ev.estimated_pair_cost = Some(all_in);
+        ev.expected_pair_profit = Some(profit);
+        if pair_ok(cfg, yes, no) {
+            buy_ok = true;
+            buy_profit_per = Some(one() - all_in);
+            buy_reject = format!("second leg available at {ask_vwap}; pair {all_in}");
+        } else {
+            buy_reject = format!(
+                "buy_second_leg rejected: pair cost {all_in} fails max_pair_cost {} or min edge {}",
+                cfg.max_pair_cost, cfg.min_net_edge
+            );
+        }
+    }
+
+    let sell_per = sell_pnl.map(|pnl| if sell_shares > zero() { pnl / sell_shares } else { zero() });
+    let choose_sell = (sell_ok || sell_loss_ok)
+        && (!buy_ok
+            || sell_loss_ok
+            || sell_per.unwrap_or(zero()) > buy_profit_per.unwrap_or(zero()));
+    // A profitable pair beats a profitable sale when the locked merge edge per share
+    // is at least as large. Conservative prefers the pair on a tie.
+    let choose_buy = buy_ok && !choose_sell;
+
+    if choose_buy {
+        ev.action = ResidualAction::QuoteSecondLeg;
+        ev.decision = "buy_second_leg".into();
+        ev.rejection_reason = buy_reject.clone();
+        ev.rejected = vec![sell_reject, "hold rejected: second leg is the better locked edge".into()];
+    } else if choose_sell {
+        ev.action = ResidualAction::SellFirstLeg;
+        ev.decision = "sell".into();
+        ev.rejection_reason = sell_reject.clone();
+        ev.rejected = vec![buy_reject, "hold rejected: exit is the better use of the position".into()];
+    } else {
+        ev.action = ResidualAction::ContinueWaiting;
+        ev.decision = "hold".into();
+        ev.rejection_reason = format!(
+            "hold: {sell_reject}. {buy_reject}. Age {}s is not a reason to trade.",
+            ev.residual_age_secs.unwrap_or(0)
+        );
+        ev.rejected = vec![sell_reject, buy_reject];
+    }
+}
+
+/// Persist a no-trade hold when the book cannot be used. Does not read bids or asks
+/// and does not choose a sell or a second-leg buy.
+pub fn record_untradable_hold(
+    state: &mut EngineState,
+    cfg: &GdsmConfig,
+    condition_id: &str,
+    sim: SimMode,
+    now: i64,
+    reason: &str,
+) {
+    let Some(inv) = state.markets.get(condition_id).cloned() else {
+        return;
+    };
+    if heavy_leg(&inv).is_none() {
+        return;
+    }
+    let mut ev = evaluate_for(cfg, sim, &inv, None, now);
+    ev.action = ResidualAction::ContinueWaiting;
+    ev.decision = "hold".into();
+    ev.rejection_reason = reason.to_string();
+    ev.rejected = vec![reason.to_string()];
+    ev.estimated_pair_cost = None;
+    ev.expected_pair_profit = None;
+    ev.expected_merge_proceeds = None;
+    ev.estimated_unwind_pnl = None;
+    ev.estimated_unwind_proceeds = None;
+    ev.sell_roi = None;
+    record_evaluation(state, ev);
 }
 
 pub fn record_evaluation(state: &mut EngineState, eval: ResidualEvaluation) {
@@ -650,5 +953,170 @@ mod tests {
         let vwap = bid_side_vwap(&book, dec("10")).unwrap();
         assert_eq!(vwap, dec("0.39"));
         assert!(bid_side_vwap(&book, dec("11")).is_none());
+    }
+
+    fn inv_yes(shares: &str, cost: &str, since: i64) -> Inventory {
+        let mut inv = Inventory::new("c1", "g", "title");
+        inv.yes_shares = dec(shares);
+        inv.yes_cost = dec(cost);
+        inv.unpaired_since = Some(since);
+        inv.first_fill_ts = Some(since);
+        inv.last_fill_ts = Some(since);
+        inv.phase = InventoryPhase::SecondLegCompletion;
+        inv
+    }
+
+    fn fresh(mut s: MarketSnap, now: i64, end: i64) -> MarketSnap {
+        s.book_ts = now;
+        s.end_ts = end;
+        s
+    }
+
+    #[test]
+    fn adaptive_off_does_not_sell_a_profitable_first_leg() {
+        let cfg = paper_10k();
+        assert!(!cfg.adaptive_unpaired);
+        let inv = inv_yes("100", "50", 1_000);
+        let s = fresh(snap("0.55", "0.56", "0.40", "0.70"), 2_000, 2_000 + 60 * 86_400);
+        let ev = evaluate_for(&cfg, SimMode::Optimistic, &inv, Some(&s), 2_000);
+        assert_ne!(ev.action, ResidualAction::SellFirstLeg);
+        assert_eq!(ev.decision, "buy_second_leg");
+    }
+
+    #[test]
+    fn optimistic_takes_a_smaller_profit_than_conservative() {
+        let mut cfg = paper_10k();
+        cfg.adaptive_unpaired = true;
+        let inv = inv_yes("100", "50", 1_000);
+        let now = 2_000;
+        let s = fresh(snap("0.55", "0.56", "0.40", "0.70"), now, now + 60 * 86_400);
+        let opt = evaluate_for(&cfg, SimMode::Optimistic, &inv, Some(&s), now);
+        let con = evaluate_for(&cfg, SimMode::Conservative, &inv, Some(&s), now);
+        assert_eq!(opt.action, ResidualAction::SellFirstLeg, "{}", opt.rejection_reason);
+        assert_eq!(opt.decision, "sell");
+        assert_eq!(con.action, ResidualAction::ContinueWaiting, "{}", con.rejection_reason);
+        assert_eq!(con.decision, "hold");
+        assert!(con.rejected.iter().any(|r| r.starts_with("sell rejected")));
+    }
+
+    #[test]
+    fn both_modes_buy_the_second_leg_inside_the_pair_ceiling() {
+        let mut cfg = paper_10k();
+        cfg.adaptive_unpaired = true;
+        let inv = inv_yes("100", "50", 1_000);
+        let now = 2_000;
+        let s = fresh(snap("0.52", "0.53", "0.40", "0.44"), now, now + 60 * 86_400);
+        for sim in [SimMode::Optimistic, SimMode::Conservative] {
+            let ev = evaluate_for(&cfg, sim, &inv, Some(&s), now);
+            assert_eq!(ev.action, ResidualAction::QuoteSecondLeg, "{:?} {}", sim, ev.rejection_reason);
+            assert_eq!(ev.decision, "buy_second_leg");
+            assert!(ev.estimated_pair_cost.unwrap() <= cfg.max_pair_cost);
+        }
+    }
+
+    #[test]
+    fn a_rich_bid_beats_a_thin_pair() {
+        let mut cfg = paper_10k();
+        cfg.adaptive_unpaired = true;
+        let inv = inv_yes("100", "50", 1_000);
+        let now = 2_000;
+        let s = fresh(snap("0.70", "0.71", "0.20", "0.44"), now, now + 60 * 86_400);
+        let ev = evaluate_for(&cfg, SimMode::Conservative, &inv, Some(&s), now);
+        assert_eq!(ev.action, ResidualAction::SellFirstLeg, "{}", ev.rejection_reason);
+    }
+
+    #[test]
+    fn expensive_second_leg_is_not_bought_and_a_modest_loss_is_held() {
+        let mut cfg = paper_10k();
+        cfg.adaptive_unpaired = true;
+        let inv = inv_yes("100", "50", 1_000);
+        let now = 1_000 + 3 * 86_400;
+        let s = fresh(snap("0.42", "0.43", "0.55", "0.70"), now, now + 60 * 86_400);
+        for sim in [SimMode::Optimistic, SimMode::Conservative] {
+            let ev = evaluate_for(&cfg, sim, &inv, Some(&s), now);
+            assert_eq!(ev.decision, "hold", "{:?} {}", sim, ev.rejection_reason);
+            assert!(ev.estimated_pair_cost.unwrap() > dec("1"));
+            assert_eq!(ev.expected_pair_profit, Some(dec("-20")));
+        }
+    }
+
+    #[test]
+    fn pair_profit_matches_all_in_for_profit_breakeven_and_loss() {
+        let inv = inv_yes("100", "50", 1_000);
+        let now = 2_000;
+        let mut cfg = paper_10k();
+        cfg.adaptive_unpaired = true;
+        let profit = fresh(snap("0.52", "0.53", "0.40", "0.44"), now, now + 60 * 86_400);
+        let ev = evaluate_for(&cfg, SimMode::Conservative, &inv, Some(&profit), now);
+        assert_eq!(ev.estimated_pair_cost, Some(dec("0.94")));
+        assert_eq!(ev.expected_pair_profit, Some(dec("6")));
+
+        let even = fresh(snap("0.48", "0.52", "0.46", "0.50"), now, now + 60 * 86_400);
+        let ev = evaluate_for(&cfg, SimMode::Conservative, &inv, Some(&even), now);
+        assert_eq!(ev.estimated_pair_cost, Some(dec("1.00")));
+        assert_eq!(ev.expected_pair_profit, Some(Decimal::ZERO));
+        assert_eq!(ev.decision, "hold");
+
+        cfg.fee_bps = 100;
+        let charged = fresh(snap("0.52", "0.53", "0.40", "0.44"), now, now + 60 * 86_400);
+        let ev = evaluate_for(&cfg, SimMode::Conservative, &inv, Some(&charged), now);
+        assert_eq!(ev.estimated_pair_cost, Some(dec("0.9494")));
+        assert_eq!(ev.expected_pair_profit, Some(dec("5.06")));
+        assert!(ev.expected_pair_profit.unwrap() < dec("6"));
+    }
+
+    #[test]
+    fn optimistic_exits_a_broken_position_sooner_than_conservative() {
+        let mut cfg = paper_10k();
+        cfg.adaptive_unpaired = true;
+        let inv = inv_yes("100", "50", 1_000);
+        let now = 5_000;
+        let s = fresh(snap("0.30", "0.31", "0.65", "0.80"), now, now + 10 * 86_400);
+        let opt = evaluate_for(&cfg, SimMode::Optimistic, &inv, Some(&s), now);
+        let con = evaluate_for(&cfg, SimMode::Conservative, &inv, Some(&s), now);
+        assert_eq!(opt.action, ResidualAction::SellFirstLeg, "{}", opt.rejection_reason);
+        assert_eq!(con.decision, "hold", "{}", con.rejection_reason);
+    }
+
+    #[test]
+    fn weeks_of_holding_do_not_force_a_trade() {
+        let mut cfg = paper_10k();
+        cfg.adaptive_unpaired = true;
+        let since = 1_000;
+        let now = since + 40 * 86_400;
+        let inv = inv_yes("100", "50", since);
+        let s = fresh(snap("0.50", "0.51", "0.45", "0.55"), now, now + 50 * 86_400);
+        for sim in [SimMode::Optimistic, SimMode::Conservative] {
+            let ev = evaluate_for(&cfg, sim, &inv, Some(&s), now);
+            assert_eq!(ev.decision, "hold", "{:?} {}", sim, ev.rejection_reason);
+            assert!(ev.rejection_reason.contains("not a reason to trade"));
+        }
+    }
+
+    #[test]
+    fn stale_quotes_hold_even_when_the_bid_looks_profitable() {
+        let mut cfg = paper_10k();
+        cfg.adaptive_unpaired = true;
+        let inv = inv_yes("100", "50", 1_000);
+        let mut s = snap("0.80", "0.81", "0.10", "0.20");
+        s.book_ts = 0;
+        s.end_ts = 100_000;
+        let ev = evaluate_for(&cfg, SimMode::Optimistic, &inv, Some(&s), 100);
+        assert_eq!(ev.decision, "hold");
+        assert!(ev.rejection_reason.contains("stale"));
+    }
+
+    #[test]
+    fn a_decision_round_trips_through_json() {
+        let mut cfg = paper_10k();
+        cfg.adaptive_unpaired = true;
+        let inv = inv_yes("100", "50", 1_000);
+        let now = 2_000;
+        let s = fresh(snap("0.55", "0.56", "0.40", "0.70"), now, now + 60 * 86_400);
+        let ev = evaluate_for(&cfg, SimMode::Optimistic, &inv, Some(&s), now);
+        let raw = serde_json::to_value(&ev).unwrap();
+        let back: ResidualEvaluation = serde_json::from_value(raw).unwrap();
+        assert_eq!(back.decision, "sell");
+        assert_eq!(back.action, ResidualAction::SellFirstLeg);
     }
 }

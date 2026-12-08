@@ -290,7 +290,7 @@ fn scenario_timeout_wait_not_liquidation() {
     );
     assert_eq!(
         state.markets[NETANYAHU_CID].phase,
-        InventoryPhase::ResidualWaiting
+        InventoryPhase::SecondLegCompletion
     );
     assert!(state.orders.iter().all(|o| o.side != OrderSide::Sell));
 }

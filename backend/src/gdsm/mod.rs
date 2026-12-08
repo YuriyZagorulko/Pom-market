@@ -2,8 +2,15 @@
 //! Decision, inventory, and merge math live here and are shared by the
 //! paper runtime and by replay. Nothing in this module sends a live order.
 
+/// Identifies the per-market stale-book build. The worker logs this at startup.
+pub const STALE_ISOLATION_REVISION: &str = "gdsm-stale-isolation-v1";
+
 mod analytics;
 mod audit;
+#[cfg(test)]
+mod adaptive_integration;
+#[cfg(test)]
+mod stale_isolation;
 mod engine;
 mod execution;
 mod feasibility;
@@ -25,10 +32,12 @@ pub use audit::{
 };
 pub use engine::{
     friction, max_second_leg_price, normalize_engine_after_load, pair_ok, paper_10k, post_only_bid,
-    reconcile_duplicates_after_load, release_orders, replay, resting_pair_economics, screen_market,
+    reconcile_duplicates_after_load, release_orders, release_orders_for_market, replay,
+    resting_pair_economics, screen_market,
     screen_market_checks, screen_meta, step, Aggressor, Book, EngineState, FillQuality, FillRecord,
     GdsmConfig, Inventory, InventoryPhase, Leg, Level, MarketSnap, OrderSide, OrderStatus, Print,
     QuoteMode, Regime, RestingOrder, RestingPairEconomics, SelectionMode, SimMode, StepInput,
+    TimeInForce,
     StepReport,
 };
 pub use engine::{OrderEvent, MAX_FIRST_LEG_PASSIVE_TICKS};
@@ -61,7 +70,9 @@ pub use store::{
     finish_selection_scan, get_archived_strategy, get_selection_status, get_strategy,
     insert_selection_decision, list_admin, list_archived_strategies, list_strategies,
     load_engine_view, load_selection_context, patch_strategy, refresh_universe_metadata_worker,
-    remove_market, remove_market_worker, running_ids_sql, selection_run_owns_lock, set_status,
-    try_begin_selection_scan, ArchivedStrategySummary, CreateGdsm, ListedMarket, PatchGdsm,
+    launch_three_market_paper, recover_orphaned_selection_scans, remove_market,
+    remove_market_worker, running_ids_sql,
+    selection_run_owns_lock, set_status, try_begin_selection_scan, ArchivedStrategySummary,
+    CreateGdsm, ListedMarket, PatchGdsm,
     Persisted, SelectionLifecycleState, StrategyRow,
 };

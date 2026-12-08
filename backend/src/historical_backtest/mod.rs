@@ -14,6 +14,7 @@ mod replay_integrity;
 mod segment_stream;
 mod store;
 mod streaming;
+mod v2_source;
 
 pub use catalog::{
     list_sorted_parquet_paths_for_filter, load_catalog, refresh_catalog,
@@ -35,6 +36,7 @@ pub use merge_fanin::{
     FanInPrepListener, FanInPrepSnapshot, CANCELLED_MSG as REPLAY_PREP_CANCELLED,
 };
 pub use merge_stats::{reset_merge_stats, snapshot_merge_stats};
+pub use v2_source::{classify, run_gdsm_v2, v2_root, ReplaySource};
 pub use replay::{
     load_events, load_segment_events, sort_events, visible_book, EventFilter, ReplayEvent,
     ReplayKind,

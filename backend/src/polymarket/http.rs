@@ -9,6 +9,12 @@ use super::{parse_activity_cashflows, parse_activity_payload, parse_order_book, 
 use crate::engine::OrderBook;
 use crate::security::redact;
 
+#[derive(Clone, Debug)]
+pub struct BookFetch {
+    pub book: OrderBook,
+    pub timestamp_secs: Option<i64>,
+}
+
 #[derive(Clone)]
 pub struct PublicClient {
     http: reqwest::Client,
@@ -88,6 +94,12 @@ impl PublicClient {
     }
 
     pub async fn order_book(&self, token_id: &str) -> Result<OrderBook, String> {
+        Ok(self.order_book_with_time(token_id).await?.book)
+    }
+
+    /// Book plus the venue timestamp. `timestamp_secs` is `None` when the payload
+    /// has no usable clock. Callers must not replace that with the local time.
+    pub async fn order_book_with_time(&self, token_id: &str) -> Result<BookFetch, String> {
         let url = format!("{}/book", self.clob.trim_end_matches('/'));
         let response = self
             .http
@@ -100,7 +112,11 @@ impl PublicClient {
             return Err(format!("order book HTTP {}", response.status()));
         }
         let body: Value = response.json().await.map_err(|e| redact(&e.to_string()))?;
-        parse_order_book(&body).ok_or_else(|| "order book response was not usable".into())
+        let book = parse_order_book(&body).ok_or_else(|| "order book response was not usable".to_string())?;
+        Ok(BookFetch {
+            timestamp_secs: super::parse::book_timestamp_secs(&body),
+            book,
+        })
     }
 
     pub async fn fee_schedule(&self, token_id: &str) -> Option<crate::engine::FeeSchedule> {

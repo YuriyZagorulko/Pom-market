@@ -11,6 +11,7 @@ on:
   pull_request:
     paths:
       - "backend/**"
+      - "prototype/capture-v2/**"
       - "docker/backend.Dockerfile"
       - "docker/backend-prebuilt.Dockerfile"
       - "scripts/deploy/**"
@@ -229,6 +230,9 @@ jobs:
         # No database required: catalog validation, streaming merge, progress and the
         # integrity scan/gate tests all run against temp directories.
         run: cargo test --locked --lib --manifest-path backend/Cargo.toml
+      - name: Run Capture V2 tests
+        # Temp directories only. One thread avoids the test harness fork/flock window.
+        run: cargo test --locked --manifest-path prototype/capture-v2/Cargo.toml -- --test-threads=1
 
   gdsm-db-validation:
     name: GDSM DB validation

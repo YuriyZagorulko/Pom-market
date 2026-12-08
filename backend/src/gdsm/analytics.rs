@@ -392,8 +392,72 @@ pub fn live_buy_remaining(state: &EngineState, condition_id: &str, leg: Leg) -> 
         .sum()
 }
 
+/// Overlay the last persisted marks onto a performance snapshot.
+///
+/// Missing or `unavailable` marks stay missing. This does not invent a mid,
+/// bid, or last-trade substitute. `marks_unavailable` is true only when some
+/// share-bearing position lacks a complete stored mid or executable bid.
+pub fn apply_persisted_marks(state: &EngineState, perf: &mut PerformanceSnapshot) {
+    let eps = dec("0.0000001");
+    let mut any = false;
+    let mut mid_ok = true;
+    let mut exe_ok = true;
+    let mut mid_sum = zero();
+    let mut exe_sum = zero();
+    let mut unwind_sum = zero();
+    for inv in state.markets.values() {
+        if inv.yes_shares + inv.no_shares <= eps {
+            continue;
+        }
+        any = true;
+        let Some(mark) = state.marks.get(&inv.condition_id) else {
+            mid_ok = false;
+            exe_ok = false;
+            continue;
+        };
+        if mark.unavailable {
+            mid_ok = false;
+            exe_ok = false;
+            continue;
+        }
+        match mark.mid_value {
+            Some(v) => mid_sum += v,
+            None => mid_ok = false,
+        }
+        match mark.executable_bid_value {
+            Some(v) => exe_sum += v,
+            None => exe_ok = false,
+        }
+        if let Some(v) = mark.unwind_proceeds_after_fees {
+            unwind_sum += v;
+        }
+    }
+    if !any {
+        perf.marks_unavailable = false;
+        perf.unrealized_mid = None;
+        perf.unrealized_executable = None;
+        perf.net_pnl_mid = None;
+        perf.net_pnl_executable = None;
+        perf.mark_to_market_mid = None;
+        perf.executable_liquidation = None;
+        perf.unwind_proceeds = None;
+        return;
+    }
+    perf.marks_unavailable = !mid_ok || !exe_ok;
+    perf.mark_to_market_mid = mid_ok.then_some(mid_sum);
+    perf.executable_liquidation = exe_ok.then_some(exe_sum);
+    perf.unwind_proceeds = exe_ok.then_some(unwind_sum);
+    perf.unrealized_mid = mid_ok.then_some(mid_sum - state.capital.invested);
+    perf.unrealized_executable = exe_ok.then_some(exe_sum - state.capital.invested);
+    perf.net_pnl_mid = perf.unrealized_mid.map(|u| state.capital.realized + u);
+    perf.net_pnl_executable = perf
+        .unrealized_executable
+        .map(|u| state.capital.realized + u);
+}
+
 pub fn operator_view(state: &EngineState, cfg: &GdsmConfig, now: i64) -> serde_json::Value {
-    let perf = snapshot(state, cfg, &[], now);
+    let mut perf = snapshot(state, cfg, &[], now);
+    apply_persisted_marks(state, &mut perf);
     let markets: Vec<serde_json::Value> = state
         .markets
         .values()
@@ -539,5 +603,58 @@ mod tests {
         let snap = snapshot(&state, &cfg, &[], 50);
         assert!(snap.unrealized_executable.is_none());
         assert!(snap.marks_unavailable);
+    }
+
+    #[test]
+    fn operator_view_uses_persisted_marks_instead_of_an_empty_book() {
+        let cfg = paper_10k();
+        let mut state = EngineState::new(dec("10000"));
+        let mut inv = Inventory::new("c1", "g", "t");
+        inv.yes_shares = dec("20");
+        inv.yes_cost = dec("13.8");
+        state.capital.invested = dec("13.8");
+        state.capital.available = dec("9986.2");
+        state.markets.insert("c1".into(), inv);
+        state.marks.insert(
+            "c1".into(),
+            MarketMark {
+                mid_value: Some(dec("14")),
+                executable_bid_value: Some(dec("13")),
+                unwind_proceeds_after_fees: Some(dec("12.5")),
+                unavailable: false,
+                ts: 50,
+            },
+        );
+        let view = operator_view(&state, &cfg, 60);
+        let perf = &view["performance"];
+        assert_eq!(perf["marks_unavailable"], false);
+        assert_eq!(perf["unrealized_mid"], serde_json::json!("0.2"));
+        assert_eq!(perf["unrealized_executable"], serde_json::json!("-0.8"));
+        assert_eq!(perf["invested_cost_basis"], serde_json::json!("13.8"));
+    }
+
+    #[test]
+    fn operator_view_keeps_marks_unavailable_when_the_stored_mark_is() {
+        let cfg = paper_10k();
+        let mut state = EngineState::new(dec("10000"));
+        let mut inv = Inventory::new("c1", "g", "t");
+        inv.yes_shares = dec("20");
+        inv.yes_cost = dec("13.8");
+        state.capital.invested = dec("13.8");
+        state.markets.insert("c1".into(), inv);
+        state.marks.insert(
+            "c1".into(),
+            MarketMark {
+                mid_value: None,
+                executable_bid_value: None,
+                unwind_proceeds_after_fees: None,
+                unavailable: true,
+                ts: 50,
+            },
+        );
+        let view = operator_view(&state, &cfg, 60);
+        assert_eq!(view["performance"]["marks_unavailable"], true);
+        assert!(view["performance"]["unrealized_mid"].is_null());
+        assert!(view["performance"]["unrealized_executable"].is_null());
     }
 }

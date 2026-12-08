@@ -1,6 +1,8 @@
 //! Persistence for GDSM. The engine JSON is the accounting source of truth.
 //! Capital columns are a projection of that state. Copy-strategy ledgers are not touched.
 
+use std::collections::BTreeSet;
+
 use chrono::Utc;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -11,7 +13,8 @@ use uuid::Uuid;
 use crate::db::begin_as;
 
 use super::engine::{
-    normalize_engine_after_load, paper_10k, release_orders, replay, screen_meta, step, EngineState,
+    normalize_engine_after_load, paper_10k, release_orders, release_orders_for_market, replay,
+    screen_meta, step, EngineState,
     GdsmConfig, MarketSnap, QuoteMode, SelectionMode, SimMode, StepInput, StepReport,
 };
 
@@ -449,6 +452,7 @@ fn selection_lifecycle_ready_for_immediate_scan() -> SelectionLifecycleState {
         last_scan_at: None,
         last_run_id: None,
         consecutive_failures: 0,
+        ..SelectionLifecycleState::default()
     }
 }
 
@@ -574,14 +578,30 @@ pub async fn remove_market(
         .await
         .map_err(|e| e.to_string())?;
     let mut persisted = lock_state(&mut tx, user_id, id).await?;
-    let before = persisted.universe.len();
+    let present = persisted
+        .universe
+        .iter()
+        .any(|market| market.condition_id == condition_id);
+    let live = persisted
+        .engine
+        .orders
+        .iter()
+        .any(|order| order.live() && order.condition_id == condition_id);
+    if !present && !live {
+        return Ok(());
+    }
     persisted
         .universe
-        .retain(|m| m.condition_id != condition_id);
-    if persisted.universe.len() == before {
-        return Err("market not on this strategy".into());
+        .retain(|market| market.condition_id != condition_id);
+    if let Err(err) = release_orders_for_market(&mut persisted.engine, condition_id) {
+        tracing::warn!(
+            strategy = %id,
+            market = %condition_id,
+            error = %err,
+            "gdsm market removal rolled back; orders were not cancelled"
+        );
+        return Err(err);
     }
-    release_orders(&mut persisted.engine);
     let status = current_status(&mut tx, id).await?;
     save_locked(&mut tx, user_id, id, &persisted, &status).await?;
     tx.commit().await.map_err(|e| e.to_string())?;
@@ -797,6 +817,12 @@ async fn save_locked(
     status: &str,
 ) -> Result<(), String> {
     let cap = &persisted.engine.capital;
+    if !cap.identity_ok() {
+        return Err(
+            "cash identity failed: bankroll + realized must equal available + reserved + invested"
+                .into(),
+        );
+    }
     let state = serde_json::to_value(persisted).map_err(|e| e.to_string())?;
     sqlx::query(
         "UPDATE gdsm_strategies SET
@@ -982,6 +1008,165 @@ pub async fn delete_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<(
     Ok(())
 }
 
+/// Restore one soft-deleted paper strategy and start it with the verified markets.
+/// Capital, fills, and historical orders are not rewritten. An empty book of orders
+/// and a flat inventory are required, so this cannot paper over an open position.
+pub async fn launch_three_market_paper(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+    markets: &[ListedMarket],
+) -> Result<(), String> {
+    if markets.len() != 3 {
+        return Err("three distinct markets are required".into());
+    }
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_tokens = BTreeSet::new();
+    for market in markets {
+        if !seen_ids.insert(market.condition_id.clone()) {
+            return Err("duplicate market".into());
+        }
+        if market.yes_token.is_empty()
+            || market.no_token.is_empty()
+            || market.yes_token == market.no_token
+            || !seen_tokens.insert(market.yes_token.clone())
+            || !seen_tokens.insert(market.no_token.clone())
+        {
+            return Err("yes and no token ids must be distinct".into());
+        }
+    }
+
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
+    let row: Option<(
+        String,
+        Option<chrono::DateTime<Utc>>,
+        Decimal,
+        Decimal,
+        Decimal,
+        Decimal,
+        Decimal,
+        String,
+        String,
+        Value,
+        Value,
+    )> = sqlx::query_as(
+        "SELECT g.status, g.deleted_at, g.bankroll_usd, g.available_cash_usd, g.reserved_cash_usd,
+                g.invested_capital_usd, g.realized_pnl_usd, a.account_type, a.operating_mode,
+                g.config, g.engine_state
+         FROM gdsm_strategies g
+         JOIN trading_accounts a ON a.id = g.trading_account_id AND a.user_id = g.user_id
+         WHERE g.id = $1 AND g.user_id = $2
+         FOR UPDATE OF g",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((
+        status,
+        _deleted_at,
+        bankroll,
+        available,
+        reserved,
+        invested,
+        realized,
+        account_type,
+        operating_mode,
+        cfg_json,
+        state_json,
+    )) = row
+    else {
+        return Err("strategy not found".into());
+    };
+    if account_type != "paper" || operating_mode != "paper_trading" {
+        return Err("strategy account is not paper".into());
+    }
+    if status != "stopped" {
+        return Err(format!("strategy status is {status}"));
+    }
+    let cfg: GdsmConfig = serde_json::from_value(cfg_json).map_err(|e| e.to_string())?;
+    let mut persisted = persisted_from_json(state_json)?;
+    let cap = &persisted.engine.capital;
+    if !cap.identity_ok()
+        || !same_money(cap.bankroll, bankroll)
+        || !same_money(cap.available, available)
+        || !same_money(cap.reserved, reserved)
+        || !same_money(cap.invested, invested)
+        || !same_money(cap.realized, realized)
+    {
+        return Err("strategy accounting does not match the stored columns".into());
+    }
+    if !persisted.universe.is_empty()
+        || !persisted.engine.orders.is_empty()
+        || !persisted.engine.fills.is_empty()
+        || persisted.engine.markets.values().any(|inv| {
+            inv.yes_shares.abs() > Decimal::new(1, 7) || inv.no_shares.abs() > Decimal::new(1, 7)
+        })
+    {
+        return Err("strategy already has markets, orders, or inventory".into());
+    }
+    let now = Utc::now().timestamp();
+    for market in markets {
+        screen_meta(
+            &market.condition_id,
+            &market.tags,
+            market.neg_risk,
+            market.closed,
+            false,
+            true,
+            market.end_ts,
+            &cfg,
+            now,
+        )?;
+        persisted.universe.push(market.clone());
+    }
+    sqlx::query(
+        "UPDATE gdsm_strategies SET deleted_at = NULL, updated_at = now() WHERE id = $1 AND user_id = $2",
+    )
+    .bind(id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    save_locked(&mut tx, user_id, id, &persisted, "running").await?;
+    if cfg.selection_mode == SelectionMode::Automatic {
+        let lc = serde_json::to_value(selection_lifecycle_ready_for_immediate_scan())
+            .map_err(|e| e.to_string())?;
+        sqlx::query(
+            "UPDATE gdsm_strategies SET selection_lifecycle = $3, updated_at = now() WHERE id = $1 AND user_id = $2",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(lc)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    let ids: Vec<&str> = markets.iter().map(|m| m.condition_id.as_str()).collect();
+    insert_journal(
+        &mut tx,
+        user_id,
+        id,
+        "launched",
+        &format!("launch:{id}"),
+        json!({
+            "paper": true,
+            "markets": ids,
+            "reason": "three markets qualified"
+        }),
+    )
+    .await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn same_money(left: Decimal, right: Decimal) -> bool {
+    (left - right).abs() <= Decimal::new(1, 7)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SelectionLifecycleState {
     #[serde(default)]
@@ -994,6 +1179,20 @@ pub struct SelectionLifecycleState {
     pub last_run_id: Option<Uuid>,
     #[serde(default)]
     pub consecutive_failures: u32,
+    /// Initial readiness milestone. Set once three distinct markets have been admitted.
+    /// It does not stop later admissions.
+    #[serde(default)]
+    pub initial_three_complete: bool,
+    #[serde(default)]
+    pub admitted_count: u32,
+    #[serde(default)]
+    pub first_leg_order_count: u32,
+    #[serde(default)]
+    pub fill_market_count: u32,
+    #[serde(default)]
+    pub rejected_before_entry: u32,
+    #[serde(default)]
+    pub removed_from_eligibility: u32,
 }
 
 pub async fn peek_selection_interval(
@@ -1155,6 +1354,66 @@ pub async fn selection_run_owns_lock(
     Ok(lifecycle.scan_in_progress && lifecycle.last_run_id == Some(run_id))
 }
 
+/// A scan lives only in the worker process. After a restart the database row is still
+/// `running`, and the next process would otherwise wait out the stale window.
+pub fn release_orphaned_scan(lifecycle: &mut SelectionLifecycleState) -> bool {
+    if !lifecycle.scan_in_progress {
+        return false;
+    }
+    lifecycle.scan_in_progress = false;
+    lifecycle.scan_started_at = None;
+    lifecycle.consecutive_failures = lifecycle.consecutive_failures.saturating_add(1);
+    true
+}
+
+pub async fn recover_orphaned_selection_scans(pool: &PgPool) -> Result<u64, String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<(Uuid, Value)> = sqlx::query_as(
+        "SELECT id, selection_lifecycle FROM gdsm_strategies
+         WHERE deleted_at IS NULL
+           AND COALESCE(selection_lifecycle->>'scan_in_progress', 'false') = 'true'
+         FOR UPDATE",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut recovered = 0u64;
+    for (id, raw) in rows {
+        let mut lifecycle: SelectionLifecycleState =
+            serde_json::from_value(raw).unwrap_or_default();
+        let run_id = lifecycle.last_run_id;
+        if !release_orphaned_scan(&mut lifecycle) {
+            continue;
+        }
+        if let Some(run_id) = run_id {
+            sqlx::query(
+                "UPDATE gdsm_selection_runs
+                 SET status = 'failed', finished_at = now(), error = $2
+                 WHERE id = $1 AND status = 'running'",
+            )
+            .bind(run_id)
+            .bind("worker restarted before the scan finished")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        let value = serde_json::to_value(&lifecycle).map_err(|e| e.to_string())?;
+        sqlx::query(
+            "UPDATE gdsm_strategies SET selection_lifecycle = $2, updated_at = now() WHERE id = $1",
+        )
+        .bind(id)
+        .bind(value)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        recovered += 1;
+    }
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(recovered)
+}
+
 pub async fn finish_selection_scan(
     pool: &PgPool,
     strategy_id: Uuid,
@@ -1173,7 +1432,7 @@ pub async fn finish_selection_scan(
     )
     .bind(run_id)
     .bind(status)
-    .bind(stats)
+    .bind(&stats)
     .bind(error.as_deref())
     .execute(&mut *tx)
     .await
@@ -1199,6 +1458,28 @@ pub async fn finish_selection_scan(
         lifecycle.consecutive_failures = lifecycle.consecutive_failures.saturating_add(1);
     } else if status == "completed" {
         lifecycle.consecutive_failures = 0;
+    }
+    if let Some(milestone) = stats.get("admission_milestone") {
+        if milestone.get("initial_three_complete").and_then(|v| v.as_bool()) == Some(true) {
+            lifecycle.initial_three_complete = true;
+        }
+        if let Some(n) = milestone.get("admitted").and_then(|v| v.as_u64()) {
+            lifecycle.admitted_count = n.min(u32::MAX as u64) as u32;
+        }
+        if let Some(n) = milestone.get("first_leg_orders").and_then(|v| v.as_u64()) {
+            lifecycle.first_leg_order_count = n.min(u32::MAX as u64) as u32;
+        }
+        if let Some(n) = milestone.get("fills").and_then(|v| v.as_u64()) {
+            lifecycle.fill_market_count = n.min(u32::MAX as u64) as u32;
+        }
+        if let Some(n) = milestone.get("rejected_before_entry").and_then(|v| v.as_u64()) {
+            lifecycle.rejected_before_entry = n.min(u32::MAX as u64) as u32;
+        }
+        if let Some(n) = milestone.get("removed").and_then(|v| v.as_u64()) {
+            let added = n.min(u32::MAX as u64) as u32;
+            lifecycle.removed_from_eligibility =
+                lifecycle.removed_from_eligibility.saturating_add(added);
+        }
     }
     let lifecycle_val = serde_json::to_value(&lifecycle).map_err(|e| e.to_string())?;
     sqlx::query(
@@ -1353,7 +1634,7 @@ pub async fn remove_market_worker(
     if persisted.universe.len() == before {
         return Err("market not on this strategy".into());
     }
-    release_orders(&mut persisted.engine);
+    release_orders_for_market(&mut persisted.engine, condition_id)?;
     save_locked(&mut tx, owner, id, &persisted, &status).await?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(())
@@ -1518,7 +1799,26 @@ pub async fn get_selection_status(pool: &PgPool, user_id: Uuid, id: Uuid) -> Res
 
 #[cfg(test)]
 mod paper_status_tests {
-    use super::{paper_start_transition, paper_stop_transition};
+    use super::{paper_start_transition, paper_stop_transition, release_orphaned_scan, SelectionLifecycleState};
+
+    #[test]
+    fn a_restart_releases_an_orphaned_scan_without_moving_the_scan_clock() {
+        let last = chrono::Utc::now();
+        let mut lifecycle = SelectionLifecycleState {
+            scan_in_progress: true,
+            scan_started_at: Some(last),
+            last_scan_at: Some(last),
+            last_run_id: None,
+            consecutive_failures: 1,
+            ..SelectionLifecycleState::default()
+        };
+        assert!(release_orphaned_scan(&mut lifecycle));
+        assert!(!lifecycle.scan_in_progress);
+        assert!(lifecycle.scan_started_at.is_none());
+        assert_eq!(lifecycle.last_scan_at, Some(last));
+        assert_eq!(lifecycle.consecutive_failures, 2);
+        assert!(!release_orphaned_scan(&mut lifecycle));
+    }
     use crate::gdsm::SelectionMode;
 
     #[test]

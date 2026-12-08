@@ -7,9 +7,10 @@ use std::time::Duration;
 use chrono::Utc;
 use pommarket::clob_capture::{
     close_open_gaps, close_session, desired_tokens, health, insert_gap, insert_segment,
-    interrupt_capturing, open_session, reconcile_capture, run_drive, set_settings, settings,
-    sync_subscriptions, update_segment, write_health, DriveEvent, DriveOptions, DriveReport,
-    Health, PartRecord, Progress, SegmentWrite, SCHEMA_VERSION,
+    interrupt_capturing, load_capture_v2_tokens, open_session, reconcile_capture, run_drive,
+    set_settings, settings, subscription_should_restart, sync_subscriptions, update_segment,
+    write_health, DriveEvent, DriveOptions, DriveReport, Health, PartRecord, Progress,
+    SegmentWrite, TokenLoad, SCHEMA_VERSION,
 };
 use pommarket::db::{begin_as, connect, migrate};
 use pommarket::db_resilience::{is_transient_anyhow, PoolConnectOptions, ResilientDbPool};
@@ -72,6 +73,14 @@ async fn main() -> anyhow::Result<()> {
         _ => {}
     }
     let cache = pommarket::clob_capture::resolve_capture_dir(None).map_err(anyhow::Error::msg)?;
+    if std::env::var("CAPTURE_RECORDER").unwrap_or_default() == "v2" {
+        let cfg = pommarket::config::Config::from_env()?;
+        pommarket::init_tracing(&cfg.log_format);
+        // Same HDD check as the V1 recorder. This branch does not migrate and
+        // does not delete or rewrite the V1 tree. The store is cache/v2.
+        pommarket::clob_capture::resolve_capture_dir(Some(&cache)).map_err(anyhow::Error::msg)?;
+        return run_capture_v2(cache, cfg).await;
+    }
     let cfg = pommarket::config::Config::from_env()?;
     pommarket::init_tracing(&cfg.log_format);
     if std::env::var("POM_SKIP_STARTUP_MIGRATION").unwrap_or_default() != "true" {
@@ -687,6 +696,194 @@ async fn run_archive_command(command: &str) -> anyhow::Result<()> {
         }
         _ => unreachable!("archive command is matched before this call"),
     }
+}
+
+async fn run_capture_v2(
+    cache: PathBuf,
+    cfg: pommarket::config::Config,
+) -> anyhow::Result<()> {
+    let explicit: Vec<String> = std::env::var("CAPTURE_V2_TOKENS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect();
+    let db = if explicit.is_empty() {
+        if std::env::var("POM_SKIP_STARTUP_MIGRATION").unwrap_or_default() != "true" {
+            migrate(&cfg.migration_database_url).await?;
+        }
+        let db = Arc::new(
+            ResilientDbPool::bootstrap(
+                cfg.worker_database_url.clone(),
+                PoolConnectOptions::capture_from_env(),
+            )
+            .await,
+        );
+        db.clone().spawn_watchdog();
+        Some(db)
+    } else {
+        tracing::info!(
+            tokens = explicit.len(),
+            "capture v2 using CAPTURE_V2_TOKENS"
+        );
+        None
+    };
+    let url = std::env::var("CAPTURE_V2_WS_URL").unwrap_or_else(|_| {
+        "wss://ws-subscriptions-clob.polymarket.com/ws/market".into()
+    });
+    let halt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let halt_signal = Arc::clone(&halt);
+    tokio::spawn(async move {
+        let mut terminate = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(_) => return,
+        };
+        let mut interrupt = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
+            Ok(signal) => signal,
+            Err(_) => return,
+        };
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        halt_signal.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    loop {
+        if halt.load(std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!("capture v2 stopped");
+            return Ok(());
+        }
+        let mut tokens = match &db {
+            Some(db) => match load_v2_tokens(db).await {
+                TokenLoad::Ready(tokens) => tokens,
+                TokenLoad::Unavailable(err) => {
+                    tracing::warn!(error = %err, "capture v2 token load failed; retrying");
+                    let _ = write_v2_health(db, "degraded", 0, &err).await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+            },
+            None => explicit.clone(),
+        };
+        tokens.sort();
+        tokens.dedup();
+        if tokens.is_empty() {
+            tracing::info!("capture v2 idle: no tokens");
+            if let Some(db) = &db {
+                let _ = write_v2_health(db, "stopped", 0, "no tokens").await;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        if let Some(db) = &db {
+            let _ = write_v2_health(db, "connected", tokens.len() as i32, "capture v2").await;
+        }
+        tracing::info!(tokens = tokens.len(), "capture v2 session starting");
+        let session_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watch_stop = Arc::clone(&session_stop);
+        let halt_watch = Arc::clone(&halt);
+        let db_watch = db.clone();
+        let expected = tokens.clone();
+        let watch = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if halt_watch.load(std::sync::atomic::Ordering::Relaxed) {
+                    watch_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+                if let Some(db) = &db_watch {
+                    let load = load_v2_tokens(db).await;
+                    if subscription_should_restart(&expected, &load) {
+                        let next = match &load {
+                            TokenLoad::Ready(next) => next.len(),
+                            TokenLoad::Unavailable(_) => expected.len(),
+                        };
+                        tracing::info!(
+                            previous = expected.len(),
+                            next,
+                            "capture v2 token set changed; restarting the session"
+                        );
+                        watch_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                    if let TokenLoad::Unavailable(err) = &load {
+                        tracing::warn!(
+                            error = %err,
+                            "capture v2 kept the current subscription during a database outage"
+                        );
+                    }
+                }
+            }
+        });
+        let capture = cache.clone();
+        let socket_url = url.clone();
+        let session_tokens = tokens.clone();
+        let stop = Arc::clone(&session_stop);
+        let joined = tokio::task::spawn_blocking(move || {
+            capture_v2::service::run_socket(&capture, &socket_url, &session_tokens, stop)
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+        watch.abort();
+        if let Err(err) = joined {
+            tracing::error!(error = %err, "capture v2 session failed");
+            if let Some(db) = &db {
+                let _ = write_v2_health(db, "degraded", tokens.len() as i32, &err).await;
+            }
+            if halt.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(anyhow::anyhow!(err));
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        if halt.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(db) = &db {
+                let _ = write_v2_health(db, "stopped", tokens.len() as i32, "stopped").await;
+            }
+            tracing::info!("capture v2 stopped");
+            return Ok(());
+        }
+        tracing::warn!("capture v2 session ended; starting another session");
+    }
+}
+
+async fn load_v2_tokens(db: &Arc<ResilientDbPool>) -> TokenLoad {
+    match with_worker_pool(db, |pool| async move {
+        Ok(load_capture_v2_tokens(&pool).await)
+    })
+    .await
+    {
+        Ok(load) => load,
+        Err(err) => TokenLoad::Unavailable(err.to_string()),
+    }
+}
+
+async fn write_v2_health(
+    db: &Arc<ResilientDbPool>,
+    status: &str,
+    tokens: i32,
+    detail: &str,
+) -> anyhow::Result<()> {
+    let status = status.to_string();
+    let detail = detail.to_string();
+    with_worker_pool(db, |pool| {
+        let status = status.clone();
+        let detail = detail.clone();
+        async move {
+            let mut tx = begin_as(&pool, None, "worker").await?;
+            let mut row = health(&mut tx).await.unwrap_or_else(|_| idle_health());
+            row.connection_status = status;
+            row.subscribed_tokens = tokens;
+            row.last_heartbeat_at = Some(Utc::now());
+            row.detail = Some(detail);
+            row.degraded = row.connection_status == "degraded";
+            let _ = write_health(&mut tx, &row).await;
+            tx.commit().await?;
+            Ok(())
+        }
+    })
+    .await
 }
 
 fn idle_health() -> Health {

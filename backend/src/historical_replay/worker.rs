@@ -1199,6 +1199,50 @@ pub(crate) fn replay_batch_error_is_transient(err: &str) -> bool {
         || lower.contains("pool closed")
 }
 
+async fn finish_v2_replay(
+    pool: &PgPool,
+    worker_id: &str,
+    run_id: Uuid,
+    started_at: Option<chrono::DateTime<Utc>>,
+    cfg: &ReplayConfig,
+    spec: &RunSpec,
+) -> Result<(), String> {
+    let root = crate::historical_backtest::v2_root(&cfg.sources).ok_or_else(|| {
+        "V2 replay needs a capture root written as V2_ONLY:/absolute/path".to_string()
+    })?;
+    let _retention_hold = capture_v2::service::ReplayGuard::acquire(&root)?;
+    let replay = crate::historical_backtest::run_gdsm_v2(&root, spec, cfg.from_ms, cfg.to_ms)?;
+    let mut report = serde_json::to_value(&replay.output.report).unwrap_or(json!({}));
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert("source".into(), json!("capture_v2"));
+        obj.insert("events_loaded".into(), json!(replay.events_loaded));
+        obj.insert("seals_read".into(), json!(replay.seals_read));
+        obj.insert("root".into(), json!(root.display().to_string()));
+    }
+    let events = replay.events_loaded as u64;
+    let progress = build_progress(&ProgressInput {
+        status: "completed".into(),
+        current_stage: STAGE_FINALIZE.into(),
+        current_operation: Some("GDSM replay from capture_v2".into()),
+        events_total: Some(events),
+        events_processed: events,
+        completed_steps: replay.output.report.next_step as i64,
+        started_at,
+        ..ProgressInput::default()
+    });
+    store::finish_run(
+        pool,
+        run_id,
+        worker_id,
+        "completed",
+        &progress,
+        Some(&report),
+        None,
+        Some(replay.output.report.fingerprint.as_str()),
+    )
+    .await
+}
+
 async fn process_claim(
     pool: &PgPool,
     worker_id: &str,
@@ -1253,6 +1297,19 @@ async fn process_claim(
     });
     store::checkpoint_in_batch(pool, run_id, worker_id, &claiming, claim.resume.as_ref()).await?;
     let (replay_cfg, mut spec, filter) = parse_config(&claim.config)?;
+    if crate::historical_backtest::classify(&replay_cfg.sources)?
+        == crate::historical_backtest::ReplaySource::V2Only
+    {
+        return finish_v2_replay(
+            pool,
+            worker_id,
+            run_id,
+            row.started_at,
+            &replay_cfg,
+            &spec,
+        )
+        .await;
+    }
     let markets_total = replay_cfg.markets.len() as u32;
     let batch = replay_cfg
         .batch_steps

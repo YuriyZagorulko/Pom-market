@@ -41,6 +41,41 @@ impl Books for HttpBooks {
 async fn main() -> anyhow::Result<()> {
     let cfg = Config::from_env()?;
     pommarket::init_tracing(&cfg.log_format);
+    tracing::info!(
+        revision = pommarket::gdsm::STALE_ISOLATION_REVISION,
+        confirm_live_trading = cfg.confirm_live_trading,
+        "worker starting"
+    );
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    {
+        let shutdown_tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            let mut terminate = match tokio::signal::unix::signal(
+                tokio::signal::unix::SignalKind::terminate(),
+            ) {
+                Ok(signal) => signal,
+                Err(err) => {
+                    tracing::warn!(error = %err, "SIGTERM handler was not installed");
+                    return;
+                }
+            };
+            let mut interrupt = match tokio::signal::unix::signal(
+                tokio::signal::unix::SignalKind::interrupt(),
+            ) {
+                Ok(signal) => signal,
+                Err(err) => {
+                    tracing::warn!(error = %err, "SIGINT handler was not installed");
+                    return;
+                }
+            };
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+            let _ = shutdown_tx.send(true);
+            tracing::info!("worker shutdown signal received");
+        });
+    }
     let migration_options = PoolConnectOptions::service_from_env("MIGRATION");
     if std::env::var("POM_SKIP_STARTUP_MIGRATION").unwrap_or_default() != "true" {
         migrate_with_retry(&cfg.migration_database_url, &migration_options).await?;
@@ -132,6 +167,20 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(0);
     // Paper GDSM ticks on their own clock. Copy-wallet ingest and the RTDS
     // capital-identity errors stay on the main loop and the RTDS task.
+    {
+        let pool = db.pool().await;
+        match pommarket::gdsm::recover_orphaned_selection_scans(&pool).await {
+            Ok(0) => {}
+            Ok(recovered) => tracing::warn!(
+                recovered,
+                "released selection scans orphaned by a previous worker"
+            ),
+            Err(err) => tracing::warn!(
+                error = %pommarket::security::redact(&err),
+                "selection scan recovery failed"
+            ),
+        }
+    }
     let gdsm_db = db.clone();
     let gdsm_client = client.clone();
     let gdsm_data_api = cfg.data_api_host.clone();
@@ -152,9 +201,13 @@ async fn main() -> anyhow::Result<()> {
             sleep(Duration::from_secs(2)).await;
         }
     });
-    tokio::spawn(async move {
+    let mut paper_stop = shutdown_rx.clone();
+    let paper_loop = tokio::spawn(async move {
         let mut last_log = Instant::now() - Duration::from_secs(60);
         loop {
+            if *paper_stop.borrow() {
+                break;
+            }
             let pool = gdsm_db.pool().await;
             let started = Instant::now();
             let result = pommarket::gdsm::tick_running(&pool, &gdsm_client, &gdsm_data_api).await;
@@ -173,11 +226,19 @@ async fn main() -> anyhow::Result<()> {
                 );
                 last_log = Instant::now();
             }
-            sleep(gdsm_every).await;
+            tokio::select! {
+                _ = paper_stop.changed() => break,
+                _ = sleep(gdsm_every) => {}
+            }
         }
+        tracing::info!("gdsm paper loop stopped");
     });
-    tokio::spawn(async move {
+    let mut selection_stop = shutdown_rx.clone();
+    let selection_loop = tokio::spawn(async move {
         loop {
+            if *selection_stop.borrow() {
+                break;
+            }
             let pool = gdsm_selection_db.pool().await;
             if let Err(err) = pommarket::gdsm::tick_selection(
                 &pool,
@@ -193,8 +254,12 @@ async fn main() -> anyhow::Result<()> {
                     "gdsm selection loop tick failed"
                 );
             }
-            sleep(gdsm_selection_every).await;
+            tokio::select! {
+                _ = selection_stop.changed() => break,
+                _ = sleep(gdsm_selection_every) => {}
+            }
         }
+        tracing::info!("gdsm selection loop stopped");
     });
     let mut last_watchlist_retention = Instant::now() - Duration::from_secs(3_600);
     loop {
@@ -325,8 +390,21 @@ async fn main() -> anyhow::Result<()> {
                 last_watchlist_retention = Instant::now();
             }
         }
-        sleep(Duration::from_secs(cfg.worker_poll_seconds)).await;
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                tracing::info!("worker main loop stopping");
+                break;
+            }
+            _ = sleep(Duration::from_secs(cfg.worker_poll_seconds)) => {}
+        }
     }
+    let _ = paper_loop.await;
+    let _ = selection_loop.await;
+    tracing::info!(
+        revision = pommarket::gdsm::STALE_ISOLATION_REVISION,
+        "worker stopped"
+    );
+    Ok(())
 }
 
 async fn refresh_if_transient(db: &ResilientDbPool, err: &str) {

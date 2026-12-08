@@ -10,6 +10,7 @@ use super::super::engine::{
 use super::super::runtime::collect_snaps;
 use super::super::store::ListedMarket;
 use super::codes;
+use super::execution::assess_execution_suitability;
 use super::score::{classify_tape, TapeQuality};
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -58,15 +59,16 @@ pub async fn revalidate_auto_add(
     let Some(snap) = collected.snaps.first() else {
         return fail(codes::APPLY_REVALIDATE_CLOB, "no snap".into());
     };
-    revalidate_snap(snap, cfg, state)
+    revalidate_snap(snap, cfg, state, now)
 }
 
 pub fn revalidate_snap(
     snap: &super::super::MarketSnap,
     cfg: &GdsmConfig,
     state: &EngineState,
+    now: i64,
 ) -> ApplyRevalidation {
-    let checks = screen_market_checks(snap, cfg, snap.book_ts);
+    let checks = screen_market_checks(snap, cfg, now);
     if checks.iter().any(|c| !c.passed) {
         let detail = checks
             .iter()
@@ -80,12 +82,25 @@ pub fn revalidate_snap(
     if econ.yes_bid.is_none() || econ.no_bid.is_none() {
         return fail(codes::ECON_NO_POST_ONLY, "no post-only bids".into());
     }
-    if !econ.pair_ok {
-        return fail(codes::APPLY_REVALIDATE_PAIR, "pair_not_ok at apply".into());
-    }
 
     let tape = classify_tape(snap, &econ);
     let tape_label = tape_quality_label(tape);
+    if cfg.admit_first_leg_on_partial_tape && tape == TapeQuality::Partial {
+        let suit = assess_execution_suitability(snap, cfg, &econ, now);
+        if !suit.executable || !suit.first_leg_only {
+            return fail(execution_code(&suit.codes), suit.detail);
+        }
+        return ApplyRevalidation {
+            passed: true,
+            reason_code: None,
+            detail: "partial-tape first leg".into(),
+            pair_ok: econ.pair_ok,
+            tape_quality: Some(tape_label.into()),
+        };
+    }
+    if !econ.pair_ok {
+        return fail(codes::APPLY_REVALIDATE_PAIR, "pair_not_ok at apply".into());
+    }
     if tape != TapeQuality::DualConfirmed {
         return fail(
             codes::APPLY_REVALIDATE_TAPE,
@@ -112,6 +127,23 @@ fn fail(code: &'static str, detail: String) -> ApplyRevalidation {
     }
 }
 
+fn execution_code(codes_found: &[String]) -> &'static str {
+    const KNOWN: &[&str] = &[
+        codes::EXEC_LIQUIDITY_FAILED,
+        codes::EXEC_NO_POST_ONLY_BID,
+        codes::EXEC_EXPOSURE_LIMIT,
+        codes::EXEC_RESIDUAL_HORIZON,
+        codes::EXEC_SECOND_LEG_CAP_FAILED,
+        codes::EXEC_NOT_EXECUTABLE,
+    ];
+    for known in KNOWN {
+        if codes_found.iter().any(|c| c == known) {
+            return known;
+        }
+    }
+    codes::EXEC_NOT_EXECUTABLE
+}
+
 fn tape_quality_label(tape: TapeQuality) -> &'static str {
     match tape {
         TapeQuality::Absent => "absent",
@@ -131,9 +163,36 @@ mod tests {
         let snap = rich_snap(now);
         let cfg = crate::gdsm::paper_10k();
         let state = EngineState::new(rust_decimal::Decimal::from(10_000));
-        let out = super::revalidate_snap(&snap, &cfg, &state);
+        let out = super::revalidate_snap(&snap, &cfg, &state, now);
         assert!(out.passed, "{}", out.detail);
         assert_eq!(out.tape_quality.as_deref(), Some("dual_confirmed"));
+    }
+
+    #[test]
+    fn snap_revalidate_rejects_a_stale_book() {
+        let now = 1_700_000_000i64;
+        let mut snap = rich_snap(now);
+        snap.book_ts = now - 60;
+        let cfg = crate::gdsm::paper_10k();
+        let state = EngineState::new(rust_decimal::Decimal::from(10_000));
+        let out = super::revalidate_snap(&snap, &cfg, &state, now);
+        assert!(!out.passed, "{}", out.detail);
+    }
+
+    #[test]
+    fn partial_tape_revalidates_only_when_the_strategy_opts_in() {
+        let now = 1_700_000_000i64;
+        let snap = crate::gdsm::selection::fixtures::rich_snap_partial_tape(now);
+        let state = EngineState::new(rust_decimal::Decimal::from(10_000));
+        let strict = crate::gdsm::paper_10k();
+        let blocked = super::revalidate_snap(&snap, &strict, &state, now);
+        assert!(!blocked.passed, "{}", blocked.detail);
+
+        let mut open = strict;
+        open.admit_first_leg_on_partial_tape = true;
+        let passed = super::revalidate_snap(&snap, &open, &state, now);
+        assert!(passed.passed, "{}", passed.detail);
+        assert_eq!(passed.tape_quality.as_deref(), Some("partial"));
     }
 
     #[test]

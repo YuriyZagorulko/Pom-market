@@ -5,6 +5,7 @@ pub mod fixtures;
 
 mod evaluate;
 mod execution;
+mod incremental;
 mod lifecycle;
 mod metadata;
 mod rank;
@@ -61,7 +62,9 @@ impl Default for SelectionScanLimits {
 }
 
 pub const DEFAULT_MAX_CANDIDATES: usize = 25;
-pub const MAX_CANDIDATES_CAP: usize = 50;
+/// Upper bound for one CLOB batch. 120 is 4.8× the historical 25 and still a
+/// shortlist of a ~766 listing feed, not a full-catalog fetch.
+pub const MAX_CANDIDATES_CAP: usize = 120;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SelectionScanReport {
@@ -309,8 +312,9 @@ mod tests {
 
     #[test]
     fn scan_limits_cap() {
+        assert_eq!(normalize_scan_limits(Some(80)).max_candidates, 80);
         assert_eq!(
-            normalize_scan_limits(Some(100)).max_candidates,
+            normalize_scan_limits(Some(500)).max_candidates,
             MAX_CANDIDATES_CAP
         );
         assert_eq!(

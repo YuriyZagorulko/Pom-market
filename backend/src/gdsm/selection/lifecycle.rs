@@ -33,11 +33,24 @@ pub struct LifecyclePlan {
 
 /// Stricter than UI `universe_add`: tier, tape, pair economics, caps.
 pub fn auto_add_eligible(ev: &CandidateEvaluation) -> Option<&'static str> {
+    auto_add_eligible_for(ev, false)
+}
+
+/// `admit_partial_tape_first_leg` lets a passive first leg in when the tape is partial,
+/// the score meets Good, and that leg's own book is executable. It does not admit a
+/// simultaneous pair and does not waive absent tape or failed executable liquidity.
+pub fn auto_add_eligible_for(
+    ev: &CandidateEvaluation,
+    admit_partial_tape_first_leg: bool,
+) -> Option<&'static str> {
     if ev.hard_reject {
         return Some("hard_reject");
     }
     if ev.in_universe {
         return Some("duplicate");
+    }
+    if admit_partial_tape_first_leg && partial_tape_first_leg_admissible(ev) {
+        return None;
     }
     if !matches!(ev.tier, Tier::Excellent | Tier::Good) {
         return Some("tier_not_auto");
@@ -45,8 +58,6 @@ pub fn auto_add_eligible(ev: &CandidateEvaluation) -> Option<&'static str> {
     if !ev.pair_ok {
         return Some("pair_not_ok");
     }
-    // Quality is not execution: a market admitted here must be able to complete a pair (or a
-    // gated first leg) on the current books, otherwise it stays out of the auto universe.
     if !ev.execution_qualified {
         return Some("execution_not_qualified");
     }
@@ -66,11 +77,40 @@ pub fn auto_add_eligible(ev: &CandidateEvaluation) -> Option<&'static str> {
     None
 }
 
+fn partial_tape_first_leg_admissible(ev: &CandidateEvaluation) -> bool {
+    if ev.hard_reject || ev.in_universe || ev.mandatory_data_missing {
+        return false;
+    }
+    if ev.tape_quality != "partial" {
+        return false;
+    }
+    if !ev.execution_qualified || !ev.first_leg_only_executable {
+        return false;
+    }
+    if ev.reason_codes.iter().any(|c| c == codes::DATA_TAPE_MISSING) {
+        return false;
+    }
+    if ev.score.unwrap_or(0) < super::score::default_thresholds().good {
+        return false;
+    }
+    ev.universe_add.can_add
+}
+
 pub fn plan_lifecycle(
     candidates: &[CandidateEvaluation],
     universe: &[ListedMarket],
     engine: &EngineState,
     max_adds: u32,
+) -> LifecyclePlan {
+    plan_lifecycle_with(candidates, universe, engine, max_adds, false)
+}
+
+pub fn plan_lifecycle_with(
+    candidates: &[CandidateEvaluation],
+    universe: &[ListedMarket],
+    engine: &EngineState,
+    max_adds: u32,
+    admit_partial_tape_first_leg: bool,
 ) -> LifecyclePlan {
     let mut ranked: Vec<&CandidateEvaluation> = candidates.iter().collect();
     ranked.sort_by(|a, b| {
@@ -83,7 +123,7 @@ pub fn plan_lifecycle(
     let mut adds = Vec::new();
     let mut adds_left = max_adds;
     for ev in ranked {
-        if let Some(skip) = auto_add_eligible(ev) {
+        if let Some(skip) = auto_add_eligible_for(ev, admit_partial_tape_first_leg) {
             adds.push(PlannedAdd {
                 condition_id: ev.condition_id.clone(),
                 tier: ev.tier,
@@ -212,11 +252,12 @@ mod tests {
     #[test]
     fn quality_tier_without_execution_is_not_auto_added() {
         let now = 1_700_000_000i64;
-        let ev = eval(
-            &crate::gdsm::selection::fixtures::skewed_execution_infeasible_snap(now),
-            now,
-        );
-        // The old gate (tier + pair_ok at resting bids + tape) would have admitted it.
+        let mut closing = crate::gdsm::selection::fixtures::skewed_execution_infeasible_snap(now);
+        // Exactly 7 days passes the metadata horizon and fails the opening horizon (`<=`).
+        closing.end_ts = now + 7 * 86_400;
+        let ev = eval(&closing, now);
+        // Resting bids can look cheap and the tier can be good. A market that closes inside
+        // the 7-day opening horizon is still not an entry.
         assert!(ev.pair_ok, "skewed books pass pair_ok at resting bids");
         assert!(
             matches!(ev.tier, Tier::Excellent | Tier::Good | Tier::Moderate),
@@ -320,6 +361,60 @@ mod tests {
     }
 
     #[test]
+    fn partial_tape_first_leg_stays_out_unless_the_strategy_opts_in() {
+        let now = 1_700_000_000i64;
+        let ev = eval(&rich_snap_partial_tape(now), now);
+        assert_eq!(ev.tape_quality, "partial");
+        assert!(ev.score.unwrap_or(0) >= 65, "score {:?}", ev.score);
+        assert!(ev.execution_qualified, "{}", ev.execution_detail);
+        assert!(ev.first_leg_only_executable);
+        assert!(ev.universe_add.can_add, "{:?}", ev.universe_add.reason_codes);
+        assert_eq!(auto_add_eligible(&ev), Some("tier_not_auto"));
+        assert!(auto_add_eligible_for(&ev, true).is_none());
+
+        let mut cheap = ev.clone();
+        cheap.score = Some(64);
+        assert_eq!(
+            auto_add_eligible_for(&cheap, true),
+            Some("tier_not_auto")
+        );
+
+        let mut absent = eval(&rich_snap_no_tape(now), now);
+        absent.score = Some(80);
+        absent.execution_qualified = true;
+        absent.first_leg_only_executable = true;
+        assert_eq!(absent.tape_quality, "absent");
+        assert!(auto_add_eligible_for(&absent, true).is_some());
+
+        let mut illiquid = ev.clone();
+        illiquid.execution_qualified = false;
+        illiquid.first_leg_only_executable = false;
+        assert_eq!(
+            auto_add_eligible_for(&illiquid, true),
+            Some("tier_not_auto")
+        );
+    }
+
+    #[test]
+    fn partial_tape_opt_in_admits_two_independent_markets_in_one_scan() {
+        let now = 1_700_000_000i64;
+        let mut a = eval(&rich_snap_partial_tape(now), now);
+        let mut b = a.clone();
+        b.condition_id = "cond-partial-tape-b".into();
+        let state = EngineState::new(rust_decimal::Decimal::from(10_000));
+        let blocked = plan_lifecycle(&[a.clone(), b.clone()], &[], &state, 8);
+        assert!(blocked.adds.iter().all(|add| add.skip_reason.is_some()));
+        let plan = plan_lifecycle_with(&[a, b], &[], &state, 8, true);
+        let admitted: Vec<_> = plan
+            .adds
+            .iter()
+            .filter(|add| add.skip_reason.is_none())
+            .map(|add| add.condition_id.as_str())
+            .collect();
+        assert_eq!(admitted.len(), 2, "{admitted:?}");
+    }
+
+    #[test]
     fn remove_only_when_closed_and_safe() {
         let mut m = listed(&rich_snap(1_700_000_000));
         m.closed = false;
@@ -330,5 +425,57 @@ mod tests {
             1,
         );
         assert!(plan.removes.is_empty());
+    }
+
+    #[test]
+    fn one_scan_removes_only_the_closed_market_and_keeps_other_orders() {
+        use crate::gdsm::{
+            release_orders_for_market, Leg, OrderSide, OrderStatus, RestingOrder, TimeInForce,
+        };
+        use rust_decimal::Decimal;
+
+        let mut closed = listed(&rich_snap(1_700_000_000));
+        closed.condition_id = "closed-market".into();
+        closed.closed = true;
+        let mut state = EngineState::new(Decimal::from(10_000));
+        for condition in ["kept-a", "kept-b", "kept-c"] {
+            for leg in [Leg::Yes, Leg::No] {
+                state.orders.push(RestingOrder {
+                    id: format!("{condition}-{leg:?}"),
+                    condition_id: condition.into(),
+                    leg,
+                    side: OrderSide::Buy,
+                    limit: Decimal::from_str("0.35").unwrap(),
+                    original_shares: Decimal::from(100),
+                    reserved_usd: Decimal::from(35),
+                    status: OrderStatus::Open,
+                    placed_ts: 1_700_000_000,
+                    time_in_force: TimeInForce::Gtc,
+                    ..Default::default()
+                });
+            }
+        }
+        state.capital.available -= Decimal::from(210);
+        state.capital.reserved += Decimal::from(210);
+        let plan = plan_lifecycle_with(&[], &[closed], &state, 0, true);
+        let executing: Vec<_> = plan
+            .removes
+            .iter()
+            .filter(|remove| remove.execute)
+            .map(|remove| remove.condition_id.clone())
+            .collect();
+        assert_eq!(executing, vec!["closed-market".to_string()]);
+        for condition in executing {
+            release_orders_for_market(&mut state, &condition).unwrap();
+        }
+        assert_eq!(
+            state
+                .orders
+                .iter()
+                .filter(|order| order.live())
+                .count(),
+            6
+        );
+        assert!(state.capital.identity_ok());
     }
 }

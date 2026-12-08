@@ -105,7 +105,7 @@ pub async fn tick_running(
     Ok(())
 }
 
-async fn tick_strategy(
+pub(crate) async fn tick_strategy(
     pool: &PgPool,
     client: &PublicClient,
     data_api: &str,
@@ -171,8 +171,11 @@ async fn build_snap(
     prev_yes_mid: Option<Decimal>,
 ) -> Result<(MarketSnap, SnapTiming), String> {
     let books_started = Instant::now();
-    let yes = to_book(client.order_book(&market.yes_token).await?);
-    let no = to_book(client.order_book(&market.no_token).await?);
+    let yes_fetch = client.order_book_with_time(&market.yes_token).await?;
+    let no_fetch = client.order_book_with_time(&market.no_token).await?;
+    let (data_ok, book_ts) = snap_clock(yes_fetch.timestamp_secs, no_fetch.timestamp_secs, now);
+    let yes = to_book(yes_fetch.book);
+    let no = to_book(no_fetch.book);
     let book_ms = books_started.elapsed().as_millis();
     let trades_started = Instant::now();
     let (trades, trade_error) = fetch_prints(
@@ -216,8 +219,8 @@ async fn build_snap(
             yes,
             no,
             trades,
-            data_ok: true,
-            book_ts: now,
+            data_ok,
+            book_ts,
             jump,
             volatility: jump,
             neg_risk: market.neg_risk,
@@ -230,6 +233,23 @@ async fn build_snap(
         },
         timing,
     ))
+}
+
+/// Older of the two venue clocks. A missing, non-positive, or far-future
+/// clock is not fresh data. `book_ts` stays 0 in that case so a later reader
+/// cannot mistake it for the tick time.
+fn snap_clock(yes_secs: Option<i64>, no_secs: Option<i64>, now: i64) -> (bool, i64) {
+    let (Some(yes), Some(no)) = (yes_secs, no_secs) else {
+        return (false, 0);
+    };
+    if yes <= 0 || no <= 0 {
+        return (false, 0);
+    }
+    let ts = yes.min(no);
+    if ts > now.saturating_add(120) {
+        return (false, 0);
+    }
+    (true, ts)
 }
 
 fn visible_notional(book: &Book) -> Decimal {
@@ -396,6 +416,58 @@ pub struct GammaScan {
     pub rank_meta: Vec<GammaRankMeta>,
     pub seen: u64,
     pub rejected: BTreeMap<String, u64>,
+    /// Gamma HTTP pages walked. A short page ends the walk. A full page at the cap sets `truncated`.
+    pub pages: u64,
+    /// True when a page failed, the offset stopped advancing, or the page cap was hit.
+    pub truncated: bool,
+}
+
+/// Gamma rejects `limit=100` on `/events` with HTTP 406. Fifty is the largest page that returns.
+pub(crate) const GAMMA_EVENTS_PAGE_SIZE: usize = 50;
+/// Open `/markets` pages accept 100.
+pub(crate) const GAMMA_MARKETS_PAGE_SIZE: usize = 100;
+/// Stuck-feed guard. The configured tag catalogs are smaller than this; hitting it means the offset stopped.
+pub(crate) const GAMMA_PAGE_CAP: u32 = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GammaPageStep {
+    Next(u32),
+    Done,
+    Cap,
+}
+
+pub(crate) fn gamma_events_page_url(host: &str, tag: &str, offset: u32) -> String {
+    format!(
+        "{}/events?closed=false&limit={}&offset={}&tag_slug={tag}",
+        host.trim_end_matches('/'),
+        GAMMA_EVENTS_PAGE_SIZE,
+        offset
+    )
+}
+
+pub(crate) fn gamma_markets_page_url(host: &str, offset: u32) -> String {
+    format!(
+        "{}/markets?closed=false&active=true&limit={}&offset={offset}",
+        host.trim_end_matches('/'),
+        GAMMA_MARKETS_PAGE_SIZE
+    )
+}
+
+/// A short page is the end of the catalog. A full page continues until `page_cap`.
+pub(crate) fn gamma_page_step(
+    page_len: usize,
+    page_size: usize,
+    offset: u32,
+    pages_fetched: u32,
+    page_cap: u32,
+) -> GammaPageStep {
+    if page_len < page_size {
+        GammaPageStep::Done
+    } else if pages_fetched >= page_cap {
+        GammaPageStep::Cap
+    } else {
+        GammaPageStep::Next(offset.saturating_add(u32::try_from(page_size).unwrap_or(u32::MAX)))
+    }
 }
 
 pub async fn scan_gamma(
@@ -409,6 +481,20 @@ pub async fn scan_gamma_detail(
     gamma_host: &str,
     cfg: &super::engine::GdsmConfig,
 ) -> Result<GammaScan, String> {
+    scan_gamma_detail_with(gamma_host, cfg, |_| std::future::ready(())).await
+}
+
+/// Pages the catalog and invokes `on_listed` as soon as each new market passes
+/// the metadata screen, before later pages are fetched.
+pub async fn scan_gamma_detail_with<F, Fut>(
+    gamma_host: &str,
+    cfg: &super::engine::GdsmConfig,
+    mut on_listed: F,
+) -> Result<GammaScan, String>
+where
+    F: FnMut(ListedMarket) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
@@ -421,86 +507,200 @@ pub async fn scan_gamma_detail(
         vec!["geopolitics", "politics"]
     };
     for tag in tags {
-        let url = format!(
-            "{}/events?closed=false&limit=40&tag_slug={tag}",
-            gamma_host.trim_end_matches('/')
-        );
-        let response = http.get(url).send().await.map_err(|e| e.to_string())?;
-        if !response.status().is_success() {
-            continue;
-        }
-        let body: Value = response.json().await.map_err(|e| e.to_string())?;
-        let events = body.as_array().cloned().unwrap_or_default();
-        for event in events {
-            let event_tags = event_tag_slugs(&event);
-            let group = event
-                .get("slug")
-                .and_then(|v| v.as_str())
-                .unwrap_or("event")
-                .to_string();
-            let markets = event
-                .get("markets")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            for market in markets {
-                found.seen += 1;
-                match listed_from_gamma(&market, &event_tags, &group, cfg, now) {
-                    Ok((row, meta)) => {
-                        if !found
-                            .listed
-                            .iter()
-                            .any(|m: &ListedMarket| m.condition_id == row.condition_id)
-                        {
-                            found.listed.push(row);
-                            found.rank_meta.push(meta);
-                        }
-                    }
-                    Err(reason) => {
-                        *found.rejected.entry(reason).or_insert(0) += 1;
-                    }
+        let mut offset = 0u32;
+        let mut pages_fetched = 0u32;
+        let mut seen_markers = BTreeMap::<String, ()>::new();
+        loop {
+            let url = gamma_events_page_url(gamma_host, tag, offset);
+            let events = match fetch_gamma_array(&http, &url).await {
+                Ok(events) => events,
+                Err(reason) => {
+                    found.truncated = true;
+                    *found.rejected.entry(reason).or_insert(0) += 1;
+                    break;
+                }
+            };
+            found.pages += 1;
+            pages_fetched += 1;
+            if let Some(marker) = events.first().and_then(gamma_page_marker) {
+                if seen_markers.insert(marker, ()).is_some() {
+                    found.truncated = true;
+                    *found
+                        .rejected
+                        .entry("gamma offset did not advance".into())
+                        .or_insert(0) += 1;
+                    break;
+                }
+            }
+            for event in &events {
+                for row in ingest_gamma_event(&mut found, event, cfg, now) {
+                    on_listed(row).await;
+                }
+            }
+            match gamma_page_step(
+                events.len(),
+                GAMMA_EVENTS_PAGE_SIZE,
+                offset,
+                pages_fetched,
+                GAMMA_PAGE_CAP,
+            ) {
+                GammaPageStep::Next(next) => offset = next,
+                GammaPageStep::Done => break,
+                GammaPageStep::Cap => {
+                    found.truncated = true;
+                    *found
+                        .rejected
+                        .entry("gamma page cap".into())
+                        .or_insert(0) += 1;
+                    break;
                 }
             }
         }
     }
     if cfg.all_binary {
-        let url = format!(
-            "{}/markets?closed=false&active=true&limit=100",
-            gamma_host.trim_end_matches('/')
-        );
-        if let Ok(response) = http.get(url).send().await {
-            if response.status().is_success() {
-                if let Ok(body) = response.json::<Value>().await {
-                    let markets = body
-                        .as_array()
-                        .cloned()
-                        .or_else(|| body.get("data").and_then(|v| v.as_array()).cloned())
-                        .unwrap_or_default();
-                    for market in markets {
-                        found.seen += 1;
-                        let tags = event_tag_slugs(&market);
-                        match listed_from_gamma(&market, &tags, "binary", cfg, now) {
-                            Ok((row, meta)) => {
-                                if !found
-                                    .listed
-                                    .iter()
-                                    .any(|m: &ListedMarket| m.condition_id == row.condition_id)
-                                {
-                                    found.listed.push(row);
-                                    found.rank_meta.push(meta);
-                                }
-                            }
-                            Err(reason) => {
-                                *found.rejected.entry(reason).or_insert(0) += 1;
-                            }
-                        }
-                    }
+        let mut offset = 0u32;
+        let mut pages_fetched = 0u32;
+        let mut seen_markers = BTreeMap::<String, ()>::new();
+        loop {
+            let url = gamma_markets_page_url(gamma_host, offset);
+            let markets = match fetch_gamma_array(&http, &url).await {
+                Ok(markets) => markets,
+                Err(reason) => {
+                    found.truncated = true;
+                    *found.rejected.entry(reason).or_insert(0) += 1;
+                    break;
+                }
+            };
+            found.pages += 1;
+            pages_fetched += 1;
+            if let Some(marker) = markets.first().and_then(gamma_page_marker) {
+                if seen_markers.insert(marker, ()).is_some() {
+                    found.truncated = true;
+                    *found
+                        .rejected
+                        .entry("gamma offset did not advance".into())
+                        .or_insert(0) += 1;
+                    break;
+                }
+            }
+            for market in &markets {
+                if let Some(row) = ingest_gamma_market(
+                    &mut found,
+                    market,
+                    &event_tag_slugs(market),
+                    "binary",
+                    cfg,
+                    now,
+                ) {
+                    on_listed(row).await;
+                }
+            }
+            match gamma_page_step(
+                markets.len(),
+                GAMMA_MARKETS_PAGE_SIZE,
+                offset,
+                pages_fetched,
+                GAMMA_PAGE_CAP,
+            ) {
+                GammaPageStep::Next(next) => offset = next,
+                GammaPageStep::Done => break,
+                GammaPageStep::Cap => {
+                    found.truncated = true;
+                    *found
+                        .rejected
+                        .entry("gamma page cap".into())
+                        .or_insert(0) += 1;
+                    break;
                 }
             }
         }
     }
     debug_assert_eq!(found.listed.len(), found.rank_meta.len());
     Ok(found)
+}
+
+async fn fetch_gamma_array(http: &reqwest::Client, url: &str) -> Result<Vec<Value>, String> {
+    let response = http.get(url).send().await.map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("gamma status {}", response.status()));
+    }
+    let body: Value = response.json().await.map_err(|e| e.to_string())?;
+    Ok(body
+        .as_array()
+        .cloned()
+        .or_else(|| body.get("data").and_then(|v| v.as_array()).cloned())
+        .unwrap_or_default())
+}
+
+fn gamma_page_marker(value: &Value) -> Option<String> {
+    let id = value.get("id").map(|v| match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    });
+    let slug = value.get("slug").and_then(|v| v.as_str()).unwrap_or("");
+    let marker = match id {
+        Some(id) if !id.is_empty() => format!("{id}:{slug}"),
+        _ if !slug.is_empty() => slug.to_string(),
+        _ => return None,
+    };
+    Some(marker)
+}
+
+fn ingest_gamma_event(
+    found: &mut GammaScan,
+    event: &Value,
+    cfg: &super::engine::GdsmConfig,
+    now: i64,
+) -> Vec<ListedMarket> {
+    let event_tags = event_tag_slugs(event);
+    let group = event
+        .get("slug")
+        .and_then(|v| v.as_str())
+        .unwrap_or("event")
+        .to_string();
+    let markets = event
+        .get("markets")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut fresh = Vec::new();
+    for market in &markets {
+        if let Some(row) = ingest_gamma_market(found, market, &event_tags, &group, cfg, now) {
+            fresh.push(row);
+        }
+    }
+    fresh
+}
+
+fn ingest_gamma_market(
+    found: &mut GammaScan,
+    market: &Value,
+    tags: &[String],
+    group: &str,
+    cfg: &super::engine::GdsmConfig,
+    now: i64,
+) -> Option<ListedMarket> {
+    found.seen += 1;
+    match listed_from_gamma(market, tags, group, cfg, now) {
+        Ok((row, meta)) => {
+            if !found
+                .listed
+                .iter()
+                .any(|m: &ListedMarket| m.condition_id == row.condition_id)
+            {
+                found.listed.push(row.clone());
+                found.rank_meta.push(meta);
+                Some(row)
+            } else {
+                None
+            }
+        }
+        Err(reason) => {
+            *found.rejected.entry(reason).or_insert(0) += 1;
+            None
+        }
+    }
 }
 
 fn listed_from_gamma(
@@ -654,6 +854,32 @@ mod tests {
     }
 
     #[test]
+    fn snap_clock_keeps_the_older_valid_venue_time() {
+        let now = 1_700_000_100;
+        assert_eq!(
+            snap_clock(Some(1_700_000_040), Some(1_700_000_080), now),
+            (true, 1_700_000_040)
+        );
+        assert_eq!(
+            snap_clock(Some(now + 120), Some(now - 5), now),
+            (true, now - 5)
+        );
+    }
+
+    #[test]
+    fn snap_clock_rejects_missing_unusable_and_far_future_clocks() {
+        let now = 1_700_000_100;
+        assert_eq!(snap_clock(None, Some(now), now), (false, 0));
+        assert_eq!(snap_clock(Some(now), None, now), (false, 0));
+        assert_eq!(snap_clock(Some(0), Some(now), now), (false, 0));
+        assert_eq!(snap_clock(Some(-5), Some(now), now), (false, 0));
+        // Both clocks are past the 120s future bound, so the book is unusable.
+        assert_eq!(snap_clock(Some(now + 121), Some(now + 180), now), (false, 0));
+        // One far-future clock does not move book_ts forward. The older valid clock remains.
+        assert_eq!(snap_clock(Some(now + 121), Some(now - 1), now), (true, now - 1));
+    }
+
+    #[test]
     fn gamma_rank_uses_present_fields_and_keeps_a_zero_volume() {
         let market = serde_json::json!({
             "liquidityNum": "1500.25",
@@ -684,5 +910,29 @@ mod tests {
 
         let closed_book = serde_json::json!({ "enableOrderBook": false });
         assert!(!gamma_rank_meta(&closed_book).accepting_orders);
+    }
+
+    #[test]
+    fn gamma_events_url_requests_the_next_page() {
+        let url = gamma_events_page_url("https://gamma-api.polymarket.com/", "politics", 50);
+        assert_eq!(
+            url,
+            "https://gamma-api.polymarket.com/events?closed=false&limit=50&offset=50&tag_slug=politics"
+        );
+        assert_eq!(
+            gamma_markets_page_url("https://gamma-api.polymarket.com", 100),
+            "https://gamma-api.polymarket.com/markets?closed=false&active=true&limit=100&offset=100"
+        );
+    }
+
+    #[test]
+    fn gamma_page_walk_stops_on_a_short_page_and_on_the_cap() {
+        assert_eq!(
+            gamma_page_step(50, 50, 0, 1, 100),
+            GammaPageStep::Next(50)
+        );
+        assert_eq!(gamma_page_step(6, 50, 550, 12, 100), GammaPageStep::Done);
+        assert_eq!(gamma_page_step(0, 50, 0, 1, 100), GammaPageStep::Done);
+        assert_eq!(gamma_page_step(50, 50, 4950, 100, 100), GammaPageStep::Cap);
     }
 }

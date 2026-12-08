@@ -32,6 +32,11 @@ x-capture: &capture
     LOG_FORMAT: ${LOG_FORMAT:-json}
     CONFIRM_LIVE_TRADING: "false"
     POM_SKIP_STARTUP_MIGRATION: "true"
+    # Next release records with Capture V2 under /data/market_capture/v2.
+    # Existing V1 files in /data/market_capture stay in place. This file is not applied
+    # until an operator deploys it. Do not start this compose from a developer machine
+    # against the production HDD.
+    CAPTURE_RECORDER: "v2"
     # WORKER_DATABASE_URL must use host `postgres` (Compose service), not a container IP — see docs/deployment/CAPTURE_POSTGRES_CONNECTIVITY.md
     CLOB_CAPTURE_DATA_DIR: /data/market_capture
     CLOB_CAPTURE_MOUNT_GUARD: "1"

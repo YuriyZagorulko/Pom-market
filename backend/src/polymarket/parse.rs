@@ -223,6 +223,36 @@ fn cashflow_from_value(row: &Value, origin: &str) -> Option<RawCashflow> {
     })
 }
 
+/// Unix seconds from a CLOB `/book` payload. Milliseconds above 1e12 are converted.
+/// A missing or unusable value is `None`. The caller must not invent "now".
+pub fn book_timestamp_secs(payload: &Value) -> Option<i64> {
+    let value = payload
+        .get("timestamp")
+        .or_else(|| payload.get("timestamp_ms"))?;
+    let raw = match value {
+        Value::String(text) => text.parse::<i64>().ok()?,
+        Value::Number(number) => number.as_i64().or_else(|| {
+            number
+                .as_f64()
+                .filter(|value| value.is_finite())
+                .map(|value| value as i64)
+        })?,
+        _ => return None,
+    };
+    if raw <= 0 {
+        return None;
+    }
+    let secs = if raw >= 1_000_000_000_000 {
+        raw / 1000
+    } else {
+        raw
+    };
+    if secs < 1_000_000_000 {
+        return None;
+    }
+    Some(secs)
+}
+
 pub fn parse_order_book(payload: &Value) -> Option<OrderBook> {
     let bids = levels(payload.get("bids")?);
     let asks = levels(payload.get("asks")?);
@@ -444,5 +474,20 @@ mod tests {
         .unwrap();
         assert_eq!(book.asks[0].price.to_string(), "0.48");
         assert_eq!(book.bids[0].price.to_string(), "0.44");
+        assert!(book_timestamp_secs(&json!({"bids": [], "asks": []})).is_none());
+    }
+
+    #[test]
+    fn book_timestamp_keeps_seconds_and_milliseconds() {
+        assert_eq!(
+            book_timestamp_secs(&json!({"timestamp": "1700000000000"})),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            book_timestamp_secs(&json!({"timestamp": 1_700_000_060})),
+            Some(1_700_000_060)
+        );
+        assert!(book_timestamp_secs(&json!({"timestamp": "not-a-time"})).is_none());
+        assert!(book_timestamp_secs(&json!({"timestamp": 0})).is_none());
     }
 }

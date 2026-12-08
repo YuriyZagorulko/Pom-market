@@ -464,6 +464,8 @@ mod tests {
         assert!(prod.contains("command: [\"pom-api\"]"));
         assert!(prod.contains("command: [\"pom-worker\"]"));
         assert!(capture.contains("command: [\"pom-clob-capture\"]"));
+        assert!(capture.contains("CAPTURE_RECORDER: \"v2\""));
+        assert!(capture.contains("CLOB_CAPTURE_MOUNT_GUARD: \"1\""));
         assert!(!capture.contains("pom-api"));
         assert!(!capture.contains("pom-worker"));
         assert!(!capture.contains("depends_on"));

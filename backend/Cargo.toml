@@ -64,6 +64,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = "0.10"
 parquet = { version = "53", default-features = false, features = ["arrow", "snap"] }
+capture-v2 = { path = "../prototype/capture-v2" }
 arrow-array = "53"
 arrow-schema = "53"
 sha3 = "0.10"
