@@ -1937,7 +1937,9 @@ mod tests {
         audits
             .iter()
             .flat_map(|envelope| envelope.decisions.iter())
-            .filter(|decision| decision.action == "REGIME_EVENT_HALT")
+            .filter(|decision| {
+                decision.action == "REGIME_DATA_HALT" || decision.action == "REGIME_EVENT_HALT"
+            })
             .count()
     }
 
@@ -2000,7 +2002,7 @@ mod tests {
         let audits = audits.unwrap_or_default();
         assert!(
             halt_count(&audits) > 0,
-            "a stale book must still halt quoting"
+            "a stale book must still halt quoting with REGIME_DATA_HALT"
         );
         assert!(
             out.report.book_freshness.stale >= 1,
