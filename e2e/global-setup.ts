@@ -42,6 +42,11 @@ export default async function globalSetup() {
   if (!killOff.ok) {
     throw new Error(`failed to disable global kill switch for E2E: HTTP ${killOff.status}`);
   }
+  // scripts/e2e-lifecycle-host.sh: the lifecycle spec provisions its own user, so skip the
+  // shared login user and its credential file (e2e/.env.user.local) for that run.
+  if (process.env.E2E_SKIP_USER_PROVISION === "1") {
+    return;
+  }
 
   const created = await fetch(
     `${apiBase}/api/v1/admin/users`,

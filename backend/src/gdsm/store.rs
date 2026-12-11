@@ -1,7 +1,7 @@
 //! Persistence for GDSM. The engine JSON is the accounting source of truth.
 //! Capital columns are a projection of that state. Copy-strategy ledgers are not touched.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::Utc;
 use rust_decimal::Decimal;
@@ -14,7 +14,7 @@ use crate::db::begin_as;
 
 use super::engine::{
     normalize_engine_after_load, paper_10k, release_orders, release_orders_for_market, replay,
-    screen_meta, step, EngineState,
+    screen_meta, step_controlled, AccountControl, EngineState,
     GdsmConfig, MarketSnap, QuoteMode, SelectionMode, SimMode, StepInput, StepReport,
 };
 
@@ -126,7 +126,10 @@ pub async fn create_strategy(
     if account_type != "paper" {
         return Err("GDSM can be attached only to a paper account".into());
     }
-    let cfg = config_for(body.bankroll_usd, body.config);
+    let mut cfg = config_for(body.bankroll_usd, body.config);
+    super::replacement::validate(&cfg)?;
+    super::hold_first::validate(&cfg)?;
+    super::exposure_limits::materialize(&mut cfg, body.bankroll_usd)?;
     let persisted = Persisted {
         engine: EngineState::new(body.bankroll_usd),
         universe: vec![],
@@ -155,6 +158,14 @@ pub async fn create_strategy(
     .await
     .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
+    if let Some(Ok(r)) = super::exposure_limits::resolved_for(&cfg, body.bankroll_usd) {
+        tracing::info!(
+            target: "gdsm::exposure_limits",
+            strategy_id = %id,
+            "gdsm exposure limits on create: {}",
+            super::exposure_limits::describe(&r)
+        );
+    }
     Ok(id)
 }
 
@@ -387,17 +398,17 @@ pub async fn patch_strategy(
     let mut tx = begin_as(pool, Some(user_id), "user")
         .await
         .map_err(|e| e.to_string())?;
-    let status: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL FOR UPDATE",
+    let row: Option<(String, Decimal)> = sqlx::query_as(
+        "SELECT status, bankroll_usd FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL FOR UPDATE",
     )
     .bind(id)
     .bind(user_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
-    if status.is_none() {
+    let Some((_status, bankroll)) = row else {
         return Err("strategy not found".into());
-    }
+    };
     if let Some(name) = body.name {
         sqlx::query("UPDATE gdsm_strategies SET name = $3, updated_at = now() WHERE id = $1 AND user_id = $2")
             .bind(id)
@@ -417,7 +428,11 @@ pub async fn patch_strategy(
             .bind(id).bind(user_id).bind(sim_str(sim))
             .execute(&mut *tx).await.map_err(|e| e.to_string())?;
     }
-    if let Some(cfg) = body.config {
+    if let Some(mut cfg) = body.config {
+        super::replacement::validate(&cfg)?;
+        super::hold_first::validate(&cfg)?;
+        // Dynamic caps: the stored dollars always match the bankroll (never a stale fallback).
+        super::exposure_limits::materialize(&mut cfg, bankroll)?;
         let cfg_json = serde_json::to_value(&cfg).map_err(|e| e.to_string())?;
         sqlx::query("UPDATE gdsm_strategies SET config = $3, updated_at = now() WHERE id = $1 AND user_id = $2")
             .bind(id).bind(user_id).bind(cfg_json)
@@ -490,6 +505,17 @@ pub async fn set_status(
     let cfg: GdsmConfig = serde_json::from_value(cfg_json).map_err(|e| e.to_string())?;
     let mut persisted: Persisted = persisted_from_json(state_json)?;
     if running {
+        // Dynamic exposure caps need a valid configured bankroll: refuse to start without one.
+        let bankroll = persisted.engine.capital.bankroll;
+        super::exposure_limits::validate_for_start(&cfg, bankroll)?;
+        if let Some(Ok(r)) = super::exposure_limits::resolved_for(&cfg, bankroll) {
+            tracing::info!(
+                target: "gdsm::exposure_limits",
+                strategy_id = %id,
+                "gdsm exposure limits on start: {}",
+                super::exposure_limits::describe(&r)
+            );
+        }
         match paper_start_transition(&current, persisted.universe.len(), cfg.selection_mode)? {
             None => {
                 tx.commit().await.map_err(|e| e.to_string())?;
@@ -619,6 +645,9 @@ pub async fn apply_snaps(
     let mut tx = begin_as(pool, user_id, role)
         .await
         .map_err(|e| e.to_string())?;
+    crate::worker_lease::ensure_held(&mut tx).await?;
+    // Account lock first (share), then the strategy row: the same order as every API path.
+    let account = super::control::lock_account_for_strategy(&mut tx, id).await?;
     let owner = lock_owner(&mut tx, id).await?;
     if user_id.is_some_and(|u| u != owner) {
         return Err("strategy not found".into());
@@ -627,7 +656,34 @@ pub async fn apply_snaps(
     if status != "running" {
         return Err("strategy is not running".into());
     }
-    let report = step(
+    super::replacement::log_applied_settings(id, &cfg);
+    let mut control = super::control::effective_control(
+        &account.state,
+        account.global_kill,
+        account.reconciliation_failed(),
+        &cfg,
+    );
+    let failures = super::control::pretrade_failures(&persisted.engine, control, now);
+    if !failures.is_empty() {
+        tracing::error!(
+            strategy = %id,
+            account = %account.account_id,
+            failures = ?failures,
+            "gdsm pre-trade reconciliation failed: new buys blocked for the account"
+        );
+        super::control::mark_reconciliation_failed(&mut tx, &account, id, &failures).await?;
+        if control == AccountControl::Run
+            || matches!(control, AccountControl::ReduceOnly { complete_second_leg: true })
+        {
+            control = AccountControl::ReduceOnly {
+                complete_second_leg: false,
+            };
+        }
+    }
+    // Owner-wide exposure: serialise this owner's strategy steps, then read the others'
+    // committed state. Never persisted; the engine compares it with its own on placement.
+    persisted.engine.shared_exposure = load_shared_exposure(&mut tx, owner, id).await?;
+    let report = step_controlled(
         &mut persisted.engine,
         StepInput {
             now,
@@ -636,6 +692,7 @@ pub async fn apply_snaps(
             config: &cfg,
             snaps,
         },
+        control,
     );
     for fill in &report.new_fills {
         let key = format!("{id}:{}", fill.id);
@@ -663,8 +720,128 @@ pub async fn apply_snaps(
         .await?;
     }
     save_locked(&mut tx, owner, id, &persisted, "running").await?;
+    super::residuals::sync_from_engine(&mut tx, owner, account.account_id, id, &persisted, now)
+        .await?;
+    super::control::record_observation(&mut tx, &account, control).await?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(report)
+}
+
+/// First-leg exposure of the owner's *other* running GDSM strategies (2026-12-10).
+///
+/// Takes a transaction-scoped advisory lock per owner first, so two strategies of the same
+/// owner never both pass the owner-wide caps on the same stale view: the second step waits
+/// for the first to commit and then reads its new orders. Lock order is unchanged for every
+/// existing path (lease, account, strategy row, then this advisory lock); no other path takes
+/// it, and the reads below take no row locks.
+///
+/// Only the parts of `engine_state` the aggregate needs are extracted in SQL: inventory,
+/// live orders and the universe's event groups. Each strategy's ledger is only read.
+pub async fn load_shared_exposure(
+    tx: &mut crate::db::Tx<'_>,
+    owner: Uuid,
+    id: Uuid,
+) -> Result<super::exposure::SharedExposure, String> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('gdsm_shared_exposure:' || $1::text, 0))")
+        .bind(owner)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<(Uuid, Value, Value, Value)> = sqlx::query_as(
+        "SELECT s.id,
+                COALESCE(s.engine_state->'engine'->'markets', '{}'::jsonb),
+                COALESCE((
+                    SELECT jsonb_agg(o)
+                    FROM jsonb_array_elements(COALESCE(s.engine_state->'engine'->'orders', '[]'::jsonb)) o
+                    WHERE o->>'status' IN ('pending_submission', 'open', 'partial', 'cancel_pending')
+                ), '[]'::jsonb),
+                COALESCE((
+                    SELECT jsonb_object_agg(m->>'condition_id', m->>'event_group')
+                    FROM jsonb_array_elements(COALESCE(s.engine_state->'universe', '[]'::jsonb)) m
+                    WHERE m ? 'condition_id' AND m ? 'event_group'
+                ), '{}'::jsonb)
+         FROM gdsm_strategies s
+         WHERE s.user_id = $1 AND s.id <> $2 AND s.status = 'running' AND s.deleted_at IS NULL",
+    )
+    .bind(owner)
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut total = super::exposure::SharedExposure::default();
+    for (other, markets, orders, groups) in rows {
+        let parsed = (|| -> Result<_, serde_json::Error> {
+            let markets: BTreeMap<String, super::engine::Inventory> = serde_json::from_value(markets)?;
+            let orders: Vec<super::engine::RestingOrder> = serde_json::from_value(orders)?;
+            let groups: BTreeMap<String, String> = serde_json::from_value(groups)?;
+            Ok((markets, orders, groups))
+        })();
+        let (markets, orders, groups) = match parsed {
+            Ok(p) => p,
+            Err(err) => {
+                // Fail closed for new exposure only: an unreadable sibling must not look like
+                // zero exposure, but fills, cancels and second legs of this strategy go on.
+                tracing::error!(
+                    strategy = %id,
+                    sibling = %other,
+                    error = %err,
+                    "gdsm shared exposure: sibling engine state unreadable; new first legs blocked"
+                );
+                total.unreadable += 1;
+                continue;
+            }
+        };
+        let part = super::exposure::contribution(markets.values(), orders.iter(), |cid| {
+            groups.get(cid).cloned()
+        });
+        total.merge(&part);
+    }
+    Ok(total)
+}
+
+/// Apply the account control to a running strategy on a tick without usable books, so a
+/// SOFT CLOSE or EMERGENCY STOP still cancels resting orders while the venue is unreachable.
+pub async fn enforce_control_tick(pool: &PgPool, id: Uuid, now: i64) -> Result<usize, String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::worker_lease::ensure_held(&mut tx).await?;
+    let account = super::control::lock_account_for_strategy(&mut tx, id).await?;
+    let owner = lock_owner(&mut tx, id).await?;
+    let (status, _, _, cfg, mut persisted) = lock_parts(&mut tx, id).await?;
+    let control = super::control::effective_control(
+        &account.state,
+        account.global_kill,
+        account.reconciliation_failed(),
+        &cfg,
+    );
+    if control == AccountControl::Run || status != "running" {
+        tx.commit().await.map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
+    let report = super::engine::enforce_control_without_books(&mut persisted.engine, &cfg, now, control);
+    let changed = report.cancelled.len() + report.order_events.len();
+    if changed > 0 {
+        let key = format!("control:{id}:{now}:{}", persisted.engine.seq);
+        insert_journal(
+            &mut tx,
+            owner,
+            id,
+            "step",
+            &key,
+            json!({
+                "regime": persisted.engine.regime,
+                "placed": [],
+                "cancelled": report.cancelled,
+                "notes": [format!("account control {} enforced without market data", control.label())],
+            }),
+        )
+        .await?;
+        save_locked(&mut tx, owner, id, &persisted, &status).await?;
+    }
+    super::control::record_observation(&mut tx, &account, control).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(changed)
 }
 
 pub async fn compare_modes(
@@ -733,7 +910,7 @@ async fn load_config(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<GdsmConfi
     serde_json::from_value(row.config).map_err(|e| e.to_string())
 }
 
-async fn lock_owner(tx: &mut crate::db::Tx<'_>, id: Uuid) -> Result<Uuid, String> {
+pub(super) async fn lock_owner(tx: &mut crate::db::Tx<'_>, id: Uuid) -> Result<Uuid, String> {
     sqlx::query_scalar("SELECT user_id FROM gdsm_strategies WHERE id = $1 FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut **tx)
@@ -761,13 +938,13 @@ async fn lock_state(
     persisted_from_json(raw)
 }
 
-fn persisted_from_json(raw: Value) -> Result<Persisted, String> {
+pub(super) fn persisted_from_json(raw: Value) -> Result<Persisted, String> {
     let mut persisted: Persisted = serde_json::from_value(raw).map_err(|e| e.to_string())?;
     normalize_engine_after_load(&mut persisted.engine);
     Ok(persisted)
 }
 
-async fn lock_parts(
+pub(super) async fn lock_parts(
     tx: &mut crate::db::Tx<'_>,
     id: Uuid,
 ) -> Result<(String, QuoteMode, SimMode, GdsmConfig, Persisted), String> {
@@ -801,7 +978,7 @@ async fn lock_parts(
     ))
 }
 
-async fn current_status(tx: &mut crate::db::Tx<'_>, id: Uuid) -> Result<String, String> {
+pub(super) async fn current_status(tx: &mut crate::db::Tx<'_>, id: Uuid) -> Result<String, String> {
     sqlx::query_scalar("SELECT status FROM gdsm_strategies WHERE id = $1")
         .bind(id)
         .fetch_one(&mut **tx)
@@ -809,7 +986,7 @@ async fn current_status(tx: &mut crate::db::Tx<'_>, id: Uuid) -> Result<String, 
         .map_err(|e| e.to_string())
 }
 
-async fn save_locked(
+pub(super) async fn save_locked(
     tx: &mut crate::db::Tx<'_>,
     user_id: Uuid,
     id: Uuid,
@@ -853,7 +1030,7 @@ async fn save_locked(
     Ok(())
 }
 
-async fn insert_journal(
+pub(super) async fn insert_journal(
     tx: &mut crate::db::Tx<'_>,
     user_id: Uuid,
     strategy_id: Uuid,

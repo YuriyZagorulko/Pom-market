@@ -117,6 +117,7 @@ async fn copy_buy_skipped_until_capital_bootstrap() {
     migrate(&migration_url).await.unwrap();
     let migration = connect(&migration_url).await.unwrap();
     truncate_integration_tables(&migration, &migration_url).await;
+    test_support::ensure_local_test_login_roles(&migration).await;
     let cfg = pommarket::config::Config::from_env().unwrap();
     let worker = connect(&cfg.worker_database_url).await.unwrap();
     let vault = pommarket::security::Vault::new(
@@ -179,6 +180,7 @@ async fn hard_close_strategy_position_updates_ledger_not_paper_cash() {
     migrate(&migration_url).await.unwrap();
     let migration = connect(&migration_url).await.unwrap();
     truncate_integration_tables(&migration, &migration_url).await;
+    test_support::ensure_local_test_login_roles(&migration).await;
     let worker = connect(&env::var("WORKER_DATABASE_URL").unwrap())
         .await
         .unwrap();
@@ -288,6 +290,7 @@ async fn hard_close_retry_does_not_duplicate_ledger_fill() {
     migrate(&migration_url).await.unwrap();
     let migration = connect(&migration_url).await.unwrap();
     truncate_integration_tables(&migration, &migration_url).await;
+    test_support::ensure_local_test_login_roles(&migration).await;
     let worker = connect(&env::var("WORKER_DATABASE_URL").unwrap())
         .await
         .unwrap();

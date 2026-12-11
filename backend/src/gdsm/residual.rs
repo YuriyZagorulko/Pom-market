@@ -113,6 +113,10 @@ impl ResidualPolicy {
 /// Effective policy: explicit config wins; otherwise `unwind_enabled` maps to
 /// controlled unwind only when a loss budget is set.
 pub fn effective_policy(cfg: &GdsmConfig) -> ResidualPolicy {
+    // Hold-first never unwinds and never hands the residual to a timeout policy.
+    if super::hold_first::enabled(cfg) {
+        return ResidualPolicy::WaitForSecondLeg;
+    }
     match cfg.residual_policy {
         ResidualPolicy::ControlledUnwind => {
             if cfg.unwind_enabled && cfg.unwind_max_loss_usd > zero() {
@@ -433,7 +437,7 @@ pub fn evaluate_for(
         sell_roi: None,
         next_review_secs: 0,
     };
-    if cfg.adaptive_unpaired {
+    if super::hold_first::adaptive_selling_enabled(cfg) {
         apply_adaptive(&mut ev, cfg, sim, inv, snap, now);
     } else {
         ev.decision = decision_label(ev.action).into();
@@ -461,8 +465,6 @@ fn decision_label(action: ResidualAction) -> &'static str {
 struct AdaptiveLimits {
     min_roi: Decimal,
     min_pnl: Decimal,
-    loss_fraction: Decimal,
-    loss_horizon_secs: i64,
     next_review_secs: i64,
 }
 
@@ -471,15 +473,11 @@ fn adaptive_limits(sim: SimMode) -> AdaptiveLimits {
         SimMode::Optimistic => AdaptiveLimits {
             min_roi: dec("0.04"),
             min_pnl: dec("0.50"),
-            loss_fraction: dec("0.35"),
-            loss_horizon_secs: 14 * 86_400,
             next_review_secs: 300,
         },
         SimMode::Conservative => AdaptiveLimits {
             min_roi: dec("0.12"),
             min_pnl: dec("2"),
-            loss_fraction: dec("0.55"),
-            loss_horizon_secs: 3 * 86_400,
             next_review_secs: 900,
         },
     }
@@ -566,10 +564,9 @@ fn apply_adaptive(
     let buy = take_levels(&other_book.asks, unpaired, false);
 
     let mut sell_ok = false;
-    let mut sell_loss_ok = false;
     let mut sell_pnl = None;
     let mut sell_shares = zero();
-    let mut sell_reject = "sell: bid does not clear the profit rule or the loss rule".to_string();
+    let sell_reject;
     if let Some((taken, vwap)) = sell {
         let notional = vwap * taken;
         let fee = fee_on(notional, cfg.fee_bps);
@@ -586,36 +583,18 @@ fn apply_adaptive(
             sell_ok = true;
             sell_reject = format!("sell available: pnl {pnl} roi {roi} on {taken} @ {vwap}");
         } else {
+            // 2026-12-10: there is no loss-percentage exit. A price decline is reported (loss
+            // fraction, time to resolution) but never by itself a reason to sell: an exit must
+            // clear the profit rule, i.e. be the better economic use of the position.
             let loss_frac = if pnl < zero() && cost > zero() {
                 (-pnl) / cost
             } else {
                 zero()
             };
             let life = (snap.end_ts - now).max(0);
-            let second_blocked = match buy {
-                Some((b_taken, ask_vwap)) => {
-                    let (yes, no) = match heavy {
-                        Leg::Yes => (avg, ask_vwap),
-                        Leg::No => (ask_vwap, avg),
-                    };
-                    !pair_ok(cfg, yes, no) || b_taken <= zero()
-                }
-                None => true,
-            };
-            if loss_frac >= limits.loss_fraction
-                && life <= limits.loss_horizon_secs
-                && life > 0
-                && second_blocked
-            {
-                sell_loss_ok = true;
-                sell_reject = format!(
-                    "loss exit: fraction {loss_frac} with {life}s to resolution and no economic second leg"
-                );
-            } else {
-                sell_reject = format!(
-                    "sell rejected: pnl {pnl} roi {roi}; loss fraction {loss_frac}; {life}s to resolution"
-                );
-            }
+            sell_reject = format!(
+                "sell rejected: pnl {pnl} roi {roi} below the profit rule; loss fraction {loss_frac} and {life}s to resolution are not sell reasons"
+            );
         }
     } else {
         sell_reject = "sell rejected: visible bid depth cannot take any of the position".into();
@@ -646,10 +625,8 @@ fn apply_adaptive(
     }
 
     let sell_per = sell_pnl.map(|pnl| if sell_shares > zero() { pnl / sell_shares } else { zero() });
-    let choose_sell = (sell_ok || sell_loss_ok)
-        && (!buy_ok
-            || sell_loss_ok
-            || sell_per.unwrap_or(zero()) > buy_profit_per.unwrap_or(zero()));
+    let choose_sell =
+        sell_ok && (!buy_ok || sell_per.unwrap_or(zero()) > buy_profit_per.unwrap_or(zero()));
     // A profitable pair beats a profitable sale when the locked merge edge per share
     // is at least as large. Conservative prefers the pair on a tie.
     let choose_buy = buy_ok && !choose_sell;
@@ -665,10 +642,37 @@ fn apply_adaptive(
         ev.rejection_reason = sell_reject.clone();
         ev.rejected = vec![buy_reject, "hold rejected: exit is the better use of the position".into()];
     } else {
+        // Neither lifting the ask nor selling clears the rules. A passive completion bid can
+        // still rest at the opposite touch when the touch is inside the completion cap
+        // (2026-12-10). Resting it lets the pair complete when a seller arrives; it is the
+        // same capped second-leg bid `quote()` places, so the ceiling and edge still hold.
+        let path = super::feasibility::assess_passive_completion_path(
+            snap,
+            cfg,
+            heavy,
+            avg,
+            Decimal::from(cfg.first_leg_completion_gap_ticks),
+        );
+        if path.feasible {
+            ev.action = ResidualAction::QuoteSecondLeg;
+            ev.decision = "rest_second_leg".into();
+            ev.rejection_reason = format!(
+                "passive completion: {}; {buy_reject}",
+                path.detail
+            );
+            ev.rejected = vec![
+                sell_reject,
+                buy_reject,
+                "hold rejected: a passive completion bid can rest inside the cap".into(),
+            ];
+            return;
+        }
         ev.action = ResidualAction::ContinueWaiting;
         ev.decision = "hold".into();
         ev.rejection_reason = format!(
-            "hold: {sell_reject}. {buy_reject}. Age {}s is not a reason to trade.",
+            "hold: {sell_reject}. {buy_reject}. Passive completion: {} ({}). Age {}s is not a reason to trade.",
+            path.code,
+            path.detail,
             ev.residual_age_secs.unwrap_or(0)
         );
         ev.rejected = vec![sell_reject, buy_reject];
@@ -734,7 +738,7 @@ pub fn phase_after_timeout(cfg: &GdsmConfig, selling: bool) -> InventoryPhase {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gdsm::engine::{paper_10k, Book, Level, MarketSnap};
+    use crate::gdsm::engine::{legacy_policy_paper_10k, Book, Level, MarketSnap};
 
     fn inv_no(shares: &str, cost: &str) -> Inventory {
         let mut inv = Inventory::new("c1", "netanyahu", "Netanyahu Dec 13");
@@ -779,6 +783,7 @@ mod tests {
             trades: vec![],
             data_ok: true,
             book_ts: 10_000,
+            venue_confirmed_ts: 0,
             jump: zero(),
             volatility: dec("0.01"),
             neg_risk: false,
@@ -793,7 +798,7 @@ mod tests {
 
     #[test]
     fn wait_policy_quotes_when_second_leg_economic() {
-        let mut cfg = paper_10k();
+        let mut cfg = legacy_policy_paper_10k();
         cfg.residual_policy = ResidualPolicy::WaitForSecondLeg;
         let inv = inv_no("50", "20"); // avg 0.40, cap 0.57
         let s = snap("0.55", "0.58", "0.40", "0.43");
@@ -804,7 +809,7 @@ mod tests {
 
     #[test]
     fn wait_policy_holds_when_second_leg_not_quoteable() {
-        let mut cfg = paper_10k();
+        let mut cfg = legacy_policy_paper_10k();
         cfg.residual_policy = ResidualPolicy::WaitForSecondLeg;
         let inv = inv_no("171.83", "64.35");
         let mut s = snap("0.62", "0.66", "0.36", "0.39");
@@ -817,7 +822,7 @@ mod tests {
 
     #[test]
     fn manual_review_never_unwinds() {
-        let mut cfg = paper_10k();
+        let mut cfg = legacy_policy_paper_10k();
         cfg.residual_policy = ResidualPolicy::ManualReview;
         assert_eq!(effective_policy(&cfg), ResidualPolicy::ManualReview);
         let inv = inv_no("40", "16");
@@ -839,7 +844,7 @@ mod tests {
 
     #[test]
     fn controlled_unwind_respects_max_loss() {
-        let mut cfg = paper_10k();
+        let mut cfg = legacy_policy_paper_10k();
         cfg.residual_policy = ResidualPolicy::ControlledUnwind;
         cfg.unwind_enabled = true;
         cfg.unwind_max_loss_usd = dec("1");
@@ -858,7 +863,7 @@ mod tests {
 
     #[test]
     fn controlled_unwind_full_when_loss_within_budget() {
-        let mut cfg = paper_10k();
+        let mut cfg = legacy_policy_paper_10k();
         cfg.residual_policy = ResidualPolicy::ControlledUnwind;
         cfg.unwind_enabled = true;
         cfg.unwind_max_loss_usd = dec("50");
@@ -877,7 +882,7 @@ mod tests {
 
     #[test]
     fn unwind_unavailable_without_bids() {
-        let mut cfg = paper_10k();
+        let mut cfg = legacy_policy_paper_10k();
         cfg.residual_policy = ResidualPolicy::ControlledUnwind;
         cfg.unwind_enabled = true;
         cfg.unwind_max_loss_usd = dec("50");
@@ -891,7 +896,7 @@ mod tests {
 
     #[test]
     fn existing_unwind_flag_maps_to_controlled() {
-        let mut cfg = paper_10k();
+        let mut cfg = legacy_policy_paper_10k();
         cfg.residual_policy = ResidualPolicy::ControlledUnwind;
         cfg.unwind_enabled = true;
         cfg.unwind_max_loss_usd = dec("25");
@@ -902,7 +907,7 @@ mod tests {
 
     #[test]
     fn controlled_unwind_partial_fraction() {
-        let mut cfg = paper_10k();
+        let mut cfg = legacy_policy_paper_10k();
         cfg.residual_policy = ResidualPolicy::ControlledUnwind;
         cfg.unwind_enabled = true;
         cfg.unwind_max_loss_usd = dec("50");
@@ -921,7 +926,7 @@ mod tests {
 
     #[test]
     fn timeout_does_not_equal_liquidation() {
-        let mut cfg = paper_10k();
+        let mut cfg = legacy_policy_paper_10k();
         cfg.residual_policy = ResidualPolicy::WaitForSecondLeg;
         assert_eq!(
             phase_after_timeout(&cfg, false),
@@ -974,7 +979,7 @@ mod tests {
 
     #[test]
     fn adaptive_off_does_not_sell_a_profitable_first_leg() {
-        let cfg = paper_10k();
+        let cfg = legacy_policy_paper_10k();
         assert!(!cfg.adaptive_unpaired);
         let inv = inv_yes("100", "50", 1_000);
         let s = fresh(snap("0.55", "0.56", "0.40", "0.70"), 2_000, 2_000 + 60 * 86_400);
@@ -985,7 +990,7 @@ mod tests {
 
     #[test]
     fn optimistic_takes_a_smaller_profit_than_conservative() {
-        let mut cfg = paper_10k();
+        let mut cfg = legacy_policy_paper_10k();
         cfg.adaptive_unpaired = true;
         let inv = inv_yes("100", "50", 1_000);
         let now = 2_000;
@@ -994,14 +999,16 @@ mod tests {
         let con = evaluate_for(&cfg, SimMode::Conservative, &inv, Some(&s), now);
         assert_eq!(opt.action, ResidualAction::SellFirstLeg, "{}", opt.rejection_reason);
         assert_eq!(opt.decision, "sell");
-        assert_eq!(con.action, ResidualAction::ContinueWaiting, "{}", con.rejection_reason);
-        assert_eq!(con.decision, "hold");
+        // Conservative does not sell. The NO bid (0.40) is inside the completion cap, so it
+        // rests a passive second-leg bid instead of doing nothing (2026-12-10).
+        assert_eq!(con.action, ResidualAction::QuoteSecondLeg, "{}", con.rejection_reason);
+        assert_eq!(con.decision, "rest_second_leg");
         assert!(con.rejected.iter().any(|r| r.starts_with("sell rejected")));
     }
 
     #[test]
     fn both_modes_buy_the_second_leg_inside_the_pair_ceiling() {
-        let mut cfg = paper_10k();
+        let mut cfg = legacy_policy_paper_10k();
         cfg.adaptive_unpaired = true;
         let inv = inv_yes("100", "50", 1_000);
         let now = 2_000;
@@ -1016,7 +1023,7 @@ mod tests {
 
     #[test]
     fn a_rich_bid_beats_a_thin_pair() {
-        let mut cfg = paper_10k();
+        let mut cfg = legacy_policy_paper_10k();
         cfg.adaptive_unpaired = true;
         let inv = inv_yes("100", "50", 1_000);
         let now = 2_000;
@@ -1027,7 +1034,7 @@ mod tests {
 
     #[test]
     fn expensive_second_leg_is_not_bought_and_a_modest_loss_is_held() {
-        let mut cfg = paper_10k();
+        let mut cfg = legacy_policy_paper_10k();
         cfg.adaptive_unpaired = true;
         let inv = inv_yes("100", "50", 1_000);
         let now = 1_000 + 3 * 86_400;
@@ -1044,7 +1051,7 @@ mod tests {
     fn pair_profit_matches_all_in_for_profit_breakeven_and_loss() {
         let inv = inv_yes("100", "50", 1_000);
         let now = 2_000;
-        let mut cfg = paper_10k();
+        let mut cfg = legacy_policy_paper_10k();
         cfg.adaptive_unpaired = true;
         let profit = fresh(snap("0.52", "0.53", "0.40", "0.44"), now, now + 60 * 86_400);
         let ev = evaluate_for(&cfg, SimMode::Conservative, &inv, Some(&profit), now);
@@ -1055,7 +1062,9 @@ mod tests {
         let ev = evaluate_for(&cfg, SimMode::Conservative, &inv, Some(&even), now);
         assert_eq!(ev.estimated_pair_cost, Some(dec("1.00")));
         assert_eq!(ev.expected_pair_profit, Some(Decimal::ZERO));
-        assert_eq!(ev.decision, "hold");
+        // Lifting the 0.50 ask breaks even, so no buy; the 0.46 bid is inside the cap, so a
+        // passive completion bid rests there.
+        assert_eq!(ev.decision, "rest_second_leg");
 
         cfg.fee_bps = 100;
         let charged = fresh(snap("0.52", "0.53", "0.40", "0.44"), now, now + 60 * 86_400);
@@ -1066,36 +1075,95 @@ mod tests {
     }
 
     #[test]
-    fn optimistic_exits_a_broken_position_sooner_than_conservative() {
-        let mut cfg = paper_10k();
+    fn a_price_decline_alone_never_sells_in_either_mode() {
+        // 2026-12-10: the 35% / 55% loss exits are gone. A 40% decline with 10 days left and
+        // no economic second leg is held in both modes; so is a 90% decline one day out.
+        let mut cfg = legacy_policy_paper_10k();
         cfg.adaptive_unpaired = true;
         let inv = inv_yes("100", "50", 1_000);
         let now = 5_000;
-        let s = fresh(snap("0.30", "0.31", "0.65", "0.80"), now, now + 10 * 86_400);
+        for (bid, ask, life) in [("0.30", "0.31", 10 * 86_400), ("0.05", "0.06", 86_400), ("0.01", "0.02", 3_600)] {
+            let s = fresh(snap(bid, ask, "0.65", "0.80"), now, now + life);
+            for sim in [SimMode::Optimistic, SimMode::Conservative] {
+                let ev = evaluate_for(&cfg, sim, &inv, Some(&s), now);
+                assert_ne!(ev.action, ResidualAction::SellFirstLeg, "{sim:?} bid {bid}: {}", ev.rejection_reason);
+                assert_ne!(ev.decision, "sell");
+                assert!(ev.rejection_reason.contains("not sell reasons"), "{}", ev.rejection_reason);
+            }
+        }
+    }
+
+    #[test]
+    fn a_profitable_exit_is_still_a_sell() {
+        // The remaining sell rule is economic: the bid must clear min P&L and min ROI for the
+        // mode and beat the pair edge. A loss is never a sell reason.
+        let mut cfg = legacy_policy_paper_10k();
+        cfg.adaptive_unpaired = true;
+        let inv = inv_yes("100", "50", 1_000);
+        let now = 2_000;
+        let s = fresh(snap("0.60", "0.61", "0.45", "0.70"), now, now + 60 * 86_400);
         let opt = evaluate_for(&cfg, SimMode::Optimistic, &inv, Some(&s), now);
-        let con = evaluate_for(&cfg, SimMode::Conservative, &inv, Some(&s), now);
         assert_eq!(opt.action, ResidualAction::SellFirstLeg, "{}", opt.rejection_reason);
-        assert_eq!(con.decision, "hold", "{}", con.rejection_reason);
     }
 
     #[test]
     fn weeks_of_holding_do_not_force_a_trade() {
-        let mut cfg = paper_10k();
+        let mut cfg = legacy_policy_paper_10k();
         cfg.adaptive_unpaired = true;
         let since = 1_000;
         let now = since + 40 * 86_400;
         let inv = inv_yes("100", "50", since);
-        let s = fresh(snap("0.50", "0.51", "0.45", "0.55"), now, now + 50 * 86_400);
+        // NO bid 0.50 is above the completion cap (0.47 after a 0.50 YES): nothing to do.
+        let s = fresh(snap("0.50", "0.51", "0.50", "0.55"), now, now + 50 * 86_400);
         for sim in [SimMode::Optimistic, SimMode::Conservative] {
             let ev = evaluate_for(&cfg, sim, &inv, Some(&s), now);
             assert_eq!(ev.decision, "hold", "{:?} {}", sim, ev.rejection_reason);
             assert!(ev.rejection_reason.contains("not a reason to trade"));
         }
+        // When the NO bid falls inside the cap, a passive bid rests: no sale, no lifted ask.
+        let s = fresh(snap("0.50", "0.51", "0.45", "0.55"), now, now + 50 * 86_400);
+        for sim in [SimMode::Optimistic, SimMode::Conservative] {
+            let ev = evaluate_for(&cfg, sim, &inv, Some(&s), now);
+            assert_eq!(ev.decision, "rest_second_leg", "{:?} {}", sim, ev.rejection_reason);
+            assert_ne!(ev.action, ResidualAction::SellFirstLeg);
+        }
+    }
+
+    /// Scenario C/D (2026-12-10): the missing side moves. Above the cap the position holds
+    /// (nothing forced, no sale on a modest loss); when it comes back inside the cap the
+    /// passive completion resumes. Both modes agree on this; they differ only on exits.
+    #[test]
+    fn completion_resumes_when_the_missing_side_comes_back_inside_the_cap() {
+        let mut cfg = legacy_policy_paper_10k();
+        cfg.adaptive_unpaired = true;
+        let inv = inv_yes("100", "50", 1_000);
+        let now = 2_000;
+        let away = fresh(snap("0.47", "0.48", "0.56", "0.60"), now, now + 60 * 86_400);
+        let back = fresh(snap("0.47", "0.48", "0.46", "0.52"), now + 600, now + 60 * 86_400);
+        for sim in [SimMode::Optimistic, SimMode::Conservative] {
+            let held = evaluate_for(&cfg, sim, &inv, Some(&away), now);
+            assert_eq!(held.decision, "hold", "{:?} {}", sim, held.rejection_reason);
+            assert!(held.rejection_reason.contains("completion_path_unrealistic"));
+            let resumed = evaluate_for(&cfg, sim, &inv, Some(&back), now + 600);
+            assert_eq!(resumed.decision, "rest_second_leg", "{:?} {}", sim, resumed.rejection_reason);
+            assert_eq!(resumed.action, ResidualAction::QuoteSecondLeg);
+        }
+    }
+
+    /// The two adaptive modes, stated as numbers so a change to either is a visible diff.
+    #[test]
+    fn adaptive_mode_limits_are_explicit() {
+        let o = adaptive_limits(SimMode::Optimistic);
+        let c = adaptive_limits(SimMode::Conservative);
+        assert_eq!((o.min_roi, o.min_pnl, o.next_review_secs), (dec("0.04"), dec("0.50"), 300));
+        assert_eq!((c.min_roi, c.min_pnl, c.next_review_secs), (dec("0.12"), dec("2"), 900));
+        // Optimistic takes smaller profits sooner. Neither mode has a loss exit.
+        assert!(o.min_roi < c.min_roi && o.min_pnl < c.min_pnl);
     }
 
     #[test]
     fn stale_quotes_hold_even_when_the_bid_looks_profitable() {
-        let mut cfg = paper_10k();
+        let mut cfg = legacy_policy_paper_10k();
         cfg.adaptive_unpaired = true;
         let inv = inv_yes("100", "50", 1_000);
         let mut s = snap("0.80", "0.81", "0.10", "0.20");
@@ -1108,7 +1176,7 @@ mod tests {
 
     #[test]
     fn a_decision_round_trips_through_json() {
-        let mut cfg = paper_10k();
+        let mut cfg = legacy_policy_paper_10k();
         cfg.adaptive_unpaired = true;
         let inv = inv_yes("100", "50", 1_000);
         let now = 2_000;

@@ -118,6 +118,8 @@ async fn open_strategy(now: i64) -> (sqlx::PgPool, sqlx::PgPool, Uuid, Uuid) {
     .await
     .unwrap();
     let mut cfg = pommarket::gdsm::paper_10k();
+    // Legacy-policy test: adaptive_unpaired cannot run with hold-first (validated on create).
+    cfg.hold_first = false;
     cfg.adaptive_unpaired = true;
     let id = create_strategy(
         &app,

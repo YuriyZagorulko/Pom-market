@@ -114,6 +114,7 @@ fn main() {
             trades: vec![],
             data_ok: true,
             book_ts: from_ms / 1000,
+            venue_confirmed_ts: 0,
             jump: Decimal::ZERO,
             volatility: tick,
             neg_risk: false,

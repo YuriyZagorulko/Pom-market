@@ -233,6 +233,11 @@ jobs:
       - name: Run Capture V2 tests
         # Temp directories only. One thread avoids the test harness fork/flock window.
         run: cargo test --locked --manifest-path prototype/capture-v2/Cargo.toml -- --test-threads=1
+      - name: Capture V2 release isolation guards
+        # Fake docker only: capture is not recreated or re-imaged by a backend release by default.
+        run: |
+          bash scripts/ci/test-capture-isolation.sh
+          bash scripts/ci/test-capture-v2-preflight.sh
 
   gdsm-db-validation:
     name: GDSM DB validation
@@ -416,7 +421,8 @@ jobs:
           PRODUCTION_SSH_PORT: ${{ secrets.PRODUCTION_SSH_PORT || vars.PRODUCTION_SSH_PORT }}
           PRODUCTION_DEPLOY_ROOT: ${{ secrets.PRODUCTION_DEPLOY_ROOT || vars.PRODUCTION_DEPLOY_ROOT }}
           COOLIFY_DEPLOY_WEBHOOK_URL: ${{ secrets.COOLIFY_DEPLOY_WEBHOOK_URL }}
-          RECREATE_CAPTURE: ${{ vars.PRODUCTION_RECREATE_CAPTURE || '1' }}
+          # Capture is recreated only when an approved capture release sets this to 1.
+          RECREATE_CAPTURE: ${{ vars.PRODUCTION_RECREATE_CAPTURE || '0' }}
         run: bash scripts/deploy/ci-ssh-production-deploy.sh
 
       - name: Deployment gate summary

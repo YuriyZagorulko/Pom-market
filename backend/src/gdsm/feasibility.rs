@@ -3,8 +3,8 @@
 use serde::Serialize;
 
 use super::engine::{
-    buy_on_tick, max_second_leg_price, pair_ok, post_only_bid, Book, GdsmConfig, Leg, MarketSnap,
-    Regime,
+    buy_on_tick, floor_to_tick, max_second_leg_price, pair_ok, post_only_bid, valid_tick, Book,
+    GdsmConfig, Leg, MarketSnap, Regime,
 };
 use rust_decimal::Decimal;
 
@@ -156,6 +156,9 @@ pub struct FallbackRiskInputs {
     pub market_blocks_first_leg: bool,
     /// Seconds until the market closes, when known.
     pub seconds_to_close: Option<i64>,
+    /// Average cost of unpaired inventory already held on the first leg, when the order would
+    /// add to it. The completion path is judged at the worse of this and the new limit.
+    pub held_avg: Option<Decimal>,
 }
 
 /// Outcome of the Hybrid first-leg-only decision (branch B/C of the Hybrid tree).
@@ -166,6 +169,93 @@ pub struct FirstLegOnlyAssessment {
     pub detail: String,
     pub first: String,
     pub second_leg: SecondLegFeasibility,
+}
+
+/// Passive completion path for a first leg bought at `first_avg` (2026-12-10).
+///
+/// A first leg is only worth opening (or adding to) when the missing leg can realistically be
+/// bought **passively** inside the pair ceiling. The resting completion bid would sit at
+/// `min(opposite best bid, cap)` where `cap = max_second_leg_price(first_avg)` rounded down to
+/// the opposite book's tick. A displayed ask is not a passive buy price, so the ask is not used.
+///
+/// The completion gap is how far the opposite best bid sits above that cap, in the opposite
+/// book's ticks: `gap = ceil((opposite_bid - cap) / tick)`, never below 0. The path is realistic
+/// when `gap <= allowed_gap_ticks`: with the default 0 a completion bid could already rest at
+/// the current opposite touch, so the pair `first_avg + opposite_bid` clears `max_pair_cost`
+/// and `min_net_edge` today. A larger gap means the opposite outcome has to fall before any
+/// completion is possible, which is the unpaired-accumulation pattern of the 2026-12-10
+/// retrospective (NO at 0.05 against YES bid 0.94: cap 0.92, gap 2-3 ticks).
+///
+/// Requires valid tick metadata and a valid two-sided opposite book; never assumes a tick.
+pub fn assess_passive_completion_path(
+    snap: &MarketSnap,
+    cfg: &GdsmConfig,
+    first: Leg,
+    first_avg: Decimal,
+    allowed_gap_ticks: Decimal,
+) -> SecondLegFeasibility {
+    let book = match first.other() {
+        Leg::Yes => &snap.yes,
+        Leg::No => &snap.no,
+    };
+    let Some(tick) = valid_tick(book.tick_size) else {
+        return SecondLegFeasibility::reject(
+            "invalid_tick_metadata",
+            format!("opposite leg tick {} is missing or invalid", book.tick_size),
+        );
+    };
+    if !book.valid() {
+        return SecondLegFeasibility::reject(
+            "opposite_book_invalid",
+            "opposite leg has no valid two-sided book",
+        );
+    }
+    let (Some(bid), Some(ask)) = (
+        book.best_bid().map(|l| l.price),
+        book.best_ask().map(|l| l.price),
+    ) else {
+        return SecondLegFeasibility::reject("opposite_book_invalid", "opposite leg has no bid/ask");
+    };
+    let Some(cap) = max_second_leg_price(cfg, first_avg) else {
+        return SecondLegFeasibility::reject(
+            "no_second_leg_cap",
+            format!("max_second_leg_price is zero at first-leg average {first_avg}"),
+        );
+    };
+    let cap_px = floor_to_tick(cap, tick);
+    let gap = ((bid - cap_px) / tick).ceil().max(zero());
+    if gap > allowed_gap_ticks {
+        return SecondLegFeasibility::reject(
+            "completion_path_unrealistic",
+            format!(
+                "opposite bid {bid} (ask {ask}) is {gap} ticks above the second-leg cap {cap_px} at first-leg average {first_avg}; allowed gap {allowed_gap_ticks}"
+            ),
+        );
+    }
+    let rest = cap_px.min(bid);
+    if rest <= zero() || rest >= ask {
+        return SecondLegFeasibility::reject(
+            "no_post_only_completion",
+            format!("completion bid {rest} is not a valid post-only bid (ask {ask})"),
+        );
+    }
+    let (yes, no) = match first {
+        Leg::Yes => (first_avg, rest),
+        Leg::No => (rest, first_avg),
+    };
+    if !pair_ok(cfg, yes, no) {
+        return SecondLegFeasibility::reject(
+            "pair_not_ok_at_completion",
+            format!("yes={yes} no={no} breaks pair economics"),
+        );
+    }
+    SecondLegFeasibility {
+        feasible: true,
+        code: "completion_path_ok",
+        detail: format!(
+            "completion bid {rest} (opposite bid {bid}, ask {ask}, cap {cap_px}); gap {gap} <= {allowed_gap_ticks} ticks"
+        ),
+    }
 }
 
 fn liquidity_code(code: &str) -> bool {
@@ -200,11 +290,15 @@ pub fn assess_passive_first_leg_entry(
     first: Leg,
     first_limit: Decimal,
     clip_shares: Decimal,
+    held_avg: Option<Decimal>,
 ) -> SecondLegFeasibility {
     if first_limit <= zero() {
         return SecondLegFeasibility::reject("missing_first_limit", "first leg limit unset");
     }
-    let Some(max_cap) = crate::gdsm::max_second_leg_price(cfg, first_limit) else {
+    // Adding to inventory already held on this leg: the completion has to cover the whole
+    // position, so judge it at the worse (higher) of the held average and the new limit.
+    let effective_avg = held_avg.map_or(first_limit, |held| held.max(first_limit));
+    let Some(max_cap) = crate::gdsm::max_second_leg_price(cfg, effective_avg) else {
         return SecondLegFeasibility::reject(
             "no_second_leg_cap",
             "max_second_leg_price is zero at this first-leg limit",
@@ -239,11 +333,22 @@ pub fn assess_passive_first_leg_entry(
         );
     }
     let _ = clip_shares;
+    let path = assess_passive_completion_path(
+        snap,
+        cfg,
+        first,
+        effective_avg,
+        Decimal::from(cfg.first_leg_completion_gap_ticks),
+    );
+    if !path.feasible {
+        return path;
+    }
     SecondLegFeasibility {
         feasible: true,
-        code: "passive_first_leg_ok".into(),
+        code: "passive_first_leg_ok",
         detail: format!(
-            "first={first_limit} later_second_cap={max_cap} opposite leg is not required to be cheap now"
+            "first={first_limit} later_second_cap={max_cap}; {}",
+            path.detail
         ),
     }
 }
@@ -256,19 +361,25 @@ pub fn passive_first_leg_limit(
     first: Leg,
     touch_limit: Decimal,
     max_ticks: u32,
+    held_avg: Option<Decimal>,
 ) -> Option<Decimal> {
     let own = match first {
         Leg::Yes => &snap.yes,
         Leg::No => &snap.no,
     };
-    let tick = own.tick_size;
-    let mut limit = touch_limit;
+    let tick = valid_tick(own.tick_size)?;
+    let mut limit = floor_to_tick(touch_limit, tick);
     for _ in 0..=max_ticks {
-        let assessment = assess_passive_first_leg_entry(snap, cfg, first, limit, zero());
+        let assessment = assess_passive_first_leg_entry(snap, cfg, first, limit, zero(), held_avg);
         if assessment.feasible {
             return Some(limit);
         }
-        if assessment.code != "no_second_leg_cap" && assessment.code != "first_limit_crosses" {
+        // A deeper first leg leaves a higher second-leg cap, so these three can clear further
+        // down (still bounded by `max_ticks` below the touch). Anything else cannot.
+        if !matches!(
+            assessment.code,
+            "no_second_leg_cap" | "first_limit_crosses" | "completion_path_unrealistic"
+        ) {
             return None;
         }
         limit -= tick;
@@ -290,9 +401,10 @@ pub fn assess_first_leg_only_entry(
     // Passive mode (opt-in): judge the first leg against a *passive* second leg (resting bid),
     // not against the opposite ask. Second-leg placement keeps its strict check.
     let second_leg = if cfg.first_leg_passive_entry {
-        assess_passive_first_leg_entry(snap, cfg, first, first_limit, clip_shares)
+        assess_passive_first_leg_entry(snap, cfg, first, first_limit, clip_shares, risk.held_avg)
     } else {
-        assess_second_leg_completion(snap, cfg, first, first_limit, clip_shares)
+        let avg = risk.held_avg.map_or(first_limit, |held| held.max(first_limit));
+        assess_second_leg_completion(snap, cfg, first, avg, clip_shares)
     };
     let code = if !second_leg.feasible {
         if liquidity_code(second_leg.code) {
@@ -408,6 +520,7 @@ mod tests {
             trades: vec![],
             data_ok: true,
             book_ts: now,
+            venue_confirmed_ts: 0,
             jump: zero(),
             volatility: dec("0.01"),
             neg_risk: false,
@@ -516,11 +629,15 @@ mod tests {
             dec("1000"),
             &FallbackRiskInputs::default(),
         );
+        // 2026-12-10: a first leg qualifies only with a realistic passive completion path.
+        // The NO bid (0.97) sits above the most NO may cost after a 0.02 YES, so the missing
+        // side cannot be bought inside the ceiling without the market moving: skip the entry.
         assert!(
-            out.allowed,
-            "a cheap leg is a passive first leg even when the other ask is 0.98: {}",
+            !out.allowed,
+            "a cheap leg whose other side cannot be completed inside the cap is not a first leg: {}",
             out.detail
         );
+        assert!(out.detail.contains("above the second-leg cap"), "{}", out.detail);
         let mut legacy = cfg.clone();
         legacy.first_leg_passive_entry = false;
         let denied = assess_first_leg_only_entry(
@@ -618,6 +735,7 @@ mod tests {
             projected_unpaired_total_usd: dec("40"),
             market_blocks_first_leg: false,
             seconds_to_close: Some(30 * 86_400),
+            held_avg: None,
         }
     }
 
@@ -626,17 +744,20 @@ mod tests {
         // Real archive shape: ask_yes 0.51 + ask_no 0.51 = 1.02, 1-cent spread.
         let cfg = paper_10k();
         let now = 1_000;
+        // Asks at 0.51 (the archive shape). With the corrected cap (0.98 - avg, edge checked
+        // separately) a 0.50 ask would already complete a 0.48 first leg, so the opposite ask
+        // has to sit at 0.51 for the legacy gate to refuse.
         let snap = snap(
             now,
-            book("0.48", "200", "0.50", "200"),
-            book("0.48", "200", "0.50", "200"),
+            book("0.48", "200", "0.51", "200"),
+            book("0.48", "200", "0.51", "200"),
         );
-        // Legacy gate refuses: the opposite *ask* (0.50) cannot satisfy max_second_leg_price.
+        // Legacy gate refuses: the opposite *ask* (0.51) cannot satisfy max_second_leg_price.
         let strict = assess_second_leg_completion(&snap, &cfg, Leg::Yes, dec("0.49"), dec("20"));
         assert!(!strict.feasible, "legacy entry must still refuse this book");
         assert_eq!(strict.code, "opposite_ask_above_cap");
         // Passive gate admits the same first leg even though the opposite ask is not cheap.
-        let passive = assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, dec("0.48"), dec("20"));
+        let passive = assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, dec("0.48"), dec("20"), None);
         assert!(
             passive.feasible,
             "passive entry must admit: {}",
@@ -670,7 +791,9 @@ mod tests {
     }
 
     #[test]
-    fn passive_entry_allows_an_expensive_opposite_bid() {
+    fn passive_entry_rejects_an_opposite_bid_far_above_the_completion_cap() {
+        // 2026-12-10: the opposite bid (0.70) is far above the most NO may cost after a 0.40
+        // YES. Nothing short of a large move would complete the pair: no first leg.
         let cfg = paper_10k();
         let now = 1_000;
         let snap = snap(
@@ -678,30 +801,54 @@ mod tests {
             book("0.40", "200", "0.42", "200"),
             book("0.70", "200", "0.73", "200"),
         );
-        let out = assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, dec("0.40"), dec("20"));
-        assert!(
-            out.feasible,
-            "opposite bid above the later cap must not block the first leg: {}",
-            out.detail
+        let out = assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, dec("0.40"), dec("20"), None);
+        assert!(!out.feasible, "{}", out.detail);
+        assert_eq!(out.code, "completion_path_unrealistic");
+        // Walking the first-leg price down cannot fix it inside the passive band.
+        assert_eq!(passive_first_leg_limit(&snap, &cfg, Leg::Yes, dec("0.40"), 10, None), None);
+    }
+
+    #[test]
+    fn passive_entry_accepts_an_opposite_bid_at_the_completion_cap() {
+        let cfg = paper_10k();
+        let now = 1_000;
+        let cap = max_second_leg_price(&cfg, dec("0.40")).unwrap();
+        let no_bid = floor_to_tick(cap, dec("0.01"));
+        let snap = snap(
+            now,
+            book("0.40", "200", "0.42", "200"),
+            book(&no_bid.to_string(), "200", &(no_bid + dec("0.03")).to_string(), "200"),
         );
+        let out = assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, dec("0.40"), dec("20"), None);
+        assert!(out.feasible, "{}", out.detail);
+        // One tick higher and the path is gone (default gap 0 ticks).
+        let snap_up = super::tests::snap(
+            now,
+            book("0.40", "200", "0.42", "200"),
+            book(&(no_bid + dec("0.01")).to_string(), "200", &(no_bid + dec("0.04")).to_string(), "200"),
+        );
+        let up = assess_passive_first_leg_entry(&snap_up, &cfg, Leg::Yes, dec("0.40"), dec("20"), None);
+        assert!(!up.feasible);
+        assert_eq!(up.code, "completion_path_unrealistic");
     }
 
     #[test]
     fn passive_entry_rejects_a_first_leg_that_leaves_no_second_leg_room() {
         let cfg = paper_10k();
         let now = 1_000;
+        // 0.98 leaves nothing under the 0.98 ceiling (at 0.97 the corrected cap is 0.01).
         let snap = snap(
             now,
-            book("0.97", "200", "0.99", "200"),
+            book("0.98", "200", "0.99", "200"),
             book("0.02", "200", "0.04", "200"),
         );
-        let out = assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, dec("0.97"), dec("20"));
+        let out = assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, dec("0.98"), dec("20"), None);
         assert!(!out.feasible);
         assert_eq!(out.code, "no_second_leg_cap");
-        let limit = passive_first_leg_limit(&snap, &cfg, Leg::Yes, dec("0.97"), 10)
+        let limit = passive_first_leg_limit(&snap, &cfg, Leg::Yes, dec("0.98"), 10, None)
             .expect("shading the touch restores room for a later second leg");
-        assert!(limit < dec("0.97"));
-        assert!(assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, limit, zero()).feasible);
+        assert!(limit < dec("0.98"));
+        assert!(assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, limit, zero(), None).feasible);
     }
 
     #[test]

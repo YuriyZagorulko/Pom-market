@@ -225,6 +225,20 @@ fn cashflow_from_value(row: &Value, origin: &str) -> Option<RawCashflow> {
 
 /// Unix seconds from a CLOB `/book` payload. Milliseconds above 1e12 are converted.
 /// A missing or unusable value is `None`. The caller must not invent "now".
+/// Venue book clock in milliseconds, for ordering two reads of one book. `None`
+/// unless the payload carries a millisecond clock.
+pub fn book_timestamp_ms(payload: &Value) -> Option<i64> {
+    let value = payload
+        .get("timestamp")
+        .or_else(|| payload.get("timestamp_ms"))?;
+    let raw = match value {
+        Value::String(text) => text.parse::<i64>().ok()?,
+        Value::Number(number) => number.as_i64()?,
+        _ => return None,
+    };
+    (raw >= 1_000_000_000_000).then_some(raw)
+}
+
 pub fn book_timestamp_secs(payload: &Value) -> Option<i64> {
     let value = payload
         .get("timestamp")
@@ -247,6 +261,37 @@ pub fn book_timestamp_secs(payload: &Value) -> Option<i64> {
     } else {
         raw
     };
+    if secs < 1_000_000_000 {
+        return None;
+    }
+    Some(secs)
+}
+
+/// Venue clock at which a `/book` response was produced, from its HTTP `Date` header.
+/// This is evidence that the book was still current at that moment even when its own
+/// `timestamp` (last change) is old. A response served from a cache is not evidence:
+/// `cf-cache-status` HIT / STALE / UPDATING / REVALIDATED, or any `Age` above zero,
+/// returns `None`. A missing or unparseable `Date` returns `None`. The caller must not
+/// replace a `None` with the local clock.
+pub fn book_served_at_secs(
+    date: Option<&str>,
+    cache_status: Option<&str>,
+    age: Option<&str>,
+) -> Option<i64> {
+    if let Some(status) = cache_status {
+        let status = status.trim().to_ascii_uppercase();
+        if matches!(status.as_str(), "HIT" | "STALE" | "UPDATING" | "REVALIDATED") {
+            return None;
+        }
+    }
+    if let Some(age) = age {
+        match age.trim().parse::<i64>() {
+            Ok(0) => {}
+            _ => return None,
+        }
+    }
+    let parsed = DateTime::parse_from_rfc2822(date?.trim()).ok()?;
+    let secs = parsed.timestamp();
     if secs < 1_000_000_000 {
         return None;
     }
@@ -489,5 +534,22 @@ mod tests {
         );
         assert!(book_timestamp_secs(&json!({"timestamp": "not-a-time"})).is_none());
         assert!(book_timestamp_secs(&json!({"timestamp": 0})).is_none());
+    }
+
+    #[test]
+    fn book_served_at_reads_an_uncached_venue_date_only() {
+        let date = Some("Tue, 08 Dec 2026 23:16:28 GMT");
+        let expected = Utc.with_ymd_and_hms(2026, 12, 8, 23, 16, 28).unwrap().timestamp();
+        assert_eq!(book_served_at_secs(date, Some("DYNAMIC"), None), Some(expected));
+        assert_eq!(book_served_at_secs(date, Some("miss"), Some("0")), Some(expected));
+        assert_eq!(book_served_at_secs(date, None, None), Some(expected));
+        // A cached copy says nothing about the book now.
+        assert_eq!(book_served_at_secs(date, Some("HIT"), None), None);
+        assert_eq!(book_served_at_secs(date, Some("STALE"), None), None);
+        assert_eq!(book_served_at_secs(date, Some("DYNAMIC"), Some("12")), None);
+        assert_eq!(book_served_at_secs(date, None, Some("junk")), None);
+        // No venue clock means no evidence.
+        assert_eq!(book_served_at_secs(None, Some("DYNAMIC"), None), None);
+        assert_eq!(book_served_at_secs(Some("yesterday"), None, None), None);
     }
 }

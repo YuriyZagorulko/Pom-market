@@ -207,6 +207,9 @@ pub struct Resume {
     pub daily_pnl: Vec<DailyPnl>,
     #[serde(default)]
     pub rejected_notes: BTreeSet<String>,
+    /// Order-lifecycle audit events emitted before `next_step` (capped at `MAX_ORDER_EVENTS`).
+    #[serde(default)]
+    pub order_events: Vec<crate::gdsm::OrderEvent>,
     /// Gap rows seen before `next_step` (report `gaps` must not reset per batch).
     #[serde(default)]
     pub gaps: u64,
@@ -242,6 +245,7 @@ impl Resume {
                         || note.contains("rejected")
                 })
                 .collect(),
+            order_events: output.report.order_events.clone(),
             tape_cursor: output.tape_cursor.clone(),
             replay_snapshot: output.replay_snapshot.clone(),
             gaps: output.report.gaps,
@@ -316,43 +320,15 @@ pub fn preflight(
     {
         reasons.push("the requested period ends before it starts".into());
     }
-    let source_class = crate::historical_backtest::v2_source::classify(sources);
-    let v2_only = matches!(
-        source_class,
-        Ok(crate::historical_backtest::v2_source::ReplaySource::V2Only)
-    );
-    match source_class {
+    // Capture V2 is the only replay source. `classify` refuses a V1 `l2_capture` tape;
+    // the V1 segment catalog is not consulted.
+    let _ = catalog;
+    match crate::historical_backtest::v2_source::classify(sources) {
         Err(message) => reasons.push(message),
         Ok(crate::historical_backtest::v2_source::ReplaySource::V2Only) => {
             reasons.extend(crate::historical_backtest::v2_source::explain(
                 sources, markets, coverage,
             ));
-        }
-        Ok(_) => {
-            let wants_l2 = sources.is_empty() || sources.iter().any(|source| source.contains("l2_capture"));
-            if !wants_l2 {
-                reasons.push(
-                    "GDSM needs the CLOB L2 capture. Trade-only sources do not restore the book.".into(),
-                );
-            }
-        }
-    }
-    if v2_only {
-        return Preflight {
-            ready: reasons.is_empty(),
-            reasons,
-            markets: markets.len(),
-            assumptions: assumptions(),
-        };
-    }
-    for market in markets {
-        if let Err(err) = validate_market(market) {
-            reasons.push(err);
-            continue;
-        }
-        match catalog.markets.get(&market.condition_id) {
-            None => reasons.push(format!("{} is not in the catalog", market.condition_id)),
-            Some(entry) => reasons.extend(market_blockers(entry, market, coverage)),
         }
     }
     Preflight {
@@ -386,33 +362,6 @@ pub fn validate_market(market: &MarketSpec) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-fn market_blockers(entry: &MarketEntry, market: &MarketSpec, coverage: &Coverage) -> Vec<String> {
-    let mut reasons = Vec::new();
-    let yes = entry.tokens.get(&market.yes_token);
-    let no = entry.tokens.get(&market.no_token);
-    if yes.map(|token| token.books).unwrap_or(0) == 0
-        || no.map(|token| token.books).unwrap_or(0) == 0
-    {
-        reasons.push(format!("{} needs L2 snapshots for both YES and NO. Trade prints alone are not a GDSM backtest.", market.condition_id));
-    }
-    if entry.gaps > 0 {
-        reasons.push(format!("{} has {} gaps. A full GDSM run stays blocked while a gap is inside the catalogued history.", market.condition_id, entry.gaps));
-    }
-    if !entry.manifest_ok {
-        reasons.push(format!(
-            "{} has a manifest or checksum problem",
-            market.condition_id
-        ));
-    }
-    if !catalog_period_overlaps_request(entry, coverage.from_ms, coverage.to_ms) {
-        reasons.push(format!(
-            "{} has no L2 catalog data in the requested period",
-            market.condition_id
-        ));
-    }
-    reasons
 }
 
 /// True when catalogued L2 span intersects the requested window (inclusive). Empty window means no period constraint.
@@ -570,6 +519,7 @@ where
                 item.drawdown_curve,
                 daily,
                 item.rejected_notes,
+                item.order_events,
                 item.gaps,
                 item.integrity,
                 item.book_freshness,
@@ -583,6 +533,7 @@ where
             Vec::new(),
             BTreeMap::new(),
             BTreeSet::new(),
+            Vec::new(),
             0,
             super::replay_integrity::ReplayIntegrityReport::default(),
             BookFreshnessCounters::default(),
@@ -596,11 +547,11 @@ where
         mut drawdown,
         mut daily,
         mut rejected_notes,
+        mut order_events,
         carried_gaps,
         carried_integrity,
         mut book_freshness,
     ) = carried;
-    let mut order_events: Vec<crate::gdsm::OrderEvent> = Vec::new();
     let mut integrity = integrity_seed
         .cloned()
         .unwrap_or_else(|| carried_integrity.clone());
@@ -1050,7 +1001,12 @@ fn restore_mid_window(raw: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, V
 
 fn deserialize_book(raw: &SerializableTokenBook) -> TokenBook {
     let mut book = TokenBook::default();
-    book.tick = Decimal::from_str(&raw.tick).unwrap_or_else(|_| Decimal::new(1, 2));
+    // A checkpoint keeps the tick it was written with; anything unusable restores as zero
+    // (no tick), which the engine refuses to price on. There is no 0.01 default.
+    book.tick = Decimal::from_str(&raw.tick)
+        .ok()
+        .and_then(crate::gdsm::valid_tick)
+        .unwrap_or(Decimal::ZERO);
     book.snapshot_ms = raw.snapshot_ms;
     // Backward compatible: a checkpoint written before `update_ms` existed restores the
     // snapshot timestamp, which is the conservative pre-fix value.
@@ -1104,8 +1060,19 @@ impl TokenBook {
                 // future row cannot make an earlier step look fresh.
                 self.update_ms = Some(self.update_ms.map_or(ts_ms, |prior| prior.max(ts_ms)));
                 apply_book(&mut self.bids, &mut self.asks, kind);
-                self.tick = *tick;
+                // A snapshot that carries a usable tick is authoritative. One without it keeps
+                // the tick this token already had since its last gap (from an earlier snapshot
+                // or a `tick_size_change`); with none known the book stays tickless.
+                if let Some(valid) = crate::gdsm::valid_tick(*tick) {
+                    self.tick = valid;
+                }
                 true
+            }
+            ReplayKind::TickSize { tick } => {
+                // Not book state: freshness and baseline are unchanged. An unusable new tick
+                // clears the old one rather than keep pricing on a superseded grid.
+                self.tick = crate::gdsm::valid_tick(*tick).unwrap_or(Decimal::ZERO);
+                false
             }
             ReplayKind::Level { .. } => {
                 if self.has_baseline() {
@@ -1142,6 +1109,8 @@ impl TokenBook {
         self.gap = true;
         self.snapshot_ms = None;
         self.update_ms = None;
+        // A tick change inside the gap would be missed: the recovery snapshot must bring it.
+        self.tick = Decimal::ZERO;
         self.bids.clear();
         self.asks.clear();
     }
@@ -1378,6 +1347,7 @@ fn snaps_of(
                     .unwrap_or_default(),
                 data_ok,
                 book_ts,
+                venue_confirmed_ts: 0,
                 jump,
                 volatility,
                 neg_risk: false,
@@ -1410,11 +1380,9 @@ fn to_book(book: &TokenBook) -> crate::gdsm::Book {
                 size: *size,
             })
             .collect(),
-        tick_size: if book.tick > Decimal::ZERO {
-            book.tick
-        } else {
-            Decimal::new(1, 2)
-        },
+        // Zero when the tape never gave this token a usable tick: the engine's tick check
+        // (`snap_data_ok`) then refuses the market instead of assuming 0.01.
+        tick_size: book.tick,
     }
 }
 
@@ -2162,7 +2130,7 @@ mod tests {
     }
 
     #[test]
-    fn preflight_allows_partial_market_coverage_in_global_window() {
+    fn preflight_refuses_a_v1_catalog_even_when_it_covers_the_window() {
         let mk = |cond: &str, min: i64, max: i64| MarketEntry {
             condition_id: cond.into(),
             manifest_ok: true,
@@ -2220,27 +2188,21 @@ mod tests {
                 tags: vec![],
             },
         ];
-        let ok = preflight(
-            &catalog,
-            &markets,
-            &["polymarket_clob/l2_capture".into()],
-            &Coverage {
-                from_ms: Some(100),
-                to_ms: Some(800),
-            },
-        );
-        assert!(ok.ready, "{:?}", ok.reasons);
-        let mid = preflight(
-            &catalog,
-            &markets,
-            &["polymarket_clob/l2_capture".into()],
-            &Coverage {
-                from_ms: Some(300),
-                to_ms: Some(400),
-            },
-        );
-        assert!(!mid.ready);
-        assert!(mid.reasons.iter().any(|r| r.contains("a has no L2")));
+        // The V1 catalog is retired: a fully covered V1 market is still refused, and the
+        // reason names the retirement rather than a coverage gap.
+        for window in [(Some(100), Some(800)), (Some(300), Some(400))] {
+            let gate = preflight(
+                &catalog,
+                &markets,
+                &["polymarket_clob/l2_capture".into()],
+                &Coverage {
+                    from_ms: window.0,
+                    to_ms: window.1,
+                },
+            );
+            assert!(!gate.ready);
+            assert_eq!(gate.reasons, vec![crate::historical_backtest::V1_RETIRED.to_string()]);
+        }
     }
 
     fn spec(capital: &str, fee_bps: i32) -> RunSpec {
@@ -2366,14 +2328,9 @@ mod tests {
     fn synthetic_tape_pairs_merges_and_replays_the_same_result() {
         let dir = std::env::temp_dir().join(format!("hist-run-{}", uuid::Uuid::new_v4()));
         write_tape(&dir, false, false);
-        let catalog = refresh_catalog(&dir).unwrap();
-        let ready = preflight(
-            &catalog,
-            &spec("10000", 0).markets,
-            &["polymarket_clob/l2_capture".into()],
-            &Coverage::default(),
-        );
-        assert!(ready.ready, "{:?}", ready.reasons);
+        // Engine-level check on a fixture tape. Source selection (V2 only) is covered by the
+        // `v2_source` tests; this tape is never offered to a replay run.
+        refresh_catalog(&dir).unwrap();
         let events = load_events(&dir, &EventFilter::default()).unwrap();
         let once = run_gdsm(events.clone(), &spec("10000", 0), None).unwrap();
         let twice = run_gdsm(events, &spec("10000", 0), None).unwrap();
@@ -2384,7 +2341,7 @@ mod tests {
             .state
             .fills
             .iter()
-            .any(|fill| fill.price == dec("0.39")));
+            .any(|fill| fill.print_price == Some(dec("0.39"))));
         let inventory = &once.report.open_inventory[0];
         assert!(inventory.residual_yes > Decimal::ZERO);
         assert_eq!(inventory.paired, Decimal::ZERO);
@@ -2474,8 +2431,9 @@ mod tests {
             &["polymarket_rtds/trades".into()],
             &Coverage::default(),
         );
+        // A trades-only source is not a replay source at all: only Capture V2 is.
         assert!(!blocked.ready);
-        assert!(blocked.reasons.iter().any(|reason| reason.contains("L2")));
+        assert!(!blocked.reasons.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

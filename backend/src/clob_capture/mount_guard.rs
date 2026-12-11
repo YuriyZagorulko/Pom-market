@@ -223,8 +223,52 @@ fn confirm_visible_uuid(data_dir: &Path, mountinfo: &str) -> Result<(), String> 
     })
 }
 
+/// Capture V2 storage budget (`CAPTURE_V2_MAX_BYTES`), required on the production HDD.
+///
+/// With the mount guard on, recording refuses to start until an operator has set an
+/// explicit positive budget: without one, V2 retention never deletes a sealed part and the
+/// store grows until the disk is full. Development (guard off) may run without a budget.
+pub fn capture_v2_storage_budget(
+    guard_enabled: bool,
+    raw: Option<&str>,
+) -> Result<Option<u64>, String> {
+    let parsed = raw
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|bytes| *bytes > 0)
+                .ok_or_else(|| format!("CAPTURE_V2_MAX_BYTES must be a positive byte count, got {value:?}"))
+        })
+        .transpose()?;
+    if guard_enabled && parsed.is_none() {
+        return Err(
+            "CAPTURE_V2_MAX_BYTES is required on the production capture HDD: set an explicit \
+             Capture V2 storage budget before recording is activated"
+                .into(),
+        );
+    }
+    Ok(parsed)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn production_capture_v2_needs_an_explicit_storage_budget() {
+        assert!(super::capture_v2_storage_budget(true, None).is_err());
+        assert!(super::capture_v2_storage_budget(true, Some("")).is_err());
+        assert!(super::capture_v2_storage_budget(true, Some("0")).is_err());
+        assert!(super::capture_v2_storage_budget(true, Some("lots")).is_err());
+        assert_eq!(
+            super::capture_v2_storage_budget(true, Some("500000000000")).unwrap(),
+            Some(500_000_000_000)
+        );
+        assert_eq!(super::capture_v2_storage_budget(false, None).unwrap(), None);
+        assert!(super::capture_v2_storage_budget(false, Some("-1")).is_err());
+    }
+
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
@@ -403,9 +447,11 @@ mod tests {
             "/src/bin/clob_capture.rs"
         ))
         .unwrap();
+        // Capture V2 is the only recorder: the HDD guard runs before the V2 socket starts.
         let resolve = source.find("resolve_capture_dir(None)").expect("guard");
-        let drive = source.find("run_drive(").expect("socket");
-        assert!(resolve < drive);
+        let recorder = source.find("run_capture_v2(cache, cfg)").expect("socket");
+        assert!(resolve < recorder);
+        assert!(!source.contains("run_drive("), "the V1 recorder loop is back");
         let compose = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../docker-compose.capture.yml"
@@ -464,7 +510,12 @@ mod tests {
         assert!(prod.contains("command: [\"pom-api\"]"));
         assert!(prod.contains("command: [\"pom-worker\"]"));
         assert!(capture.contains("command: [\"pom-clob-capture\"]"));
-        assert!(capture.contains("CAPTURE_RECORDER: \"v2\""));
+        // Capture V2 is the only recorder: there is no recorder switch and no V1
+        // archive collector service.
+        assert!(!capture.contains("CAPTURE_RECORDER"));
+        for retired in ["\"rtds\"", "\"data-api\"", "\"polygon\""] {
+            assert!(!capture.contains(retired), "retired V1 collector {retired} is still defined");
+        }
         assert!(capture.contains("CLOB_CAPTURE_MOUNT_GUARD: \"1\""));
         assert!(!capture.contains("pom-api"));
         assert!(!capture.contains("pom-worker"));

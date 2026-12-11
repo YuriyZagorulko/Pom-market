@@ -504,6 +504,13 @@ pub fn operator_view(state: &EngineState, cfg: &GdsmConfig, now: i64) -> serde_j
         "event_group_exposure": group_exposure,
         "last_cancellations": last_cancels,
         "open_orders": state.orders.iter().filter(|o| matches!(o.status, OrderStatus::Open | OrderStatus::Partial | OrderStatus::CancelPending)).count(),
+        // 2026-12-10: execution / pair / unpaired / financial metrics, the unpaired lifecycle
+        // report and the marked equity curve. Unavailable values are null, never zero.
+        "strategy_metrics": super::metrics::compute(state, cfg, now),
+        // Unpaired caps in force: dollars, and shares of the configured bankroll when dynamic.
+        "exposure_limits": super::exposure_limits::view(cfg, state.capital.bankroll),
+        "unpaired_positions": state.unpaired_report.values().collect::<Vec<_>>(),
+        "equity_curve": state.equity,
     })
 }
 
@@ -545,6 +552,7 @@ mod tests {
             trades: vec![],
             data_ok: true,
             book_ts: 1,
+            venue_confirmed_ts: 0,
             jump: zero(),
             volatility: zero(),
             neg_risk: false,

@@ -94,6 +94,9 @@ pub struct GammaScanReport {
     pub listed: usize,
     pub rejected: BTreeMap<String, u64>,
     pub error: Option<String>,
+    /// False when any catalog page failed or a pagination gap stayed open.
+    pub complete: bool,
+    pub health: super::runtime::GammaScanHealth,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -163,6 +166,9 @@ pub async fn run_strategy_selection_scan(
             snaps: vec![],
             misses: vec![],
             timings: vec![],
+            collected_at: now,
+            observations: vec![],
+            stats: Default::default(),
         }
     };
 
@@ -256,6 +262,8 @@ pub async fn run_strategy_selection_scan(
             seen: gamma.seen,
             listed: listed_count,
             rejected: gamma.rejected,
+            complete: gamma_error.is_none() && gamma.health.complete,
+            health: gamma.health,
             error: gamma_error,
         },
         clob: ClobScanReport {

@@ -165,17 +165,14 @@ async fn tick_strategy_selection(
             "entry_notes": progress.entry_notes,
             "removes_executed": removes_executed,
             "admission_milestone": milestone,
+            "gamma": scan.health,
         });
-        store::finish_selection_scan(
-            pool,
-            strategy_id,
-            run_id,
-            "completed",
-            stats,
-            None,
-            false,
-        )
-        .await
+        // An incomplete catalog walk is never reported as a completed scan. Markets
+        // admitted from the pages that did return stay admitted (each passed the
+        // same screens), and nothing is removed for being absent from the listing.
+        // It does not count as a consecutive failure: the scan did useful work.
+        let (status, error) = scan_outcome(&scan.health);
+        store::finish_selection_scan(pool, strategy_id, run_id, status, stats, error, false).await
     }
     .await;
 
@@ -193,6 +190,27 @@ async fn tick_strategy_selection(
         return Err(err);
     }
     Ok(())
+}
+
+/// `completed` only when the Gamma walk was complete. The run table allows
+/// `running`, `completed` and `failed`; a partial walk is recorded as `failed`
+/// with an explicit discovery error and `stats.gamma.complete = false`.
+pub(crate) fn scan_outcome(
+    health: &super::super::runtime::GammaScanHealth,
+) -> (&'static str, Option<String>) {
+    if health.complete {
+        return ("completed", None);
+    }
+    (
+        "failed",
+        Some(format!(
+            "gamma discovery incomplete ({} of {} pages returned, {} failed): {}",
+            health.pages_completed,
+            health.pages_requested,
+            health.pages_failed,
+            health.incomplete_reasons.join("; ")
+        )),
+    )
 }
 
 async fn apply_lifecycle_plan(
@@ -929,6 +947,26 @@ mod tests {
         );
         assert_eq!(assessed, vec!["exec_executable_liquidity_failed".to_string()]);
         assert_eq!(rejection_reason_keys(&[], &[]), vec!["unspecified".to_string()]);
+    }
+
+    #[test]
+    fn a_partial_gamma_walk_is_never_recorded_as_a_completed_scan() {
+        let mut health = crate::gdsm::GammaScanHealth {
+            pages_requested: 3,
+            pages_completed: 3,
+            complete: true,
+            ..Default::default()
+        };
+        assert_eq!(super::scan_outcome(&health), ("completed", None));
+        health.complete = false;
+        health.pages_requested = 4;
+        health.pages_failed = 1;
+        health.incomplete_reasons = vec!["events:politics: page at offset 45 failed".into()];
+        let (status, error) = super::scan_outcome(&health);
+        assert_eq!(status, "failed");
+        let error = error.unwrap();
+        assert!(error.contains("3 of 4 pages returned, 1 failed"), "{error}");
+        assert!(error.contains("offset 45"));
     }
 
     #[test]

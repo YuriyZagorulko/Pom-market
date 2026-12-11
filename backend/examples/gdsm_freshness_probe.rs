@@ -68,6 +68,8 @@ fn apply(tokens: &mut BTreeMap<String, TokenState>, event: &ReplayEvent) {
             }
         }
         ReplayKind::Trade { .. } => state.trades += 1,
+        // A tick change is market metadata, not book freshness.
+        ReplayKind::TickSize { .. } => {}
         ReplayKind::Gap { .. } => {
             state.gaps += 1;
             state.valid = false;

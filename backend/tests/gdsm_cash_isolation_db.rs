@@ -1,7 +1,8 @@
 //! Cash identity and per-market order isolation on a disposable database.
 //!
 //! Refuses every URL except `pommarket_disp` on 127.0.0.1:5541. That database
-//! is created empty for this test. Migration `0071` is applied only there.
+//! is created empty for this test. The release chain is applied; the unused Capture V2
+//! schema (0071) must not be.
 
 use chrono::Utc;
 use pommarket::db::{connect, migrate};
@@ -157,7 +158,11 @@ async fn cash_identity_holds_across_orders_fills_removal_and_stop() {
     migrate(&migration_url).await.expect("migrate disposable database");
     migrate(&migration_url).await.expect("second migrate is idempotent");
     let migration = connect(&migration_url).await.unwrap();
-    ensure_login_roles(&migration, "app_dev_password", "worker_dev_password")
+    let app_password =
+        env::var("DISPOSABLE_APP_PASSWORD").unwrap_or_else(|_| "app_dev_password".into());
+    let worker_password =
+        env::var("DISPOSABLE_WORKER_PASSWORD").unwrap_or_else(|_| "worker_dev_password".into());
+    ensure_login_roles(&migration, &app_password, &worker_password)
         .await
         .unwrap();
     let sessions: Option<String> =
@@ -170,13 +175,18 @@ async fn cash_identity_holds_across_orders_fills_removal_and_stop() {
             .fetch_one(&migration)
             .await
             .unwrap();
-    assert_eq!(sessions.as_deref(), Some("capture_v2_sessions"));
+    // The unused Capture V2 catalog schema (0071) is outside the release chain: never created here.
+    assert_eq!(sessions, None);
     assert_eq!(v1_segments.as_deref(), Some("clob_capture_segments"));
     let versions: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
         .fetch_one(&migration)
         .await
         .unwrap();
-    assert!(versions >= 71, "applied migrations: {versions}");
+    assert_eq!(
+        versions,
+        pommarket::db::MIGRATOR.iter().count() as i64,
+        "applied migrations: {versions}"
+    );
 
     let app = connect(&app_url).await.unwrap();
     let worker = connect(&worker_url).await.unwrap();

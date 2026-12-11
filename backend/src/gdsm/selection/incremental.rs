@@ -400,7 +400,8 @@ mod tests {
         let cfg = paper_10k();
         let avg = Decimal::from_str("0.40").unwrap();
         let cap = max_second_leg_price(&cfg, avg).expect("second-leg cap");
-        assert!(cap <= Decimal::from_str("0.57").unwrap());
+        // 0.98 - 0.40 = 0.58: ceiling and edge are independent (edge at the cap is 0.02).
+        assert!(cap <= Decimal::from_str("0.58").unwrap());
         assert!(pair_ok(&cfg, avg, cap));
         assert!(!pair_ok(
             &cfg,

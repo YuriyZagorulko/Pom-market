@@ -168,6 +168,7 @@ mod tests {
             trades: vec![],
             data_ok: true,
             book_ts: now,
+            venue_confirmed_ts: 0,
             jump: dec("0"),
             volatility: dec("0.01"),
             neg_risk: false,
@@ -211,12 +212,11 @@ mod tests {
         let econ = resting_pair_economics(&s, &cfg, &state, Regime::Quiet);
         let out = assess_execution_suitability(&s, &cfg, &econ, now);
         assert!(!out.dual_sided, "{}", out.detail);
-        assert!(
-            out.first_leg_only,
-            "the cheap leg is a passive entry: {}",
-            out.detail
-        );
-        assert!(out.executable, "{}", out.detail);
+        // 2026-12-10: no first leg without a realistic passive completion path. The NO bid
+        // (0.97) is above the most NO may cost after a 0.02 YES, so the market is not
+        // executable even as a first-leg-only entry.
+        assert!(!out.first_leg_only, "{}", out.detail);
+        assert!(!out.executable, "{}", out.detail);
         let mut legacy = cfg.clone();
         legacy.first_leg_passive_entry = false;
         let blocked = assess_execution_suitability(&s, &legacy, &econ, now);

@@ -202,93 +202,6 @@ fn exchange_millis(value: Option<&Value>) -> Option<i64> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SyncState {
-    AwaitingSnapshot,
-    Synced,
-    Gapped,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Book {
-    pub bids: BTreeMap<Decimal, Decimal>,
-    pub asks: BTreeMap<Decimal, Decimal>,
-}
-
-#[derive(Clone, Debug)]
-pub struct TokenSync {
-    pub state: SyncState,
-    pub book: Book,
-}
-
-impl Default for TokenSync {
-    fn default() -> Self {
-        Self {
-            state: SyncState::AwaitingSnapshot,
-            book: Book::default(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Apply {
-    Synced,
-    Applied,
-    Ignored,
-    Removed,
-}
-
-pub fn apply_row(sync: &mut TokenSync, row: &CapturedRow) -> Apply {
-    match row.event_kind.as_str() {
-        "book" => match levels(row.bids_json.as_deref(), row.asks_json.as_deref()) {
-            Some((bids, asks)) => {
-                sync.book.bids = bids;
-                sync.book.asks = asks;
-                sync.state = SyncState::Synced;
-                Apply::Synced
-            }
-            None => Apply::Ignored,
-        },
-        "price_change" => {
-            if sync.state == SyncState::AwaitingSnapshot {
-                sync.state = SyncState::Synced;
-            }
-            if sync.state != SyncState::Synced {
-                return Apply::Ignored;
-            }
-            let Some(side_bid) = side_bid(row.side.as_deref()) else {
-                return Apply::Ignored;
-            };
-            let Some(price) = dec(row.price_raw.as_deref()) else {
-                return Apply::Ignored;
-            };
-            let Some(size) = dec(row.size_raw.as_deref()) else {
-                return Apply::Ignored;
-            };
-            let levels = if side_bid {
-                &mut sync.book.bids
-            } else {
-                &mut sync.book.asks
-            };
-            if size.is_zero() {
-                levels.remove(&price);
-                Apply::Removed
-            } else {
-                levels.insert(price, size);
-                Apply::Applied
-            }
-        }
-        _ => Apply::Ignored,
-    }
-}
-
-pub fn gap_all(tokens: &mut BTreeMap<String, TokenSync>) {
-    for token in tokens.values_mut() {
-        if token.state == SyncState::Synced {
-            token.state = SyncState::Gapped;
-        }
-    }
-}
 
 fn side_bid(side: Option<&str>) -> Option<bool> {
     match side?.to_ascii_uppercase().as_str() {
@@ -453,15 +366,6 @@ pub fn merge_targets(parts: Vec<DesiredToken>) -> Vec<DesiredToken> {
     by_token.into_values().collect()
 }
 
-pub fn subscription_diff(
-    active: &BTreeSet<String>,
-    desired: &BTreeSet<String>,
-) -> (Vec<String>, Vec<String>) {
-    let add: Vec<_> = desired.difference(active).cloned().collect();
-    let remove: Vec<_> = active.difference(desired).cloned().collect();
-    (add, remove)
-}
-
 pub fn initial_subscribe(tokens: &[String]) -> String {
     serde_json::json!({
         "assets_ids": tokens,
@@ -469,25 +373,6 @@ pub fn initial_subscribe(tokens: &[String]) -> String {
         "custom_feature_enabled": true
     })
     .to_string()
-}
-
-pub fn dynamic_subscribe(tokens: &[String]) -> String {
-    serde_json::json!({
-        "assets_ids": tokens,
-        "operation": "subscribe",
-        "custom_feature_enabled": true
-    })
-    .to_string()
-}
-
-pub fn dynamic_unsubscribe(tokens: &[String]) -> String {
-    serde_json::json!({ "assets_ids": tokens, "operation": "unsubscribe" }).to_string()
-}
-
-pub fn backoff_with_jitter(attempt: u64) -> std::time::Duration {
-    let base = (1u64 << attempt.min(5)).min(30);
-    let jitter = attempt.wrapping_mul(17) % 5;
-    std::time::Duration::from_secs(base + jitter)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -562,20 +447,6 @@ pub fn settle_status(requested: &str, gap_count: u64, still_open: bool) -> Strin
         .into();
     }
     "complete".into()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Admit {
-    Stored,
-    Gap,
-}
-
-pub fn admit(len: usize, capacity: usize) -> Admit {
-    if len >= capacity {
-        Admit::Gap
-    } else {
-        Admit::Stored
-    }
 }
 
 #[cfg(test)]
@@ -706,49 +577,6 @@ mod tests {
     }
 
     #[test]
-    fn size_zero_removes_a_level_and_a_gap_blocks_the_old_book() {
-        let Frame::Events(book_rows) = parse_frame(&book()).unwrap() else {
-            panic!("book")
-        };
-        let mut sync = TokenSync::default();
-        assert_eq!(apply_row(&mut sync, &book_rows[0]), Apply::Synced);
-        let remove = CapturedRow {
-            event_kind: "price_change".into(),
-            token_id: Some("yes-token".into()),
-            price_raw: Some("0.42".into()),
-            size_raw: Some("0".into()),
-            side: Some("BUY".into()),
-            exchange_ts_ms: Some(1),
-            ..empty()
-        };
-        assert_eq!(apply_row(&mut sync, &remove), Apply::Removed);
-        assert!(sync.book.bids.is_empty());
-        let mut map = BTreeMap::from([("yes-token".into(), sync)]);
-        gap_all(&mut map);
-        assert_eq!(map["yes-token"].state, SyncState::Gapped);
-        assert_eq!(
-            apply_row(map.get_mut("yes-token").unwrap(), &remove),
-            Apply::Ignored
-        );
-        assert!(adapt_events(&[book_rows[0].clone()], 1).is_err());
-        let rebuilt = CapturedRow {
-            event_kind: "book".into(),
-            token_id: Some("yes-token".into()),
-            bids_json: Some(r#"[{"price":"0.42","size":"7"}]"#.into()),
-            asks_json: Some("[]".into()),
-            exchange_ts_ms: Some(2),
-            raw_payload: "snapshot".into(),
-            ..empty()
-        };
-        assert_eq!(
-            apply_row(map.get_mut("yes-token").unwrap(), &rebuilt),
-            Apply::Synced
-        );
-        assert_eq!(map["yes-token"].book.bids.len(), 1);
-        assert_eq!(map["yes-token"].state, SyncState::Synced);
-    }
-
-    #[test]
     fn adapter_requires_a_snapshot_and_replays_a_clean_interval() {
         let Frame::Events(book_rows) = parse_frame(&book()).unwrap() else {
             panic!("book")
@@ -787,82 +615,6 @@ mod tests {
             raw_payload: "delta".into(),
             ..empty()
         }
-    }
-
-    #[test]
-    fn one_token_serves_many_consumers_and_yes_no_stay_distinct() {
-        let merged = merge_targets(vec![
-            DesiredToken {
-                condition_id: "0xabc".into(),
-                token_id: "yes".into(),
-                outcome: "yes".into(),
-                consumers: BTreeSet::from(["s1".into()]),
-            },
-            DesiredToken {
-                condition_id: "0xabc".into(),
-                token_id: "yes".into(),
-                outcome: "yes".into(),
-                consumers: BTreeSet::from(["s2".into()]),
-            },
-            DesiredToken {
-                condition_id: "0xabc".into(),
-                token_id: "no".into(),
-                outcome: "no".into(),
-                consumers: BTreeSet::from(["s1".into()]),
-            },
-        ]);
-        assert_eq!(merged.len(), 2);
-        let yes = merged.iter().find(|row| row.token_id == "yes").unwrap();
-        assert_eq!(yes.consumers.len(), 2);
-        let one_consumer = merge_targets(vec![DesiredToken {
-            condition_id: "0xabc".into(),
-            token_id: "yes".into(),
-            outcome: "yes".into(),
-            consumers: BTreeSet::from(["s1".into()]),
-        }]);
-        let (add_none, remove_none) = subscription_diff(
-            &BTreeSet::from(["yes".into()]),
-            &one_consumer
-                .iter()
-                .map(|row| row.token_id.clone())
-                .collect(),
-        );
-        assert!(add_none.is_empty());
-        assert!(remove_none.is_empty());
-        let (add, remove) = subscription_diff(
-            &BTreeSet::from(["yes".into()]),
-            &BTreeSet::from(["yes".into(), "no".into()]),
-        );
-        assert_eq!(add, vec!["no".to_string()]);
-        assert!(remove.is_empty());
-        let message = initial_subscribe(&["yes".into()]);
-        assert!(message.contains("\"type\":\"market\""));
-        assert!(message.contains("custom_feature_enabled"));
-        assert!(dynamic_subscribe(&["no".into()]).contains("subscribe"));
-        assert!(dynamic_unsubscribe(&["yes".into()]).contains("unsubscribe"));
-    }
-
-    #[test]
-    fn disk_limit_and_status_and_backpressure() {
-        assert_eq!(
-            disk_decision(10, 5_000, 100, 1_000, 1_000),
-            DiskDecision::Ok
-        );
-        assert_eq!(
-            disk_decision(100, 5_000, 100, 1_000, 1_000),
-            DiskDecision::Warn
-        );
-        assert_eq!(
-            disk_decision(1_000, 5_000, 100, 1_000, 1_000),
-            DiskDecision::Stop
-        );
-        assert_eq!(disk_decision(10, 10, 100, 1_000, 1_000), DiskDecision::Stop);
-        assert_eq!(settle_status("complete", 0, true), "capturing");
-        assert_eq!(settle_status("complete", 0, false), "complete");
-        assert_eq!(settle_status("complete", 1, false), "partial");
-        assert_eq!(settle_status("interrupted", 1, false), "interrupted");
-        assert_eq!(admit(1, 2), Admit::Stored);
-        assert_eq!(admit(2, 2), Admit::Gap);
     }
 
     fn empty() -> CapturedRow {

@@ -2,7 +2,7 @@
 
 use pommarket::historical_backtest::{
     group_seconds, load_events, refresh_catalog, run_gdsm, run_gdsm_streaming, scan_tape_metrics,
-    sort_events, write_synthetic_tape, EventFilter, FallibleMerge, MergedReplayEvents, StreamBudget,
+    sort_events, write_synthetic_tape, write_synthetic_v2_tape, EventFilter, FallibleMerge, MergedReplayEvents, StreamBudget,
     synthetic_spec,
 };
 use pommarket::historical_replay::ReplayLimits;
@@ -59,9 +59,12 @@ fn streaming_merge_matches_full_load_on_synthetic_tape() {
 #[test]
 #[ignore = "manual E2E seed: SEED_CAPTURE_DIR=/path cargo test --test gdsm_historical_replay_streaming -- --ignored seed_synthetic_capture_for_e2e"]
 fn seed_synthetic_capture_for_e2e() {
-    let dir = std::env::var("SEED_CAPTURE_DIR").expect("SEED_CAPTURE_DIR");
-    let path = std::path::Path::new(&dir);
-    std::fs::create_dir_all(path).unwrap();
-    write_synthetic_tape(path).unwrap();
-    refresh_catalog(path).unwrap();
+    // A seed utility, not a behaviour test: without a target directory there is nothing to do.
+    let Ok(dir) = std::env::var("SEED_CAPTURE_DIR") else {
+        eprintln!("SEED_CAPTURE_DIR is not set; nothing seeded");
+        return;
+    };
+    // Capture V2 is the only replay source, so the seed is a V2 store under `<dir>/v2`.
+    let root = write_synthetic_v2_tape(std::path::Path::new(&dir)).unwrap();
+    eprintln!("seeded Capture V2 store at {}", root.display());
 }

@@ -16,6 +16,12 @@ import {
   type GdsmPaperBusy,
 } from "@/lib/gdsm-paper-controls";
 import { useSession } from "@/lib/session";
+import {
+  exposureLimitRows,
+  exposureLimitsHeadline,
+  isDynamicLimitKey,
+  type ExposureLimitsView,
+} from "@/lib/gdsm-exposure-limits";
 
 type CompareResult = {
   frames: number;
@@ -48,6 +54,7 @@ type Detail = {
     performance?: Record<string, unknown>;
     markets?: MarketDiag[];
     residual_policy?: string;
+    exposure_limits?: ExposureLimitsView;
   };
   strategy: {
     id: string;
@@ -274,6 +281,7 @@ function Detail() {
   if (error) return <p className="error">{error}</p>;
   if (!data) return <p>Loading…</p>;
   const s = data.strategy;
+  const dynamicLimits = Boolean(s.config.exposure_limits_pct);
   const engine = s.engine_state.engine;
   const markets = Object.entries(engine.markets ?? {});
   const unpaired = markets.filter(([, m]) => Number(m.yes_shares) !== Number(m.no_shares) && (Number(m.yes_shares) > 0 || Number(m.no_shares) > 0));
@@ -667,6 +675,21 @@ function Detail() {
       </div>
 
       <h2>Limits</h2>
+      {data.diagnostics?.exposure_limits && (
+        <div className="panel gdsm-section">
+          <h3>Unpaired exposure limits</h3>
+          <p className="muted">{exposureLimitsHeadline(data.diagnostics.exposure_limits)}</p>
+          <div className="cards">
+            {exposureLimitRows(data.diagnostics.exposure_limits).map((row) => (
+              <div key={row.label} className="card">
+                <b>{row.label}</b>
+                <div>{row.dollars}</div>
+                <div className="muted">{row.share}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       <form
         className="panel gdsm-section form-grid"
         onSubmit={(event) => {
@@ -692,6 +715,8 @@ function Detail() {
             "merge_fee_per_share",
             "max_daily_loss_usd",
           ]) {
+            // Dynamic limits: the server derives these from the bankroll; keep the stored value.
+            if (isDynamicLimitKey(dynamicLimits, key)) continue;
             config[key] = String(form.get(key) || "");
           }
           config.horizon_min_days = Number(form.get("horizon_min_days"));
@@ -735,7 +760,13 @@ function Detail() {
         ).map(([key, label]) => (
           <div key={key} className="form-field">
             <label className="simple-field-label" htmlFor={`gdsm-limit-${key}`}>{label}</label>
-            <input id={`gdsm-limit-${key}`} name={key} defaultValue={String(s.config[key] ?? "")} />
+            <input
+              id={`gdsm-limit-${key}`}
+              name={key}
+              defaultValue={String(s.config[key] ?? "")}
+              readOnly={isDynamicLimitKey(dynamicLimits, key)}
+              title={isDynamicLimitKey(dynamicLimits, key) ? "Derived from the bankroll (dynamic exposure limits)" : undefined}
+            />
           </div>
         ))}
         <div className="form-field">

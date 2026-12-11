@@ -112,6 +112,70 @@ async fn main() -> anyhow::Result<()> {
         cfg.gamma_host.clone(),
     );
     let books = HttpBooks(client.clone());
+    // Single trading worker: wait for the trading lease before any trading loop starts,
+    // then reconcile every account. A failed reconciliation keeps that account's buys
+    // blocked; nothing is sold and no account mode is changed.
+    let lease_identity = pommarket::worker_lease::install(
+        pommarket::worker_lease::WorkerIdentity::generate(&format!(
+            "{}+{}",
+            env!("CARGO_PKG_VERSION"),
+            pommarket::gdsm::STALE_ISOLATION_REVISION
+        )),
+    );
+    {
+        let pool = db.pool().await;
+        let mut wait_stop = shutdown_rx.clone();
+        tokio::select! {
+            _ = pommarket::worker_lease::acquire_blocking(&pool, lease_identity) => {}
+            _ = wait_stop.changed() => {
+                tracing::info!("worker stopped while waiting for the trading lease");
+                return Ok(());
+            }
+        }
+        let lease_db = db.clone();
+        tokio::spawn(async move {
+            let pool = lease_db.pool().await;
+            pommarket::worker_lease::heartbeat_loop(pool, lease_identity).await;
+        });
+        // No trading loop starts until every account has been reconciled (or marked
+        // failed, which keeps its buys blocked). A failure of the reconciliation itself
+        // is retried; trading stays paused meanwhile.
+        loop {
+            match pommarket::gdsm::control::startup_reconcile_all(&pool).await {
+                Ok(detail) => {
+                    tracing::info!(summary = %detail, "startup reconciliation finished");
+                    pommarket::worker_lease::record_startup_reconciliation(&pool, lease_identity, detail).await;
+                    break;
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %pommarket::security::redact(&err),
+                        "startup reconciliation failed; trading stays paused, retrying in 5s"
+                    );
+                    pommarket::worker_lease::record_startup_reconciliation(
+                        &pool,
+                        lease_identity,
+                        json!({ "error": pommarket::security::redact(&err) }),
+                    )
+                    .await;
+                    let mut wait_stop = shutdown_rx.clone();
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                        _ = wait_stop.changed() => {
+                            tracing::info!("worker stopped before startup reconciliation succeeded");
+                            let _ = pommarket::worker_lease::release(
+                                &pool,
+                                lease_identity,
+                                pommarket::worker_lease::TRADING_LEASE,
+                            )
+                            .await;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
     let pipeline = PipelineConfig {
         clob_host: cfg.clob_host.clone(),
         confirm_live: cfg.confirm_live_trading,
@@ -141,6 +205,9 @@ async fn main() -> anyhow::Result<()> {
             let rtds_app_cfg = rtds_app_cfg.clone();
             let pipe = rtds_pipeline.clone();
             async move {
+                if !pommarket::worker_lease::held() {
+                    return;
+                }
                 let pool = db.pool().await;
                 for trade in trades {
                     if let Err(err) = handle_trade(
@@ -208,9 +275,26 @@ async fn main() -> anyhow::Result<()> {
             if *paper_stop.borrow() {
                 break;
             }
+            if !pommarket::worker_lease::held() {
+                tokio::select! {
+                    _ = paper_stop.changed() => break,
+                    _ = sleep(gdsm_every) => {}
+                }
+                continue;
+            }
             let pool = gdsm_db.pool().await;
             let started = Instant::now();
             let result = pommarket::gdsm::tick_running(&pool, &gdsm_client, &gdsm_data_api).await;
+            if let Err(err) =
+                pommarket::gdsm::liquidation_ops::process_operations(&pool, &gdsm_client).await
+            {
+                refresh_if_transient(&gdsm_db, &err).await;
+                tracing::warn!(error = %pommarket::security::redact(&err), "gdsm hard close tick failed");
+            }
+            if let Err(err) = pommarket::gdsm::control::observe_all_accounts(&pool).await {
+                refresh_if_transient(&gdsm_db, &err).await;
+                tracing::warn!(error = %pommarket::security::redact(&err), "account control observation failed");
+            }
             let elapsed = started.elapsed();
             if let Err(err) = &result {
                 refresh_if_transient(&gdsm_db, err).await;
@@ -239,6 +323,13 @@ async fn main() -> anyhow::Result<()> {
             if *selection_stop.borrow() {
                 break;
             }
+            if !pommarket::worker_lease::held() {
+                tokio::select! {
+                    _ = selection_stop.changed() => break,
+                    _ = sleep(gdsm_selection_every) => {}
+                }
+                continue;
+            }
             let pool = gdsm_selection_db.pool().await;
             if let Err(err) = pommarket::gdsm::tick_selection(
                 &pool,
@@ -265,6 +356,18 @@ async fn main() -> anyhow::Result<()> {
     loop {
         let pool = db.pool().await;
         heartbeat(&pool).await;
+        if !pommarket::worker_lease::held() {
+            // Lease lost (another instance took it after expiry): no trading work until it
+            // is ours again.
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    tracing::info!("worker main loop stopping");
+                    break;
+                }
+                _ = sleep(Duration::from_secs(cfg.worker_poll_seconds)) => {}
+            }
+            continue;
+        }
         if let Err(err) =
             pommarket::source_trader_analytics::run_pending_syncs(&pool, &client).await
         {
@@ -400,6 +503,15 @@ async fn main() -> anyhow::Result<()> {
     }
     let _ = paper_loop.await;
     let _ = selection_loop.await;
+    // Graceful stop: every loop has finished its tick, so release the lease and let the
+    // next instance take over immediately.
+    {
+        let pool = db.pool().await;
+        match pommarket::worker_lease::release(&pool, lease_identity, pommarket::worker_lease::TRADING_LEASE).await {
+            Ok(_) => tracing::info!(instance = %lease_identity.instance_id, "worker trading lease released"),
+            Err(err) => tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "worker lease release failed; it expires on its own"),
+        }
+    }
     tracing::info!(
         revision = pommarket::gdsm::STALE_ISOLATION_REVISION,
         "worker stopped"

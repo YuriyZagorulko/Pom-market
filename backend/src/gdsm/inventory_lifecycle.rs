@@ -78,6 +78,26 @@ fn derive_phase(
     if inv.phase == InventoryPhase::ResidualClosed {
         return InventoryPhase::ResidualClosed;
     }
+    // Hold-first: no timeout or unwind phase. A position that an earlier policy parked in
+    // ManualResidual / Unwind* goes back to seeking its second leg, and the acquisition
+    // window only raises `capital_review` (set elsewhere); it never opens ResidualReview.
+    let hold_first = super::hold_first::enabled(cfg);
+    if hold_first {
+        let missing = one_sided_missing_leg(inv, Leg::Yes) || one_sided_missing_leg(inv, Leg::No);
+        let second_live = inventory_excess_leg(inv).is_some_and(|heavy| {
+            state.orders.iter().any(|o| {
+                o.condition_id == inv.condition_id
+                    && o.leg == heavy.other()
+                    && o.side == OrderSide::Buy
+                    && o.live()
+            })
+        });
+        return if missing && second_live {
+            InventoryPhase::SecondLegPending
+        } else {
+            InventoryPhase::SecondLegCompletion
+        };
+    }
     if inv.phase == InventoryPhase::ManualResidual {
         if legacy_timeout
             && matches!(
@@ -232,6 +252,9 @@ fn try_place_unwind_sell(
     inv: &Inventory,
     share_cap: Decimal,
 ) {
+    if super::hold_first::enabled(cfg) {
+        return;
+    }
     let Some(heavy) = inventory_excess_leg(inv) else {
         return;
     };
@@ -312,6 +335,9 @@ pub fn quote_adaptive_exit(
     regime: Regime,
     report: &mut StepReport,
 ) {
+    if super::hold_first::enabled(cfg) {
+        return;
+    }
     let Some(inv) = state.markets.get(&snap.condition_id).cloned() else {
         return;
     };
@@ -365,6 +391,73 @@ pub fn quote_adaptive_exit(
     report.placed.push(id);
 }
 
+/// Shares an open sell already claims on one leg: the remaining size of every live ask.
+/// A cancelled ask claims nothing, so the shares are free again once its cancel is effective.
+pub fn shares_committed_to_sells(state: &EngineState, condition_id: &str, leg: Leg) -> Decimal {
+    state
+        .orders
+        .iter()
+        .filter(|o| o.condition_id == condition_id && o.leg == leg && o.side == OrderSide::Sell && o.live())
+        .map(|o| o.remaining())
+        .fold(zero(), |a, b| a + b)
+}
+
+/// The adaptive decision is no longer SELL: withdraw the exit ask it placed.
+///
+/// Only an adaptive exit (`OrderLegRole::Unwind`) on this market is touched; residual-review
+/// asks keep their own lifecycle. An ask already `CancelPending` is left alone, so repeated
+/// HOLD steps — or a step re-run after a failed save — never send a second cancel. Until the
+/// cancel is effective the ask can still trade against a print (the same delay a venue cancel
+/// has); `apply_cancels` then closes it. Asks reserve no USD, so the release is the shares the
+/// ask claimed, which `shares_committed_to_sells` stops counting once it is cancelled.
+/// Returns the ids it asked to cancel.
+pub fn cancel_adaptive_exit_asks(
+    state: &mut EngineState,
+    cfg: &GdsmConfig,
+    now: i64,
+    condition_id: &str,
+    decision: &str,
+    report: &mut StepReport,
+) -> Vec<String> {
+    let reason = format!("adaptive decision changed to {decision}: exit ask withdrawn, no replacement sale");
+    let mut cancelled = Vec::new();
+    for index in 0..state.orders.len() {
+        let order = &state.orders[index];
+        if order.condition_id != condition_id
+            || order.side != OrderSide::Sell
+            || order.leg_role != crate::gdsm::engine::OrderLegRole::Unwind
+            || !order.live()
+            || order.status == OrderStatus::CancelPending
+        {
+            continue;
+        }
+        let id = order.id.clone();
+        let placed_ts = order.placed_ts;
+        state.orders[index].status = OrderStatus::CancelPending;
+        state.orders[index].cancel_effective_ts = Some(now + cfg.cancel_delay_secs);
+        state.orders[index].cancellation_reason = Some(reason.clone());
+        state.orders[index].updated_at = now;
+        state.cancel_meta.insert(
+            id.clone(),
+            super::analytics::CancelMeta {
+                class: "lifecycle".into(),
+                reason: reason.clone(),
+                placed_ts,
+                improvement_ticks: None,
+            },
+        );
+        report.cancelled.push(id.clone());
+        cancelled.push(id);
+    }
+    if !cancelled.is_empty() {
+        report.notes.push(format!(
+            "{condition_id} {reason}: {}",
+            cancelled.join(", ")
+        ));
+    }
+    cancelled
+}
+
 /// After the acquisition window: cancel resting buys and, only when a post-only ask
 /// is at or above average cost and strictly inside the spread, rest a sell.
 /// Never hits the bid. Never sells the paired quantity.
@@ -410,13 +503,16 @@ pub fn quote_residual_review(
 
 fn try_place_residual_sell(
     state: &mut EngineState,
-    _cfg: &GdsmConfig,
+    cfg: &GdsmConfig,
     now: i64,
     snap: &MarketSnap,
     _regime: Regime,
     report: &mut StepReport,
     inv: &Inventory,
 ) {
+    if super::hold_first::enabled(cfg) {
+        return;
+    }
     let Some(heavy) = inventory_excess_leg(inv) else {
         return;
     };
@@ -469,11 +565,8 @@ fn passive_exit_ask(book: &super::engine::Book, floor: Decimal) -> Option<Decima
     if ask <= bid {
         return None;
     }
-    let tick = if book.tick_size > zero() {
-        book.tick_size
-    } else {
-        dec("0.01")
-    };
+    // Unknown tick: no exit ask (never priced on an assumed 0.01 tick).
+    let tick = super::engine::valid_tick(book.tick_size)?;
     let raw = (bid + tick).max(floor);
     let px = (raw / tick).ceil() * tick;
     if px <= bid || px >= ask || px > Decimal::ONE || px + dec("0.0000001") < floor {
@@ -517,7 +610,7 @@ mod tests {
     #[test]
     fn timeout_wait_policy_moves_to_residual_waiting() {
         let mut state = EngineState::new(dec("10000"));
-        let mut cfg = super::super::engine::paper_10k();
+        let mut cfg = super::super::engine::legacy_policy_paper_10k();
         cfg.residual_policy = ResidualPolicy::WaitForSecondLeg;
         cfg.unwind_enabled = false;
         let mut inv = Inventory::new("c1", "eg", "t");
@@ -542,7 +635,7 @@ mod tests {
     #[test]
     fn timeout_moves_to_manual_residual_when_unwind_disabled() {
         let mut state = EngineState::new(dec("10000"));
-        let mut cfg = super::super::engine::paper_10k();
+        let mut cfg = super::super::engine::legacy_policy_paper_10k();
         cfg.unwind_enabled = false;
         cfg.residual_policy = ResidualPolicy::ManualReview;
         let mut inv = Inventory::new("c1", "eg", "t");
@@ -561,7 +654,7 @@ mod tests {
     #[test]
     fn manual_residual_does_not_upgrade_without_controlled_policy() {
         let mut state = EngineState::new(dec("10000"));
-        let mut cfg = super::super::engine::paper_10k();
+        let mut cfg = super::super::engine::legacy_policy_paper_10k();
         cfg.residual_policy = ResidualPolicy::ManualReview;
         cfg.unwind_enabled = true;
         cfg.unwind_max_loss_usd = dec("50");
@@ -581,7 +674,7 @@ mod tests {
     #[test]
     fn timeout_to_unwind_required_when_policy_enabled() {
         let mut state = EngineState::new(dec("10000"));
-        let mut cfg = super::super::engine::paper_10k();
+        let mut cfg = super::super::engine::legacy_policy_paper_10k();
         cfg.residual_policy = ResidualPolicy::ControlledUnwind;
         cfg.unwind_enabled = true;
         cfg.unwind_max_loss_usd = dec("50");
@@ -602,7 +695,7 @@ mod tests {
         let mut inv = Inventory::new("c1", "eg", "t");
         inv.no_shares = dec("100");
         inv.no_cost = dec("37.45");
-        let cfg = super::super::engine::paper_10k();
+        let cfg = super::super::engine::legacy_policy_paper_10k();
         let yes = Book {
             bids: vec![Level {
                 price: dec("0.58"),
@@ -630,6 +723,7 @@ mod tests {
             trades: vec![],
             data_ok: true,
             book_ts: 0,
+            venue_confirmed_ts: 0,
             jump: zero(),
             volatility: zero(),
             neg_risk: false,
@@ -653,7 +747,7 @@ mod tests {
     #[test]
     fn manual_residual_can_advance_to_unwind_required_when_policy_turns_on() {
         let mut state = EngineState::new(dec("10000"));
-        let mut cfg = super::super::engine::paper_10k();
+        let mut cfg = super::super::engine::legacy_policy_paper_10k();
         cfg.residual_policy = ResidualPolicy::ControlledUnwind;
         cfg.unwind_enabled = true;
         cfg.unwind_max_loss_usd = dec("25");
@@ -673,7 +767,7 @@ mod tests {
     #[test]
     fn manual_residual_does_not_place_sell_without_policy() {
         let mut state = EngineState::new(dec("10000"));
-        let cfg = super::super::engine::paper_10k();
+        let cfg = super::super::engine::legacy_policy_paper_10k();
         let mut inv = Inventory::new("c1", "eg", "t");
         inv.no_shares = dec("40");
         inv.no_cost = dec("16");
@@ -712,6 +806,7 @@ mod tests {
             trades: vec![],
             data_ok: true,
             book_ts: 100,
+            venue_confirmed_ts: 0,
             jump: zero(),
             volatility: dec("0.01"),
             neg_risk: false,
@@ -733,6 +828,7 @@ mod tests {
             notes: vec![],
             audits: vec![],
             audit_seq: 0,
+            replacement_decisions: vec![],
         };
         quote_unwind(&mut state, &cfg, 200, &snap, Regime::Quiet, &mut report);
         assert!(state.orders.iter().all(|o| o.side != OrderSide::Sell));
@@ -741,7 +837,7 @@ mod tests {
     #[test]
     fn adaptive_exit_places_one_post_only_sell_and_does_not_repeat_it() {
         let mut state = EngineState::new(dec("10000"));
-        let mut cfg = super::super::engine::paper_10k();
+        let mut cfg = super::super::engine::legacy_policy_paper_10k();
         cfg.adaptive_unpaired = true;
         let mut inv = Inventory::new("c1", "eg", "t");
         inv.yes_shares = dec("100");
@@ -781,6 +877,7 @@ mod tests {
                 tick_size: dec("0.01"),
             },
             book_ts: now,
+            venue_confirmed_ts: 0,
             jump: zero(),
             volatility: dec("0.01"),
             neg_risk: false,
@@ -813,6 +910,7 @@ mod tests {
             notes: vec![],
             audits: vec![],
             audit_seq: 0,
+            replacement_decisions: vec![],
         };
         quote_adaptive_exit(&mut state, &cfg, now, &snap, Regime::Quiet, &mut report);
         quote_adaptive_exit(&mut state, &cfg, now, &snap, Regime::Quiet, &mut report);

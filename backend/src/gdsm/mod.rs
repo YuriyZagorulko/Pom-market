@@ -11,12 +11,27 @@ mod audit;
 mod adaptive_integration;
 #[cfg(test)]
 mod stale_isolation;
+#[cfg(test)]
+mod quiet_book;
 mod engine;
 mod execution;
+pub mod exposure;
+pub mod exposure_limits;
+pub mod metrics;
+pub mod positions;
 mod feasibility;
+pub mod hold_first;
 mod inventory_lifecycle;
+pub mod control;
+pub mod liquidation;
+pub mod liquidation_ops;
+pub mod market_data;
+pub mod reconcile;
+pub mod residuals;
+pub mod risk;
 mod orders;
 mod readiness;
+pub mod replacement;
 mod residual;
 mod runtime;
 mod selection;
@@ -31,7 +46,8 @@ pub use audit::{
     ExecutionAudit, MarketContext, PnlSlice, StateSlice, AUDIT_VERSION,
 };
 pub use engine::{
-    friction, max_second_leg_price, normalize_engine_after_load, pair_ok, paper_10k, post_only_bid,
+    enforce_control_without_books, friction, max_second_leg_price, normalize_engine_after_load,
+    pair_ok, paper_10k, post_only_bid, step_controlled, AccountControl, OrderLegRole,
     reconcile_duplicates_after_load, release_orders, release_orders_for_market, replay,
     resting_pair_economics, screen_market,
     screen_market_checks, screen_meta, step, Aggressor, Book, EngineState, FillQuality, FillRecord,
@@ -40,7 +56,7 @@ pub use engine::{
     TimeInForce,
     StepReport,
 };
-pub use engine::{OrderEvent, MAX_FIRST_LEG_PASSIVE_TICKS};
+pub use engine::{valid_tick, OrderEvent, MAX_FIRST_LEG_PASSIVE_TICKS};
 pub use execution::{CancelClass, RepriceDecision};
 pub use feasibility::{
     assess_second_leg_completion, assess_simultaneous_entry, SecondLegFeasibility,
@@ -52,7 +68,8 @@ pub use residual::{
     ResidualPolicy,
 };
 pub use runtime::{
-    collect_snaps, scan_gamma, scan_gamma_detail, tick_running, CollectedSnaps, GammaScan,
+    collect_snaps, scan_gamma, scan_gamma_detail, tick_running, CollectStats, CollectedSnaps,
+    GammaPageError, GammaScan, GammaScanHealth, MarketObservation,
 };
 pub use selection::{assign_tier, cap_tier_for_tape, classify_tape, tier_from_score, TapeQuality};
 pub use selection::{
@@ -67,6 +84,7 @@ pub use selection::{
 pub use selection::{codes, fixtures};
 pub use store::{
     add_market, add_market_worker, apply_snaps, compare_modes, create_strategy, delete_strategy,
+    enforce_control_tick, load_shared_exposure,
     finish_selection_scan, get_archived_strategy, get_selection_status, get_strategy,
     insert_selection_decision, list_admin, list_archived_strategies, list_strategies,
     load_engine_view, load_selection_context, patch_strategy, refresh_universe_metadata_worker,

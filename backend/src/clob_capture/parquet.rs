@@ -246,25 +246,6 @@ impl Drop for PartWriter {
     }
 }
 
-pub fn directory_bytes(root: &Path) -> u64 {
-    fn walk(path: &Path, total: &mut u64) {
-        let Ok(entries) = fs::read_dir(path) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, total);
-            } else if let Ok(meta) = entry.metadata() {
-                *total += meta.len();
-            }
-        }
-    }
-    let mut total = 0;
-    walk(root, &mut total);
-    total
-}
-
 pub fn free_bytes(path: &Path) -> u64 {
     let mut current = path.to_path_buf();
     while !current.exists() {
@@ -675,23 +656,6 @@ mod tests {
     }
 
     #[test]
-    fn crash_before_close_leaves_an_unpublished_temp_file() {
-        let dir = std::env::temp_dir().join(format!("clob-tmp-{}", uuid::Uuid::new_v4()));
-        let mut writer =
-            PartWriter::create(&dir, "0xabc", "yes-token", "2026-11-28", "session").unwrap();
-        writer.push(0, 1, "session", row());
-        drop(writer);
-        let unpublished = recover_unpublished(&dir);
-        assert_eq!(unpublished.len(), 1);
-        assert!(unpublished[0].extension().unwrap() == "tmp");
-        assert!(std::fs::read_dir(unpublished[0].parent().unwrap())
-            .unwrap()
-            .flatten()
-            .all(|e| e.path().extension().unwrap() != "parquet"));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn a_gapped_part_is_not_complete() {
         let dir = std::env::temp_dir().join(format!("clob-tmp-{}", uuid::Uuid::new_v4()));
         let mut writer =
@@ -811,23 +775,4 @@ mod tests {
         assert_eq!(events.len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
-}
-
-pub fn recover_unpublished(dir: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    fn walk(path: &Path, found: &mut Vec<PathBuf>) {
-        let Ok(entries) = fs::read_dir(path) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, found);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
-                found.push(path);
-            }
-        }
-    }
-    walk(dir, &mut found);
-    found
 }

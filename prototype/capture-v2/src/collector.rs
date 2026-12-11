@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -91,13 +91,41 @@ pub fn accept_frame(session: &mut Session, text: &str, received_us: i64) -> Vec<
     kept
 }
 
-pub fn gap_event(token: &str, received_us: i64) -> CaptureEvent {
-    let raw =
-        format!(r#"{{"event_type":"gap","asset_id":"{token}","reason":"websocket_disconnected"}}"#);
+/// Process-wide outage counter. With the receive time it gives every outage its
+/// own gap identity, even if the clock steps back or two outages share a
+/// microsecond.
+static OUTAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Next outage number for this process. Strictly increasing.
+pub fn next_outage_seq() -> u64 {
+    OUTAGE_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Gap marker for one token of one outage. The raw payload, and so the event
+/// id, carries the outage's receive time and outage number. A later outage of
+/// the same token is a new event and is not rejected by dedup. The same marker
+/// delivered twice keeps its id and is stored once.
+pub fn gap_event(token: &str, received_us: i64, outage_seq: u64) -> CaptureEvent {
+    let raw = format!(
+        r#"{{"event_type":"gap","asset_id":"{token}","reason":"websocket_disconnected","received_us":{received_us},"outage_seq":{outage_seq}}}"#
+    );
     let mut event = CaptureEvent::skeleton("clob_ws", "gap", &raw, received_us);
     event.token_id = Some(token.to_string());
     event.provenance = "OBSERVED".into();
     event
+}
+
+/// Gap markers for every token that had a book on the dropped connection.
+/// All markers of one outage share its receive time and outage number.
+pub fn outage_markers<'a>(
+    tokens: impl IntoIterator<Item = &'a String>,
+    received_us: i64,
+    outage_seq: u64,
+) -> Vec<CaptureEvent> {
+    tokens
+        .into_iter()
+        .map(|token| gap_event(token, received_us, outage_seq))
+        .collect()
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -181,9 +209,11 @@ where
             Err(err) if socket_failure(&err) => {
                 health.connected = false;
                 health.reconnects = health.reconnects.saturating_add(1);
-                for token in session.books_this_connection.clone() {
+                let markers =
+                    outage_markers(&session.books_this_connection, now_us(), next_outage_seq());
+                for marker in markers {
                     health.gaps += 1;
-                    on_event(gap_event(&token, now_us()));
+                    on_event(marker);
                 }
                 session.reset_connection();
                 health.books_this_connection = 0;
@@ -428,4 +458,119 @@ mod tests {
             "{refused}"
         );
     }
+
+    // ---- Gap markers: one distinct, durable identity per token per outage ----
+
+    #[test]
+    fn two_outages_of_one_token_get_two_gap_ids() {
+        let first = gap_event("yes", 1_700_000_000_000_000, 1);
+        let second = gap_event("yes", 1_700_000_005_000_000, 2);
+        assert_ne!(first.event_id, second.event_id);
+        assert_eq!(first.timestamp_received_us, 1_700_000_000_000_000);
+        assert_eq!(second.timestamp_received_us, 1_700_000_005_000_000);
+        assert!(first.raw_payload.contains(r#""received_us":1700000000000000"#));
+        assert!(second.raw_payload.contains(r#""outage_seq":2"#));
+        assert_eq!(first.token_id.as_deref(), Some("yes"));
+        assert_eq!(first.provenance, "OBSERVED");
+    }
+
+    #[test]
+    fn many_outages_of_one_token_never_share_an_id() {
+        let ids: BTreeSet<String> = (0..50u64)
+            .map(|n| gap_event("yes", 1_700_000_000_000_000 + n as i64 * 1_000_000, n + 1).event_id)
+            .collect();
+        assert_eq!(ids.len(), 50);
+    }
+
+    #[test]
+    fn outages_in_the_same_microsecond_differ_by_outage_number() {
+        let a = gap_event("yes", 1_700_000_000_000_000, 7);
+        let b = gap_event("yes", 1_700_000_000_000_000, 8);
+        assert_ne!(a.event_id, b.event_id);
+        let first = next_outage_seq();
+        let second = next_outage_seq();
+        assert!(second > first, "outage numbers must increase");
+    }
+
+    #[test]
+    fn an_outage_marks_every_token_with_its_own_id_and_one_shared_time() {
+        let tokens: BTreeSet<String> = ["yes", "no", "other"].iter().map(|t| t.to_string()).collect();
+        let first = outage_markers(&tokens, 1_700_000_000_000_000, 1);
+        let second = outage_markers(&tokens, 1_700_000_009_000_000, 2);
+        assert_eq!(first.len(), 3);
+        let first_ids: BTreeSet<&str> = first.iter().map(|e| e.event_id.as_str()).collect();
+        let second_ids: BTreeSet<&str> = second.iter().map(|e| e.event_id.as_str()).collect();
+        assert_eq!(first_ids.len(), 3, "tokens of one outage share an id");
+        assert!(first_ids.is_disjoint(&second_ids), "a later outage reused an id");
+        assert!(first.iter().all(|e| e.timestamp_received_us == 1_700_000_000_000_000));
+        let marked: BTreeSet<&str> = first.iter().filter_map(|e| e.token_id.as_deref()).collect();
+        assert_eq!(marked, ["no", "other", "yes"].into_iter().collect());
+    }
+
+    #[test]
+    fn the_same_marker_delivered_twice_keeps_one_id() {
+        let once = gap_event("yes", 1_700_000_000_000_000, 3);
+        let again = gap_event("yes", 1_700_000_000_000_000, 3);
+        assert_eq!(once.event_id, again.event_id);
+        assert_eq!(once.raw_payload, again.raw_payload);
+    }
+
+    #[test]
+    fn every_reconnect_records_a_new_gap_for_each_token_that_had_a_book() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((stream, _)) = listener.accept() else { return };
+                let mut socket = accept(stream).unwrap();
+                let _subscribe = socket.read().unwrap();
+                for token in ["yes", "no"] {
+                    socket
+                        .send(Message::Text(format!(
+                            r#"{{"event_type":"book","asset_id":"{token}","market":"0x1","bids":[{{"price":"0.40","size":"3"}}],"asks":[]}}"#
+                        ).into()))
+                        .unwrap();
+                }
+                socket.flush().unwrap();
+                thread::sleep(Duration::from_millis(50));
+                // Abrupt drop, no close handshake: the client sees a failed socket.
+                drop(socket);
+            }
+        });
+        let limit = CollectLimit {
+            max_messages: 1_000,
+            max_reconnects: 2,
+            ping_every: Duration::from_secs(30),
+            read_timeout: Duration::from_secs(2),
+            backoff_floor: Duration::ZERO,
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let mut rows = Vec::new();
+        let err = run(
+            &format!("ws://127.0.0.1:{port}"),
+            &["yes".into(), "no".into()],
+            &limit,
+            |event| rows.push(event),
+        )
+        .unwrap_err();
+        assert!(err.contains("reconnect batch exhausted"), "{err}");
+        let gaps: Vec<&CaptureEvent> = rows.iter().filter(|e| e.event_type == "gap").collect();
+        assert_eq!(gaps.len(), 6, "3 outages x 2 tokens: {rows:#?}");
+        let ids: BTreeSet<&str> = gaps.iter().map(|e| e.event_id.as_str()).collect();
+        assert_eq!(ids.len(), 6, "a repeated outage reused a gap id");
+        for token in ["yes", "no"] {
+            let times: Vec<i64> = gaps
+                .iter()
+                .filter(|e| e.token_id.as_deref() == Some(token))
+                .map(|e| e.timestamp_received_us)
+                .collect();
+            assert_eq!(times.len(), 3, "{token}");
+            assert!(times.windows(2).all(|w| w[0] <= w[1]), "{token}: {times:?}");
+        }
+        // Each outage's markers follow that connection's books, and the next
+        // connection's books follow the markers.
+        let kinds: Vec<&str> = rows.iter().map(|e| e.event_type.as_str()).collect();
+        assert_eq!(kinds, ["book", "book", "gap", "gap", "book", "book", "gap", "gap", "book", "book", "gap", "gap"]);
+    }
+
 }

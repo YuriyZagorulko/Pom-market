@@ -3606,6 +3606,109 @@ mod tests {
     }
 
     #[test]
+    fn repeated_outage_gaps_survive_dedup_compaction_reopen_and_replay() {
+        use crate::collector::{gap_event, outage_markers};
+        let dir = std::env::temp_dir().join(format!("capv2-outages-{}", uuid_ish()));
+        let _ = fs::remove_dir_all(&dir);
+        let base = 1_700_000_000_000_000i64;
+        let tokens: std::collections::BTreeSet<String> =
+            ["yes", "no"].iter().map(|t| t.to_string()).collect();
+        let mut store = Store::open(tiny(&dir)).unwrap();
+        store.set_now_us(base);
+        let mut stored = Vec::new();
+        // Three outages, each hitting both tokens, with a book in between.
+        for outage in 0..3i64 {
+            let at = base + outage * 10_000_000;
+            for token in &tokens {
+                store.push(sample(&format!("book-{outage}-{token}"), token, "book", at - 1)).unwrap();
+            }
+            for marker in outage_markers(&tokens, at, outage as u64 + 1) {
+                stored.push(marker.event_id.clone());
+                let outcome = store.push(marker).unwrap();
+                assert!(outcome.durable);
+            }
+        }
+        // The same marker delivered again is a duplicate, not a new outage.
+        let again = store.push(gap_event("yes", base, 1));
+        assert!(matches!(again, Err(Error::Duplicate(_))), "{again:?}");
+        let report = store.compact_open().unwrap();
+        assert!(report.batches >= 1, "nothing was compacted: {report:?}");
+        store.shutdown().unwrap();
+
+        // After compaction and a reopen, dedup still knows the old outages and
+        // still accepts a new one for the same token.
+        let mut store = Store::open(tiny(&dir)).unwrap();
+        store.set_now_us(base + 40_000_000);
+        assert!(matches!(store.push(gap_event("no", base + 10_000_000, 2)), Err(Error::Duplicate(_))));
+        let fourth = gap_event("yes", base + 40_000_000, 4);
+        stored.push(fourth.event_id.clone());
+        assert!(store.push(fourth).unwrap().durable);
+        store.shutdown().unwrap();
+
+        let loaded = crate::catalog::read_range(&dir, &crate::catalog::Query::full()).unwrap();
+        let gaps: Vec<&CaptureEvent> = loaded.events.iter().filter(|e| e.event_type == "gap").collect();
+        assert_eq!(gaps.len(), 7, "every distinct outage must be kept");
+        let ids: std::collections::BTreeSet<&str> = gaps.iter().map(|e| e.event_id.as_str()).collect();
+        assert_eq!(ids.len(), 7);
+        for id in &stored {
+            assert!(ids.contains(id.as_str()), "lost gap {id}");
+        }
+        assert_eq!(gaps.iter().filter(|e| e.token_id.as_deref() == Some("yes")).count(), 4);
+        assert_eq!(gaps.iter().filter(|e| e.token_id.as_deref() == Some("no")).count(), 3);
+        // Replay order: each outage's gaps come after the books before it.
+        let order: Vec<(String, Option<String>)> = loaded
+            .events
+            .iter()
+            .map(|e| (e.event_type.clone(), e.token_id.clone()))
+            .collect();
+        for outage in 0..3i64 {
+            let at = base + outage * 10_000_000;
+            let book = loaded.events.iter().position(|e| e.event_type == "book" && e.timestamp_received_us == at - 1).unwrap();
+            let gap = loaded.events.iter().position(|e| e.event_type == "gap" && e.timestamp_received_us == at).unwrap();
+            assert!(book < gap, "outage {outage}: {order:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_outage_gaps_in_the_wal_survive_a_crash_and_stay_deduplicated() {
+        use crate::collector::{gap_event, outage_markers};
+        let dir = std::env::temp_dir().join(format!("capv2-outage-crash-{}", uuid_ish()));
+        let _ = fs::remove_dir_all(&dir);
+        let base = 1_700_000_000_000_000i64;
+        let tokens: std::collections::BTreeSet<String> =
+            ["yes", "no"].iter().map(|t| t.to_string()).collect();
+        let mut big = cfg(&dir);
+        big.target_bytes = u64::MAX;
+        big.max_age_us = i64::MAX;
+        let mut store = Store::open(big.clone()).unwrap();
+        store.set_now_us(base);
+        let mut ids = Vec::new();
+        for outage in 0..4i64 {
+            for marker in outage_markers(&tokens, base + outage * 5_000_000, outage as u64 + 1) {
+                ids.push(marker.event_id.clone());
+                store.push(marker).unwrap();
+            }
+        }
+        store.sync_durable().unwrap();
+        drop(store); // crash: no shutdown, rows only in the WAL
+        let mut store = Store::open(big).unwrap();
+        store.set_now_us(base + 30_000_000);
+        assert!(matches!(store.push(gap_event("yes", base + 5_000_000, 2)), Err(Error::Duplicate(_))));
+        let stats = store.shutdown().unwrap();
+        assert!(stats.recovered_events >= 8, "the WAL rows were not recovered: {stats:?}");
+        let loaded = crate::catalog::read_range(&dir, &crate::catalog::Query::full()).unwrap();
+        let gaps: Vec<&CaptureEvent> = loaded.events.iter().filter(|e| e.event_type == "gap").collect();
+        assert_eq!(gaps.len(), 8, "4 outages x 2 tokens after recovery");
+        for id in &ids {
+            assert!(gaps.iter().any(|e| &e.event_id == id), "lost {id}");
+        }
+        let times: Vec<i64> = gaps.iter().map(|e| e.timestamp_received_us).collect();
+        assert!(times.windows(2).all(|w| w[0] <= w[1]), "{times:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_failed_catalog_append_is_not_success_and_the_next_open_publishes_once() {
         let dir = std::env::temp_dir().join(format!("capv2-catalog-{}", uuid_ish()));
         let _ = fs::remove_dir_all(&dir);

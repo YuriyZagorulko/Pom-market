@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, patch, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -15,8 +15,8 @@ use crate::clob_capture::{
 use crate::db::begin_as;
 use crate::historical_backtest::{load_catalog, refresh_catalog};
 use crate::historical_data::{
-    apply_polymarket_import, audit_log, backfill_watchlist_icons, execute_archive_purge,
-    insert_audit, list_markets, list_recording_events, market_detail, plan_archive_purge,
+    apply_polymarket_import, audit_log, backfill_watchlist_icons,
+    insert_audit, list_markets, list_recording_events, market_detail,
     preview_polymarket_import, quality_overview, recording, status_overview, storage_overview,
     supervisor_client::CaptureSupervisorClient, MarketListQuery,
 };
@@ -57,7 +57,9 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/historical-data/import/preview",
             post(import_preview),
         )
-        .route("/api/v1/historical-data/archive/purge", post(purge))
+        // V1 archive operations are retired: Capture V2 manages its own store
+        // (compaction, `CAPTURE_V2_MAX_BYTES` retention, seal hashes).
+        .route("/api/v1/historical-data/archive/purge", post(retired_v1_archive))
         .route("/api/v1/historical-data/audit", get(audit))
         .route("/api/v1/historical-data/quality", get(quality))
         .route(
@@ -67,7 +69,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/historical-data/integrity", get(integrity_status))
         .route(
             "/api/v1/historical-data/integrity/check",
-            post(integrity_check),
+            post(retired_v1_archive),
         )
         .route(
             "/api/v1/historical-data/integrity/files",
@@ -78,6 +80,20 @@ pub fn routes() -> Router<AppState> {
             post(integrity_cancel),
         )
 }
+
+/// The V1 Parquet archive is retired. Purge and the archive-wide integrity scan
+/// only understood the V1 layout, so they refuse instead of walking or deleting
+/// files next to the Capture V2 store.
+async fn retired_v1_archive(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _user = require_historical_reader(&state, &headers)?;
+    Err(bad(RETIRED_V1_ARCHIVE))
+}
+
+pub(crate) const RETIRED_V1_ARCHIVE: &str =
+    "this operation belonged to the retired V1 capture archive; Capture V2 is the only capture store";
 
 /// Current state of the explicit archive integrity check (never starts one).
 async fn integrity_status(
@@ -101,26 +117,6 @@ async fn integrity_status(
     Ok(Json(summary))
 }
 
-/// Queue a full archive integrity check. Runs in the worker, never in this request.
-async fn integrity_check(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, ApiError> {
-    let user = require_historical_reader(&state, &headers)?;
-    let id = crate::historical_data::integrity::request_integrity_check(
-        &state.pool.get(),
-        Some(user.id),
-        user.role(),
-    )
-    .await
-    .map_err(bad)?;
-    Ok(Json(json!({
-        "id": id,
-        "status": "queued",
-        "queued": true,
-        "message": "Integrity check queued; it runs in the worker and reports progress here.",
-    })))
-}
 
 async fn integrity_cancel(
     State(state): State<AppState>,
@@ -695,76 +691,6 @@ async fn event_recording(
     Ok(Json(
         json!({ "gamma_event_id": gamma_event_id, "record_enabled": body.record_enabled, "markets_updated": count }),
     ))
-}
-
-#[derive(Deserialize)]
-struct PurgeBody {
-    condition_id: String,
-    from_ms: Option<i64>,
-    to_ms: Option<i64>,
-    confirm: Option<String>,
-}
-
-async fn purge(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<PurgeBody>,
-) -> Result<Json<Value>, ApiError> {
-    let admin = require_user(&state, &headers, Some("admin"))?;
-    let dir = capture_dir()?;
-    let catalog = if body.confirm.as_deref() == Some("DELETE") {
-        crate::historical_backtest::load_catalog(&dir)
-    } else {
-        crate::historical_backtest::refresh_catalog(&dir).map_err(bad)?
-    };
-    let mut tx = begin_as(&state.pool.get(), Some(admin.id), "admin")
-        .await
-        .map_err(internal)?;
-    let plan = if body.confirm.as_deref() == Some("DELETE") {
-        let result = execute_archive_purge(
-            &mut tx,
-            &dir,
-            &catalog,
-            &body.condition_id,
-            body.from_ms,
-            body.to_ms,
-        )
-        .await
-        .map_err(bad)?;
-        insert_audit(
-            &mut tx,
-            Some(admin.id),
-            "archive_purge_apply",
-            Some(&body.condition_id),
-            result.clone(),
-        )
-        .await
-        .map_err(internal)?;
-        result
-    } else {
-        let preview = plan_archive_purge(
-            &mut tx,
-            &dir,
-            &catalog,
-            &body.condition_id,
-            body.from_ms,
-            body.to_ms,
-        )
-        .await
-        .map_err(bad)?;
-        insert_audit(
-            &mut tx,
-            Some(admin.id),
-            "archive_purge_preview",
-            Some(&body.condition_id),
-            preview.clone(),
-        )
-        .await
-        .map_err(internal)?;
-        preview
-    };
-    tx.commit().await.map_err(internal)?;
-    Ok(Json(plan))
 }
 
 async fn quality(

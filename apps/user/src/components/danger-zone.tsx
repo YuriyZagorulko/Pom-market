@@ -3,6 +3,7 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import type { ApiClient } from "@pom/api-client";
 import { useToast } from "@/components/toast";
+import { isPreviewStale, previewSecondsLeft } from "@/lib/trading-lifecycle";
 
 type ControlState = {
   trading_control_state: string;
@@ -45,6 +46,13 @@ export function DangerZone({
   const [hardClosePhrase, setHardClosePhrase] = useState("");
   const [lastOpId, setLastOpId] = useState<string | null>(null);
   const [opStatus, setOpStatus] = useState<HardCloseOp | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!preview) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [preview]);
 
   const load = useCallback(async () => {
     setError("");
@@ -88,10 +96,14 @@ export function DangerZone({
 
   async function onKillActivate(e: FormEvent) {
     e.preventDefault();
-    if (!confirm("Stop ALL trading for this account? Outstanding BUY orders will be cancelled.")) return;
+    const reason = window.prompt(
+      "EMERGENCY STOP: stop ALL trading for this account? Resting orders are cancelled; nothing is sold. Reason (recorded):",
+      "",
+    );
+    if (reason === null) return;
     await post(
       `/api/v1/accounts/${accountId}/trading-control/kill-switch/activate`,
-      { confirm: true },
+      { confirm: true, reason: reason.trim() || undefined },
       "Kill switch activated",
     );
   }
@@ -127,17 +139,29 @@ export function DangerZone({
   }
 
   async function loadPreview() {
-    setPreview(
-      await client.request<Record<string, unknown>>(
-        `/api/v1/accounts/${accountId}/hard-close/preview`,
-      ),
-    );
+    setError("");
+    try {
+      setPreview(
+        await client.request<Record<string, unknown>>(
+          `/api/v1/accounts/${accountId}/hard-close/preview`,
+        ),
+      );
+      setNow(Date.now());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "preview failed");
+    }
   }
 
   async function onHardClose(e: FormEvent) {
     e.preventDefault();
     if (hardClosePhrase !== "CLOSE ALL") {
       const msg = "Type CLOSE ALL to confirm";
+      setError(msg);
+      toast.error(msg);
+      return;
+    }
+    if (!preview || isPreviewStale(preview as { valid_until?: string }, Date.now())) {
+      const msg = "The Liquidation Preview is missing or stale: recalculate it before HARD CLOSE";
       setError(msg);
       toast.error(msg);
       return;
@@ -149,7 +173,7 @@ export function DangerZone({
         `/api/v1/accounts/${accountId}/hard-close`,
         {
           method: "POST",
-          body: JSON.stringify({ confirmation: "CLOSE ALL" }),
+          body: JSON.stringify({ confirmation: "CLOSE ALL", preview_id: preview.preview_id }),
           headers: { "Idempotency-Key": key },
         },
       );
@@ -231,8 +255,15 @@ export function DangerZone({
             Cancel BUY orders and attempt to sell all open positions (paper only).
           </p>
           <button type="button" className="ghost" disabled={busy} onClick={() => void loadPreview()}>
-            Load close preview
+            {preview ? "Recalculate preview" : "Load close preview"}
           </button>
+          {preview && (
+            <p className={isPreviewStale(preview as { valid_until?: string }, now) ? "error" : "muted"} style={{ margin: "6px 0" }}>
+              {isPreviewStale(preview as { valid_until?: string }, now)
+                ? "Preview is stale: recalculate before confirming."
+                : `Preview valid for ${previewSecondsLeft(preview.valid_until as string, now)}s. Full breakdown in the Control Center.`}
+            </p>
+          )}
           {preview && (
             <pre style={{ fontSize: 12, maxHeight: 160, overflow: "auto" }}>
               {JSON.stringify(preview, null, 2)}

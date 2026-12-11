@@ -3,7 +3,7 @@
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use super::engine::{dec, GdsmConfig};
+use super::engine::GdsmConfig;
 
 fn zero() -> Decimal {
     Decimal::ZERO
@@ -71,9 +71,14 @@ pub fn classify_cancel_trigger(trigger: &str) -> CancelClass {
         | "REGIME_EVENT_HALT"
         | "REGIME_DATA_HALT"
         | "REGIME_DAILY_LOSS_HALT"
-        | "REJECT_QUOTE_UNWIND_BLOCK" => CancelClass::Risk,
+        | "REJECT_QUOTE_UNWIND_BLOCK"
+        | "ACCOUNT_SOFT_CLOSE"
+        | "ACCOUNT_EMERGENCY_STOP"
+        | "ACCOUNT_HARD_CLOSE" => CancelClass::Risk,
         "REPRICE_PAIR_FAIL" => CancelClass::Economics,
-        "REPRICE_STALE" => CancelClass::Stale,
+        "REPRICE_STALE" | "CANCEL_STALE_SECOND_LEG" | "CANCEL_STALE_FIRST_LEG" => {
+            CancelClass::Stale
+        }
         "REPRICE_REPLACE" => CancelClass::ExecutionEfficiency,
         "REPRICE_NO_TARGET" => CancelClass::Economics,
         "UNWIND_CANCEL_BUYS" => CancelClass::Lifecycle,
@@ -90,6 +95,7 @@ pub fn execution_reprice(
     new_target: Decimal,
     last_direction: i8,
     new_direction: i8,
+    tick: Decimal,
 ) -> RepriceVerdict {
     let need = meaningful_ticks(cfg);
     if distance_ticks < need {
@@ -101,7 +107,14 @@ pub fn execution_reprice(
     }
     if cfg.reprice_hysteresis_ticks > zero() {
         if let Some(prev) = last_target {
-            let tick = dec("0.01");
+            // Hysteresis is counted in ticks of this book, like `distance_ticks`.
+            let Some(tick) = super::engine::valid_tick(tick) else {
+                return RepriceVerdict {
+                    decision: RepriceDecision::Hold,
+                    reason: "invalid tick metadata: keep the existing bid",
+                    improvement_ticks: distance_ticks,
+                };
+            };
             let drift = ((new_target - prev).abs() / tick).round_dp(0);
             if drift < cfg.reprice_hysteresis_ticks {
                 return RepriceVerdict {
@@ -170,7 +183,7 @@ pub fn price_direction(from: Decimal, to: Decimal) -> i8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gdsm::engine::paper_10k;
+    use crate::gdsm::engine::{dec, paper_10k};
 
     #[test]
     fn insignificant_move_holds() {
@@ -178,7 +191,7 @@ mod tests {
         cfg.min_reprice_ticks = Decimal::ONE;
         cfg.min_meaningful_improve_ticks = dec("2");
         cfg.reprice_hysteresis_ticks = zero();
-        let v = execution_reprice(dec("1"), &cfg, None, dec("0.41"), 0, 1);
+        let v = execution_reprice(dec("1"), &cfg, None, dec("0.41"), 0, 1, dec("0.01"));
         assert_eq!(v.decision, RepriceDecision::Hold);
     }
 
@@ -187,7 +200,7 @@ mod tests {
         let mut cfg = paper_10k();
         cfg.min_meaningful_improve_ticks = dec("2");
         cfg.reprice_hysteresis_ticks = zero();
-        let v = execution_reprice(dec("2"), &cfg, None, dec("0.42"), 0, 1);
+        let v = execution_reprice(dec("2"), &cfg, None, dec("0.42"), 0, 1, dec("0.01"));
         assert_eq!(v.decision, RepriceDecision::Replace);
     }
 
@@ -196,7 +209,7 @@ mod tests {
         let mut cfg = paper_10k();
         cfg.min_meaningful_improve_ticks = dec("2");
         cfg.reprice_hysteresis_ticks = Decimal::ONE;
-        let v = execution_reprice(dec("2"), &cfg, Some(dec("0.40")), dec("0.42"), 1, -1);
+        let v = execution_reprice(dec("2"), &cfg, Some(dec("0.40")), dec("0.42"), 1, -1, dec("0.01"));
         assert_eq!(v.decision, RepriceDecision::Hold);
         assert!(v.reason.contains("oscillat"));
     }

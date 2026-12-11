@@ -620,7 +620,6 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
         let stopped = fs::read_to_string(v2_dir(&dir).join("status.json")).unwrap();
         assert!(stopped.contains("\"phase\":\"stopped\""), "{stopped}");
-        assert!(stopped.contains(&format!("\"last_event_id\":\"{id_two}\"")), "{stopped}");
         assert!(stopped.contains("\"last_durable_seq\":"), "{stopped}");
         assert!(!stopped.contains("\"last_durable_seq\":-1"), "{stopped}");
         assert!(stopped.contains("\"last_message_ms\":"), "{stopped}");
@@ -642,6 +641,18 @@ mod tests {
         assert_eq!(books[0].event_id, id_one);
         assert_eq!(books[1].event_id, id_two);
         assert!(books[1].ingest_seq > books[0].ingest_seq);
+        // Each drop after a book is its own outage: two gap markers with distinct ids,
+        // each after the book of its connection. The second outage is the last durable
+        // event (before the gap-id fix it was rejected as a duplicate of the first).
+        let gaps: Vec<_> = events.iter().filter(|event| event.event_type == "gap").collect();
+        assert_eq!(gaps.len(), 2, "one gap per outage: {events:?}");
+        assert_ne!(gaps[0].event_id, gaps[1].event_id);
+        assert!(gaps[0].ingest_seq > books[0].ingest_seq && gaps[0].ingest_seq < books[1].ingest_seq);
+        assert!(gaps[1].ingest_seq > books[1].ingest_seq);
+        assert!(
+            stopped.contains(&format!("\"last_event_id\":\"{}\"", gaps[1].event_id)),
+            "{stopped}"
+        );
         let again = crate::catalog::load_events(&root).unwrap();
         assert_eq!(again.len(), events.len());
         let reopened = Store::open(Config::new(&root)).unwrap();

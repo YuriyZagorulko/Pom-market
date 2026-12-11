@@ -32,17 +32,15 @@ async fn desired_tokens_excludes_strategy_only_markets() {
     let strategy_condition = format!("0xstrat{short}");
     let strategy_token = format!("tok-strat-{stamp}");
 
-    let user_id: Uuid =
-        sqlx::query_scalar("SELECT id FROM users WHERE email = 'admin@example.com'")
-            .fetch_optional(&pool)
-            .await
-            .unwrap()
-            .unwrap_or(
-                sqlx::query_scalar("SELECT id FROM users ORDER BY created_at LIMIT 1")
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap(),
-            );
+    // Own user, so the test does not depend on another suite having created one.
+    let user_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (email, password_hash, role, display_name, status)
+         VALUES ($1, 'x', 'user', 'capture-scope', 'active') RETURNING id",
+    )
+    .bind(format!("capture-scope-{stamp}@test.local"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let account_id: Uuid = sqlx::query_scalar(
         "INSERT INTO trading_accounts (user_id, name, operating_mode, account_type, status)
          VALUES ($1, $2, 'paper_trading', 'paper', 'connected') RETURNING id",

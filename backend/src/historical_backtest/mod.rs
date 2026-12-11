@@ -36,7 +36,10 @@ pub use merge_fanin::{
     FanInPrepListener, FanInPrepSnapshot, CANCELLED_MSG as REPLAY_PREP_CANCELLED,
 };
 pub use merge_stats::{reset_merge_stats, snapshot_merge_stats};
-pub use v2_source::{classify, run_gdsm_v2, v2_root, ReplaySource};
+pub use v2_source::{
+    classify, run_gdsm_v2, v2_dataset_id, v2_root, write_synthetic_v2_tape, ReplaySource,
+    V1_RETIRED,
+};
 pub use replay::{
     load_events, load_segment_events, sort_events, visible_book, EventFilter, ReplayEvent,
     ReplayKind,

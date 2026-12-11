@@ -127,8 +127,12 @@ fn walk_segments(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            // The catalog index is metadata, not archive data.
-            if path.file_name().and_then(|name| name.to_str()) == Some("catalog") {
+            // The catalog index is metadata; `v2` is the Capture V2 store, which keeps its
+            // own seal hashes and is never read as V1 segments.
+            if matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("catalog") | Some("v2")
+            ) {
                 continue;
             }
             walk_segments(&path, out);

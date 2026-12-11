@@ -16,6 +16,8 @@ fn dec(s: &str) -> Decimal {
 fn unwind_cfg() -> GdsmConfig {
     let mut cfg = pommarket::gdsm::paper_10k();
     cfg.residual_policy = pommarket::gdsm::ResidualPolicy::ControlledUnwind;
+    // Pre-hold-first residual policy: hold-first never places an unwind sell.
+    cfg.hold_first = false;
     cfg.unwind_enabled = true;
     cfg.unwind_max_loss_usd = dec("15");
     cfg.second_leg_timeout_secs = 60;

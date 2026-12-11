@@ -373,7 +373,9 @@ async fn tick(client: &PublicClient, soak: &mut Soak) -> Option<String> {
             continue;
         }
         match fill.quality {
-            FillQuality::ConfirmedThrough => soak.stats.fills_confirmed += 1,
+            FillQuality::ConfirmedThrough | FillQuality::BookWalk => {
+                soak.stats.fills_confirmed += 1
+            }
             FillQuality::EstimatedQueue | FillQuality::EstimatedUnknownSide => {
                 soak.stats.fills_estimated += 1
             }
@@ -496,6 +498,7 @@ fn quality_name(quality: FillQuality) -> &'static str {
         FillQuality::ConfirmedThrough => "confirmed_through",
         FillQuality::EstimatedQueue => "estimated_queue",
         FillQuality::EstimatedUnknownSide => "estimated_unknown_side",
+        FillQuality::BookWalk => "book_walk",
     }
 }
 

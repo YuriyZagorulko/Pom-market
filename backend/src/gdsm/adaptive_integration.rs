@@ -4,14 +4,14 @@
 use rust_decimal::Decimal;
 
 use super::engine::{
-    dec, paper_10k, step, Aggressor, Book, EngineState, Inventory, Leg, Level, MarketSnap,
+    dec, legacy_policy_paper_10k, step, Aggressor, Book, EngineState, Inventory, Leg, Level, MarketSnap,
     OrderSide, OrderStatus, Print, QuoteMode, Regime, SimMode, StepInput, StepReport,
 };
 use super::engine::InventoryPhase;
 use super::GdsmConfig;
 
 fn cfg_fee(fee_bps: i32) -> GdsmConfig {
-    let mut cfg = paper_10k();
+    let mut cfg = legacy_policy_paper_10k();
     cfg.adaptive_unpaired = true;
     cfg.fee_bps = fee_bps;
     cfg
@@ -65,6 +65,7 @@ fn snap_at(
         trades,
         data_ok: true,
         book_ts,
+        venue_confirmed_ts: 0,
         jump: Decimal::ZERO,
         volatility: dec("0.01"),
         neg_risk: false,
@@ -242,13 +243,15 @@ fn sell_places_one_post_only_ask_above_the_bid_then_a_partial_print_reduces_inve
     let filled = tick(&mut state, &cfg, now + 10, &filling);
     assert_eq!(filled.new_fills.len(), 1, "{:?}", filled.notes);
     assert_eq!(filled.new_fills[0].shares, dec("40"));
-    assert_eq!(filled.new_fills[0].price, dec("0.72"));
+    // The resting 0.71 ask trades at its own limit; the 0.72 print is recorded beside it.
+    assert_eq!(filled.new_fills[0].price, dec("0.71"));
+    assert_eq!(filled.new_fills[0].print_price, Some(dec("0.72")));
     dump("sell-partial", &state);
     assert_eq!(filled.new_fills[0].fee, Decimal::ZERO);
     assert_eq!(state.markets["c-adapt"].yes_shares, dec("60"));
     assert_eq!(state.capital.invested, dec("30"));
-    assert_eq!(state.capital.available, dec("9978.8"));
-    assert_eq!(state.capital.realized, dec("8.8"));
+    assert_eq!(state.capital.available, dec("9978.4"));
+    assert_eq!(state.capital.realized, dec("8.4"));
     assert_eq!(state.capital.reserved, Decimal::ZERO);
     assert_eq!(live_orders(&state, OrderSide::Sell).len(), 1);
     assert_eq!(
@@ -258,7 +261,7 @@ fn sell_places_one_post_only_ask_above_the_bid_then_a_partial_print_reduces_inve
     assert_identity(&state);
     let after = reload(&state);
     assert_eq!(after.markets["c-adapt"].yes_shares, dec("60"));
-    assert_eq!(after.capital.available, dec("9978.8"));
+    assert_eq!(after.capital.available, dec("9978.4"));
     assert_eq!(live_orders(&after, OrderSide::Sell).len(), 1);
     let mut after = after;
     tick(&mut after, &cfg, now + 20, &rich_yes(now + 20));
@@ -284,13 +287,13 @@ fn sell_fill_subtracts_the_configured_fee() {
     });
     let filled = tick(&mut state, &cfg, now + 10, &filling);
     assert_eq!(filled.new_fills.len(), 1);
-    assert_eq!(filled.new_fills[0].fee, dec("0.288"));
-    assert_eq!(state.capital.realized, dec("8.512"));
+    assert_eq!(filled.new_fills[0].fee, dec("0.284"));
+    assert_eq!(state.capital.realized, dec("8.116"));
     assert_eq!(state.capital.invested, dec("30"));
-    assert_eq!(state.capital.available, dec("9978.512"));
+    assert_eq!(state.capital.available, dec("9978.116"));
     assert_identity(&state);
     let restored = reload(&state);
-    assert_eq!(restored.capital.realized, dec("8.512"));
+    assert_eq!(restored.capital.realized, dec("8.116"));
     assert_eq!(restored.markets["c-adapt"].yes_shares, dec("60"));
 }
 
@@ -348,14 +351,17 @@ fn buy_second_leg_is_chosen_when_the_ask_beats_a_small_bid() {
     dump("buy-partial", &state);
     assert_eq!(filled.new_fills.len(), 1, "{:?}", filled.notes);
     assert_eq!(filled.new_fills[0].shares, dec("40"));
-    assert_eq!(filled.new_fills[0].price, buy_limit - dec("0.01"));
+    assert_eq!(filled.new_fills[0].price, buy_limit);
+    assert_eq!(filled.new_fills[0].print_price, Some(buy_limit - dec("0.01")));
     // The print completes 40 pairs. step merges them in the same tick.
     assert_eq!(state.markets["c-adapt"].yes_shares, dec("60"));
     assert_eq!(state.markets["c-adapt"].no_shares, Decimal::ZERO);
-    assert_eq!(state.capital.realized, dec("4.40"));
+    // Booked at the limit: 40 x 0.01 less merge profit than the old print-price fill.
+    assert_eq!(state.capital.realized, dec("4.00"));
     assert_eq!(state.capital.invested, dec("30"));
     assert_eq!(state.capital.available, dec("9950"));
-    assert_eq!(state.capital.reserved, dec("24.40"));
+    // Reserve released at the limit: what remains equals remaining shares x limit.
+    assert_eq!(state.capital.reserved, dec("24.00"));
     assert_eq!(live_orders(&state, OrderSide::Buy).len(), 1);
     assert_identity(&state);
     let restored = reload(&state);
@@ -726,16 +732,27 @@ fn residual_review_replaces_the_adaptive_path_at_the_thirty_day_window() {
 }
 
 #[test]
-fn a_conservative_loss_exit_sells_only_inside_its_horizon() {
+fn a_deep_loss_near_resolution_holds_and_places_no_ask() {
+    // Bid 0.20 on a $0.50 cost basis (-60%) two days before resolution. Under the removed
+    // percentage rule this sold; now the profit rule alone decides, and a loss is not a sale.
     let cfg = cfg();
     let now = 1_700_000_000;
-    let mut loss = unpaired(now, 86_400);
-    let deep = snap(
-        now,
-        book("0.20", "400", "0.26", "400"),
-        book("0.84", "100", "0.90", "100"),
-    );
-    deep_end(&mut loss, now, &deep, &cfg, 2 * 86_400);
+    for life in [2 * 86_400, 3_600, 10 * 86_400] {
+        let mut loss = unpaired(now, 86_400);
+        let mut deep = snap(
+            now,
+            book("0.20", "400", "0.26", "400"),
+            book("0.84", "100", "0.90", "100"),
+        );
+        deep.end_ts = now + life;
+        let report = tick(&mut loss, &cfg, now, &deep);
+        assert_ne!(decision(&loss).as_deref(), Some("sell"), "{:?}", report.notes);
+        assert!(live_orders(&loss, OrderSide::Sell).is_empty());
+        assert!(report.cancelled.is_empty());
+        assert_eq!(loss.markets["c-adapt"].yes_shares, dec("100"));
+        assert_eq!(loss.capital.realized, Decimal::ZERO);
+        assert_identity(&loss);
+    }
 
     let mut modest = unpaired(now, 86_400);
     let mut modest_book = snap(
@@ -800,8 +817,28 @@ fn hold_keeps_an_existing_resting_bid_and_does_not_add_another() {
     assert_identity(&state);
 }
 
+fn calm(now: i64) -> MarketSnap {
+    snap(
+        now,
+        book("0.55", "200", "0.61", "200"),
+        book("0.64", "200", "0.70", "200"),
+    )
+}
+
+fn committed_yes(state: &EngineState) -> Decimal {
+    super::inventory_lifecycle::shares_committed_to_sells(state, "c-adapt", Leg::Yes)
+}
+
+fn sells_by_status(state: &EngineState, status: OrderStatus) -> usize {
+    state
+        .orders
+        .iter()
+        .filter(|o| o.side == OrderSide::Sell && o.status == status)
+        .count()
+}
+
 #[test]
-fn hold_after_a_partial_sell_does_not_open_a_new_bid() {
+fn hold_after_a_partial_sell_withdraws_the_rest_of_the_ask_and_opens_no_bid() {
     let cfg = cfg();
     let now = 1_700_000_000;
     let mut state = unpaired(now, 86_400);
@@ -817,28 +854,183 @@ fn hold_after_a_partial_sell_does_not_open_a_new_bid() {
     });
     tick(&mut state, &cfg, now + 10, &filling);
     assert_eq!(state.markets["c-adapt"].yes_shares, dec("60"));
-    let calm = snap(
-        now + 30,
-        book("0.55", "200", "0.61", "200"),
-        book("0.64", "200", "0.70", "200"),
-    );
-    tick(&mut state, &cfg, now + 30, &calm);
+    assert_eq!(committed_yes(&state), dec("60"));
+    let held = tick(&mut state, &cfg, now + 30, &calm(now + 30));
     assert_eq!(decision(&state).as_deref(), Some("hold"));
     assert!(live_orders(&state, OrderSide::Buy).is_empty());
-    assert_eq!(live_orders(&state, OrderSide::Sell).len(), 1);
+    assert_eq!(held.cancelled.len(), 1, "{:?}", held.notes);
+    assert_eq!(sells_by_status(&state, OrderStatus::CancelPending), 1);
+    let pending = state.orders.iter().find(|o| o.side == OrderSide::Sell).unwrap();
+    assert_eq!(pending.filled_shares, dec("40"));
+    assert!(pending
+        .cancellation_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("adaptive decision changed to hold"));
     assert_eq!(state.markets["c-adapt"].yes_shares, dec("60"));
-    assert_eq!(state.capital.realized, dec("8.8"));
+    assert_eq!(state.capital.realized, dec("8.4"));
     assert_identity(&state);
     let mut state = reload(&state);
-    tick(&mut state, &cfg, now + 40, &snap(
-        now + 40,
-        book("0.55", "200", "0.61", "200"),
-        book("0.64", "200", "0.70", "200"),
-    ));
-    assert_eq!(live_orders(&state, OrderSide::Sell).len(), 1);
+    let later = tick(&mut state, &cfg, now + 40, &calm(now + 40));
+    assert!(later.cancelled.is_empty(), "no second cancel: {:?}", later.cancelled);
+    assert!(live_orders(&state, OrderSide::Sell).is_empty());
+    assert_eq!(sells_by_status(&state, OrderStatus::Cancelled), 1);
+    assert_eq!(committed_yes(&state), Decimal::ZERO);
     assert!(live_orders(&state, OrderSide::Buy).is_empty());
     assert_eq!(state.markets["c-adapt"].yes_shares, dec("60"));
+    assert_eq!(state.capital.realized, dec("8.4"));
+    assert_eq!(state.capital.reserved, Decimal::ZERO);
     assert_identity(&state);
+}
+
+#[test]
+fn sell_to_hold_cancels_the_exit_ask_once_and_frees_its_shares() {
+    let cfg = cfg();
+    let now = 1_700_000_000;
+    let mut state = unpaired(now, 86_400);
+    tick(&mut state, &cfg, now, &rich_yes(now));
+    assert_eq!(decision(&state).as_deref(), Some("sell"));
+    let ask_id = live_orders(&state, OrderSide::Sell)[0].id.clone();
+    assert_eq!(committed_yes(&state), dec("100"));
+    let capital_before = state.capital.clone();
+
+    let first = tick(&mut state, &cfg, now + 10, &calm(now + 10));
+    assert_eq!(decision(&state).as_deref(), Some("hold"));
+    assert_eq!(first.cancelled, vec![ask_id.clone()]);
+    // Inside the cancel delay a second HOLD sends nothing new.
+    let second = tick(&mut state, &cfg, now + 11, &calm(now + 11));
+    assert!(second.cancelled.is_empty(), "{:?}", second.cancelled);
+    assert_eq!(sells_by_status(&state, OrderStatus::CancelPending), 1);
+
+    let settled = tick(&mut state, &cfg, now + 20, &calm(now + 20));
+    assert!(settled.cancelled.is_empty());
+    assert!(settled
+        .order_events
+        .iter()
+        .any(|e| e.order_id == ask_id && e.kind == "cancelled"));
+    assert!(live_orders(&state, OrderSide::Sell).is_empty());
+    assert_eq!(committed_yes(&state), Decimal::ZERO);
+    assert_eq!(state.markets["c-adapt"].yes_shares, dec("100"));
+    assert_eq!(state.capital.reserved, capital_before.reserved);
+    assert_eq!(state.capital.available, capital_before.available);
+    assert_eq!(state.capital.realized, Decimal::ZERO);
+    assert!(state.cancel_meta.get(&ask_id).is_some());
+    assert_identity(&state);
+}
+
+#[test]
+fn hold_to_sell_places_one_fresh_ask_only_after_the_old_one_is_gone() {
+    let cfg = cfg();
+    let now = 1_700_000_000;
+    let mut state = unpaired(now, 86_400);
+    tick(&mut state, &cfg, now, &rich_yes(now));
+    let old = live_orders(&state, OrderSide::Sell)[0].id.clone();
+    tick(&mut state, &cfg, now + 10, &calm(now + 10));
+    // SELL returns before the cancel is effective: the pending ask still claims the shares,
+    // so no second ask is stacked on top of it.
+    let back = tick(&mut state, &cfg, now + 11, &rich_yes(now + 11));
+    assert_eq!(decision(&state).as_deref(), Some("sell"));
+    assert!(back.placed.is_empty(), "{:?}", back.placed);
+    assert!(back.cancelled.is_empty());
+    assert_eq!(live_orders(&state, OrderSide::Sell).len(), 1);
+    assert!(committed_yes(&state) <= dec("100"));
+    // Once the old cancel is effective the SELL decision places exactly one new ask.
+    let fresh = tick(&mut state, &cfg, now + 20, &rich_yes(now + 20));
+    assert_eq!(fresh.placed.len(), 1, "{:?}", fresh.notes);
+    let sells = live_orders(&state, OrderSide::Sell);
+    assert_eq!(sells.len(), 1);
+    assert_ne!(sells[0].id, old);
+    assert_eq!(sells[0].status, OrderStatus::Open);
+    assert_eq!(committed_yes(&state), dec("100"));
+    assert_eq!(state.markets["c-adapt"].yes_shares, dec("100"));
+    assert_identity(&state);
+}
+
+#[test]
+fn a_print_inside_the_cancel_delay_still_fills_and_the_cancel_closes_the_rest() {
+    let cfg = cfg();
+    let now = 1_700_000_000;
+    let mut state = unpaired(now, 86_400);
+    tick(&mut state, &cfg, now, &rich_yes(now));
+    tick(&mut state, &cfg, now + 10, &calm(now + 10));
+    assert_eq!(sells_by_status(&state, OrderStatus::CancelPending), 1);
+    // The cancel is not effective until now + 12: a buyer lifting the ask at now + 11 trades,
+    // as it would against a venue cancel still in flight.
+    let mut racing = calm(now + 11);
+    racing.trades.push(Print {
+        id: "race".into(),
+        leg: Leg::Yes,
+        price: dec("0.72"),
+        size: dec("30"),
+        ts: now + 11,
+        aggressor: Aggressor::Buy,
+    });
+    let raced = tick(&mut state, &cfg, now + 11, &racing);
+    assert_eq!(raced.new_fills.len(), 1, "{:?}", raced.notes);
+    assert!(raced.cancelled.is_empty());
+    assert_eq!(state.markets["c-adapt"].yes_shares, dec("70"));
+    assert_eq!(committed_yes(&state), dec("70"));
+    tick(&mut state, &cfg, now + 20, &calm(now + 20));
+    let ask = state.orders.iter().find(|o| o.side == OrderSide::Sell).unwrap();
+    assert_eq!(ask.status, OrderStatus::Cancelled);
+    assert_eq!(ask.filled_shares, dec("30"));
+    assert_eq!(committed_yes(&state), Decimal::ZERO);
+    assert_eq!(state.markets["c-adapt"].yes_shares, dec("70"));
+    assert_eq!(state.capital.realized, dec("6.3"));
+    assert_identity(&state);
+}
+
+#[test]
+fn a_hold_step_that_is_not_saved_is_retried_with_a_single_cancel() {
+    // A paper cancel cannot be refused by a venue; the failure it can meet is a step whose
+    // save fails. The store then keeps the pre-step state, and the next step must issue the
+    // cancel exactly once from there — and nothing more once that step is saved.
+    let cfg = cfg();
+    let now = 1_700_000_000;
+    let mut saved = unpaired(now, 86_400);
+    tick(&mut saved, &cfg, now, &rich_yes(now));
+    let mut lost = reload(&saved);
+    let lost_report = tick(&mut lost, &cfg, now + 10, &calm(now + 10));
+    assert_eq!(lost_report.cancelled.len(), 1);
+    drop(lost);
+
+    let mut retry = reload(&saved);
+    let retried = tick(&mut retry, &cfg, now + 11, &calm(now + 11));
+    assert_eq!(retried.cancelled.len(), 1);
+    assert_eq!(sells_by_status(&retry, OrderStatus::CancelPending), 1);
+    let mut after = reload(&retry);
+    let again = tick(&mut after, &cfg, now + 12, &calm(now + 12));
+    assert!(again.cancelled.is_empty(), "{:?}", again.cancelled);
+    let settled = tick(&mut after, &cfg, now + 20, &calm(now + 20));
+    assert!(settled.cancelled.is_empty(), "{:?}", settled.cancelled);
+    assert!(live_orders(&after, OrderSide::Sell).is_empty());
+    assert_eq!(sells_by_status(&after, OrderStatus::Cancelled), 1);
+    assert_eq!(after.markets["c-adapt"].yes_shares, dec("100"));
+    assert_identity(&after);
+}
+
+#[test]
+fn a_residual_review_ask_is_not_withdrawn_by_the_adaptive_hold() {
+    let cfg = cfg();
+    let now = 1_700_000_000;
+    let mut state = unpaired(now, 86_400);
+    state.orders.push(super::engine::RestingOrder {
+        id: "sell-review".into(),
+        condition_id: "c-adapt".into(),
+        leg: Leg::Yes,
+        side: OrderSide::Sell,
+        limit: dec("0.66"),
+        original_shares: dec("10"),
+        status: OrderStatus::Open,
+        placed_ts: now - 5,
+        leg_role: super::engine::OrderLegRole::ResidualExit,
+        post_only: true,
+        ..Default::default()
+    });
+    let report = tick(&mut state, &cfg, now, &calm(now));
+    assert_eq!(decision(&state).as_deref(), Some("hold"));
+    assert!(report.cancelled.is_empty());
+    assert_eq!(live_orders(&state, OrderSide::Sell).len(), 1);
 }
 
 #[test]
@@ -871,8 +1063,10 @@ fn decision_vwap_and_the_resting_limit_are_different_prices() {
     });
     let filled = tick(&mut state, &cfg, now + 10, &filling);
     assert_eq!(filled.new_fills.len(), 1);
-    assert_eq!(filled.new_fills[0].price, dec("0.72"));
-    assert_eq!(state.capital.realized, dec("8.8"));
+    // The resting 0.71 ask trades at its own limit; the 0.72 print is recorded beside it.
+    assert_eq!(filled.new_fills[0].price, dec("0.71"));
+    assert_eq!(filled.new_fills[0].print_price, Some(dec("0.72")));
+    assert_eq!(state.capital.realized, dec("8.4"));
     assert_ne!(state.capital.realized, dec("8"));
     assert_identity(&state);
 
@@ -887,17 +1081,3 @@ fn decision_vwap_and_the_resting_limit_are_different_prices() {
     assert_eq!(live_orders(&tight, OrderSide::Sell)[0].limit, dec("0.71"));
 }
 
-fn deep_end(state: &mut EngineState, now: i64, book: &MarketSnap, cfg: &GdsmConfig, life: i64) {
-    let mut market = book.clone();
-    market.end_ts = now + life;
-    let report = tick(state, cfg, now, &market);
-    dump("loss-exit", state);
-    eprintln!("TRACE loss-notes {:?}", report.notes);
-    assert_eq!(decision(state).as_deref(), Some("sell"), "{:?}", report.notes);
-    let sells = live_orders(state, OrderSide::Sell);
-    assert_eq!(sells.len(), 1);
-    assert!(sells[0].post_only);
-    assert_eq!(sells[0].limit, dec("0.21"));
-    assert_eq!(state.markets["c-adapt"].yes_shares, dec("100"));
-    assert_identity(state);
-}

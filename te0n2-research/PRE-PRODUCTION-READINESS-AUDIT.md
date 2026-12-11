@@ -1,39 +1,44 @@
-# Pre-production readiness — GDSM adaptive + Capture V2
+# Pre-production readiness — GDSM adaptive + trading lifecycle + Capture V2 (V2 only)
 
-Date: 2026-12-08. Production was not contacted. Disposable Postgres was `pom-rc-pg` on `127.0.0.1:5542` only.
+Updated 2026-12-10. Production was not contacted. Every database test ran against disposable PostgreSQL containers: tmpfs, no published ports, CI-literal credentials. The full evidence, including the 29 pre-existing failures, is in `FINAL-RELEASE-READINESS-REPORT.md`.
 
-Overall: **NOT READY FOR PRODUCTION** until GitHub Actions publishes an immutable image whose revision label equals the commit that contains this work, and a human approves the merge. Local blockers that could be fixed here were fixed and retested. The missing production digest is a release gate, not a hidden test failure.
+Capture V1 is permanently retired and its data is deleted. V2 is the only capture architecture and the only replay source. Nothing in this release restores, recreates or falls back to V1.
 
 ## Results
 
 | Item | Result |
 |------|--------|
-| Reconnect delivers a second durable market event | PASS |
-| Token watch on PostgreSQL, including outage and recovery | PASS |
-| Migration 0071 fresh, upgrade, old migrator, ledger rollback, re-apply | PASS |
-| Capture V2 durability suite, serial and 8 threads | PASS |
-| Directory lock `FD_CLOEXEC` | PASS |
-| Earlier 8-thread `owned by another process` | Not reproduced. Harness fork/exec window. Not a recorder defect. |
-| GDSM cash identity and market isolation on PostgreSQL | PASS |
-| V2 replay matches through `run_gdsm_v2`; no V1 fallback in that path | PASS |
-| Retention: unset budget deletes nothing; live replay pid protects seals; dead pid does not | PASS |
-| `status.json` operational fields | PASS, read by the reconnect test |
-| User and admin TypeScript | PASS |
-| User Vitest | PASS, 47 files, 254 tests |
-| Admin tests | NOT TESTED. No test script. |
-| Frontend lint | NOT TESTED. No lint script. |
-| Host `next build` | NOT TESTED. `apps/user/.next` is root-owned. It was not chowned. |
-| CI image digest | BLOCKED until the pull-request run, and unpublished until `main` or an explicit dispatch that does not deploy |
-| Production deploy, migration, SSH, HDD, live trading, strategy start | Not done |
+| V1 recorder, archive collectors, compose services, `CAPTURE_RECORDER`, `deploy/capture-v2` override | Removed |
+| `pom-clob-capture` runs V2 only. Retired V1 subcommands fail with an error | PASS (`capture_v2_isolation`, `mount_guard` tests, `scripts/ci/test-capture-isolation.sh`) |
+| Production capture refuses to start without an explicit `CAPTURE_V2_MAX_BYTES` when the mount guard is on | PASS (`production_capture_v2_needs_an_explicit_storage_budget`) |
+| Replay, sync backtest, demo and Strategy Lab read Capture V2 only. A V1 source is refused with `V1_RETIRED` | PASS (`historical_replay_integrity_gate`, `gdsm_historical_replay_worker_failure`, lib `v2_source` tests) |
+| V2 replay persists the journal, decisions, audit summary and analytics | PASS (`gdsm_historical_replay`, `gdsm_historical_replay_backfill`) |
+| V2 replay determinism: same tape, same fingerprint, decision stream and dataset id | PASS (lib `synthetic_v2_replay_is_deterministic_and_records_its_decisions`, `gdsm_strategy_lab_batch`) |
+| Replay worker SIGKILL recovery on V2 | See the final report |
+| Migration chain 1–70 + 72. 0071 out of chain with its checksum unchanged | PASS (`db.rs` tests, `scripts/verify-embedded-migrations.sh`) |
+| DB safety: leases, startup reconciliation, cash isolation, HARD CLOSE, idempotency, restart | PASS (`scripts/test-trading-safety-db.sh` suites; CI job `trading-safety-db`) |
+| Capture V2 crate durability suite | See the final report |
+| User Vitest and TypeScript | PASS |
+| Frontend lint | BLOCKED: `apps/user/package.json` has no `lint` script |
+| Production deploy, migration, SSH, HDD, live trading, strategy start | Not done; not authorized |
 
 ## Migration
 
-A pre-0071 binary fails startup after version 71 is in `_sqlx_migrations`. The tested recovery is to remove that ledger row and leave both table families, or to stay on the new binary and re-apply `0071`. See `PRODUCTION-DEPLOYMENT-PLAN.md`.
+Production applies `0070` and `0072`. Both are additive. Version 71 is never applied. A `main@0069` image cannot boot after `0072` is applied, so the cutover is a maintenance window. See `PRODUCTION-DEPLOYMENT-PLAN.md`.
 
 ## Observability
 
-Operators read `<capture>/v2/status.json` for recorder phase, last connection detail, last event, last durable sequence, reconnects, backoff cap, subscriptions, WAL outstanding bytes, dedup pending, free bytes, storage bytes, retention removals, and replay lock. There is no API metrics exporter. GDSM removal rollback is the log line `gdsm market removal rolled back; orders were not cancelled`.
+Operators read `<capture>/v2/status.json` for:
+
+- recorder phase and last connection detail;
+- last event and last durable sequence;
+- reconnects, backoff cap and subscriptions;
+- WAL outstanding bytes and dedup pending;
+- free bytes, storage bytes and retention removals;
+- replay lock.
+
+There is no API metrics exporter.
 
 ## Safety
 
-`CONFIRM_LIVE_TRADING` remains false. Capture cannot skip the HDD marker while the mount guard is on. Tests used temporary directories and `127.0.0.1:5542`. No production data directory was used.
+`CONFIRM_LIVE_TRADING` remains false. Capture cannot skip the HDD marker while the mount guard is on, and it will not start without a storage budget. Production recording stays off until the prerequisites in `docs/deployment/CAPTURE_V2_RELEASE.md` are verified.

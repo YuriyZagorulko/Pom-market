@@ -688,11 +688,8 @@ fn build_config(body: &CreateBody) -> Result<Value, ApiError> {
         "sim_mode": body.sim_mode,
         "quote_mode": body.quote_mode,
         "markets": markets,
-        "sources": if body.sources.is_empty() {
-            vec!["polymarket_clob/l2_capture".to_string()]
-        } else {
-            body.sources.clone()
-        },
+        // An empty list selects Capture V2, the only replay source.
+        "sources": body.sources.clone(),
         "from_ms": body.from_ms,
         "to_ms": body.to_ms,
         "playback_speed": body.playback_speed.clone().unwrap_or_else(|| "max".into()),

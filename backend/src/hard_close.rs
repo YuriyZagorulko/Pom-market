@@ -316,6 +316,11 @@ pub async fn start_hard_close(
         .execute(&mut *tx)
         .await?;
     }
+    if strategy_id.is_none() {
+        crate::gdsm::liquidation_ops::create_items(&mut tx, op_id, user_id, account_id)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+    }
 
     if let Some(sid) = strategy_id {
         sqlx::query(
@@ -679,7 +684,7 @@ async fn claim_next_item(
     }
 }
 
-async fn finalize_operation(pool: &PgPool, op_id: Uuid) -> anyhow::Result<()> {
+pub(crate) async fn finalize_operation(pool: &PgPool, op_id: Uuid) -> anyhow::Result<()> {
     let mut tx = begin_as(pool, None, "worker").await?;
     let pending: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM hard_close_items WHERE operation_id = $1 AND status IN ('pending', 'partial', 'in_progress') AND remaining_shares > 0",
@@ -699,10 +704,13 @@ async fn finalize_operation(pool: &PgPool, op_id: Uuid) -> anyhow::Result<()> {
     .bind(op_id)
     .fetch_one(&mut *tx)
     .await?;
-    if pending > 0 {
+    let gdsm = crate::gdsm::liquidation_ops::item_counts(&mut tx, op_id).await?;
+    if pending > 0 || gdsm.open > 0 {
         tx.commit().await?;
         return Ok(());
     }
+    let failed = failed + gdsm.incomplete;
+    let closed = closed + gdsm.closed;
     let (account_id, user_id, strategy_id): (Uuid, Uuid, Option<Uuid>) = sqlx::query_as(
         "SELECT trading_account_id, user_id, strategy_id FROM hard_close_operations WHERE id = $1",
     )
@@ -724,7 +732,23 @@ async fn finalize_operation(pool: &PgPool, op_id: Uuid) -> anyhow::Result<()> {
         .fetch_one(&mut *tx)
         .await?
     };
-    let all_closed = open_left == 0;
+    // GDSM exposure still held by the account's strategies (archived ones included):
+    // the operation is complete only when the engines hold no shares at all.
+    let gdsm_open_left: i64 = if strategy_id.is_none() {
+        let states: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT engine_state FROM gdsm_strategies WHERE trading_account_id = $1",
+        )
+        .bind(account_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        states
+            .iter()
+            .map(|s| crate::gdsm::liquidation_ops::open_positions_in_state(s))
+            .sum()
+    } else {
+        0
+    };
+    let all_closed = open_left == 0 && gdsm_open_left == 0;
     let op_status = if all_closed && failed == 0 {
         "completed"
     } else if closed > 0 || failed > 0 {
@@ -733,16 +757,22 @@ async fn finalize_operation(pool: &PgPool, op_id: Uuid) -> anyhow::Result<()> {
         "failed"
     };
     let acct_state = next_state_after_hard_close(all_closed, closed > 0);
+    let mut report = crate::gdsm::liquidation_ops::operation_report(&mut tx, op_id).await?;
+    report["copy"] = serde_json::json!({ "closed": closed - gdsm.closed, "failed": failed - gdsm.incomplete, "open_positions_left": open_left });
+    report["status"] = serde_json::json!(op_status);
+    report["gdsm_open_positions_left"] = serde_json::json!(gdsm_open_left);
+    report["finalized_at"] = serde_json::json!(Utc::now());
     let final_state = if all_closed && failed == 0 {
         STATE_HARD_CLOSE_COMPLETED
     } else {
         STATE_HARD_CLOSE_PARTIAL
     };
     sqlx::query(
-        "UPDATE hard_close_operations SET status = $2, completed_at = now(), updated_at = now() WHERE id = $1",
+        "UPDATE hard_close_operations SET status = $2, report = $3, completed_at = now(), updated_at = now() WHERE id = $1",
     )
     .bind(op_id)
     .bind(op_status)
+    .bind(report)
     .execute(&mut *tx)
     .await?;
     if let Some(sid) = strategy_id {
@@ -867,6 +897,15 @@ pub async fn get_operation(
         })
     })
     .collect();
+    // GDSM positions, live progress (the stored report is written at completion).
+    let live = crate::gdsm::liquidation_ops::operation_report(&mut tx, op_id).await?;
+    let extra: (Option<serde_json::Value>, Option<chrono::DateTime<Utc>>, Option<serde_json::Value>, Option<String>) =
+        sqlx::query_as(
+            "SELECT preview, preview_generated_at, report, reason FROM hard_close_operations WHERE id = $1",
+        )
+        .bind(op_id)
+        .fetch_one(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(serde_json::json!({
         "id": op.0,
@@ -876,6 +915,11 @@ pub async fn get_operation(
         "completed_at": op.4,
         "strategy_id": strategy_id,
         "items": items,
+        "gdsm": live["gdsm"],
+        "preview_generated_at": extra.1,
+        "preview_totals": extra.0.as_ref().and_then(|p| p.get("gdsm")).and_then(|g| g.get("totals")).cloned(),
+        "report": extra.2,
+        "reason": extra.3,
     }))
 }
 
@@ -923,6 +967,16 @@ pub async fn retry_operation(
     sqlx::query(
         "UPDATE hard_close_items SET status = 'pending', error = NULL, updated_at = now()
          WHERE operation_id = $1 AND status IN ('failed', 'partial') AND remaining_shares > 0",
+    )
+    .bind(op_id)
+    .execute(&mut *tx)
+    .await?;
+    // GDSM items: a new bounded round of attempts. Attempt numbers keep increasing, so
+    // every retried sell carries a new idempotency key and nothing is replayed or doubled.
+    sqlx::query(
+        "UPDATE gdsm_liquidation_items SET status = 'liquidating', attempt_base = attempts,
+            error = NULL, last_attempt_at = NULL, updated_at = now()
+         WHERE operation_id = $1 AND status IN ('failed', 'partial')",
     )
     .bind(op_id)
     .execute(&mut *tx)

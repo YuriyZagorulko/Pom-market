@@ -59,6 +59,7 @@ mod source_trader_analytics;
 mod strategy_analytics;
 mod strategy_control;
 mod strategy_lab_http;
+mod trading_lifecycle_http;
 use page::{ListQuery, Paged};
 type PageQuery = ListQuery;
 
@@ -450,6 +451,7 @@ pub fn router(state: AppState) -> Router {
         .merge(clob_capture_http::routes())
         .merge(historical_data_http::routes())
         .merge(market_data_http::routes())
+        .merge(trading_lifecycle_http::routes())
         .route("/api/v1/orders", get(list_orders))
         .route(
             "/api/v1/orders/{id}/resolve-unknown",

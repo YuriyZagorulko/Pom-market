@@ -1,47 +1,57 @@
-# Production deployment plan — GDSM adaptive + Capture V2
+# Production deployment plan — GDSM adaptive + trading lifecycle + Capture V2 (V2 only)
 
-Documentation only. Do not run this plan from the release-candidate task. No production SSH, database, migration, container restart, HDD access, Coolify change, or live trading.
+Documentation only. Do not run this plan from a coding task. Do not use it for production SSH, database access, migrations, container restarts, HDD access, Coolify changes, or live trading without an explicit operator decision.
 
-## Why this is a maintenance window
+Capture V1 is permanently retired. Its data has already been deleted. This release contains no V1 recorder, no V1 fallback and no compatibility layer. Capture V2 (`<capture>/v2`) is the only system of record. See `docs/deployment/CAPTURE_V2_RELEASE.md` for how capture is enforced and activated.
 
-Migration `0071_capture_v2_catalog.sql` only adds `capture_v2_*` tables and indexes. It does not alter `clob_capture_*`.
+## Migrations in this release
 
-SQLx 0.8 refuses to boot when `_sqlx_migrations` contains a version the binary does not contain (`VersionMissing`). That was reproduced on disposable Postgres at `127.0.0.1:5542`:
+`origin/main` stops at `0069`. This release adds:
 
-- A migrator with files through `0070` applied, a `clob_capture_segments` row was inserted, then the current binary applied `0071`. The row and its path stayed.
-- The `0070` migrator then failed. The error text contained `71` and `missing`.
-- `DELETE FROM _sqlx_migrations WHERE version = 71` lets the older migrator boot. `capture_v2_*` and `clob_capture_*` remain.
-- The current binary can apply `0071` again (`CREATE TABLE IF NOT EXISTS`).
+| Version | File | Kind |
+|---------|------|------|
+| 0070 | `backend/migrations/0070_historical_replay_pagination.sql` | additive index |
+| 0072 | `backend/migrations/0072_trading_lifecycle.sql` | additive columns and tables (trading lifecycle, capital protection) |
 
-A normal rolling restart that puts a pre-0071 image onto a database that already has version 71 will not boot. Take the API and worker down, migrate with the new image, and start the new image. Do not start the old image after `0071` unless the version 71 ledger row has been removed on purpose.
+Version 71 (`0071_capture_v2_catalog.sql`) is **not** in the startup chain. It lives in `backend/migrations-capture-v2/` with its bytes unchanged. Capture V2 keeps its catalog on disk, so no code reads those tables. Startup checks the checksum of 0071 only if a database ledger already records it (development or test databases that applied it before it left the chain). It is never applied. The production ledger must not contain version 71. Do not apply it.
 
-SQLx takes `pg_advisory_lock` and, on `VersionMissing`, returns before `pg_advisory_unlock`. The lock is session-scoped and disappears when that process exits. Close or restart the failed process before the next migrator runs.
+SQLx refuses to boot when `_sqlx_migrations` contains a version the binary does not know (`VersionMissing`). After this release migrates, an image built from `main@0069` will not boot against the database. That makes the cutover a maintenance window, not a rolling restart.
 
 ## Order
 
-1. Human review of the pull request. Do not bypass branch protection.
-2. Merge to `main` only after the required checks pass.
-3. Let `.github/workflows/backend-image.yml` qualify and, when `PRODUCTION_DEPLOY_ENABLED` is set, publish. Do not dispatch `publish_registry=true` while that variable is `true` unless the operator intends to deploy. A dispatch with `publish_registry=true` can deploy.
-4. Record the GHCR digest. `org.opencontainers.image.revision` must equal the merged commit. Reject a tag named `latest`, `prod`, or any label ending in `-dirty`.
-5. Back up the production database.
-6. Confirm the HDD marker `.pommarket_hdd_mounted` is already present. Capture startup must not create the store without it.
-7. Stop the API and worker. Leave capture stopped until the new image is the one that will run.
-8. Start the new API so it applies `0071`. Confirm `_sqlx_migrations` has version 71 and `capture_v2_sessions` exists. Confirm `clob_capture_segments` count is not lower.
-9. Start the worker on the same image digest.
-10. Start capture from `docker-compose.capture.yml` with `POM_BACKEND_IMAGE` set to that digest. `CAPTURE_RECORDER=v2`, `POM_SKIP_STARTUP_MIGRATION=true`, `CONFIRM_LIVE_TRADING=false`, `CLOB_CAPTURE_MOUNT_GUARD=1`. Capture must not migrate.
-11. New files appear only under `<capture>/v2`. V1 files stay as they are.
-12. Leave `CAPTURE_V2_MAX_BYTES` unset unless an operator has chosen a byte budget. Unset means retention deletes nothing.
-13. Leave `CAPTURE_V2_TOKENS` unset so the recorder reads the database watchlist. A database outage must not replace that list with an empty subscription.
-14. Do not start a GDSM strategy from this plan. An operator starts paper trading separately. `CONFIRM_LIVE_TRADING` stays false.
+1. Human review of PR #3. Do not bypass branch protection.
+2. Merge to `main` only after the required checks pass. These include `gdsm-selection-db` and the `trading-safety-db` job.
+3. Let `.github/workflows/backend-image.yml` qualify the image and publish it. Do not dispatch `publish_registry=true` while `PRODUCTION_DEPLOY_ENABLED` is `true` unless you intend to deploy.
+4. Record the GHCR digest. `org.opencontainers.image.revision` must equal the merged commit. Reject `latest`, `prod`, and any `-dirty` label.
+5. Back up the production database (`scripts/deploy/backup.sh`).
+6. Stop the API and worker.
+7. Run the one-shot migrate with the new image. Then confirm:
+   - `_sqlx_migrations` has versions 70 and 72;
+   - version 71 is absent;
+   - the `account_trading_runtime` table exists.
+8. Start the API and the worker on the same image digest. Then confirm:
+   - the worker holds its lease;
+   - startup reconciliation has logged every account;
+   - `CONFIRM_LIVE_TRADING=false`.
+9. Leave capture stopped. Activate it separately, only after every prerequisite in `docs/deployment/CAPTURE_V2_RELEASE.md` is verified:
+   - the HDD marker is present;
+   - uid 65534 has write access;
+   - `CAPTURE_V2_MAX_BYTES` is set;
+   - capture is enabled.
+10. Do not start a GDSM strategy from this plan. An operator starts paper trading separately. Live trading stays disabled.
 
 ## Rollback
 
-- Before `0071` is applied: start the previous image.
-- After `0071` is applied: stay on the new image, or stop the new processes and delete only `_sqlx_migrations` version 71, then start the previous image. Do not drop `capture_v2_*` or `clob_capture_*`.
+- **Before step 7:** start the previous image.
+- **After step 7:** stay on the new image. The migrations are additive. To return to `main@0069`, stop the new processes and restore the database backup from step 5, then start the previous image. `docs/deployment/0072_trading_lifecycle_rollback.sql` documents the reverse of 0072. Run it only as part of an approved, reviewed rollback. Do not edit `_sqlx_migrations` by hand otherwise.
+- **Capture:** stopping the capture container leaves the sealed V2 files in place. Nothing falls back to V1.
 
 ## Checks after start
 
-- `clob_capture_segments` count is not lower than the backup.
-- New seals are under `market_capture/v2`.
-- `<capture>/v2/status.json` shows phase, reconnects, last event, last durable sequence, WAL and dedup backlog, free and used bytes, retention, and replay lock.
-- GDSM cash identity, when a paper strategy is later started: `available + reserved + invested = bankroll` within `0.0000001`, and reserved cash equals live order reserves.
+- API `/health` reports `"status":"ok"`. The fleet digest matches the release manifest (`scripts/deploy/verify-backend-fleet-digest.sh`).
+- The worker lease is held by exactly one instance, and startup reconciliation completed.
+- GDSM cash identity for any later paper strategy: `available + reserved + invested = bankroll` within `0.0000001`, and reserved cash equals live order reserves.
+- After capture activation:
+  - `<capture>/v2/status.json` phase is not `failed`, `disk_full` or `ingest_error`;
+  - new seals appear under `<capture>/v2`;
+  - nothing is written outside it.

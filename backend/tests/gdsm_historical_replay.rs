@@ -1,11 +1,12 @@
-//! GDSM historical replay worker + ledger. pommarket_test and temp Parquet only.
+//! GDSM historical replay worker + ledger on a Capture V2 store. pommarket_test and a temp
+//! directory only. The retired V1 source is refused.
 
 mod test_support;
 
 use std::sync::{Mutex, OnceLock};
 
 use pommarket::db::{begin_as, connect, migrate};
-use pommarket::historical_backtest::{refresh_catalog, write_synthetic_tape};
+use pommarket::historical_backtest::write_synthetic_v2_tape;
 use pommarket::historical_replay::{create_run, get_run, tick_replay_runs};
 use serde_json::json;
 use test_support::assert_test_database_url;
@@ -39,8 +40,7 @@ async fn replay_worker_finishes_synthetic_tape() {
     let pool = connect(&url).await.unwrap();
     let temp = std::env::temp_dir().join(format!("gdsm-replay-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&temp).unwrap();
-    write_synthetic_tape(&temp).unwrap();
-    refresh_catalog(&temp).unwrap();
+    write_synthetic_v2_tape(&temp).unwrap();
     let user = {
         let mut tx = begin_as(&pool, None, "admin").await.unwrap();
         let id = sqlx::query_scalar::<_, uuid::Uuid>(
@@ -64,7 +64,7 @@ async fn replay_worker_finishes_synthetic_tape() {
             "title": "Synthetic",
             "end_ts": 1_700_000_000 + 30 * 86_400
         }],
-        "sources": ["polymarket_clob/l2_capture"],
+        "sources": [],
         "playback_speed": "max",
         "batch_steps": 1
     });

@@ -13,6 +13,84 @@ use crate::security::redact;
 pub struct BookFetch {
     pub book: OrderBook,
     pub timestamp_secs: Option<i64>,
+    /// Venue clock at which this book was served uncached (HTTP `Date`). `None`
+    /// when the venue gave no usable clock or the response came from a cache.
+    pub served_at_secs: Option<i64>,
+    /// Exact venue book clock in milliseconds, when present.
+    pub timestamp_ms: Option<i64>,
+    pub hash: Option<String>,
+    /// Raw `cf-cache-status`, recorded for the observation trail.
+    pub cache_status: Option<String>,
+    /// Local wall clock (ms) when the request was sent and when the body was read.
+    pub requested_at_ms: i64,
+    pub completed_at_ms: i64,
+    /// The venue sent a tick size with this book. `parse_order_book` fills a missing tick with
+    /// 0.01 for its older callers; GDSM uses this flag to treat a missing tick as unknown.
+    pub tick_reported: bool,
+}
+
+/// Books from one `POST /books` call, keyed by token id. A token the venue did
+/// not return is simply absent; the caller decides how to fetch it instead.
+#[derive(Clone, Debug, Default)]
+pub struct BookBatch {
+    pub books: std::collections::BTreeMap<String, BookFetch>,
+    /// Rows for tokens that were not requested, or that did not parse.
+    pub rejected_rows: usize,
+}
+
+struct ServedHeaders {
+    served_at_secs: Option<i64>,
+    cache_status: Option<String>,
+}
+
+fn served_headers(response: &reqwest::Response) -> ServedHeaders {
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    };
+    let cache_status = header("cf-cache-status");
+    ServedHeaders {
+        served_at_secs: super::parse::book_served_at_secs(
+            header("date").as_deref(),
+            cache_status.as_deref(),
+            header("age").as_deref(),
+        ),
+        cache_status,
+    }
+}
+
+fn book_fetch_from(
+    body: &Value,
+    served: &ServedHeaders,
+    requested_at_ms: i64,
+    completed_at_ms: i64,
+) -> Option<BookFetch> {
+    let book = parse_order_book(body)?;
+    Some(BookFetch {
+        timestamp_secs: super::parse::book_timestamp_secs(body),
+        timestamp_ms: super::parse::book_timestamp_ms(body),
+        hash: body.get("hash").and_then(|v| v.as_str()).map(str::to_string),
+        served_at_secs: served.served_at_secs,
+        cache_status: served.cache_status.clone(),
+        requested_at_ms,
+        completed_at_ms,
+        tick_reported: body
+            .get("tick_size")
+            .or_else(|| body.get("tickSize"))
+            .is_some_and(|v| !v.is_null()),
+        book,
+    })
+}
+
+/// Which public Polymarket host a read goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublicHost {
+    Clob,
+    DataApi,
+    Gamma,
 }
 
 #[derive(Clone)]
@@ -82,6 +160,34 @@ impl PublicClient {
         }
     }
 
+    /// Read-only GET against one of the public hosts. Used for on-demand operator views
+    /// (recent trades, price history, market metadata); never for order submission.
+    pub async fn public_get_json(
+        &self,
+        host: PublicHost,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Value, String> {
+        let base = match host {
+            PublicHost::Clob => &self.clob,
+            PublicHost::DataApi => &self.data_api,
+            PublicHost::Gamma => &self.gamma,
+        };
+        let url = format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'));
+        let response = self
+            .http
+            .get(url)
+            .query(query)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| redact(&e.to_string()))?;
+        if !response.status().is_success() {
+            return Err(format!("HTTP {}", response.status()));
+        }
+        response.json().await.map_err(|e| redact(&e.to_string()))
+    }
+
     pub async fn clob_ok(&self) -> Result<bool, String> {
         let url = format!("{}/ok", self.clob.trim_end_matches('/'));
         let response = self
@@ -100,23 +206,89 @@ impl PublicClient {
     /// Book plus the venue timestamp. `timestamp_secs` is `None` when the payload
     /// has no usable clock. Callers must not replace that with the local time.
     pub async fn order_book_with_time(&self, token_id: &str) -> Result<BookFetch, String> {
+        self.order_book_timed(token_id, None).await
+    }
+
+    /// One book with an optional per-request timeout (the client default is 20 s).
+    pub async fn order_book_timed(
+        &self,
+        token_id: &str,
+        timeout: Option<Duration>,
+    ) -> Result<BookFetch, String> {
         let url = format!("{}/book", self.clob.trim_end_matches('/'));
+        let requested_at_ms = Utc::now().timestamp_millis();
+        let mut request = self.http.get(url).query(&[("token_id", token_id)]);
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
+        let response = request.send().await.map_err(|e| redact(&e.to_string()))?;
+        if !response.status().is_success() {
+            return Err(format!("order book HTTP {}", response.status()));
+        }
+        let served = served_headers(&response);
+        let body: Value = response.json().await.map_err(|e| redact(&e.to_string()))?;
+        let completed_at_ms = Utc::now().timestamp_millis();
+        book_fetch_from(&body, &served, requested_at_ms, completed_at_ms)
+            .ok_or_else(|| "order book response was not usable".to_string())
+    }
+
+    /// Many books in one `POST /books` request. Rows are matched to the request by
+    /// `asset_id` (the venue does not keep request order). Two rows for one token
+    /// keep the newer venue clock, so an older row never replaces a newer one.
+    pub async fn order_books_batch(
+        &self,
+        token_ids: &[String],
+        timeout: Duration,
+    ) -> Result<BookBatch, String> {
+        let url = format!("{}/books", self.clob.trim_end_matches('/'));
+        let wanted: std::collections::BTreeSet<&str> =
+            token_ids.iter().map(String::as_str).collect();
+        let payload: Vec<Value> = token_ids
+            .iter()
+            .map(|token| json!({ "token_id": token }))
+            .collect();
+        let requested_at_ms = Utc::now().timestamp_millis();
         let response = self
             .http
-            .get(url)
-            .query(&[("token_id", token_id)])
+            .post(url)
+            .timeout(timeout)
+            .json(&payload)
             .send()
             .await
             .map_err(|e| redact(&e.to_string()))?;
         if !response.status().is_success() {
-            return Err(format!("order book HTTP {}", response.status()));
+            return Err(format!("order books HTTP {}", response.status()));
         }
+        let served = served_headers(&response);
         let body: Value = response.json().await.map_err(|e| redact(&e.to_string()))?;
-        let book = parse_order_book(&body).ok_or_else(|| "order book response was not usable".to_string())?;
-        Ok(BookFetch {
-            timestamp_secs: super::parse::book_timestamp_secs(&body),
-            book,
-        })
+        let completed_at_ms = Utc::now().timestamp_millis();
+        let rows = body
+            .as_array()
+            .ok_or_else(|| "order books response was not a list".to_string())?;
+        let mut batch = BookBatch::default();
+        for row in rows {
+            let asset = match row.get("asset_id") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => String::new(),
+            };
+            if !wanted.contains(asset.as_str()) {
+                batch.rejected_rows += 1;
+                continue;
+            }
+            let Some(fetch) = book_fetch_from(row, &served, requested_at_ms, completed_at_ms) else {
+                batch.rejected_rows += 1;
+                continue;
+            };
+            let keep = match batch.books.get(&asset) {
+                Some(existing) => fetch.timestamp_ms.unwrap_or(0) > existing.timestamp_ms.unwrap_or(0),
+                None => true,
+            };
+            if keep {
+                batch.books.insert(asset, fetch);
+            }
+        }
+        Ok(batch)
     }
 
     pub async fn fee_schedule(&self, token_id: &str) -> Option<crate::engine::FeeSchedule> {

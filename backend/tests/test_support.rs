@@ -104,6 +104,21 @@ pub fn local_pommarket_test_urls() -> LocalTestDatabaseUrls {
     }
 }
 
+/// Give `pommarket_app` / `pommarket_worker` their login passwords on the test database.
+///
+/// Migrations create both roles `NOLOGIN`; the services set the passwords at startup. A test
+/// that connects as those roles must do the same, or it only passes when another suite
+/// happened to run first on the same database.
+pub async fn ensure_local_test_login_roles(migration: &PgPool) {
+    let app_password =
+        std::env::var("APP_DB_PASSWORD").unwrap_or_else(|_| "app_dev_password".into());
+    let worker_password =
+        std::env::var("WORKER_DB_PASSWORD").unwrap_or_else(|_| "worker_dev_password".into());
+    pommarket::ensure_login_roles(migration, &app_password, &worker_password)
+        .await
+        .expect("set test login role passwords");
+}
+
 pub fn assert_all_test_database_urls() {
     let migration = std::env::var("MIGRATION_DATABASE_URL").expect("MIGRATION_DATABASE_URL");
     let app = std::env::var("APP_DATABASE_URL").expect("APP_DATABASE_URL");

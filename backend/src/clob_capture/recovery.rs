@@ -3,7 +3,7 @@
 //! Temporary files are never renamed into confirmed segments.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -105,49 +105,6 @@ pub fn seal_verified(parquet: &Path, manifest: &SegmentManifest) -> Result<(), S
         return Err("segment checksum does not match the file".into());
     }
     atomic_json(&manifest_path(parquet), manifest)
-}
-
-pub fn advance_checkpoint(dir: &Path, parquet: &Path) -> Result<CaptureCheckpoint, String> {
-    let manifest: SegmentManifest = read_json(&manifest_path(parquet))?;
-    if !manifest.confirmed || manifest.status == "capturing" {
-        return Err("refusing to checkpoint an unconfirmed segment".into());
-    }
-    let actual = file_sha256(parquet)?;
-    if actual != manifest.sha256 {
-        return Err("refusing to checkpoint a checksum mismatch".into());
-    }
-    let checkpoint = CaptureCheckpoint {
-        segment_id: manifest.segment_id,
-        sha256: manifest.sha256,
-        rows: manifest.rows,
-        data_end_ms: manifest.data_end_ms,
-        status: manifest.status,
-        updated_at_ms: now_ms(),
-    };
-    atomic_json(&dir.join("capture-checkpoint.json"), &checkpoint)?;
-    Ok(checkpoint)
-}
-
-pub fn append_lifecycle(dir: &Path, event: &str, detail: &str) -> Result<(), String> {
-    if !dir.is_dir() {
-        return Err("capture directory is unavailable".into());
-    }
-    let path = dir.join("capture-lifecycle.jsonl");
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|err| err.to_string())?;
-    writeln!(
-        file,
-        "{{\"at_ms\":{},\"event\":{},\"detail\":{}}}",
-        now_ms(),
-        serde_json::to_string(event).unwrap_or_else(|_| "\"\"".into()),
-        serde_json::to_string(detail).unwrap_or_else(|_| "\"\"".into())
-    )
-    .map_err(|err| err.to_string())?;
-    file.sync_all().map_err(|err| err.to_string())?;
-    Ok(())
 }
 
 /// WebSocket market data has no replay. The missed interval stays an explicit gap.
@@ -540,29 +497,6 @@ mod tests {
         assert_eq!(report.checkpoint.unwrap().sha256, sha);
         assert_eq!(report.confirmed_segments, 1);
         assert!(!report.manifest_ok);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn checksum_mismatch_is_not_a_checkpoint() {
-        let dir = std::env::temp_dir().join(format!("clob-mismatch-{}", uuid::Uuid::new_v4()));
-        let path = seal_one(&dir, "segment-a", "trade-a");
-        let mut manifest: SegmentManifest = read_json(&manifest_path(&path)).unwrap();
-        manifest.sha256 = "a".repeat(64);
-        fs::write(manifest_path(&path), serde_json::to_vec(&manifest).unwrap()).unwrap();
-        let _ = fs::remove_file(dir.join("capture-checkpoint.json"));
-        let report = reconcile_capture(&dir);
-        assert!(
-            report.checkpoint.is_none() || report.checkpoint.unwrap().sha256 != manifest.sha256
-        );
-        assert!(report
-            .gaps
-            .iter()
-            .any(|gap| gap.reason == "checksum_mismatch"));
-        assert_eq!(report.confirmed_segments, 0);
-        let err = advance_checkpoint(&dir, &path).unwrap_err();
-        assert!(err.contains("checksum"));
-        assert!(!dir.join("capture-checkpoint.json").exists());
         let _ = fs::remove_dir_all(dir);
     }
 

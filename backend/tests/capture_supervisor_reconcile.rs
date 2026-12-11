@@ -13,7 +13,18 @@ fn assert_local(url: &str) {
     assert!(url.contains("@127.0.0.1:5440/") || url.contains("@localhost:5440/"));
 }
 
+/// The app and worker roles are created NOLOGIN by migrations; enable them with the test
+/// passwords so this suite also passes on a fresh database, not only after another suite.
+async fn ensure_login_roles() {
+    let url = std::env::var("MIGRATION_DATABASE_URL").expect("MIGRATION_DATABASE_URL");
+    assert_local(&url);
+    migrate(&url).await.expect("migrate");
+    let admin = connect(&url).await.expect("admin/migrate pool");
+    test_support::ensure_local_test_login_roles(&admin).await;
+}
+
 async fn worker_pool() -> sqlx::PgPool {
+    ensure_login_roles().await;
     let url = std::env::var("WORKER_DATABASE_URL").expect("WORKER_DATABASE_URL");
     assert_local(&url);
     connect(&url).await.expect("worker pool")
@@ -26,6 +37,7 @@ async fn admin_pool() -> sqlx::PgPool {
 }
 
 async fn app_pool() -> sqlx::PgPool {
+    ensure_login_roles().await;
     let url = std::env::var("APP_DATABASE_URL").expect("APP_DATABASE_URL");
     assert_local(&url);
     connect(&url).await.expect("app pool")

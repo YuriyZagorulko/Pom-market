@@ -2,8 +2,6 @@
 
 mod analytics;
 mod archive;
-mod audit;
-mod drive;
 mod gap_reasons;
 mod logic;
 pub mod market_data;
@@ -17,20 +15,17 @@ mod store;
 mod v2_tokens;
 
 pub use archive::{
-    accept_archived_page, archive_rtds_frame, archive_wallets, commit_confirmed_range,
-    next_confirmed_range, note_gap, rewind_for_reorg, run_data_api_archive, run_polygon_archive,
-    run_rtds_archive, ApiCursor, ArchiveRow, ChainCursor, PolygonJob, DEFAULT_BLOCK_SPAN,
+    accept_archived_page, archive_rtds_frame, commit_confirmed_range, next_confirmed_range,
+    note_gap, rewind_for_reorg, ApiCursor, ArchiveRow, ChainCursor, DEFAULT_BLOCK_SPAN,
     DEFAULT_CONFIRMATIONS, LEADER_DATASET,
 };
-pub use audit::{audit_dir, AuditOptions, AuditReport, KindCounts, PartAudit};
-pub use drive::{run_drive, DriveEvent, DriveOptions, DriveReport, PartRecord, Progress};
 pub use gap_reasons::{event_label_for_gap, normalize_reason, NormalizedGapReason};
 pub use logic::{
     adapt_events, disk_decision, fact_key, initial_subscribe, merge_targets, parse_frame,
     settle_status, CapturedRow, DesiredToken, DiskDecision, Frame, SCHEMA_VERSION,
 };
 pub use mount_guard::{
-    is_mount_point, resolve_capture_dir, CAPTURE_GID, CAPTURE_UID, MARKER_NAME,
+    capture_v2_storage_budget, is_mount_point, resolve_capture_dir, CAPTURE_GID, CAPTURE_UID, MARKER_NAME,
     PRODUCTION_DISK_UUID, PRODUCTION_HOST_DATA_DIR, PRODUCTION_HOST_MOUNT,
 };
 pub use recovery::{

@@ -20,6 +20,43 @@ use crate::trading_control::{
 #[derive(Deserialize)]
 pub struct ConfirmBody {
     pub confirm: Option<bool>,
+    /// Operator's reason, recorded on the account and in the audit log.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+fn clean_reason(reason: &Option<String>) -> Result<Option<String>, ApiError> {
+    let r = reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
+    if r.is_some_and(|r| r.chars().count() > 500) {
+        return Err(bad("reason is limited to 500 characters"));
+    }
+    Ok(r.map(str::to_string))
+}
+
+/// Run a full account reconciliation now; refuse to return to RUN unless it passes.
+pub(super) async fn require_reconciled(
+    state: &AppState,
+    user_id: Uuid,
+    account_id: Uuid,
+) -> Result<serde_json::Value, ApiError> {
+    let rec = crate::gdsm::control::reconcile_account(
+        &state.pool.get(),
+        Some(user_id),
+        "user",
+        account_id,
+    )
+    .await
+    .map_err(internal)?;
+    if !rec.ok {
+        return Err(ApiError(
+            axum::http::StatusCode::CONFLICT,
+            format!(
+                "reconciliation failed; trading stays blocked: {}",
+                rec.failures.join("; ")
+            ),
+        ));
+    }
+    serde_json::to_value(&rec).map_err(internal)
 }
 
 pub async fn get_trading_control(
@@ -45,13 +82,15 @@ pub async fn get_trading_control(
     })))
 }
 
-async fn set_account_state(
+pub(super) async fn set_account_state(
     state: &AppState,
     user_id: Uuid,
     account_id: Uuid,
     new_state: &str,
     action: &str,
     cancel_buys: bool,
+    reason: Option<String>,
+    extra: serde_json::Value,
 ) -> Result<(), ApiError> {
     let mut tx = begin_as(&state.pool.get(), Some(user_id), "user")
         .await
@@ -73,12 +112,16 @@ async fn set_account_state(
         .map(|s| s.emergency_stop_flag())
         .unwrap_or(false);
     sqlx::query(
-        "UPDATE trading_accounts SET trading_control_state = $3, emergency_stop = $4, updated_at = now() WHERE id = $1 AND user_id = $2",
+        "UPDATE trading_accounts SET trading_control_state = $3, emergency_stop = $4,
+            trading_control_reason = $5, trading_control_changed_at = now(), trading_control_changed_by = $2,
+            updated_at = now()
+         WHERE id = $1 AND user_id = $2",
     )
     .bind(account_id)
     .bind(user_id)
     .bind(new_state)
     .bind(emergency)
+    .bind(&reason)
     .execute(&mut *tx)
     .await
     .map_err(internal)?;
@@ -91,11 +134,24 @@ async fn set_account_state(
     .bind(json!({
         "previous_state": prev.0,
         "new_state": new_state,
+        "reason": reason,
+        "operator_id": user_id,
+        "trading_account_id": account_id,
+        "detail": extra,
     }))
     .execute(&mut *tx)
     .await
     .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
+    // Apply the new mode to the GDSM engines now (cancels are requested immediately;
+    // the worker makes them effective). A failure here is not fatal: the worker applies
+    // the persisted mode on its next tick.
+    if let Err(err) =
+        crate::gdsm::control::apply_account_control_now(&state.pool.get(), user_id, account_id)
+            .await
+    {
+        tracing::warn!(account = %account_id, error = %err, "applying account control to GDSM deferred to the worker");
+    }
     Ok(())
 }
 
@@ -109,6 +165,8 @@ pub async fn activate_kill_switch(
     if body.confirm != Some(true) {
         return Err(bad("confirmation required"));
     }
+    let reason =
+        clean_reason(&body.reason)?.or_else(|| Some("emergency stop (no reason given)".into()));
     pause_operations_for_kill_switch(&state.pool.get(), id)
         .await
         .map_err(internal)?;
@@ -119,6 +177,8 @@ pub async fn activate_kill_switch(
         STATE_KILL_SWITCH,
         "account_kill_switch_on",
         true,
+        reason,
+        json!({}),
     )
     .await?;
     Ok(Json(json!({"trading_control_state": STATE_KILL_SWITCH})))
@@ -134,6 +194,7 @@ pub async fn deactivate_kill_switch(
     if body.confirm != Some(true) {
         return Err(bad("confirmation required"));
     }
+    let rec = require_reconciled(&state, user.id, id).await?;
     set_account_state(
         &state,
         user.id,
@@ -141,6 +202,8 @@ pub async fn deactivate_kill_switch(
         STATE_NORMAL,
         "account_kill_switch_off",
         false,
+        clean_reason(&body.reason)?,
+        json!({ "reconciliation_ok": rec["ok"], "reconciled_at": rec["at"] }),
     )
     .await?;
     Ok(Json(json!({"trading_control_state": STATE_NORMAL})))
@@ -163,6 +226,8 @@ pub async fn activate_soft_close(
         STATE_SOFT_CLOSE,
         "account_soft_close_on",
         true,
+        clean_reason(&body.reason)?,
+        json!({}),
     )
     .await?;
     Ok(Json(json!({"trading_control_state": STATE_SOFT_CLOSE})))
@@ -178,6 +243,7 @@ pub async fn deactivate_soft_close(
     if body.confirm != Some(true) {
         return Err(bad("confirmation required"));
     }
+    let rec = require_reconciled(&state, user.id, id).await?;
     set_account_state(
         &state,
         user.id,
@@ -185,6 +251,8 @@ pub async fn deactivate_soft_close(
         STATE_NORMAL,
         "account_soft_close_off",
         false,
+        clean_reason(&body.reason)?,
+        json!({ "reconciliation_ok": rec["ok"], "reconciled_at": rec["at"] }),
     )
     .await?;
     Ok(Json(json!({"trading_control_state": STATE_NORMAL})))
@@ -219,6 +287,7 @@ pub async fn resume_trading(
         return Err(bad("wait for hard close to finish or activate kill switch"));
     }
     drop(tx);
+    let rec = require_reconciled(&state, user.id, id).await?;
     set_account_state(
         &state,
         user.id,
@@ -226,6 +295,8 @@ pub async fn resume_trading(
         STATE_NORMAL,
         "account_trading_resumed",
         false,
+        clean_reason(&body.reason)?,
+        json!({ "reconciliation_ok": rec["ok"], "reconciled_at": rec["at"] }),
     )
     .await?;
     Ok(Json(json!({"trading_control_state": STATE_NORMAL})))
@@ -237,15 +308,49 @@ pub async fn hard_close_preview(
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let preview = preview_hard_close(&state.pool.get(), user.id, id, None, &state.polymarket)
+    let pool = state.pool.get();
+    let mut preview = preview_hard_close(&pool, user.id, id, None, &state.polymarket)
         .await
         .map_err(|e| bad(e.to_string()))?;
+    let gdsm = crate::gdsm::liquidation_ops::preview_account(&pool, &state.polymarket, user.id, id)
+        .await
+        .map_err(internal)?;
+    preview["gdsm"] = gdsm;
+    let valid = crate::gdsm::liquidation_ops::PREVIEW_MAX_AGE_SECS;
+    let mut tx = begin_as(&pool, Some(user.id), "user")
+        .await
+        .map_err(internal)?;
+    load_account(&mut tx, user.id, id).await?;
+    let (pid, generated_at, valid_until): (
+        Uuid,
+        chrono::DateTime<chrono::Utc>,
+        chrono::DateTime<chrono::Utc>,
+    ) = sqlx::query_as(
+        "INSERT INTO liquidation_previews (user_id, trading_account_id, valid_until, preview)
+             VALUES ($1, $2, now() + make_interval(secs => $3), $4)
+             RETURNING id, generated_at, valid_until",
+    )
+    .bind(user.id)
+    .bind(id)
+    .bind(valid as f64)
+    .bind(&preview)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    preview["preview_id"] = json!(pid);
+    preview["generated_at"] = json!(generated_at);
+    preview["valid_until"] = json!(valid_until);
     Ok(Json(preview))
 }
 
 #[derive(Deserialize)]
 pub struct HardCloseBody {
     pub confirmation: Option<String>,
+    /// The Liquidation Preview the operator confirmed; must still be valid.
+    pub preview_id: Option<Uuid>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 pub async fn start_hard_close_route(
@@ -262,9 +367,64 @@ pub async fn start_hard_close_route(
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let op_id = start_hard_close(&state.pool.get(), user.id, id, None, idempotency)
+    let reason = clean_reason(&body.reason)?;
+    let Some(preview_id) = body.preview_id else {
+        return Err(bad(
+            "a current Liquidation Preview is required: calculate the preview and confirm it",
+        ));
+    };
+    let pool = state.pool.get();
+    {
+        let mut tx = begin_as(&pool, Some(user.id), "user")
+            .await
+            .map_err(internal)?;
+        let row: Option<(Uuid, bool)> = sqlx::query_as(
+            "SELECT trading_account_id, valid_until > now() FROM liquidation_previews
+             WHERE id = $1 AND user_id = $2",
+        )
+        .bind(preview_id)
+        .bind(user.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        match row {
+            Some((acct, _)) if acct != id => {
+                return Err(bad("the preview belongs to a different account"))
+            }
+            Some((_, true)) => {}
+            Some((_, false)) => {
+                return Err(ApiError(
+                    axum::http::StatusCode::CONFLICT,
+                    "the Liquidation Preview is stale: recalculate it before confirming HARD CLOSE"
+                        .into(),
+                ))
+            }
+            None => return Err(bad("unknown preview")),
+        }
+    }
+    let op_id = start_hard_close(&pool, user.id, id, None, idempotency)
         .await
         .map_err(|e| bad(e.to_string()))?;
+    {
+        let mut tx = begin_as(&pool, Some(user.id), "user")
+            .await
+            .map_err(internal)?;
+        sqlx::query(
+            "UPDATE hard_close_operations o SET
+                preview = p.preview, preview_generated_at = p.generated_at,
+                reason = COALESCE(o.reason, $3)
+             FROM liquidation_previews p
+             WHERE o.id = $1 AND p.id = $2 AND o.preview IS NULL",
+        )
+        .bind(op_id)
+        .bind(preview_id)
+        .bind(&reason)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+    }
     let _ = process_pending_operations(
         &state.pool.get(),
         &BooksAdapter(&state.polymarket),

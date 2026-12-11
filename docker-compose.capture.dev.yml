@@ -24,7 +24,6 @@ services:
       CLOB_CAPTURE_SEGMENT_SECS: "15"
       RUST_LOG: "info,pommarket::clob_capture=debug"
       CONFIRM_LIVE_TRADING: "false"
-      CAPTURE_RECORDER: "v2"
     volumes:
       - capture-data-dev:/var/lib/pommarket-capture
     networks:

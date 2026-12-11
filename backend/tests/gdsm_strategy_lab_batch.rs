@@ -3,7 +3,7 @@
 mod test_support;
 
 use pommarket::db::{connect, migrate};
-use pommarket::historical_backtest::write_synthetic_tape;
+use pommarket::historical_backtest::write_synthetic_v2_tape;
 use pommarket::historical_replay::tick_replay_runs;
 use pommarket::strategy_lab::{
     cancel_experiment, get_experiment, list_variants, lock_experiment, start_experiment,
@@ -21,7 +21,7 @@ async fn identical_variants_produce_same_fingerprint_and_pnl() {
     let pool = connect(&url).await.unwrap();
     let temp = std::env::temp_dir().join(format!("gdsm-lab-batch-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&temp).unwrap();
-    write_synthetic_tape(&temp).unwrap();
+    write_synthetic_v2_tape(&temp).unwrap();
     std::env::set_var("CLOB_CAPTURE_DATA_DIR", &temp);
     let user = sqlx::query_scalar::<_, uuid::Uuid>(
         "INSERT INTO users (email, password_hash, role, display_name, status)
@@ -42,7 +42,7 @@ async fn identical_variants_produce_same_fingerprint_and_pnl() {
             "event_group": "cond-hist",
             "tags": []
         }],
-        "sources": ["polymarket_clob/l2_capture"],
+        "sources": [],
         "from_ms": null,
         "to_ms": null,
         "fee_bps": 0,

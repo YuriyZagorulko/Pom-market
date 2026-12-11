@@ -43,6 +43,7 @@ pub mod strategy_performance;
 pub mod strategy_readiness;
 pub mod trading_account;
 pub mod trading_control;
+pub mod worker_lease;
 
 use chrono::Utc;
 use sqlx::PgPool;

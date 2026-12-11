@@ -48,6 +48,8 @@ fn metrics(label: &str, out: &pommarket::historical_backtest::RunOutput) -> Repl
 
 fn legacy_production_cfg() -> GdsmConfig {
     let mut cfg = paper_10k();
+    // Pre-hold-first residual policy: hold-first never places an unwind sell.
+    cfg.hold_first = false;
     cfg.residual_policy = ResidualPolicy::ManualReview;
     cfg.min_meaningful_improve_ticks = Decimal::ONE;
     cfg.reprice_hysteresis_ticks = Decimal::ZERO;
@@ -68,6 +70,8 @@ fn wait_cfg() -> GdsmConfig {
 
 fn unwind_cfg(loss: &str) -> GdsmConfig {
     let mut cfg = paper_10k();
+    // Pre-hold-first residual policy: hold-first never places an unwind sell.
+    cfg.hold_first = false;
     cfg.residual_policy = ResidualPolicy::ControlledUnwind;
     cfg.unwind_enabled = true;
     cfg.unwind_max_loss_usd = dec(loss);

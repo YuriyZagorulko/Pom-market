@@ -67,11 +67,17 @@ else
   else
     NAMES+=("${PREFIX}-api-1" "${PREFIX}-worker-1" "${PREFIX}-migrate-1")
   fi
-  cap="$(discover_service "${CAPTURE_PROJECT:-pom-market-capture}" "clob-capture" || true)"
-  if [[ -z "$cap" ]]; then
-    cap="pom-market-capture-clob-capture-1"
+  # FLEET_INCLUDE_CAPTURE=0: the deploy did not recreate clob-capture, so it may still run
+  # the previous digest until its next supervised start.
+  if [[ "${FLEET_INCLUDE_CAPTURE:-1}" == "1" ]]; then
+    cap="$(discover_service "${CAPTURE_PROJECT:-pom-market-capture}" "clob-capture" || true)"
+    if [[ -z "$cap" ]]; then
+      cap="pom-market-capture-clob-capture-1"
+    fi
+    NAMES+=("$cap")
+  else
+    echo "verify-backend-fleet-digest: clob-capture excluded (not recreated by this deploy)"
   fi
-  NAMES+=("$cap")
 fi
 
 found=0
@@ -83,5 +89,5 @@ for name in "${NAMES[@]}"; do
   found=$((found + 1))
 done
 
-[[ "$found" -ge 3 ]] || fail "expected at least api/worker/capture containers, found $found"
+[[ "$found" -ge 3 ]] || fail "expected at least 3 backend containers (api/worker/replay-worker/migrate/capture), found $found"
 echo "verify-backend-fleet-digest: fleet config digest matches ${EXPECTED}"

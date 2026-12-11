@@ -430,6 +430,7 @@ mod tests {
             trades: vec![],
             data_ok: true,
             book_ts: now,
+            venue_confirmed_ts: 0,
             jump: Decimal::ZERO,
             volatility: rust_decimal::Decimal::new(1, 2),
             neg_risk: false,

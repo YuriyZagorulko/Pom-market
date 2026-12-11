@@ -9,7 +9,10 @@ WORKDIR /src
 COPY prototype/capture-v2 /prototype/capture-v2
 COPY backend/Cargo.toml backend/Cargo.lock ./
 COPY backend/src ./src
+COPY backend/build.rs ./build.rs
 COPY backend/migrations ./migrations
+# Capture V2 schema: embedded for checksum validation only, never applied by this release.
+COPY backend/migrations-capture-v2 ./migrations-capture-v2
 COPY backend/tests ./tests
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \

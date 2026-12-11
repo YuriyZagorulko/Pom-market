@@ -21,8 +21,11 @@ fn listed(snap: &pommarket::gdsm::MarketSnap) -> ListedMarket {
     }
 }
 
-fn book_json() -> serde_json::Value {
+/// A venue book stamped `ts` (seconds). A book without the venue `timestamp`
+/// is invalid data and fails the freshness screen before tape is looked at.
+fn book_json_at(ts: i64) -> serde_json::Value {
     json!({
+        "timestamp": (ts * 1000).to_string(),
         "bids": [{"price": "0.40", "size": "500"}],
         "asks": [{"price": "0.43", "size": "500"}],
         "tick_size": "0.01",
@@ -41,13 +44,13 @@ async fn revalidate_rejects_partial_tape_on_wiremock() {
     Mock::given(method("GET"))
         .and(path("/book"))
         .and(query_param("token_id", yes.as_str()))
-        .respond_with(ResponseTemplate::new(200).set_body_json(book_json()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(book_json_at(now - 2)))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path("/book"))
         .and(query_param("token_id", no.as_str()))
-        .respond_with(ResponseTemplate::new(200).set_body_json(book_json()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(book_json_at(now - 2)))
         .mount(&server)
         .await;
     let trades = json!({

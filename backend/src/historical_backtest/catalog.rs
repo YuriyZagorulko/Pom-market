@@ -462,7 +462,11 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.file_name().and_then(|name| name.to_str()) == Some("catalog") {
+        // `v2` is the Capture V2 store; it is never catalogued as V1 segments.
+        if matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("catalog") | Some("v2")
+        ) {
             continue;
         }
         if path.is_dir() {

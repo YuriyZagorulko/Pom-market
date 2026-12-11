@@ -16,6 +16,10 @@ Read that skill end-to-end before changing `.github/workflows/**`, `scripts/depl
 
 Domain skills (**GDSM**, **Historical Data Recording**) add trading and capture rules on top of this policy; they do not override it.
 
+## Secrets handling (mandatory)
+
+Before any task that touches credentials, `.env` files, passwords, tokens, keys, database roles, container environment, rotation, logs, reports, or commits, **read `.cursor/skills/secrets-handling/SKILL.md` end-to-end.** It prohibits temporary files containing secrets in any location (including `/tmp`, scratch and CI artifacts), requires approved storage only, and forbids printing or passing secret values. Identical copies: `.claude/skills/secrets-handling/SKILL.md` and `.cline/skills/secrets-handling/SKILL.md`.
+
 ## Architecture
 
 | Component | Location | Port / role |
@@ -56,6 +60,8 @@ Before any change touching GDSM (backend `gdsm/`, `gdsm_http.rs`, worker paper l
 CLOB capture, Parquet archive, Capture Supervisor, gaps, retention, and Historical Replay are documented in the project skill:
 
 **`.cursor/skills/historical-data-recording/SKILL.md`**
+
+Capture **V1 is permanently retired** and its data is deleted. Capture V2 (`<capture>/v2`, `prototype/capture-v2`) is the only recorder and the only replay source. Do not restore V1, recreate V1 data, or add a V1 fallback or compatibility layer. See `docs/deployment/CAPTURE_V2_RELEASE.md`.
 
 Before any change touching `backend/src/clob_capture/`, `capture_supervisor/`, `historical_data/`, `historical_backtest/` replay paths, `historical_replay/`, capture compose/scripts, or `packages/historical-data-ui` recording surfaces, **read that skill end-to-end** and update the skill when architecture or integrity rules change.
 

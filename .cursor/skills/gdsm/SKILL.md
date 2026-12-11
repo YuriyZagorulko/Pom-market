@@ -16,6 +16,7 @@ description: >-
 |------|------|
 | Engine (pure logic) | `backend/src/gdsm/engine.rs` |
 | Residual policy / decision engine | `backend/src/gdsm/residual.rs` |
+| Hold-First Residual Management | `backend/src/gdsm/hold_first.rs` (tests `hold_first_scenarios.rs`; doc `docs/GDSM-HOLD-FIRST-RESIDUAL-MANAGEMENT.md`) |
 | Execution reprice / cancel class | `backend/src/gdsm/execution.rs` |
 | Execution readiness | `backend/src/gdsm/readiness.rs` |
 | Analytics / marks | `backend/src/gdsm/analytics.rs` |
@@ -62,11 +63,11 @@ GDSM implements a **dual-sided accumulation** strategy on **binary Polymarket ma
 | 3. Add markets | User or scan picks markets; metadata screened | `POST /api/v1/gdsm/{id}/markets` → `add_market` + `screen_meta`; stored in `engine_state.universe` |
 | 3b. Auto admission | Automatic mode only while `running` | Worker `tick_selection` → scan → `plan_lifecycle` → `add_market_worker` |
 | 4. Start | Status `running` | `POST /api/v1/gdsm/{id}/start` → `set_status` (manual requires universe; automatic allows empty + immediate scan) |
-| 5. Worker tick | For each running id | `tick_running` → `collect_snaps` → `store::apply_snaps` |
+| 5. Worker tick | For each running id | `tick_running` → `collect_snaps` → `store::apply_snaps`. The step `now` is `CollectedSnaps::collected_at`, read after the book and print reads finish. `collect_snaps` reads prints first (Data API, 8 in flight, 15 requests/s, one jittered retry on timeout/429/5xx), then books **last** in `POST /books` batches of 100 tokens (4 batches in flight), matched by `asset_id`; unrequested rows are dropped, a repeated token keeps the newer venue `timestamp`, and a token missing from its batch is read alone with `GET /book` (8 in flight). Every venue read holds a process-wide permit (16) and an 8 s timeout, so one slow or failed market never blocks the rest; a market without both books is a miss and is not stepped. Each market's reads are kept as a `MarketObservation` (read start/finish ms, venue book `timestamp`, `hash`, uncached `Date`, `cf-cache-status`, source batch/single, validation) and pass-level `CollectStats` |
 | 6. Regime | Quiet / Trending / Event / ReduceOnly / Halted | `detect_regime` in `engine.rs` |
 | 7. Screen | Per-snapshot liquidity, spread, depth, staleness | `screen_market` |
 | 8. Quote | Reprice or place resting bids per `QuoteMode` | `quote` → `manage_resting_leg` → `place_leg` |
-| 9. Fills | Match prints to resting orders | `apply_trades` (conservative/optimistic) |
+| 9. Fills | Match prints to resting orders | `apply_trades` (conservative/optimistic). A print fills a resting bid only if it is on the order's leg, a SELL aggressor (unknown aggressor is ignored in conservative), strictly **after** `placed_ts` (`print.ts <= placed_ts` → `REJECT_FILL_BEFORE_ORDER`: prints carry 1-second times and the placement is decided after the prints were read), and before `cancel_effective_ts`. Below the limit it fills `min(remaining, print left)`; at the limit it first consumes `queue_ahead` (displayed best-bid size when placed; conservative when the bid improved the price) and fills only the excess. Every `(print, order)` key is decided once and persisted in `fill_keys`, across restarts. Scenario suite: `engine/fill_scenarios.rs`; store end to end: `tests/gdsm_fill_e2e_db.rs` |
 | 10. Merge | Auto on each step after fills | `merge_ready` → `merge_market` |
 | 11. Persist | Project capital columns + full `engine_state` | `save_locked`; journal rows for fills/merges/steps |
 | 12. Stop | Cancel resting orders | `POST .../stop` → `release_orders` |
@@ -85,7 +86,7 @@ GDSM implements a **dual-sided accumulation** strategy on **binary Polymarket ma
 
 **Pre-CLOB shortlist** (`selection/rank.rs`, called from `run_strategy_selection_scan`): listings are ranked with Gamma fields already on the scan payload (`liquidity` / `liquidityNum`, `volume24hr` with fallbacks, optional `spread`, `acceptingOrders` / `enableOrderBook`, horizon fit inside the configured window). `condition_id` is only a tie-break. Markets already in the universe do not take a new-admission slot while undiscovered listings still fill `selection_max_candidates` (default 25, hard cap 120). A stored config that omits the field stays at 25. Spare slots re-check admitted markets. `tick_running` still re-evaluates the full universe on every paper tick. About three fifths of the batch is a stable quality head; about two fifths rotates every `CANDIDATE_COVERAGE_WINDOW_SECS` (900s, the default scan interval). The same window repeats the same batch. CLOB volume stays at `max_candidates` markets (two books and one tape each). Default admission is unchanged: Good or Excellent, `dual_confirmed` tape, `pair_ok`, and the existing universe risk checks. `admit_first_leg_on_partial_tape` (default false) may admit a passive first leg when the tape is partial, the score meets Good, and that leg's own book is executable. Absent tape and failed executable liquidity stay out. A first-leg admission is not a completed pair.
 
-**Gamma discovery** (`runtime::scan_gamma_detail`): tag scans page `GET /events?closed=false&limit=50&offset={n}&tag_slug={geopolitics|politics|elections}` until a short page (elections only when `include_elections`). Gamma returns HTTP 406 for `limit=100` on `/events`. Nested `markets` arrays are flattened; duplicates dedupe by `condition_id`. A repeated page id, a failed page, or 100 full pages sets `GammaScan.truncated` and stops that walk. When `all_binary` is true, `/markets?closed=false&active=true&limit=100&offset={n}` pages the same way. `screen_meta` still drops closed, neg-risk, non-binary, out-of-horizon, and out-of-category rows. Sports and other unselected categories stay out. The read-only scan API still deep-evaluates only the ranked `selection_max_candidates` batch (default 25, hard cap 120). The worker admission walk does not wait for that batch or for three markets. As each newly listed market is screened, it is checked against the existing book, edge, depth, tape, and capacity rules. A pass adds it and the paper tick attempts the first leg before later pages are fetched. `selection_auto_max_adds_per_scan` and `max_concurrent_markets` still cap how many are added. Three admitted markets set `selection_lifecycle.initial_three_complete` and discovery continues.
+**Gamma discovery** (`runtime::scan_gamma_detail`): tag scans page `GET /events?closed=false&limit=50&offset={n}&tag_slug={geopolitics|politics|elections}` until a short page (elections only when `include_elections`). Gamma returns HTTP 406 for `limit=100` on `/events`. Requests ask for gzip (crate-wide reqwest `gzip` feature; bodies are 3–6× smaller), with a 60 s request and 10 s connect timeout. `GammaPageWalker` advances by `page size − 5`, so consecutive windows overlap by 5 rows and a row that shifts left between pages is not skipped; rows already returned are dropped by id/slug. When the listing is ascending by numeric id and a page's ids jump past the previous last id without containing it, the walker re-reads one window earlier once per offset (`gap_refetches`); a jump that persists is a `pagination_gap`. A page is retried up to 4 attempts with exponential backoff (500 ms base, 8 s cap, ≤50 % jitter) on timeouts, connection/body errors, non-JSON bodies and HTTP 408/425/429/5xx; other 4xx and a non-list payload are permanent and not retried. A page that still fails is skipped (rows already collected stay) and the walk stops after 2 failed pages in a row; a full page with no new rows, an unclosed gap, or 100 pages also end the walk. Any of these makes the scan **incomplete**: `GammaScan.health` (`GammaScanHealth`: pages requested/completed/failed/retried, retries, markets distinct/duplicate, overlap rows skipped, gap refetches, pagination gaps, duration, `complete`, `incomplete_reasons`, up to 40 `page_errors`) has `complete=false` and `truncated = !complete`. The worker selection run then finishes `failed` with `gamma discovery incomplete (X of Y pages returned, Z failed): …` (`selection::tick::scan_outcome`; the status CHECK allows only running/completed/failed, so there is no migration) and `stats.gamma` carries the health; it does not count as a consecutive scan failure. A partial walk never removes anything: removals are planned from the universe, and metadata refresh touches only listed markets. Markets admitted from returned pages passed the same screens and stay. When `all_binary` is true, `/markets?closed=false&active=true&limit=100&offset={n}` pages the same way. `screen_meta` still drops closed, neg-risk, non-binary, out-of-horizon, and out-of-category rows. Sports and other unselected categories stay out. The read-only scan API still deep-evaluates only the ranked `selection_max_candidates` batch (default 25, hard cap 120). The worker admission walk does not wait for that batch or for three markets. As each newly listed market is screened, it is checked against the existing book, edge, depth, tape, and capacity rules. A pass adds it and the paper tick attempts the first leg before later pages are fetched. `selection_auto_max_adds_per_scan` and `max_concurrent_markets` still cap how many are added. Three admitted markets set `selection_lifecycle.initial_three_complete` and discovery continues.
 
 ---
 
@@ -117,9 +118,10 @@ Defaults are from `gdsm::paper_10k()` in `engine.rs` unless the user passes cust
 | `fee_bps` | bps | `0` | Fees on fills |
 | `capital_cost_bps` | bps | `0` | Friction in `pair_ok` |
 | `merge_fee_per_share` | USD | `0` | Merge collateral |
-| `max_unpaired_per_market_usd` | USD | `2000` | `place_leg`, skew |
-| `max_unpaired_total_usd` | USD | `3000` | `place_leg`, `detect_regime` → ReduceOnly |
-| `max_event_group_unpaired_usd` | USD | `3000` | `place_leg` |
+| `max_unpaired_per_market_usd` | USD | `500` (5 % of a $10,000 bankroll, derived) | `place_leg`, skew |
+| `max_unpaired_total_usd` | USD | `2100` (21 %, derived) | `place_leg`, `detect_regime` → ReduceOnly |
+| `max_event_group_unpaired_usd` | USD | `500` (5 %, derived) | `place_leg` |
+| `exposure_limits_pct` | object of four percentages, each in (0, 100] | `paper_10k`: market 5, event 5, owner-wide event 5, total 21; serde default absent (fixed dollars) | `gdsm/exposure_limits.rs`. When set, `step` and the universe-admission check derive `max_unpaired_per_market_usd`, `max_event_group_unpaired_usd`, `shared_event_exposure_usd` and `max_unpaired_total_usd` as `bankroll × pct / 100`, rounded down to the cent, from `EngineState.capital.bankroll` (= `gdsm_strategies.bankroll_usd`, the configured bankroll, never free cash). Stored dollar values are overwritten, never a fallback; create and patch write the derived dollars into the stored config. A bankroll ≤ 0 is refused on create and start; a step with one fails closed (all four caps 0, note `EXPOSURE_LIMITS_INVALID`). Shown in `diagnostics.exposure_limits` and `strategy_metrics.exposure_limits`; the UI makes the three derived fields read-only |
 | `horizon_min_days` / `horizon_max_days` | days | `7` / `90` | `screen_meta` (end_ts) |
 | `min_liquidity_usd` | USD | `500` | `screen_market` |
 | `min_depth_usd` | USD | `50` | `screen_market` (book depth) |
@@ -146,19 +148,31 @@ Defaults are from `gdsm::paper_10k()` in `engine.rs` unless the user passes cust
 | `min_reprice_ticks` | ticks | `1` | `manage_resting_leg` HOLD vs REPLACE |
 | `reprice_cooldown_secs` | seconds | `30` | same |
 | `max_reprices_per_market` | count / rolling 3600s window | `12` | `manage_resting_leg`; window expires even without a successful replace |
+| `order_replacement_policy` | `legacy` / `shadow` / `smart` | `smart` on `paper_10k`; serde default `legacy` | Who decides keep/replace/cancel for a resting bid (`gdsm/replacement.rs`). `shadow` acts exactly like `legacy` and records the smart decision. Stored configs without the field stay `legacy`. Where each path gets its policy: UI create and API create **without** `config` → `paper_10k` → `smart`; API create **with** a `config` object that omits the key → `legacy` (serde default, the same rule as stored rows); historical replay without a supplied GDSM config, the strategy-lab baseline and `GET /api/v1/gdsm/profile` → `paper_10k` → `smart`. A replay run stores its full config (with the policy), so a run is reproducible from its own record, but a *default* replay made before Smart Replacement (implicit `legacy`) and one made after (implicit `smart`) are different configurations: pin the policy explicitly when comparing across that boundary |
+| `order_replacement_min_ticks` | book ticks, 1..=50 | `2` | Smart: material move floor |
+| `order_replacement_spread_fraction` | 0..=1 | `0.5` | Smart: material move = `max(min_ticks, ceil(spread_ticks * fraction))`, in the book's own ticks |
+| `order_replacement_min_age_secs` | seconds, 0..=3600 | `120` | Smart: an ordinary replace waits until the order is this old. Never delays a safety cancel |
+| `order_replacement_hysteresis_ticks` | ticks, 0..=50 | `2` | Smart: extra ticks needed to reverse the last reprice direction |
+| `order_replacement_oscillation_window_secs` | seconds | `900` | Smart: how long a reprice direction is remembered |
+| `order_replacement_confirm_secs` | seconds, 0..=600 | `45` | Smart: a material move must persist in one direction this long before an ordinary replace (`EngineState.replacement_candidates`). Filters one-tick shading flips; never delays a safety or corrective cancel |
 | `max_order_age_secs` | seconds | `0` (no age cancel) | stale resting cancel only when set above 0. Do not restore a 1-hour default |
 | `first_leg_passive_entry` | bool | `true` on `paper_10k`; serde default `false` | A new first leg does not require the opposite outcome to be cheap now. Stored configs that omit the field stay on the legacy ask gate |
 | `first_leg_horizon_secs` | seconds | `604800` (7 days) | Life the market must have left before a new passive first leg. Not an order lifetime |
 | `second_leg_review_secs` | seconds | `1209600` (14 days) | Sets `Inventory.capital_review`. Does not cancel or sell |
 | `second_leg_window_secs` | seconds | `2592000` (30 days) | From the first fill. Then `ResidualReview`: cancel resting bids, optional post-only ask at or above cost, no market sell. An already matched pair still merges |
+| `first_leg_completion_gap_ticks` | opposite-book ticks | `0` (also the serde default) | Passive first leg only: how many ticks the opposite best bid may sit above the completion cap at entry (`feasibility::assess_passive_completion_path`). A resting first leg is kept while the gap stays within this value plus `order_replacement_hysteresis_ticks` |
+| `shared_event_exposure_usd` | USD, optional | `paper_10k`: 5 % of the bankroll (derived, `exposure_limits_pct`); unset on a fixed-dollar config → `max_event_group_unpaired_usd` | Owner-wide first-leg exposure per event group over every running GDSM strategy of the owner (§4, owner-wide exposure). `0` disables |
+| `shared_outcome_exposure_usd` | USD, optional | unset → `max_unpaired_per_market_usd` | Same, per market outcome (condition + leg). `0` disables |
+| `hold_first` | bool | `true` on `paper_10k`; **serde default `false`** | Hold-First Residual Management (§4 hold-first). Stored configs and an API create whose `config` omits the key stay on their previous policy. `hold_first::validate` (create, patch) refuses it together with `adaptive_unpaired` |
+| `stale_bid_cancel_ticks` | book ticks, 1..=50 | `2` (serde default `2`) | Hold-first only: `hold_first::cancel_stale_bids` cancels a resting buy ≥ this many ticks above the best bid, and a second leg this far behind a touch that rose above the cap. A safety cancel: not delayed by Smart min-age, confirm, cooldown or hourly cap |
 
 **Resting repricing (paper):** each quote step calls `reprice_resting_for_market` before new bids. REPLACE requires a **meaningful** tick improvement (`min_reprice_ticks` and `min_meaningful_improve_ticks`) plus hysteresis. REPLACE schedules `CancelPending`, queues `pending_replaces` (`target_shares`, `replaces_order_id`), and only places after `apply_cancels`. A missing post-only target on an **inventory-capped second leg** does **not** cancel a still-economic resting bid. Per tick: `apply_trades` → `apply_cancels` → `apply_pending_replaces`. Stats `cancelled` increment on `CANCEL_ORDER_EFFECTIVE` only; `cancel_reasons` classifies risk vs economics vs execution-efficiency. Event and Halted cancel resting bids only on the markets whose jump or book actually tripped the regime, and they record `cancel_meta` so the effective cancel has a non-empty `cancellation_reason`. Daily-loss still cancels the whole book. `cancel_all` clears `pending_replaces` for the markets it cancels and does **not** reset `reprice_trackers`. `release_orders` (strategy stop) sets `cancellation_reason` to `strategy_stop: resting paper orders released`.
 
-**Quote modes** (`QuoteMode`): `simultaneous`, `asymmetric`, `sequential`, `hybrid` (migration `0049` added `sequential`). Asymmetric and sequential share one-leg-then-other logic; hybrid quotes both legs only when the simultaneous book pair is economic **and inventory is balanced** (no unpaired excess on either leg). With YES-only or NO-only inventory, or **partial imbalance** (e.g. YES 100 / NO 80), Hybrid switches to inventory-aware quoting on the deficit leg only: `max_second_leg_price = max_pair_cost - avg_filled_other - min_net_edge` (tightened for friction), candidate `min(post_only_bid, cap)`, never using a live other-leg bid as a stand-in for fill average. If the capped price is not a valid post-only bid, Hybrid waits. `place_leg_internal` and pending replaces re-check `pair_ok` against inventory average so fill, reprice, event restore, and worker restart cannot bypass the cap. Fill rejection via `pair_price_breaks` stays strict. Selection still uses book `resting_pair_economics` (unchanged thresholds).
+**Quote modes** (`QuoteMode`): `simultaneous`, `asymmetric`, `sequential`, `hybrid` (migration `0049` added `sequential`). Asymmetric and sequential share one-leg-then-other logic; hybrid quotes both legs only when the simultaneous book pair is economic **and inventory is balanced** (no unpaired excess on either leg). With YES-only or NO-only inventory, or **partial imbalance** (e.g. YES 100 / NO 80), Hybrid switches to inventory-aware quoting on the deficit leg only: `max_second_leg_price` (the largest second leg `pair_ok` accepts: `0.98 - avg_filled_other` at zero fees, see the second-leg cap below), candidate `min(post_only_bid, cap)` (legacy) or the unshaded touch only when it is inside the cap (hold-first), never using a live other-leg bid as a stand-in for fill average. If the price is not a valid post-only bid, Hybrid waits. `place_leg_internal` and pending replaces re-check `pair_ok` against inventory average so fill, reprice, event restore, and worker restart cannot bypass the cap. Fill rejection via `pair_price_breaks` stays strict. Selection still uses book `resting_pair_economics` (unchanged thresholds).
 
 **Hybrid first-leg fallback** (`quote` → `record_hybrid_first_leg_fallback`): when the pair is economic (`pair_ok` on the tick-rounded bids) but `assess_simultaneous_entry` refuses it (either completion arm above `max_second_leg_price`), Hybrid records the simultaneous rejection as its own structured decision (`HYBRID_FIRST_LEG_FALLBACK`, with `simultaneous_entry` code/detail, the cheapest leg by best bid, its quote price and the second-leg cap) and then **falls through to the existing first-leg-only path** instead of returning `REJECT_QUOTE_SECOND_LEG_INFEASIBLE`. It is not an unconditional order: `place_leg_internal` still applies phase, `pair_ok` vs inventory average, max open orders/concurrent markets, reduce-only, clip/capital, `max_unpaired_per_market_usd`, `max_unpaired_total_usd`, event-group cap and — for an opening first leg — `assess_second_leg_completion`. So the fallback places the cheap leg only when its own completion is feasible, and otherwise rejects with the gate's precise code (`opposite_ask_above_cap`, `no_second_leg_cap`, ...). `QuoteMode::Simultaneous` keeps the immediate rejection; Asymmetric/Sequential were already one-leg paths and are unchanged.
 
-**Sim modes** (`SimMode`): `conservative` (ignores ambiguous/limit prints unless rules allow), `optimistic` (queue estimate at limit). These names are fill strictness, not a position-management style. `adaptive_unpaired` (default false) is the opt-in that reuses the same mode as a threshold profile for an unpaired first leg: every paper tick chooses sell, buy the second leg, or hold. Optimistic takes a smaller profit and can exit a broken book sooner. Conservative waits for a larger edge. Pair ceiling and minimum edge stay the configured `max_pair_cost` / `min_net_edge`. Time held is never by itself a reason to trade. Decisions, including holds, are stored on `Inventory.last_residual` and in `engine_state.residual_log`, which already persist in Postgres. A changed decision is also written to the step journal. Missing the field keeps the previous residual policy.
+**Sim modes** (`SimMode`): `conservative` (ignores ambiguous/limit prints unless rules allow), `optimistic` (queue estimate at limit). These names are fill strictness, not a position-management style. `adaptive_unpaired` (default false) is the opt-in that reuses the same mode as a threshold profile for an unpaired first leg: every paper tick chooses sell, buy the second leg, or hold. Optimistic takes a smaller profit sooner. Conservative waits for a larger edge. Pair ceiling and minimum edge stay the configured `max_pair_cost` / `min_net_edge`. Time held is never by itself a reason to trade. It never runs together with `hold_first`: validation refuses the pair, and every engine gate reads `hold_first::adaptive_selling_enabled` (`adaptive_unpaired && !hold_first`), so a stored row that bypassed validation still cannot sell. When neither lifting the ask nor selling clears the rules, the decision is `rest_second_leg` (action `QuoteSecondLeg`) if a passive completion bid can rest at the opposite touch inside the cap (`assess_passive_completion_path`, gap ≤ `first_leg_completion_gap_ticks`); `quote()` then rests the usual capped second-leg bid. Otherwise it is `hold`. The mode thresholds (`residual::adaptive_limits`) are: Optimistic min ROI 4%, min P&L $0.50, review every 300 s; Conservative 12%, $2, 900 s. There is no loss-percentage exit (removed 2026-12-10): a price decline, however deep or close to resolution, is recorded in the rejection reason but never by itself a SELL; a sale must clear the profit rule and beat the second-leg alternative. When the decision is anything but SELL, `inventory_lifecycle::cancel_adaptive_exit_asks` moves a live adaptive exit ask (`OrderLegRole::Unwind`) on that market to `CancelPending` once (an ask already pending is not cancelled again); a print before the cancel delay can still fill it, and `apply_cancels` closes the rest. Sells reserve no USD; `shares_committed_to_sells` counts the shares a live ask claims and drops them once it is cancelled. Residual-review asks (`ResidualExit`) are not touched by this. Decisions, including holds, are stored on `Inventory.last_residual` and in `engine_state.residual_log`, which already persist in Postgres. A changed decision is also written to the step journal. Missing the field keeps the previous residual policy.
 
 UI editable limits: see form in `apps/user/src/app/gdsm/[id]/page.tsx` (subset of fields). **Known discrepancy:** the Limits form calls shared `act()` with **HTTP POST**, while API registers **`PATCH`** on `/api/v1/gdsm/{id}`. Save limits may fail until method is PATCH (other pages use `method: "PATCH"` correctly).
 
@@ -178,7 +192,9 @@ UI editable limits: see form in `apps/user/src/app/gdsm/[id]/page.tsx` (subset o
 | Hybrid decision tree | `engine::hybrid_first_leg_fallback` → `feasibility::assess_first_leg_only_entry` | Codes `hybrid_simultaneous_feasible`, `hybrid_fallback_first_leg_allowed`, `hybrid_fallback_second_leg_economics_failed`, `hybrid_fallback_liquidity_failed`, `hybrid_fallback_exposure_limit`, `hybrid_fallback_residual_risk_failed`. The fallback is **gated, never automatic** |
 | Market quality vs execution suitability | `selection::execution::assess_execution_suitability`; `selection::lifecycle::auto_add_eligible` requires `execution_qualified` | Tier/score/tape answer "is the market good"; execution qualification answers "can a pair be completed". Auto-add skip reason `execution_not_qualified` |
 | Per-market inventory phase | `InventoryPhase` on `Inventory`; `inventory_lifecycle::sync_inventory_phases` | Survives in `engine_state` JSON (no new migration). New variants: `FirstLegPending`, `SecondLegPending`, `ResidualWaiting`, `ResidualClosed`, `MergePending`, `Merged`. Existing JSON names (`manual_residual`, `unwind_required`, …) still deserialize. |
-| Residual policy | `residual::evaluate` + `residual_policy` | Timeout changes policy, never auto-liquidates. Controlled unwind uses executable bid VWAP, fees, max loss, and partial clips. Admission-screen failures do **not** skip residual/unwind quoting when inventory already exists. |
+| Residual policy | `residual::evaluate` + `residual_policy` | Timeout changes policy, never auto-liquidates. Controlled unwind uses executable bid VWAP, fees, max loss, and partial clips. Admission-screen failures do **not** skip residual/unwind quoting when inventory already exists. Under `hold_first`, `effective_policy` is always `WaitForSecondLeg` |
+| Hold-first (`hold_first`) | `gdsm/hold_first.rs` | Unpaired leg held: no loss / trailing / time exit, no unwind, no `ResidualReview` (14 days still sets `capital_review`), no `ManualResidual` or `Unwind*` phase (a parked position returns to `SecondLegCompletion`). Second leg = unshaded touch, only when the touch is ≤ `max_second_leg_price`; Asymmetric/Sequential skip the legacy ask and ask-VWAP gates (a maker bid fills at its limit). Stale bids cancelled (`CANCEL_STALE_SECOND_LEG` / `CANCEL_STALE_FIRST_LEG`, class `stale`). No buy on the held leg (`REJECT_QUOTE_AVERAGE_DOWN`, `REJECT_QUOTE_HELD_LEG_ADD`), checked on place and on pending replace. Leftover `Unwind` / `ResidualExit` asks cancelled once; `ManualSell` and `Liquidation` untouched. Unpaired caps use worst-case commitment (`hold_first::market_commitment`): a completing second leg is exempt and its reserve not counted, a paired entry counts once. One `HoldFirstRecord` per market in `EngineState.hold_first` (labels `HOLD`, `SEEK_SECOND_LEG`, `PLACE_SECOND_LEG`, `REPRICE_SECOND_LEG`, `CANCEL_STALE_SECOND_LEG`, `PAIR_COMPLETED`, `MERGE_ELIGIBLE`, `RISK_LIMIT_BLOCKED`), logged only on change; metrics in `strategy_metrics.hold_first`. Tail release: disabled extension point `hold_first::tail_release_decision` |
+| Resting-bid reprice picks bids only | `reprice_resting_for_market` | 2026-12-10: the order it manages is filtered to `side == Buy`; before, a resting sell on the leg (including an operator `ManualSell`) could be cancelled as "existing bid is at or through the ask" |
 | Paper sell / unwind | `apply_sell_print`; `quote_unwind` | Buy-aggressor through resting ask; **no** LIVE sells |
 | Second-leg timing | `Inventory.first_fill_ts` / `opposite_leg_first_fill_ts`; `stats.second_leg_secs` | Records first opposite-leg fill even when first-leg inventory already existed |
 | Marks | `analytics::mark_inventory` | Mid, executable bid-side, unwind-after-fees; unavailable when books missing — never fabricate PnL |
@@ -195,7 +211,35 @@ UI editable limits: see form in `apps/user/src/app/gdsm/[id]/page.tsx` (subset o
 
 **Regime `Halted` / `Event`:** `Halted` means every book on the tick is stale or invalid (`book_stale_secs`, still 15). One stale book cancels and skips quotes on that market only. The other markets are judged and quoted on their own books. A fresh book on a later tick restores that market without a worker restart. `Event` (a usable book jumped by at least `event_jump`) still pauses new quotes for that tick and cancels only the markets that jumped. Daily loss still cancels the whole book and pauses new quotes. A saved `Halted` regime does not skip fetching a new candidate's book. **DB status `halted`** is not wired from engine regime in the current store layer.
 
+**Quiet but current books (venue-confirmed):** The CLOB `/book` `timestamp` moves only when the book changes. A book that hasn't changed for more than `book_stale_secs` is therefore not proof that the feed is stale. The paper runtime records `MarketSnap::venue_confirmed_ts` from the venue's HTTP `Date` header on each `/book` response. Each market has three engine book states (`engine.rs` `book_active` / `book_quiet_confirmed` / `book_unusable`):
+
+| State | Condition | Behaviour |
+|-------|-----------|-----------|
+| Active | `data_ok` and `now - book_ts <= 15` | Normal quote, reprice, fill |
+| Quiet, confirmed | `data_ok`, book older than 15 s, `venue_confirmed_ts >= book_ts`, and `now - venue_confirmed_ts <= 15` | Resting bids stay and can fill from later SELL prints. No new bids, no reprices, pending replaces wait (`QUIET_BOOK_HOLD` audit). Does not count toward `Halted` |
+| Unusable | Anything else (stale with no evidence, evidence older than the book change or older than 15 s, `data_ok` false) | Unchanged: cancel the market's bids, no quotes, no fills |
+
+The venue clock counts as evidence only when all of these hold:
+
+- both YES and NO responses carry a parseable `Date`;
+- `cf-cache-status` is not `HIT`, `STALE`, `UPDATING` or `REVALIDATED`;
+- `Age` is absent or `0`.
+
+Otherwise `venue_confirmed_ts = 0` (`polymarket/parse.rs` `book_served_at_secs`, `runtime.rs` `venue_confirmation`). The local clock is never used as evidence. `screen_market` freshness, selection admission, the residual stale hold and the 15-second boundary are unchanged. **Residual risk:** the `Date` header is set by the CDN edge for an origin-served response. It shows the venue answered at that time, but it can't rule out a cache inside the origin.
+
 **Operator marks:** `operator_view` reports unrealized PnL from persisted `state.marks` written by `refresh_marks`. `marks_unavailable` is true when a share-bearing position has no complete stored mid or executable bid. An empty book list on the API read does not by itself force the flag. Invested, reserved, and exposure gates do not use that flag.
+
+**Paper fill price (2026-12-10):** a resting order is a maker order and trades at its own limit. A SELL-aggressor print below a resting buy's limit fills it at `order.limit`; a BUY-aggressor print above a resting ask fills it at the ask's limit. The print's own price is kept as `FillRecord.print_price` (absent on older records and on reconciliation / liquidation fills). Fill size rules are unchanged: below the limit `min(remaining, print size left)`, at the limit only what exceeds `queue_ahead`, never across a cancel effective time, never in the placement second, one print never fills more than its size across orders. The pair check on a fill uses the limit. Before this, fills were booked at the print price: 33 recorded buy fills were understated by $25.03 (14.2% of booked cost).
+
+**Tick metadata:** prices are integer multiples of the book's own tick. `engine::valid_tick` accepts a tick in (0, 0.1] whose reciprocal is an integer; anything else (missing = 0, negative, 0.003, 0.5) is invalid. An invalid tick on either leg makes the snapshot unusable (`snap_data_ok`), `Book::valid()` false, `post_only_bid` / `buy_on_tick` None, a Smart replacement decision `CancelForSafety` ("no valid tick metadata"), the adaptive exit ask and the HARD CLOSE sell limit unpriceable. The live runtime treats a `/book` response without `tick_size` as tick 0 (`BookFetch::tick_reported`, `runtime::fetch_to_book`); `parse_order_book` still defaults 0.01 for its other callers. Shading is counted in ticks of the book (`shade_ticks`): Trending one tick, flow and skew `ceil((skew*0.02 + flow)/0.01)` ticks. The old flat $0.01 flow shade was ten ticks on a 0.001 book. Exception: historical replay (§10).
+
+**Unsupported resting orders:** with Smart replacement, a resting buy that has had no proposed quote since `EngineState.no_target_since[order_id]` and whose limit is more than `first_leg_passive_ticks + order_replacement_hysteresis_ticks` ticks below the best bid is confirmed for `order_replacement_confirm_secs` (45 s) and then cancelled (`CancelForSafety`). Inside that band the bid is kept (rule 4). A target that reappears clears the clock; the clock survives restarts and is purged when the order stops resting. A resting passive first leg whose completion path is gone by more than that exit band fails `existing_bid_economics`: it is replaced by a valid proposal or cancelled, never held.
+
+**Unpaired position report:** `positions::refresh` rebuilds `EngineState.unpaired_report` after every step's marks: held / missing leg, shares, average, age since first fill, missing-leg target (`max_second_leg_price` on the tick), best bid / ask, completion cost now (ask) and passive (bid), gap in ticks and the gap at first report (`adverse_move`), mid / executable-bid marks and unrealized P&L (only when the market is purely one-sided), realized, status (`completable_now`, `passive_completion_available`, `waiting_for_missing_side`, `book_unavailable`), seconds to resolution and `approaching_resolution` (≤ `first_leg_horizon_secs`). It never trades.
+
+**Owner-wide exposure:** `store::apply_snaps` takes `pg_advisory_xact_lock(hashtextextended('gdsm_shared_exposure:'||owner, 0))` after the existing lease → account → strategy locks, then reads the owner's other running, non-deleted strategies (inventory, live orders, universe groups extracted in SQL) into `EngineState.shared_exposure` (never persisted). Exposure is unpaired cost plus the reserve of live first-leg buys. In `place_leg_internal`, a new first-leg order is refused with `REJECT_QUOTE_SHARED_EXPOSURE` when sibling + own + this reserve exceeds the outcome cap (checked first) or the event cap; a sibling whose state cannot be parsed also refuses new first legs. "First-leg order" means `is_first_leg` (the predicate that tags `OrderLegRole::FirstLeg`), so both bids of a paired Hybrid/Simultaneous entry are checked; `adds_first_leg_exposure` exempts paired entries from the passive-entry feasibility gate only. Second legs, fills, cancels and merges are never blocked by it. Each strategy keeps its own capital and ledger. `load_shared_exposure` is public for the DB tests in `tests/gdsm_shared_exposure_db.rs` (aggregation, exclusions, fail-closed parse, advisory lock serialisation and rollback, concurrent steps under a cap); run them only where 127.0.0.1:5440 is a disposable server.
+
+**Marked drawdown:** `metrics::EquityCurve` (`EngineState.equity`) samples cash + reserved + marks (mid and executable bid) after every step's `refresh_marks`, only when every share-bearing market has a mark. Once it has a sample, `peak_equity` / `max_drawdown` follow the mid-marked curve; cost-basis equity is used only before the first sample. `operator_view` adds `strategy_metrics` (execution, pairs with cost buckets, unpaired aging, financials; unavailable values are null), `unpaired_positions` and `equity_curve`.
 
 **Settle:** `engine::settle` exists for resolution payout simulation; not part of routine worker tick (backtest/historical paths may use related flows — verify call sites before changing).
 
@@ -212,8 +256,15 @@ the clip.
 
 **First-leg-only entry (branch B)** — `paper_10k` uses passive entry. Permitted when all of:
 1. `assess_passive_first_leg_entry` passes: the limit leaves a positive later
-   `max_second_leg_price`, sits at or below the leg's own best bid, and that bid has
-   `min_depth_usd`. The opposite ask and the opposite bid do **not** have to be inside the cap.
+   `max_second_leg_price`, sits at or below the leg's own best bid, that bid has
+   `min_depth_usd`, **and (2026-12-10) the missing side has a realistic passive completion
+   path**: the opposite best bid, on the opposite book's tick, is at most
+   `first_leg_completion_gap_ticks` (default 0) above `max_second_leg_price(first_avg)`, a
+   post-only completion bid can rest there, and that pair passes `pair_ok`. `first_avg` is the
+   larger of the order limit and any unpaired average already held on that leg, so adding to a
+   held leg is judged too. `passive_first_leg_limit` walks the first-leg price down (at most
+   `first_leg_passive_ticks`, hard max 20, on the leg's own tick grid) to find such a price; if
+   none exists the entry is skipped. The opposite **ask** does not have to be inside the cap.
    Set `first_leg_passive_entry` false to restore the legacy `assess_second_leg_completion` gate
    (opposite ask already inside the cap, with executable ask depth for the clip);
 2. projected unpaired (`market + pending + clip`) ≤ `max_unpaired_per_market_usd` **and**
@@ -226,16 +277,23 @@ Otherwise the quote is refused with an explicit `hybrid_fallback_*` code (branch
 cancel the second-leg bid and does not sell the first leg. At 14 days `capital_review` is set and
 quoting continues. At 30 days the phase is `ResidualReview`: resting buys are cancelled, a
 post-only sell is placed only when it is strictly inside the spread and at or above average cost,
-and matched shares still merge. `max_pair_cost` stays 0.98. Risk ceilings stay $2,000 / $3,000 / 20 markets.
+and matched shares still merge. Under `hold_first` neither 48 hours nor 30 days changes anything:
+the second leg keeps being sought at the touch and nothing is sold. `max_pair_cost` stays 0.98. Risk ceilings (`paper_10k`) are 5 % per market, 5 % per event, 5 % owner-wide per event and 21 % total of the configured bankroll ($500 / $500 / $500 / $2,100 at $10,000), and 20 markets.
 
-**Second-leg cap** — `max_second_leg_price(cfg, avg_filled) = min(user_cap, pair_cap)` where
-`user_cap = max_pair_cost - avg_filled - min_net_edge` and
-`pair_cap = (min(max_pair_cost, 1 - min_net_edge) - const_friction) / (1 + fee_bps/1e4) - avg_filled`.
+**Second-leg cap** — `max_second_leg_price(cfg, avg_filled) =
+(min(max_pair_cost, 1 - min_net_edge) - const_friction) / (1 + fee_bps/1e4) - avg_filled`, the
+largest second leg `pair_ok` accepts. Ceiling and edge are independent tests: 0.98 / 0.01 at zero
+fees gives `0.98 - avg_filled` (edge 0.02 at the cap); a larger edge binds on its own (0.03 →
+0.97). Until 2026-12-10 it also took `min` with `max_pair_cost - avg_filled - min_net_edge`, which
+subtracted the edge twice and made the effective ceiling 0.97; that term is gone for every config.
 It uses the filled-leg **average cost**, never a live resting bid, and it is recomputed on every
 reprice.
 
 **Residual exposure bound** — unpaired cost per market / book / event group is capped by
-`max_unpaired_*_usd`; timeout switches `residual_policy` (never auto-liquidation) and
+`max_unpaired_*_usd` (defaults unchanged: $2,000 / $3,000 / $3,000; proposed owner values $500
+market, $500 event, `shared_event_exposure_usd` $500, $2,100 total are **not** active and need
+owner approval); under `hold_first` the check uses worst-case commitment and exempts a completing
+second leg; timeout switches `residual_policy` (never auto-liquidation) and
 `residual::evaluate` owns unwind sizing (executable bid VWAP, fee, max loss, partial clips).
 
 ## 5. Data architecture
@@ -292,6 +350,32 @@ least `min_reprice_ticks` away, the cooldown elapsed, the rolling `max_reprices_
 not exhausted, `reprice_hysteresis_ticks` is satisfied for direction reversals, and the target pair
 still clears `max_pair_cost`. If the target pair fails `pair_ok`, the order is **cancelled**
 (`REPRICE_PAIR_FAIL`) instead of being repriced upward into a bad pair.
+
+**Smart replacement** (`order_replacement_policy = smart`, `gdsm/replacement.rs::decide`). One
+structured `ReplacementDecision` per resting order per step (`StepReport.replacement_decisions`,
+`gdsm replacement decision` info log, `stats.replacement_outcomes`). Outcomes: `KEEP_EXISTING`,
+`REPLACE_ORDER`, `CANCEL_FOR_SAFETY`, `WAIT_FOR_BETTER_EVIDENCE`, `NO_EXISTING_ORDER`. Order of rules:
+1. Mandatory cancels, unchanged and never delayed: reduce-only heavy leg, target pair fails `pair_ok`,
+   `max_order_age_secs`. Stale/disconnected book, event and daily-loss cancels run earlier in `step`
+   and never consult the replacement layer.
+2. Book without a valid bid/ask, or existing bid at/through the ask → `CANCEL_FOR_SAFETY`.
+3. Existing bid fails its **own** economics (second leg vs inventory cap; passive first leg with no
+   second-leg cap at its limit; else pair check) → replace if a valid proposal exists and the leg's
+   cooldown/cap allow it, else `CANCEL_FOR_SAFETY`.
+4. No proposed price (shading/tick rounding or the passive walk found none) → `KEEP_EXISTING`. This
+   replaced the legacy `REPRICE_NO_TARGET` cancel, the dominant churn source on thin low-priced books.
+5. Proposal not post-only or failing placement economics → `KEEP_EXISTING` (never cancel-and-fail).
+   The strategy's own hold rule (`hold_competitive_bid` / `min_order_life_secs` via
+   `execution::keep_resting_bid`) is honoured → `KEEP_EXISTING`; smart never replaces more eagerly.
+6. Move below the material threshold → `KEEP_EXISTING`; order younger than
+   `order_replacement_min_age_secs` → `WAIT`; reversing the last direction inside the oscillation
+   window needs `material + hysteresis` ticks → `WAIT`; leg reprice cooldown or hourly cap → `WAIT`.
+   A material move not yet observed for `order_replacement_confirm_secs` in the same direction → `WAIT`.
+7. Otherwise `REPLACE_ORDER`: cancel first (`CancelPending`), the new bid is placed only after the
+   cancel is effective and re-passes placement economics. A dropped replace increments
+   `stats.replacements_failed`. The cancel/replace is never treated as atomic.
+Shadow and smart decisions carry `counterfactual` (what the other policy did/would do). The quote
+calculation, queue model, freshness rule and entry filters are not changed by any policy.
 
 ```mermaid
 erDiagram
@@ -380,6 +464,15 @@ cargo test --manifest-path backend/Cargo.toml --lib gdsm::
 # Historical GDSM audit tests (lib, backtest invariants)
 cargo test --manifest-path backend/Cargo.toml --lib historical_backtest::audit
 
+# Hold-First Residual Management (strategy, orders, risk, lifecycle, research replays)
+cargo test --manifest-path backend/Cargo.toml --lib gdsm::engine::hold_first_scenarios
+
+# 2026-12-10 correction scenarios (fill price, ticks, stale orders, scenarios A-H)
+cargo test --manifest-path backend/Cargo.toml --lib gdsm::engine::corrections_scenarios
+
+# Deterministic multi-strategy paper validation (seeded, in memory, prints a JSON summary)
+cargo test --manifest-path backend/Cargo.toml --lib gdsm::engine::corrections_validation -- --ignored --nocapture
+
 # Broader integration (does not include all GDSM unit tests — add gdsm above)
 bash scripts/test-integration.sh
 ```
@@ -407,6 +500,11 @@ bash scripts/test-integration.sh
 | Scanner | Metadata filter; books rechecked each tick |
 | Pre-CLOB shortlist | Quality head plus a 900s rotating slice. Batch size is `selection_max_candidates` (default 25, cap 120). Markets outside that batch are not CLOB-analyzed on that scan. Gamma liquidity is a proxy, not book depth. Full-universe book refresh stays on the paper tick. |
 | Historical backtest | Separate table/runner; shares `gdsm::step` only |
+| Selection scan clock (deliberately unchanged) | `run_strategy_selection_scan` takes `now` before Gamma discovery and before the per-market book and print reads. `evaluate_candidate` / `snap_pre_entry` therefore judge book age, cooldowns and scores against a clock one Gamma pass plus one collection pass (tens of seconds) old. A book can be scored fresh when it is already past 15 s. Admission is still safe because apply-time revalidation and the paper tick use the current wall clock. Correcting it would reject more candidates as stale, quiet markets most of all, since the scan has no venue-confirmation path. Fewer markets would reach Good or Excellent and admission volume would fall. That is an entry-criteria change and needs its own approval and a before/after comparison |
+| Historical replay tick | Captured `book` rows carry no tick size (only `tick_size_change` rows do, and replay does not read them), so `historical_backtest::replay` still prices every replayed book on a 0.01 tick. 0.001-tick markets replay on the wrong grid. Fixing it needs a replay event for tick changes plus market tick metadata in the catalog |
+| Shared tape across strategies | Each strategy's paper fills are matched against the same public prints independently: four strategies can each fill from one print that was only big enough for one of them. Cross-strategy print allocation is not modelled |
+| Owner-wide caps default | `paper_10k` derives the owner-wide event cap as 5 % of the strategy's own bankroll (`exposure_limits_pct`). The outcome cap `shared_outcome_exposure_usd` is not derived: unset, it falls back to `max_unpaired_per_market_usd` (also 5 %). A fixed-dollar config with both unset falls back to its per-strategy caps |
+| Quiet-market stale cancels | Before 2026-12-09 a quiet market went stale after 15 s and its resting bids were cancelled and reposted: 1,068 of 1,556 effective cancels (69%) in a four-hour window on 2026-12-08. A venue-confirmed quiet book now keeps its bids (§4, quiet books). A quiet book with no venue confirmation still cancels |
 
 ---
 
@@ -480,10 +578,74 @@ What GDSM owners must keep in mind:
 
 ---
 
+## 13. Account trading lifecycle (SOFT CLOSE, HARD CLOSE, EMERGENCY STOP, residuals)
+
+The account state (`trading_accounts.trading_control_state`, plus the global kill switch) maps to an
+`AccountControl` that every GDSM step obeys (`engine::step_controlled`):
+
+| Account state | `AccountControl` | GDSM behavior |
+|---|---|---|
+| `normal` | `Run` | unchanged strategy behavior |
+| `soft_close` | `ReduceOnly { complete_second_leg }` | no new entry; every BUY cancelled (honouring `cancel_delay_secs`, fills inside the delay are kept); fills, merges, sells continue; a risk-reducing second leg only when `complete_second_leg` is set, capped at the unpaired size |
+| `kill_switch` / global kill | `Emergency` | no order of any kind, no merge, no sell; resting orders cancelled; never resumes by itself |
+| `hard_close_in_progress` | `Liquidating` | no quoting; `gdsm::liquidation_ops::process_operations` merges or sells |
+
+- Lock order everywhere: lease row `FOR SHARE`, then account `FOR SHARE`, then strategy `FOR UPDATE`.
+- Worker lease (`worker_leases`, TTL 30 s, heartbeat 10 s): `worker_lease::ensure_held` fences every
+  GDSM trading transaction; a worker without the lease places nothing. It takes the lease row
+  `FOR SHARE` and checks `clock_timestamp()`, so a takeover waits for the old holder's open trading
+  transaction and the old holder's next one fails with "does not hold the trading lease"
+  (`tests/worker_lease_race.rs`). Copy-trading transactions are guarded by the loop-level `held()`
+  flag and the pipeline's DB idempotency (`dedup_key`, `exchange_trade_id`), not by `ensure_held`.
+- Worker start: lease → startup reconciliation of every account → only then the trading loops. If the
+  reconciliation itself fails, the worker retries every 5 s and does not trade; an account whose
+  reconciliation errors is marked `failed` (buys blocked), never left at an earlier `ok`.
+- Reconciliation: pre-trade checks every tick, full `control::reconcile_account` on demand and on
+  worker start (`startup_reconcile_all`). A failed reconciliation forces `ReduceOnly { false }` and
+  blocks kill-switch release, SOFT CLOSE release and resume (HTTP 409).
+- Migration 0072 is not re-runnable on its own (plain `CREATE TABLE` / `CREATE POLICY`). Rollback to a
+  pre-0072 image: `docs/deployment/0072_trading_lifecycle_rollback.sql` (exercised by
+  `tests/capture_v2_release_db.rs`); never delete its ledger row without that script.
+- Migration 0071 (`capture_v2_*` tables) is unused: Capture V2 keeps its catalog on disk. It lives
+  outside the release chain in `backend/migrations-capture-v2/` and no startup path applies it
+  (`db::release_migrator`); a database that already recorded it is checksum-checked only. Capture V2
+  is the only recorder and the only replay source (V1 is retired, no fallback). Deploys do not
+  recreate `clob-capture` by default (`RECREATE_CAPTURE=0`). See `docs/deployment/CAPTURE_V2_RELEASE.md`.
+- HARD CLOSE (`hard_close::start_hard_close` → `liquidation_ops::create_items`): requires a fresh
+  stored Liquidation Preview (`liquidation_previews`, 120 s, `preview_id`; stale → 409) and the phrase
+  `CLOSE ALL`. Per item: cancel and verify, merge when `merge_then_sell` is recommended, then aggressive
+  limit SELLs walking the bid depth (`liquidation.rs`, the same valuation as the preview). Idempotency
+  key `hc:{op}:{cid}:{leg}:{attempt}`; 15 s between attempts, 8 attempts per round (`attempt_base`
+  resets the round on operator retry); 5-share minimum (dust). Ends `completed`, `partial` or `failed`
+  (never a false success); unsold remainder becomes a manual residual.
+- Manual residuals (`gdsm::residuals`, `/residuals`, `/residuals/{id}`): every action previewed,
+  confirmed, idempotent (key), audited and attributed; `resolved` only when verified flat; history is
+  never deleted.
+- Position risk alerts (`gdsm::risk`, `ALERT_POLICY = "notify_only"`) never trade.
+- Safe deployment: `POST /api/v1/deployment/prepare` (RUN → SOFT CLOSE, never liquidates), then
+  `GET /api/v1/deployment/readiness`, restart, reconcile. RUN always needs an explicit request.
+- Routes: `trading_lifecycle_http.rs` (control center, reconcile, positions-risk, hard-close
+  operations, deployment, residuals) and `account_control.rs` (state changes, hard-close preview/start).
+- Tests: `gdsm/account_control_tests.rs` (engine), `tests/trading_lifecycle_db.rs`,
+  `tests/worker_lease_fencing.rs`, `tests/trading_lifecycle_api.rs` (ignored), Playwright
+  `e2e/tests/trading-lifecycle.spec.ts` via `scripts/e2e-lifecycle-host.sh` (PAPER, mock exchange).
+
+---
+
 ## Change Log
 
 | Date | Change | Reason |
 |------|--------|--------|
+| 2026-12-10 | Dynamic exposure limits (`exposure_limits_pct`, `gdsm/exposure_limits.rs`): `paper_10k` derives the per-market, per-event, owner-wide per-event and total unpaired caps as 5 % / 5 % / 5 % / 21 % of the configured bankroll (`capital.bankroll`), on every step and universe admission, rounded down to the cent; create/patch store the derived dollars; bankroll ≤ 0 refused on create/start and fails closed in a step; limits shown in `diagnostics.exposure_limits`, `strategy_metrics.exposure_limits`, hold-first `risk_limits` and the UI (derived fields read-only). Stored configs without the field keep fixed dollars. No migration | Owner approved 5 % / 5 % / 5 % / 21 % (= $500 / $500 / $500 / $2,100 at $10,000) and asked that they scale with the bankroll instead of being fixed dollars |
+| 2026-12-10 | Hold-First Residual Management (`hold_first`, `stale_bid_cancel_ticks`; `gdsm/hold_first.rs`; doc `docs/GDSM-HOLD-FIRST-RESIDUAL-MANAGEMENT.md`): hold by default, second leg only at the touch inside the cap, immediate stale-bid cancel, no buy on the held leg, no residual review / unwind / adaptive sell, worst-case commitment exposure with completing second legs exempt, structured decision records and metrics. `paper_10k` turns it on; stored configs stay off (serde default). `max_second_leg_price` no longer subtracts `min_net_edge` twice (all configs; effective ceiling back to 0.98). `reprice_resting_for_market` manages bids only. Unpaired limits unchanged in that change (see the dynamic-limits row above). `EngineState.hold_first` is `serde(default)`; no migration | Owner research: stale completion bids are adversely selected, completing equals selling the held leg, averaging down lost, and stops/time exits underperformed holding. The cap made 0.98 an effective 0.97. A completing second leg could be refused by the unpaired caps it reduces. A resting sell could be cancelled by the bid reprice path |
+| 2026-12-10 | Paper strategy corrections. (1) Maker fills book at the resting order's limit; `FillRecord.print_price` keeps the print. (2) Tick-aware pricing: `valid_tick` / `floor_to_tick`, shading in book ticks, no 0.01 fallback in GDSM pricing, runtime, adaptive exit or HARD CLOSE limit; invalid tick metadata makes a book unusable. (3) A passive first leg (including an add to a held leg) needs a passive completion path inside the cap (`first_leg_completion_gap_ticks`, default 0); filters, ceilings and clip sizes unchanged. (4) Smart replacement cancels a bid with no proposed quote outside the passive band after `order_replacement_confirm_secs` (`no_target_since`). (5) Adaptive `rest_second_leg` decision. (6) `unpaired_report`. (7) Owner-wide event / outcome exposure caps (`shared_*_exposure_usd`). (8) Marked-equity drawdown and `strategy_metrics` in `operator_view`. New `EngineState` fields are `serde(default)`; no migration | 2026-12-10 retrospective: fills booked at print understated cost by $25.03 (14%); a flat $0.01 shade was ten ticks on 0.001 books; first legs were admitted with the missing side far above the cap and never completed; bids with no target rested indefinitely; four strategies stacked the same event; drawdown read 0 because it ignored marks |
+| 2026-12-10 | Adaptive loss-percentage exits (35% optimistic / 55% conservative) removed: a decline alone never sells. A non-SELL adaptive decision withdraws the live adaptive exit ask once (`cancel_adaptive_exit_asks`); residual-review asks keep their own lifecycle | A fixed loss percentage liquidated positions without a position or market risk reason, and HOLD left an earlier exit ask resting |
+| 2026-12-10 | Owner-wide caps also check paired Hybrid/Simultaneous entries (`is_first_leg`, not `adds_first_leg_exposure`) | The DB test showed both bids of a paired entry were counted in the aggregate but never checked, so the live Hybrid strategies' main entry path was uncapped owner-wide |
+| 2026-12-09 | Account trading lifecycle (§13): `AccountControl` per step (Run / ReduceOnly / Emergency / Liquidating), worker lease fencing, two-tier reconciliation, preview-gated GDSM HARD CLOSE with bounded idempotent SELL retries, manual residual workflow, notify-only risk alerts, safe deployment endpoints. Strategy filters, defaults and `unwind_enabled=false` unchanged | SOFT CLOSE / HARD CLOSE / EMERGENCY STOP did not reach GDSM strategies; positions left after a close had no operator workflow |
+| 2026-12-09 | Smart order replacement (`order_replacement_policy`, `gdsm/replacement.rs`): a resting bid is kept unless a move is material in the book's own ticks (spread-scaled), the order is old enough, and a reversal clears hysteresis; a missing proposal keeps a still-valid bid; the proposal is validated before any cancel; safety cancels are unchanged and never delayed. `shadow` records the smart view without acting. Structured decisions in `StepReport.replacement_decisions`, `stats.replacement_outcomes`, `stats.replacements_failed`, `gdsm replacement decision` / `gdsm replacement settings applied` logs | 111 effective cancels for 114 orders (96 s median life). 75 were `REPRICE_NO_TARGET` on low-priced books: the fixed 0.01 shading (10 ticks on a 0.001 book) and the passive walk made the target vanish and reappear, cancelling valid bids that were re-placed a median 159 s later |
+| 2026-12-09 | Market loop reliability. Prints are read concurrently (rate limited, bounded retry) and books last in `POST /books` batches with a `GET /book` fallback, one shared 16-permit venue limit and 8 s timeouts; each market keeps its own observation record and venue clocks (freshness is still judged per market at decision time with the unchanged 15 s rule). `EngineState.last_book_ts` rejects an observation whose venue book clock is older than one already acted on (`BOOK_TS_REGRESSION` note; the market takes the stale-book path). A print in the placement second no longer fills. Gamma pages overlap, retry transient errors with backoff and jitter, detect id gaps, and report completeness; a partial walk is recorded as a `failed` run, never as completed. `gdsm paper tick` / `gdsm order decision` info logs and a `gdsm market decision` debug log trace every decision to its observation | The paper loop took ~209 s for 191 markets with one request at a time, so books were minutes old by the end of the pass and 24 of 32 stale cancels hit books the venue showed current. Gamma bodies of 1–4.5 MB timed out at 20 s, reported as "error decoding response body", and one failed page ended the walk while the scan still read `completed`. A print stamped in the placement second could fill an order placed after it |
+| 2026-12-09 | A quiet book the venue confirmed current within 15 s (uncached `/book` `Date` on both legs, not older than the last book change) keeps its resting bids and still matches later SELL prints. It places no new bids, does no reprices and doesn't count toward `Halted`. A book with no such evidence is stale exactly as before | 69% of effective cancels were quiet-market stale cancels. Each one cancelled and reposted a bid on a book that hadn't changed, losing queue position and creating churn without reducing risk |
+| 2026-12-09 | The paper tick's step clock is read after the per-market book and print reads finish (`CollectedSnaps::collected_at`), not before them. Placement `placed_ts`, cancel effective times and the 15-second book age all use it. The 15-second boundary is unchanged. The selection scan still reads its clock before collection (see §10) | Journal commits trailed placements by a median 20 s (p90 29 s). A cancel became effective before the engine had decided it, so a live 0.33 bid rejected a 0.30 print that arrived inside that gap (one missed 55-share fill in four hours). Prints from before a real placement could count as fills |
 | 2026-12-08 | A stale book cancels and skips quotes on that market only. `Halted` is reserved for a tick where every book is unusable, and for the daily-loss stop. A saved halt does not skip a new candidate's own book. Each candidate decision stores book age, freshness, pair cost, edge, depth, and the reason | One venue book older than 15 seconds set `Halted` and `step` returned before `quote` for every market. `consider_market` also skipped new listings while that flag was saved |
 | 2026-12-08 | Removing one market cancels only that market's resting orders, pending replaces, and reprice keys. `save_locked` rejects a state whose cash identity does not hold. Strategy stop still releases the whole book | Continuous discovery calls market removal while other markets still have open paper orders, and the cash identity was checked only by `debug_assert` |
 | 2026-12-08 | The user removal path uses the per-market release. Repeating it after the market is gone is a no-op. A reserved-cash repair that would break identity is discarded instead of asserted | The user path still cancelled every resting order on the strategy, and a corrupt reserved balance panicked the debug load path |
