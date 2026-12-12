@@ -25,6 +25,7 @@ Install `deploy/pom-capture-supervisor.service`. It starts after Docker, uses `R
 | `CLOB_CAPTURE_HOST_DATA` | Data dir on HDD |
 | `CAPTURE_HDD_CHECK_SCRIPT` | Optional; `scripts/clob-capture-hdd-check.sh` |
 | `CAPTURE_SUPERVISOR_URL` | On API host; e.g. `http://127.0.0.1:9471` |
+| `CAPTURE_SUPERVISOR_HTTP_TIMEOUT_SECS` | On API host; production ≥ **600** (code default 120). `CAPTURE_SUPERVISOR_URL`, `CAPTURE_SUPERVISOR_TOKEN` and this timeout are checked by every production deploy (`scripts/deploy/check-production-env.sh`) |
 
 ## HDD check
 

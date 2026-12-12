@@ -165,12 +165,12 @@ Plus all existing secrets from `.env.production.example` (Postgres, JWT, origins
 
 ### Coolify UI — avoid duplicate backend build
 
-Exact labels vary by Coolify version; configure the **Docker Compose** resource so deploy behaves like **`docker compose up -d --pull missing --no-build`** for backend services:
+Exact labels vary by Coolify version; configure the **Docker Compose** resource so deploy behaves like **`docker compose up -d --pull never --no-build`** for backend services:
 
 1. **Registry:** Settings → Docker Registries — add `ghcr.io` (or your registry); use read-only credentials on the VPS.
 2. **Env:** Paste all `POM_*` from verified `.deploy/backend-image.env` (both config + registry manifest digests).
 3. **Disable compose build for backend** (required for fleet parity — see [Coolify deployment gate](#coolify-deployment-gate)):
-   - **Application → Advanced → Custom Start Command** replacing default compose up with `up -d --no-build --pull missing` (Coolify still injects `-f` / env-files when configured), **or**
+   - **Application → Advanced → Custom Start Command** replacing default compose up with `up -d --no-build --pull never` (Coolify still injects `-f` / env-files when configured), **or**
    - Pre-deploy on server: `docker pull "${POM_REGISTRY_IMAGE}@${POM_REGISTRY_MANIFEST_DIGEST}"` then deploy with custom start using `--no-build`.
 4. **Do not** rely on Coolify “rebuild on git push” alone to refresh capture — capture is outside this compose file ([CLOB capture](#capture-host)).
 5. **Admin / user** images still build from `docker/admin.Dockerfile` and `docker/user.Dockerfile` unless you adopt the same registry pattern for frontends later.
@@ -195,7 +195,7 @@ docker pull --platform "${POM_PULL_PLATFORM:-linux/amd64}" \
   "${POM_REGISTRY_IMAGE}@${POM_REGISTRY_MANIFEST_DIGEST}"
 docker tag "${POM_REGISTRY_IMAGE}@${POM_REGISTRY_MANIFEST_DIGEST}" "$POM_BACKEND_IMAGE"
 
-docker compose -f docker-compose.prod.yml up -d --no-build --pull missing
+docker compose -f docker-compose.prod.yml up -d --no-deps --no-build --pull never migrate api worker historical-replay-worker
 ./scripts/deploy/verify-backend-fleet-digest.sh /path/to/backend-image.env
 ```
 
@@ -205,13 +205,15 @@ docker compose -f docker-compose.prod.yml up -d --no-build --pull missing
 
 ## Coolify deployment gate
 
-**Repository fact:** `docker-compose.prod.yml` defines **`build:`** on `migrate`, `api`, `worker`, **and** `admin`, `user`. Coolify’s Git **Docker Compose** application ([docs](https://coolify.io/docs/knowledge-base/docker/compose)) parses compose and, on default deploy, runs compose **build/up** for every service with a `build` stanza. Coolify also injects build-args for services that declare `build:`.
+**Update (2026-12-12):** backend services no longer declare `build:` and set `pull_policy: never`; the table below is kept for history. Current rules: [RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md) §6.
+
+**Historical repository fact:** `docker-compose.prod.yml` defined **`build:`** on `migrate`, `api`, `worker`, **and** `admin`, `user`. Coolify’s Git **Docker Compose** application ([docs](https://coolify.io/docs/knowledge-base/docker/compose)) parses compose and, on default deploy, runs compose **build/up** for every service with a `build` stanza. Coolify also injects build-args for services that declare `build:`.
 
 | Question | Answer |
 |----------|--------|
 | Can Coolify deploy a **prebuilt** backend without rebuilding it? | **Only with operator configuration** — default behavior is **not** guaranteed to skip backend build. |
 | Does Coolify always run `docker compose build` before up? | **Effectively yes** on default pipeline when `build:` is present (unless overridden). |
-| How to skip backend rebuild? | **Custom Start Command**: e.g. `up -d --no-build --pull missing` (verify in deployment logs). Pre-pull `POM_REGISTRY_IMAGE@POM_REGISTRY_MANIFEST_DIGEST` on the server. |
+| How to skip backend rebuild? | **Custom Start Command**: e.g. `up -d --no-build --pull never` (verify in deployment logs). Pre-pull `POM_REGISTRY_IMAGE@POM_REGISTRY_MANIFEST_DIGEST` on the server. |
 | Can frontends still auto-build? | **Yes** — `admin` and `user` keep `build:`; `--no-build` skips **all** builds, so either pre-push frontends too or use a future compose split. **Practical today:** first unified-backend release: pre-pull backend only + `--no-build`; allow Coolify to build admin/user from Git on the same deploy (they do not affect capture digest). |
 | One backend digest for migrate/api/worker? | Guaranteed when all three use the same `POM_BACKEND_IMAGE` **and** the same pulled image is used (`--no-build` + image present). Compose anchor `x-pom-backend` already enforces one `image:` reference. |
 
@@ -220,7 +222,7 @@ docker compose -f docker-compose.prod.yml up -d --no-build --pull missing
 1. Build host publishes backend; record `POM_REGISTRY_MANIFEST_DIGEST` + `POM_BACKEND_IMAGE_CONFIG_DIGEST`.
 2. Coolify → Docker Registry (read-only).
 3. Coolify env: full `POM_*` + existing secrets.
-4. **Custom Start Command** (Advanced): `up -d --no-build --pull missing` — confirm in logs that migrate/api/worker did **not** rebuild.
+4. **Custom Start Command** (Advanced): `up -d --no-build --pull never` — confirm in logs that migrate/api/worker did **not** rebuild.
 5. If backend build still appears in logs, **stop** and fix command before production traffic.
 
 **Gate:** do **not** approve production deploy until a **dry-run** Coolify deployment log shows backend services starting from the registry-pulled image without a Dockerfile build step for `docker/backend.Dockerfile`.
@@ -323,6 +325,8 @@ curl -s -H "Authorization: Bearer $CAPTURE_SUPERVISOR_TOKEN" http://127.0.0.1:94
 Store `SNAP/` off-host. Confirm you can **pull or load** the recorded digests before deploying.
 
 ### Rollback procedure
+
+Preferred: dispatch `production-deploy.yml` with the older `release_run_id` and its full SHA; the cutover pulls the older release by its manifest digest after the same preflight. Schema rules and steps: [RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md) §4. The manual procedure below is the fallback.
 
 Modern compose **requires** `POM_BACKEND_IMAGE` (no silent return to `pom-market-api:prod`). Roll back by **pinning the previous verified digest**, not by removing env vars.
 

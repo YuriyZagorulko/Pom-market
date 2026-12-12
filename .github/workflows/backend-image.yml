@@ -1,10 +1,12 @@
-# Build and verify unified pom-market-backend image (linux/amd64).
+# Build and verify unified pom-market-backend image (linux/amd64), then publish it to GHCR.
+# This workflow never deploys: production deploy is the separate, manually dispatched
+# production-deploy.yml, which takes a published run id plus the confirmed commit SHA.
 # Release source = workflow ref (main HEAD). Optional git_ref → build-src/ only for divergent builds.
 # CI builds exclusively via docker/backend.Dockerfile (Rust compile in bookworm build stage).
 name: Backend image
 
 on:
-  # Every push to main runs qualify (+ publish/deploy when enabled). Do not add path
+  # Every push to main runs qualify + publish (never deploy). Do not add path
   # filters here — production-relevant changes must not skip the release pipeline.
   push:
     branches: [main]
@@ -15,7 +17,11 @@ on:
       - "docker/backend.Dockerfile"
       - "docker/backend-prebuilt.Dockerfile"
       - "scripts/deploy/**"
+      - "scripts/ci/**"
+      - "docker-compose.prod.yml"
+      - "docker-compose.capture.yml"
       - ".github/workflows/backend-image.yml"
+      - ".github/workflows/production-deploy.yml"
   workflow_dispatch:
     inputs:
       git_ref:
@@ -365,7 +371,26 @@ jobs:
           docker image inspect "${POM_BACKEND_IMAGE}" >/dev/null
           bash scripts/deploy/push-backend-image.sh
           bash scripts/deploy/generate-release-manifest.sh
-          bash scripts/deploy/verify-release-manifest.sh
+          REQUIRE_PUBLISHED=1 bash scripts/deploy/verify-release-manifest.sh
+
+      - name: Published release summary
+        run: |
+          set -euo pipefail
+          source .deploy/backend-image.env
+          {
+            echo "### Published backend release (not deployed)"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| git sha | \`${POM_GIT_SHA_FULL}\` |"
+            echo "| image tag | \`${POM_BACKEND_IMAGE}\` |"
+            echo "| registry manifest digest (pull) | \`${POM_REGISTRY_MANIFEST_DIGEST}\` |"
+            echo "| image config digest (fleet) | \`${POM_BACKEND_IMAGE_CONFIG_DIGEST}\` |"
+            echo "| build time | \`${POM_BUILD_TIME:-}\` |"
+            echo "| release run id | \`${GITHUB_RUN_ID}\` |"
+            echo ""
+            echo "Deploy: run **Production deploy** with release_run_id=${GITHUB_RUN_ID} and confirm_git_sha=${POM_GIT_SHA_FULL}."
+          } >>"$GITHUB_STEP_SUMMARY"
 
       - name: Upload published manifest
         uses: actions/upload-artifact@v4
@@ -376,73 +401,6 @@ jobs:
             .deploy/release-manifest.json
           retention-days: 365
 
-  deploy-production:
-    name: Deploy production
-    needs: publish-registry
-    concurrency:
-      group: pom-market-production-deploy
-      cancel-in-progress: false
-    if: >
-      needs.publish-registry.result == 'success'
-      && vars.PRODUCTION_DEPLOY_ENABLED == 'true'
-      && (
-        (github.event_name == 'push' && github.ref == 'refs/heads/main')
-        || (
-          github.event_name == 'workflow_dispatch'
-          && github.event.inputs.publish_registry == 'true'
-          && github.event.inputs.publish_only != 'true'
-        )
-      )
-    runs-on: ubuntu-latest
-    # SSH secrets must be Environment secrets on production-deploy.
-    # Empty environment secrets override repository secrets and fail diagnose-ci-ssh-inputs.
-    environment: production-deploy
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - name: Checkout deploy scripts
-        uses: actions/checkout@v4
-        with:
-          sparse-checkout: |
-            scripts/deploy
-
-      - name: Download published release
-        uses: actions/download-artifact@v4
-        with:
-          name: pom-backend-release-published-${{ github.run_id }}
-          path: .deploy
-
-      - name: Verify manifest before deploy
-        run: bash scripts/deploy/verify-release-manifest.sh
-
-      - name: Diagnose SSH deploy inputs
-        env:
-          PRODUCTION_SSH_HOST: ${{ secrets.PRODUCTION_SSH_HOST || vars.PRODUCTION_SSH_HOST }}
-          PRODUCTION_SSH_USER: ${{ secrets.PRODUCTION_SSH_USER || vars.PRODUCTION_SSH_USER }}
-          PRODUCTION_SSH_PRIVATE_KEY: ${{ secrets.PRODUCTION_SSH_PRIVATE_KEY }}
-          PRODUCTION_SSH_PORT: ${{ secrets.PRODUCTION_SSH_PORT || vars.PRODUCTION_SSH_PORT }}
-          PRODUCTION_DEPLOY_ROOT: ${{ secrets.PRODUCTION_DEPLOY_ROOT || vars.PRODUCTION_DEPLOY_ROOT }}
-          COOLIFY_DEPLOY_WEBHOOK_URL: ${{ secrets.COOLIFY_DEPLOY_WEBHOOK_URL }}
-        run: bash scripts/deploy/diagnose-ci-ssh-inputs.sh
-
-      - name: Deploy over SSH
-        env:
-          PRODUCTION_SSH_HOST: ${{ secrets.PRODUCTION_SSH_HOST || vars.PRODUCTION_SSH_HOST }}
-          PRODUCTION_SSH_USER: ${{ secrets.PRODUCTION_SSH_USER || vars.PRODUCTION_SSH_USER }}
-          PRODUCTION_SSH_PRIVATE_KEY: ${{ secrets.PRODUCTION_SSH_PRIVATE_KEY }}
-          PRODUCTION_SSH_PORT: ${{ secrets.PRODUCTION_SSH_PORT || vars.PRODUCTION_SSH_PORT }}
-          PRODUCTION_DEPLOY_ROOT: ${{ secrets.PRODUCTION_DEPLOY_ROOT || vars.PRODUCTION_DEPLOY_ROOT }}
-          COOLIFY_DEPLOY_WEBHOOK_URL: ${{ secrets.COOLIFY_DEPLOY_WEBHOOK_URL }}
-          # Capture is recreated only when an approved capture release sets this to 1.
-          RECREATE_CAPTURE: ${{ vars.PRODUCTION_RECREATE_CAPTURE || '0' }}
-        run: bash scripts/deploy/ci-ssh-production-deploy.sh
-
-      - name: Deployment gate summary
-        run: |
-          set -euo pipefail
-          source .deploy/backend-image.env
-          echo "deploy_gate=success"
-          echo "git_sha=${POM_GIT_SHA_FULL}"
-          echo "config_digest=${POM_BACKEND_IMAGE_CONFIG_DIGEST}"
-          echo "registry_manifest=${POM_REGISTRY_MANIFEST_DIGEST}"
+  # Production deploy is NOT part of this workflow. Publishing an image never authorizes a
+  # deploy: run .github/workflows/production-deploy.yml (workflow_dispatch) with this run's id
+  # and the release's full commit SHA. See docs/deployment/REGISTRY_AND_CI.md.

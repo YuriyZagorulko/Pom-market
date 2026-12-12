@@ -55,7 +55,7 @@ flowchart TD
   build[qualified-build]
   gdsm[gdsm-db-validation]
   pub[publish-registry]
-  deploy[deploy-production]
+  deploy["production-deploy.yml (manual dispatch)"]
   resolve --> detect
   resolve --> build
   detect --> gdsm
@@ -111,4 +111,4 @@ CARGO_TARGET_DIR=/tmp/pom-gdsm-ci-target bash scripts/test-gdsm-selection-db.sh
 |-------|---------|
 | Red GDSM in Backend image | Do not treat release as GDSM-validated |
 | Green publish | Image at `ghcr.io/yuriyzagorulko/pom-market-backend:<short-sha>` + config digest in manifest |
-| Deploy job | Production cutover — may be skipped when `PRODUCTION_DEPLOY_ENABLED` is false |
+| Deploy | Separate manual workflow `production-deploy.yml` (release run id + confirmed SHA); a publish never deploys — see [RELEASE_AND_DEPLOY.md](../deployment/RELEASE_AND_DEPLOY.md) |

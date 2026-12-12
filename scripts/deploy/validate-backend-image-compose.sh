@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Ensure api, worker, migrate (prod) and clob-capture (capture compose) reference the same backend image.
+# Ensure migrate, api, worker, historical-replay-worker (prod) and clob-capture (capture compose)
+# reference the same backend image, and that none of them can build or pull on its own
+# (no build:, pull_policy never), so Coolify or `docker compose up` never makes another image.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -47,6 +49,7 @@ required = {
     "prod_migrate": ("main", "migrate"),
     "prod_api": ("main", "api"),
     "prod_worker": ("main", "worker"),
+    "prod_replay": ("main", "historical-replay-worker"),
     "capture_clob": ("cap", "clob-capture"),
 }
 
@@ -57,6 +60,15 @@ for key, (doc_key, svc) in required.items():
     if not img:
         raise SystemExit(f"validate-backend-image-compose: missing image on {svc} ({doc_key})")
     refs[key] = img
+    svc_doc = (docs[doc_key].get("services") or {}).get(svc) or {}
+    if "build" in svc_doc:
+        raise SystemExit(
+            f"validate-backend-image-compose: {svc} ({doc_key}) declares build:; the backend image comes only from CI"
+        )
+    if svc_doc.get("pull_policy") != "never":
+        raise SystemExit(
+            f"validate-backend-image-compose: {svc} ({doc_key}) pull_policy must be never, got {svc_doc.get('pull_policy')!r}"
+        )
 
 unique = set(refs.values())
 if len(unique) != 1:

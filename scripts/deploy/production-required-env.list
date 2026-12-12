@@ -1,0 +1,32 @@
+# Production backend env inventory: names and rules only, never values.
+# Checked by scripts/deploy/check-production-env.sh against the env file the backend
+# containers are created from (Coolify application .env, or the repo .env).
+#
+# Format: NAME RULE [ARG]
+#   required      must be present and non-empty
+#   min N         must be an integer >= N
+#   release       written by the deploy from the release (backend-image.env); checked only
+#                 with --with-release (after the merge, or on a running host)
+#
+# Database roles (backend/src/config.rs required()) and the postgres service
+MIGRATION_DATABASE_URL required
+APP_DATABASE_URL required
+WORKER_DATABASE_URL required
+POSTGRES_PASSWORD required
+# Auth and encryption (config.rs required())
+JWT_SECRET required
+ENCRYPTION_MASTER_KEY required
+# Capture controls in the API (historical_data/supervisor_client.rs): without URL and
+# TOKEN the API reports capture as "not configured"; capture start/stop/recreate calls
+# take minutes, so the HTTP timeout must be at least 600 s (code default 120).
+CAPTURE_SUPERVISOR_URL required
+CAPTURE_SUPERVISOR_TOKEN required
+CAPTURE_SUPERVISOR_HTTP_TIMEOUT_SECS min 600
+# Release identity (scripts/deploy/push-backend-image.sh → backend-image.env)
+POM_BACKEND_IMAGE release
+POM_BACKEND_IMAGE_CONFIG_DIGEST release
+POM_BACKEND_IMAGE_DIGEST release
+POM_REGISTRY_IMAGE release
+POM_REGISTRY_MANIFEST_DIGEST release
+POM_GIT_SHA release
+POM_GIT_SHA_FULL release

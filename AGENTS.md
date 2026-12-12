@@ -86,7 +86,7 @@ Before any change touching `backend/src/clob_capture/`, `capture_supervisor/`, `
 - **Do not commit or push** unless the user explicitly requests it.
 - Before any authorized push to `main`: fetch `origin`, integrate safely (no force push / no `reset --hard`), run relevant tests — see **pom-market** skill.
 - Production releases use immutable `POM_*` digests from CI; never `latest` / `prod` tags as truth.
-- **Do not** run production SSH cutover, Coolify production changes, host reboot tests, or capture-HDD operations unless the user explicitly asks; the **target** system still deploys from `main` via GitHub Actions when `PRODUCTION_DEPLOY_ENABLED` is set.
+- **Do not** run production SSH cutover, Coolify production changes, host reboot tests, or capture-HDD operations unless the user explicitly asks; the **target** system still deploys from `main` via GitHub Actions only when an operator dispatches `production-deploy.yml` (gated by `PRODUCTION_MANUAL_DEPLOY_ENABLED` and the `production-deploy` environment); a push never deploys.
 
 ## Local dev: login 500 / API down
 

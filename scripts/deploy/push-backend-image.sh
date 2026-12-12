@@ -43,11 +43,81 @@ fi
 REMOTE_REF="${REGISTRY_IMAGE}:${IMAGE_TAG}"
 PULL_PLATFORM="${PULL_PLATFORM:-linux/amd64}"
 
+# Config digest of an existing registry tag for PULL_PLATFORM. Prints nothing when the tag
+# does not exist; exits non-zero when the registry cannot be read (fail closed, never assume
+# "absent" on an auth or network error).
+remote_tag_config_digest() {
+  local ref="$1" raw err rc
+  err="$(mktemp)"
+  set +e
+  raw="$(docker buildx imagetools inspect "$ref" --raw 2>"$err")"
+  rc=$?
+  set -e
+  if (( rc != 0 )); then
+    if grep -qiE 'not found|manifest unknown|MANIFEST_UNKNOWN|name unknown|NAME_UNKNOWN' "$err"; then
+      rm -f "$err"
+      return 0
+    fi
+    sed 's/^/push-backend-image: registry: /' "$err" >&2
+    rm -f "$err"
+    return 1
+  fi
+  rm -f "$err"
+  local child
+  child="$(printf '%s' "$raw" | PULL_PLATFORM="$PULL_PLATFORM" python3 -c '
+import json, os, sys
+m = json.load(sys.stdin)
+media = (m.get("mediaType") or "").lower()
+if "index" in media or "manifest.list" in media or m.get("manifests"):
+    os_name, _, arch = os.environ["PULL_PLATFORM"].partition("/")
+    for ent in m.get("manifests") or []:
+        p = ent.get("platform") or {}
+        if p.get("os") == os_name and p.get("architecture") == arch:
+            print("child " + ent["digest"])
+            break
+    else:
+        sys.exit("existing tag has no " + os.environ["PULL_PLATFORM"] + " manifest")
+else:
+    cfg = (m.get("config") or {}).get("digest", "")
+    if not cfg.startswith("sha256:"):
+        sys.exit("existing tag manifest has no config digest")
+    print("config " + cfg)
+')" || return 1
+  case "$child" in
+    config\ *) printf '%s\n' "${child#config }" ;;
+    child\ *)
+      docker buildx imagetools inspect "${ref%:*}@${child#child }" --raw | python3 -c '
+import json, sys
+cfg = (json.load(sys.stdin).get("config") or {}).get("digest", "")
+if not cfg.startswith("sha256:"):
+    sys.exit("existing platform manifest has no config digest")
+print(cfg)
+' ;;
+    *) return 1 ;;
+  esac
+}
+
+# Tag immutability: <registry>:<sha_short> names exactly one image config. Re-publishing the
+# same content is idempotent; publishing different content under an existing tag is refused
+# (a rebuild of the same commit is not byte-identical — republish the original artifact with
+# workflow_dispatch publish_only + prior_run_id instead).
+command -v docker >/dev/null && docker buildx version >/dev/null 2>&1 \
+  || fail "docker buildx is required to check tag immutability"
+EXISTING_CONFIG="$(remote_tag_config_digest "$REMOTE_REF")" \
+  || fail "cannot read ${REMOTE_REF} from the registry; refusing to publish without the immutability check"
+if [[ -n "$EXISTING_CONFIG" && "$EXISTING_CONFIG" != "$BUILT_CONFIG" && "$EXISTING_CONFIG" != "$LOCAL_CONFIG" ]]; then
+  fail "tag ${REMOTE_REF} already exists with config ${EXISTING_CONFIG} != this build ${BUILT_CONFIG}; tags are immutable"
+fi
+
 echo "push-backend-image: tag ${LOCAL_REF} -> ${REMOTE_REF}"
 docker tag "$LOCAL_REF" "$REMOTE_REF"
 
-echo "push-backend-image: push ${REMOTE_REF}"
-docker push "$REMOTE_REF"
+if [[ -n "$EXISTING_CONFIG" ]]; then
+  echo "push-backend-image: ${REMOTE_REF} already holds config ${EXISTING_CONFIG}; skipping push (idempotent)"
+else
+  echo "push-backend-image: push ${REMOTE_REF}"
+  docker push "$REMOTE_REF"
+fi
 
 # Registry manifest digest for `docker pull repo@sha256:…` (platform manifest when index exists).
 REGISTRY_MANIFEST_DIGEST=""

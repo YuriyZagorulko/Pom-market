@@ -7729,27 +7729,11 @@ fn place_leg_internal(
         );
         return;
     }
-    let already_here = state
-        .markets
-        .get(&snap.condition_id)
-        .is_some_and(|m| m.yes_shares > zero() || m.no_shares > zero())
-        || state
-            .orders
-            .iter()
-            .any(|o| o.live() && o.condition_id == snap.condition_id);
+    // One slot definition for the engine, the universe check and discovery admission
+    // (`gdsm::slots`, 2026-12-12): closed/resolved markets and dust residuals take no slot.
+    let already_here = super::slots::occupies_slot(state, &snap.condition_id);
     if cfg.max_concurrent_markets > 0 && !already_here {
-        let active = state
-            .markets
-            .iter()
-            .filter(|(id, m)| {
-                m.yes_shares > zero()
-                    || m.no_shares > zero()
-                    || state
-                        .orders
-                        .iter()
-                        .any(|o| o.live() && o.condition_id == **id)
-            })
-            .count();
+        let active = super::slots::occupied_count(state);
         if active >= cfg.max_concurrent_markets as usize {
             place_reject(
                 state,

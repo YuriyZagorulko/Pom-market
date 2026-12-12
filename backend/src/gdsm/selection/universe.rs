@@ -68,17 +68,11 @@ fn check_universe_add_inner(
         };
     }
 
-    let already_here = state
-        .markets
-        .get(&market.condition_id)
-        .is_some_and(|m| m.yes_shares > Decimal::ZERO || m.no_shares > Decimal::ZERO)
-        || state
-            .orders
-            .iter()
-            .any(|o| o.live() && o.condition_id == market.condition_id);
+    // Same slot definition as the engine (`gdsm::slots`).
+    let already_here = crate::gdsm::slots::occupies_slot(state, &market.condition_id);
 
     if cfg.max_concurrent_markets > 0 && !already_here {
-        let active = active_market_count(state);
+        let active = crate::gdsm::slots::occupied_count(state);
         if active >= cfg.max_concurrent_markets as usize {
             reason_codes.push(codes::UNIVERSE_MAX_CONCURRENT.into());
             explanations.push(format!(
@@ -156,18 +150,6 @@ pub fn check_universe_remove_safe(
     }
 }
 
-fn active_market_count(state: &EngineState) -> usize {
-    let mut ids = std::collections::BTreeSet::new();
-    for (id, m) in &state.markets {
-        if m.yes_shares > Decimal::ZERO || m.no_shares > Decimal::ZERO {
-            ids.insert(id.clone());
-        }
-    }
-    for o in state.orders.iter().filter(|o| o.live()) {
-        ids.insert(o.condition_id.clone());
-    }
-    ids.len()
-}
 
 #[cfg(test)]
 mod tests {

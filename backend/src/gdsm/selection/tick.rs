@@ -92,17 +92,26 @@ async fn tick_strategy_selection(
         // this scan counts the universe, so the walk below can admit a replacement.
         let closure = super::closure_sweep::run(pool, client, strategy_id, run_id).await?;
         let (cfg, persisted) = store::load_selection_context_worker(pool, strategy_id).await?;
+        // Slot accounting (`gdsm::slots`, 2026-12-12): admission compares the slots that are
+        // really taken, plus reserved fresh entries, with the cap; not the universe length.
+        let rotation_state = store::load_rotation_state(pool, strategy_id).await?;
+        let slot_usage_start = crate::gdsm::slots::slot_usage(
+            &persisted.engine,
+            persisted.universe.iter().map(|m| m.condition_id.as_str()),
+            &rotation_state.admitted_at,
+            Utc::now().timestamp(),
+        );
         let progress = Arc::new(tokio::sync::Mutex::new(ScanProgress::from_loaded(
             &persisted.universe,
+            slot_usage_start.used(),
             cfg.selection_auto_max_adds_per_scan,
             cfg.max_concurrent_markets,
         )));
         progress.lock().await.closed_markets =
             persisted.engine.closed_markets.keys().cloned().collect();
-        if cfg.market_rotation.enabled {
-            let rotation = store::load_rotation_state(pool, strategy_id).await?;
-            progress.lock().await.rotation_cooldown = rotation.cooldown_until;
-        }
+        // Cooldowns come from rotation and from idle-slot release; both are honoured whether or
+        // not rotation itself is enabled.
+        progress.lock().await.rotation_cooldown = rotation_state.cooldown_until.clone();
         let admit_partial = cfg.admit_first_leg_on_partial_tape;
         let context_cache = Arc::new(store::SelectionContextCache::default());
         let scan = scan_gamma_detail_with(gamma_host, &cfg, {
@@ -188,6 +197,13 @@ async fn tick_strategy_selection(
         } else {
             json!({ "enabled": false })
         };
+        let idle_release = match super::idle_release::run(pool, strategy_id, run_id, &cfg).await {
+            Ok(stats) => stats,
+            Err(err) => {
+                tracing::warn!(strategy = %strategy_id, error = %err, "gdsm idle slot release failed");
+                json!({ "error": err })
+            }
+        };
         let removes_executed = plan.removes.iter().filter(|r| r.execute).count();
         let milestone = admission_milestone(
             &persisted,
@@ -212,6 +228,13 @@ async fn tick_strategy_selection(
             "gamma": scan.health,
             "rotation": rotation,
             "closure": closure,
+            "slots_at_start": {
+                "cap": cfg.max_concurrent_markets,
+                "used": slot_usage_start.used(),
+                "free": slot_usage_start.free(cfg.max_concurrent_markets),
+                "usage": slot_usage_start,
+            },
+            "idle_release": idle_release,
             "context_loads": context_loads,
             "context_reuses": context_reuses,
         });
@@ -495,10 +518,12 @@ struct ScanProgress {
 impl ScanProgress {
     fn from_loaded(
         universe: &[ListedMarket],
+        slots_used: usize,
         max_adds: u32,
         max_concurrent: u32,
     ) -> Self {
-        let mut state = AdmissionState::new(universe.len(), max_adds, max_concurrent);
+        let mut state =
+            AdmissionState::with_slots(universe.len(), slots_used, max_adds, max_concurrent);
         for market in universe {
             state.claimed.insert(market.condition_id.clone());
         }
@@ -721,7 +746,7 @@ async fn consider_market(
         .await;
         return;
     }
-    if cfg.market_rotation.enabled {
+    {
         let until = progress
             .lock()
             .await

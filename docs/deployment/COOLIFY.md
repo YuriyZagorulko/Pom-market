@@ -65,7 +65,7 @@ Optional host overrides (Coolify env UI): `CLOB_CAPTURE_HOST_DATA`, `CLOB_CAPTUR
 
 **Primary runbook:** [BACKEND_IMAGE.md](BACKEND_IMAGE.md) — build once, push by **Git SHA tag**, verify registry via **config digest match after pull**, pin pulls with **`POM_REGISTRY_MANIFEST_DIGEST`**.
 
-**Coolify gate (read before deploy):** `docker-compose.prod.yml` has `build:` on backend **and** frontends. Default Coolify Compose deploy **will build** those services unless you set **Advanced → Custom Start Command** to `up -d --no-build --pull missing` and pre-pull the backend image. See BACKEND_IMAGE.md § *Coolify deployment gate*. A dry-run deploy log must show **no** `docker/backend.Dockerfile` build for migrate/api/worker.
+**Coolify gate (read before deploy):** backend services in `docker-compose.prod.yml` (migrate, api, worker, historical-replay-worker) have **no `build:`** and `pull_policy: never`, so Coolify cannot build or pull a backend image; only the frontends (admin, user) still build. Production backend services are recreated only by the GitHub Actions cutover ([RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md)); do not use Coolify Deploy/Redeploy or Git auto-deploy for them.
 
 | Setting | Action |
 |---------|--------|
@@ -178,7 +178,7 @@ Follow **[BACKEND_IMAGE.md](BACKEND_IMAGE.md) § Pre-deploy rollback baseline** 
 ```bash
 POSTGRES_PASSWORD=test docker compose -f docker-compose.prod.yml config
 COMPOSE_FILE=docker-compose.prod.yml bash scripts/deploy/validate.sh
-docker compose -f docker-compose.prod.yml build
+docker compose -f docker-compose.prod.yml build admin user   # backend image comes only from CI
 # Optional loopback ports:
 docker compose -f docker-compose.prod.yml -f docker-compose.prod-local-ports.yml up -d
 ```

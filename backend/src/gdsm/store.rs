@@ -2021,6 +2021,52 @@ pub async fn remove_closed_market_worker(
     Ok(())
 }
 
+/// Removes an idle universe entry (2026-12-12, `gdsm::slots`). Rechecked under the row lock:
+/// the strategy runs in automatic selection, the market is on it, holds nothing at all
+/// (`slots::is_empty_entry`: no shares including dust, no hold-first or unpaired record, no live
+/// order, no replace, not closed, not draining) and has been idle for the release grace measured
+/// from `admitted_at` and its last activity. Inventory history, fills, merges and the journal
+/// are kept; only the universe entry goes. A market already gone is an error and changes nothing.
+pub async fn remove_idle_market_worker(
+    pool: &PgPool,
+    id: Uuid,
+    condition_id: &str,
+    admitted_at: Option<i64>,
+    now: i64,
+) -> Result<(), String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let owner = lock_owner(&mut tx, id).await?;
+    let (status, _, _, cfg, mut persisted) = lock_parts(&mut tx, id).await?;
+    if cfg.selection_mode != super::engine::SelectionMode::Automatic {
+        return Err("selection mode is not automatic".into());
+    }
+    if !persisted
+        .universe
+        .iter()
+        .any(|m| m.condition_id == condition_id)
+    {
+        return Err("market not on this strategy".into());
+    }
+    if !super::slots::idle_release_due(&persisted.engine, condition_id, admitted_at, now) {
+        return Err("market is not an idle empty entry past its grace".into());
+    }
+    let safe = super::selection::check_universe_remove_safe(condition_id, &persisted.engine);
+    if !safe.safe_to_remove {
+        return Err(format!(
+            "idle market not safe to remove: {}",
+            safe.reason_codes.join(",")
+        ));
+    }
+    persisted
+        .universe
+        .retain(|m| m.condition_id != condition_id);
+    save_locked(&mut tx, owner, id, &persisted, &status).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Market rotation state (F3) from `selection_lifecycle.rotation`.
 pub async fn load_rotation_state(
     pool: &PgPool,

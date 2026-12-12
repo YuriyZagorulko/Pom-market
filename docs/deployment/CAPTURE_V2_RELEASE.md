@@ -62,7 +62,7 @@ It reads only `CAPTURE_V2_MAX_BYTES` and `POM_BACKEND_IMAGE` from the env file. 
 ### To activate
 
 1. Confirm the four prerequisites and a clean preflight.
-2. Recreate capture through the existing pipeline. Set the repository variable `PRODUCTION_RECREATE_CAPTURE=1`, run `backend-image.yml` by `workflow_dispatch` for the released commit with `publish_registry=true`, then set the variable back to `0`. That run also recreates migrate, api and worker on the same image, so the production paper worker restarts once. It resumes from PostgreSQL through the worker lease and startup reconciliation. Alternatively, let the capture supervisor start the container on its next supervised start.
+2. Recreate capture through the existing pipeline. Dispatch `production-deploy.yml` for the published release with `recreate_capture=true` (see [RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md)). The host cutover env file cannot turn capture recreation on. That run also recreates migrate, api and worker on the same image, so the production paper worker restarts once. It resumes from PostgreSQL through the worker lease and startup reconciliation. Alternatively, let the capture supervisor start the container on its next supervised start.
 3. Check the supervisor `/status`. Then check `<capture dir>/v2/status.json`. Its `phase` must not be `failed`, `disk_full` or `ingest_error`, and `last_durable_seq` must keep rising over several minutes.
 4. Run the preflight again. The image line must now read "runs the release image".
 

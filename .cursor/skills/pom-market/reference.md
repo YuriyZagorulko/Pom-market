@@ -19,8 +19,9 @@ git push origin main:main
 
 ```text
 push main → backend-image.yml
-  → qualified-build → publish-registry → deploy-production (if PRODUCTION_DEPLOY_ENABLED)
-  → ci-ssh-production-deploy.sh (per-run staging + flock)
+  → qualified-build → publish-registry   (never deploys)
+operator → production-deploy.yml (workflow_dispatch: release_run_id + confirm_git_sha)
+  → verify-deploy-authorization.sh → ci-ssh-production-deploy.sh (per-run staging + flock)
   → production-deploy-entry.sh on VPS
   → post-deploy-verify.sh
 ```

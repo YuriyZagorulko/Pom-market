@@ -126,7 +126,7 @@ scripts/deploy/verify-backend-binaries.sh
 1. Merge approved code to `main` (app + CI paths).  
 2. **Qualified build** workflow runs on push (`Backend image` → job **Qualified build**).  
 3. **Publish to GHCR** runs on the same push (environment `registry-publish` if protected).  
-4. **Deploy production** runs when repository variable `PRODUCTION_DEPLOY_ENABLED=true` **and** Environment `production-deploy` has SSH secrets (see below). Until then, publish completes and the workflow stays green; deploy is skipped.  
+4. **Deploy production** never runs on push. An operator dispatches `.github/workflows/production-deploy.yml` from `main` with the publishing run id and the confirmed full commit SHA; it also needs `PRODUCTION_MANUAL_DEPLOY_ENABLED=true` (keep the old `PRODUCTION_DEPLOY_ENABLED` unset/false so re-runs of pre-split runs cannot deploy) and the `production-deploy` environment secrets (see below). Rules, preflight and rollback: [RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md).  
 5. Manual fallback: download `pom-backend-release-published-*` artifact → unique `/tmp/pom-backend-release-<run_id>/` staging → `with-production-deploy-lock.sh` exec `production-deploy-entry.sh` on VPS (see [DEPLOYMENT_RELIABILITY.md](DEPLOYMENT_RELIABILITY.md)).
 
 **Deploy secrets (Environment `production-deploy`):**

@@ -111,7 +111,7 @@ docker image inspect "$POM_BACKEND_IMAGE" --format '{{.Id}}'
 
 1. Set Coolify env: all secrets from `.env.production.example` **plus** all `POM_*` from `.deploy/backend-image.env`.
 2. **Custom Start Command** (Advanced):  
-   `up -d --no-build --pull missing`
+   `up -d --no-build --pull never`
 
 **Critical — `docker-compose.prod.yml` facts:**
 

@@ -28,17 +28,33 @@ pub enum AdmissionAction {
 #[derive(Clone, Debug)]
 pub struct AdmissionState {
     pub adds_done: u32,
+    /// Universe entries (drives the three-market milestone only).
     pub universe_len: usize,
+    /// Slots taken as discovery counts them (`gdsm::slots::SlotUsage::used`): markets that
+    /// occupy a slot plus empty entries still inside their idle grace. Compared with
+    /// `max_concurrent`.
+    pub slots_used: usize,
     pub max_adds: u32,
     pub max_concurrent: u32,
     pub claimed: BTreeSet<String>,
 }
 
 impl AdmissionState {
+    /// Every universe entry counted as a slot (callers without engine state, and tests).
     pub fn new(universe_len: usize, max_adds: u32, max_concurrent: u32) -> Self {
+        Self::with_slots(universe_len, universe_len, max_adds, max_concurrent)
+    }
+
+    pub fn with_slots(
+        universe_len: usize,
+        slots_used: usize,
+        max_adds: u32,
+        max_concurrent: u32,
+    ) -> Self {
         Self {
             adds_done: 0,
             universe_len,
+            slots_used,
             max_adds,
             max_concurrent,
             claimed: BTreeSet::new(),
@@ -81,7 +97,7 @@ pub fn admission_action(id: &str, gate: PreEntry, state: &AdmissionState) -> Adm
         PreEntry::Ready => {
             if state.adds_done >= state.max_adds {
                 AdmissionAction::Skip("max_adds_per_scan")
-            } else if state.max_concurrent > 0 && state.universe_len >= state.max_concurrent as usize
+            } else if state.max_concurrent > 0 && state.slots_used >= state.max_concurrent as usize
             {
                 AdmissionAction::Skip("max_concurrent_markets")
             } else {
@@ -98,6 +114,8 @@ pub fn claim_admission(state: &mut AdmissionState, id: &str) -> bool {
     }
     state.adds_done = state.adds_done.saturating_add(1);
     state.universe_len = state.universe_len.saturating_add(1);
+    // A just-admitted market is reserved: it takes a slot before its first order exists.
+    state.slots_used = state.slots_used.saturating_add(1);
     true
 }
 
@@ -105,6 +123,7 @@ pub fn release_claim(state: &mut AdmissionState, id: &str) {
     if state.claimed.remove(id) {
         state.adds_done = state.adds_done.saturating_sub(1);
         state.universe_len = state.universe_len.saturating_sub(1);
+        state.slots_used = state.slots_used.saturating_sub(1);
     }
 }
 

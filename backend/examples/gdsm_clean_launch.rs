@@ -10,7 +10,14 @@
 //! ```text
 //! gdsm_clean_launch --db <name> create <user_uuid> <bankroll_usd> <strategy name>
 //! gdsm_clean_launch --db <name> start <user_uuid> <strategy_uuid>
+//! gdsm_clean_launch --db <name> create-on-account <user_uuid> <account_uuid> <bankroll_usd> <strategy name>
 //! ```
+//!
+//! `create-on-account` reuses an existing account instead of creating one. It refuses unless that
+//! account belongs to the user, is `account_type = 'paper'` with `operating_mode = 'paper_trading'`,
+//! and holds no other non-deleted GDSM strategy. The strategy gets the Default profile: no
+//! `config` is passed, so `store::create_strategy` applies `paper_strategy_defaults()` exactly as a
+//! strategy created from the UI or API without a config.
 
 use std::env;
 
@@ -84,6 +91,51 @@ async fn main() {
                 "market_rotation: {}",
                 serde_json::to_string(&cfg.market_rotation).expect("rotation config")
             );
+        }
+        "create-on-account" => {
+            let user = Uuid::parse_str(&args[4]).expect("user uuid");
+            let account = Uuid::parse_str(&args[5]).expect("account uuid");
+            let bankroll = Decimal::from_str(&args[6]).expect("bankroll");
+            let name = args[7..].join(" ");
+            let row: (Uuid, String, String) = sqlx::query_as(
+                "SELECT user_id, account_type, operating_mode FROM trading_accounts WHERE id = $1",
+            )
+            .bind(account)
+            .fetch_one(&migration)
+            .await
+            .expect("account exists");
+            assert_eq!(row.0, user, "refusing: account belongs to another user");
+            assert_eq!(row.1, "paper", "refusing: account_type is not paper");
+            assert_eq!(row.2, "paper_trading", "refusing: operating_mode is not paper_trading");
+            let others: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM gdsm_strategies WHERE trading_account_id = $1 AND deleted_at IS NULL",
+            )
+            .bind(account)
+            .fetch_one(&migration)
+            .await
+            .unwrap();
+            assert_eq!(others, 0, "refusing: the account still has a GDSM strategy");
+            let id = create_strategy(
+                &app,
+                user,
+                CreateGdsm {
+                    trading_account_id: account,
+                    name,
+                    quote_mode: QuoteMode::Hybrid,
+                    sim_mode: SimMode::Conservative,
+                    bankroll_usd: bankroll,
+                    config: None,
+                },
+            )
+            .await
+            .expect("create strategy");
+            let cfg = pommarket::gdsm::paper_strategy_defaults();
+            let r = exposure_limits::resolved_for(&cfg, bankroll)
+                .expect("dynamic limits")
+                .expect("valid bankroll");
+            println!("account_id={account}");
+            println!("strategy_id={id}");
+            println!("limits: {}", exposure_limits::describe(&r));
         }
         "start" => {
             let user = Uuid::parse_str(&args[4]).expect("user uuid");

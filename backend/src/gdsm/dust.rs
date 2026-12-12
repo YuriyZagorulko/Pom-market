@@ -14,6 +14,7 @@
 //! the engine from chasing a completion it cannot place, and lets the hold-first episode count as
 //! completed instead of staying open forever. Dust still counts as a position for universe
 //! removal and rotation (`rotation::has_position`): nothing here frees a market that holds shares.
+//! It does not take a market slot (`gdsm::slots::occupies_slot`, 2026-12-12).
 
 use rust_decimal::Decimal;
 

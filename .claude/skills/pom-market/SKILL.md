@@ -80,7 +80,7 @@ Applies whenever local and remote may differ or a push is planned.
 ## 3. Mandatory development lifecycle
 
 ```text
-Local changes → tests → commit → push to main → GitHub Actions → production deploy (if enabled) → verification
+Local changes → tests → commit → push to main → GitHub Actions build + publish → explicitly dispatched production deploy → verification
 ```
 
 Agents must:
@@ -111,9 +111,9 @@ Agents must:
 | VERIFYING | `post-deploy-verify.sh`, fleet digest |
 | SUCCESS | All required jobs + verification passed |
 | FAILED | Stop; keep last good release |
-| BLOCKED | Missing secrets, `PRODUCTION_DEPLOY_ENABLED`, or manual gate |
+| BLOCKED | Missing secrets, `PRODUCTION_MANUAL_DEPLOY_ENABLED`, environment approval, or manual gate |
 
-Never report SUCCESS if `deploy-production` was skipped while a backend release was required for the change.
+Never report SUCCESS for a backend change that needs production until `production-deploy.yml` was dispatched for its release and verified. A green publish is not a deploy.
 
 **Jobs (conceptual)**
 
@@ -122,7 +122,7 @@ Never report SUCCESS if `deploy-production` was skipped while a backend release 
 3. `qualified-build` — `docker/backend.Dockerfile`, binary manifest; build SHA must match resolve output.
 4. `gdsm-db-validation` — reusable GDSM tests at **`inputs.source_sha`** when `required=true` on **`main` push** or **`workflow_dispatch` publish** only (not on PR — PR uses `gdsm-selection-db.yml` once).
 5. `publish-registry` — GHCR (`environment: registry-publish`); **blocked** when required GDSM validation failed, detector failed, or required validation was skipped unexpectedly.
-6. `deploy-production` — SSH cutover when `vars.PRODUCTION_DEPLOY_ENABLED == 'true'` (`environment: production-deploy`).
+6. Deploy is **not** in this workflow. `.github/workflows/production-deploy.yml` (`workflow_dispatch` only, `environment: production-deploy`, needs `vars.PRODUCTION_MANUAL_DEPLOY_ENABLED == 'true'`; the legacy `PRODUCTION_DEPLOY_ENABLED` must stay unset/false so re-runs of pre-split runs cannot deploy) takes `release_run_id` + `confirm_git_sha` (+ `recreate_capture`, default false), checks them with `verify-deploy-authorization.sh`, then runs the SSH cutover. Preflight, identity, rollback: [docs/deployment/RELEASE_AND_DEPLOY.md](../../../docs/deployment/RELEASE_AND_DEPLOY.md).
 
 **GDSM DB release gate (mandatory for agents)**
 
@@ -131,7 +131,7 @@ Never report SUCCESS if `deploy-production` was skipped while a backend release 
 - A separate workflow (e.g. feature-branch GDSM) is **not** a substitute gate for backend publish.
 - Do **not** add a second backend image build to GDSM workflows — only `postgres:16-alpine` for tests.
 - One immutable **`POM_BACKEND_IMAGE_CONFIG_DIGEST`** still applies to migrate / api / worker on a given release.
-- Successful GHCR publish does **not** prove production deploy succeeded; deploy is a later job and may be skipped when `PRODUCTION_DEPLOY_ENABLED` is false.
+- Successful GHCR publish does **not** prove production deploy succeeded; deploy is a separate, manually dispatched workflow.
 - Do not bypass a failed required GDSM validation by manual image publish or Coolify rebuild from Git.
 
 **Trigger policy**
@@ -139,6 +139,8 @@ Never report SUCCESS if `deploy-production` was skipped while a backend release 
 - **Every push to `main`** must run the backend release pipeline (workflow runs on all `main` pushes — path filters must not skip production-relevant backend/deploy changes).
 - PRs may use narrower path filters to save CI cost.
 - `workflow_dispatch` remains for `publish_only`, `git_ref` override, and manual publish.
+- **No automatic production deploy.** Publishing never authorizes a deploy; only a dispatch of `production-deploy.yml` with the confirmed full SHA does. The host cutover env file cannot set `RECREATE_CAPTURE`, `SKIP_BACKUP` or `SKIP_MIGRATE`.
+- Backend services in `docker-compose.prod.yml` / `docker-compose.capture.yml` have no `build:` and `pull_policy: never` (enforced by `validate-backend-image-compose.sh`). Image tags are immutable (`push-backend-image.sh` refuses a different image under an existing tag).
 
 **Rebuild policy**
 
@@ -164,7 +166,9 @@ Backend roles on a given release share **`POM_BACKEND_IMAGE_CONFIG_DIGEST`**.
 - `scripts/deploy/compose-backend-recovery.sh`
 - `scripts/deploy/post-deploy-verify.sh`
 - `scripts/deploy/verify-backend-fleet-digest.sh`
-- `scripts/deploy/verify-release-manifest.sh`
+- `scripts/deploy/verify-release-manifest.sh` (`REQUIRE_PUBLISHED=1` on the deploy path)
+- `scripts/deploy/verify-deploy-authorization.sh`
+- `scripts/deploy/check-production-env.sh` + `production-required-env.list`
 
 ---
 
@@ -395,5 +399,6 @@ List **exact commands** executed. Never mark PASS for a check that was not run.
 
 | Date | Change |
 |------|--------|
+| 2026-12-12 | Deploy split into manual `production-deploy.yml`; preflight before mutation; immutable tags; no backend `build:` in prod compose. |
 | 2026-12-05 | §13 mandatory frontend lint/build/tests for local coding agents. |
 | 2026-12-04 | Initial canonical operating policy (Git, CI/CD, recovery, agent roles). |

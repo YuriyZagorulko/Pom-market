@@ -70,6 +70,8 @@ DEPLOY_BIN_FILES=(
   post-deploy-verify.sh
   resolve-image-config-digest.sh
   verify-backend-fleet-digest.sh
+  check-production-env.sh
+  production-required-env.list
 )
 
 ssh_opts=(-i "$KEY_FILE" -p "$SSH_PORT" -o IdentitiesOnly=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new -o BatchMode=yes)

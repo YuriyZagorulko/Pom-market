@@ -1,6 +1,6 @@
 # Production deployment reliability
 
-**Owner:** GitHub Actions `backend-image.yml` is the **authoritative** backend release and cutover orchestrator when `PRODUCTION_DEPLOY_ENABLED=true`. Coolify hosts compose projects, volumes, and routing; it must **not** independently rebuild or redeploy migrate/api/worker from Git when a qualified GHCR image exists.
+**Owner:** GitHub Actions is the **authoritative** backend release and cutover orchestrator: `backend-image.yml` builds and publishes on every `main` push; `production-deploy.yml` deploys a published release only when an operator dispatches it with the confirmed SHA (and `PRODUCTION_MANUAL_DEPLOY_ENABLED=true`). See [RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md). Coolify hosts compose projects, volumes, and routing; it must **not** independently rebuild or redeploy migrate/api/worker from Git when a qualified GHCR image exists.
 
 ## Layers of serialization
 
@@ -123,7 +123,7 @@ Tune waits: `POST_DEPLOY_VERIFY_ATTEMPTS` (default 24), `POST_DEPLOY_VERIFY_INTE
 1. Install `deploy/systemd/pommarket-deploy.conf` on the VPS (reboot test: `/run/lock/pommarket` exists, mode `2775`, group `docker`).
 2. Confirm deploy user is in group `docker` and can create files in `/run/lock/pommarket`.
 3. Confirm Coolify is **not** auto-building migrate/api/worker on git push for the production compose project.
-4. Set `PRODUCTION_DEPLOY_ENABLED=true` only when SSH secrets and `PRODUCTION_DEPLOY_ROOT` are correct.
+4. Set `PRODUCTION_MANUAL_DEPLOY_ENABLED=true` only when SSH secrets and `PRODUCTION_DEPLOY_ROOT` are correct. Keep the legacy `PRODUCTION_DEPLOY_ENABLED` unset or `false`.
 5. Ensure `API_HEALTH_URL`, `ADMIN_HEALTH_URL`, `USER_HEALTH_URL`, and `POM_COMPOSE_PROJECT` are set in host cutover env.
 6. Run a workflow deploy; confirm single staging dir under `/tmp/pom-backend-release-<run_id>` and successful `post-deploy-verify`.
 

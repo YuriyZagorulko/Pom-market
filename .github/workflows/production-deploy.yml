@@ -1,0 +1,150 @@
+# Production deploy of an already published backend release. Manual only.
+#
+# Nothing triggers this workflow automatically: no push, no schedule, no workflow_run.
+# Publishing an image (backend-image.yml) never authorizes a deploy. An operator dispatches
+# this workflow from main with:
+#   release_run_id   the backend-image.yml run whose "Publish to GHCR" job succeeded
+#   confirm_git_sha  the full commit SHA of that release, typed again as confirmation
+#   recreate_capture true only for an approved capture release (default false)
+# Rollback = dispatch again with an older release_run_id (its published artifact is kept
+# 365 days); the host pulls that release by its registry manifest digest.
+#
+# Enable flag: vars.PRODUCTION_MANUAL_DEPLOY_ENABLED. It is deliberately not the old
+# PRODUCTION_DEPLOY_ENABLED: runs of backend-image.yml made before this workflow existed
+# still contain an automatic deploy-production job gated on PRODUCTION_DEPLOY_ENABLED, and a
+# "Re-run" uses that old definition and its old scripts. Keep PRODUCTION_DEPLOY_ENABLED unset
+# or false so such a re-run skips its deploy job.
+name: Production deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_run_id:
+        description: backend-image.yml run id that published the release (older id = rollback)
+        required: true
+        type: string
+      confirm_git_sha:
+        description: Full 40-character commit SHA of that release (must match exactly)
+        required: true
+        type: string
+      recreate_capture:
+        description: Also recreate clob-capture (approved capture releases only)
+        type: boolean
+        default: false
+      reason:
+        description: Why this deploy is run (recorded in the job summary)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: pom-market-production-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy-production:
+    name: Deploy production
+    if: >
+      github.event_name == 'workflow_dispatch'
+      && github.ref == 'refs/heads/main'
+      && vars.PRODUCTION_MANUAL_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    # SSH secrets must be Environment secrets on production-deploy.
+    # Empty environment secrets override repository secrets and fail diagnose-ci-ssh-inputs.
+    # Configure required reviewers on this environment so a second person approves each run.
+    environment: production-deploy
+    steps:
+      - name: Checkout deploy scripts
+        uses: actions/checkout@v4
+        with:
+          # Full history so assert-release-sha-on-main.sh can prove ancestry of origin/main.
+          fetch-depth: 0
+          sparse-checkout: |
+            scripts/deploy
+            scripts/ci
+
+      - name: Check the release run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_RUN_ID" =~ ^[0-9]+$ ]] || { echo "release_run_id must be numeric" >&2; exit 1; }
+          path="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RELEASE_RUN_ID}" --jq '.path')"
+          [[ "$path" == ".github/workflows/backend-image.yml" ]] \
+            || { echo "run ${RELEASE_RUN_ID} is not a backend-image.yml run (${path})" >&2; exit 1; }
+          publish="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${RELEASE_RUN_ID}/jobs" \
+            --jq '.jobs[] | select(.name == "Publish to GHCR") | .conclusion')"
+          [[ "$publish" == "success" ]] \
+            || { echo "run ${RELEASE_RUN_ID}: Publish to GHCR conclusion is '${publish:-missing}'" >&2; exit 1; }
+          echo "release run ${RELEASE_RUN_ID}: published"
+
+      - name: Download published release
+        uses: actions/download-artifact@v4
+        with:
+          name: pom-backend-release-published-${{ inputs.release_run_id }}
+          path: .deploy
+          run-id: ${{ inputs.release_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Verify deploy authorization and release identity
+        env:
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+          CONFIRM_GIT_SHA: ${{ inputs.confirm_git_sha }}
+          RECREATE_CAPTURE: ${{ inputs.recreate_capture && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          bash scripts/deploy/verify-deploy-authorization.sh
+          bash scripts/ci/assert-release-sha-on-main.sh "$CONFIRM_GIT_SHA"
+
+      - name: Diagnose SSH deploy inputs
+        env:
+          PRODUCTION_SSH_HOST: ${{ secrets.PRODUCTION_SSH_HOST || vars.PRODUCTION_SSH_HOST }}
+          PRODUCTION_SSH_USER: ${{ secrets.PRODUCTION_SSH_USER || vars.PRODUCTION_SSH_USER }}
+          PRODUCTION_SSH_PRIVATE_KEY: ${{ secrets.PRODUCTION_SSH_PRIVATE_KEY }}
+          PRODUCTION_SSH_PORT: ${{ secrets.PRODUCTION_SSH_PORT || vars.PRODUCTION_SSH_PORT }}
+          PRODUCTION_DEPLOY_ROOT: ${{ secrets.PRODUCTION_DEPLOY_ROOT || vars.PRODUCTION_DEPLOY_ROOT }}
+          COOLIFY_DEPLOY_WEBHOOK_URL: ${{ secrets.COOLIFY_DEPLOY_WEBHOOK_URL }}
+        run: bash scripts/deploy/diagnose-ci-ssh-inputs.sh
+
+      - name: Deploy over SSH
+        env:
+          PRODUCTION_SSH_HOST: ${{ secrets.PRODUCTION_SSH_HOST || vars.PRODUCTION_SSH_HOST }}
+          PRODUCTION_SSH_USER: ${{ secrets.PRODUCTION_SSH_USER || vars.PRODUCTION_SSH_USER }}
+          PRODUCTION_SSH_PRIVATE_KEY: ${{ secrets.PRODUCTION_SSH_PRIVATE_KEY }}
+          PRODUCTION_SSH_PORT: ${{ secrets.PRODUCTION_SSH_PORT || vars.PRODUCTION_SSH_PORT }}
+          PRODUCTION_DEPLOY_ROOT: ${{ secrets.PRODUCTION_DEPLOY_ROOT || vars.PRODUCTION_DEPLOY_ROOT }}
+          COOLIFY_DEPLOY_WEBHOOK_URL: ${{ secrets.COOLIFY_DEPLOY_WEBHOOK_URL }}
+          # Capture is recreated only when the operator sets recreate_capture for an approved
+          # capture release. The host cutover env file cannot turn it on (see cutover).
+          RECREATE_CAPTURE: ${{ inputs.recreate_capture && '1' || '0' }}
+        run: bash scripts/deploy/ci-ssh-production-deploy.sh
+
+      - name: Deployment summary
+        if: always()
+        env:
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+          DEPLOY_REASON: ${{ inputs.reason }}
+          RECREATE_CAPTURE: ${{ inputs.recreate_capture && '1' || '0' }}
+          DEPLOY_OUTCOME: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          [[ -f .deploy/backend-image.env ]] || { echo "no release downloaded" >>"$GITHUB_STEP_SUMMARY"; exit 0; }
+          source .deploy/backend-image.env
+          {
+            echo "### Production deploy: ${DEPLOY_OUTCOME}"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| reason | ${DEPLOY_REASON//|/\\|} |"
+            echo "| release run id | \`${RELEASE_RUN_ID}\` |"
+            echo "| git sha | \`${POM_GIT_SHA_FULL}\` |"
+            echo "| image tag | \`${POM_BACKEND_IMAGE}\` |"
+            echo "| registry manifest digest (pull) | \`${POM_REGISTRY_MANIFEST_DIGEST}\` |"
+            echo "| image config digest (fleet) | \`${POM_BACKEND_IMAGE_CONFIG_DIGEST}\` |"
+            echo "| recreate capture | \`${RECREATE_CAPTURE}\` |"
+            echo "| triggered by | \`${GITHUB_ACTOR}\` |"
+          } >>"$GITHUB_STEP_SUMMARY"

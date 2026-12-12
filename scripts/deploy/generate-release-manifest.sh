@@ -73,6 +73,34 @@ doc = {
         "POM_REQUIRE_GIT_SHA": env.get("POM_REQUIRE_GIT_SHA", "1"),
         "POM_PULL_PLATFORM": env.get("POM_PULL_PLATFORM", "linux/amd64"),
     },
+    # Which production component runs which artifact. Only the four backend roles below
+    # share this release's image; every other component is versioned on its own and a
+    # backend deploy does not change it (capture only when explicitly approved).
+    "components": {
+        "migrate": {"artifact": "backend_image", "executable": "pom-api", "recreated_by_deploy": True},
+        "api": {"artifact": "backend_image", "executable": "pom-api", "recreated_by_deploy": True},
+        "worker": {"artifact": "backend_image", "executable": "pom-worker", "recreated_by_deploy": True},
+        "historical-replay-worker": {
+            "artifact": "backend_image",
+            "executable": "pom-historical-replay-worker",
+            "recreated_by_deploy": True,
+        },
+        "clob-capture": {
+            "artifact": "backend_image",
+            "executable": "pom-clob-capture",
+            "recreated_by_deploy": "only_when_RECREATE_CAPTURE=1",
+            "note": "keeps its own running image otherwise; post-deploy verify reports the difference",
+        },
+        "capture-supervisor": {"artifact": "host_binary", "recreated_by_deploy": False},
+        "admin": {"artifact": "separate_frontend_image", "recreated_by_deploy": False},
+        "user": {"artifact": "separate_frontend_image", "recreated_by_deploy": False},
+    },
+    "ci": {
+        "workflow_run_id": os.environ.get("GITHUB_RUN_ID", ""),
+        "workflow_run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+        "workflow": os.environ.get("GITHUB_WORKFLOW", ""),
+        "event": os.environ.get("GITHUB_EVENT_NAME", ""),
+    },
     "notes": {
         "content_identity": "executable sha256 in this manifest",
         "fleet_identity": "image config_digest",

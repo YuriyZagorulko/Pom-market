@@ -8,6 +8,7 @@ mod execution;
 mod closure_sweep;
 pub(crate) mod flow;
 mod rotation_cycle;
+mod idle_release;
 mod incremental;
 mod lifecycle;
 mod metadata;
@@ -33,6 +34,9 @@ pub use score::{
     assign_tier, cap_tier_for_tape, classify_tape, tier_from_score, TapeQuality, Tier,
 };
 pub use tick::{tick_selection, SELECTION_SCAN_STALE_SECS};
+pub(crate) use incremental::{
+    admission_action, claim_admission, AdmissionAction, AdmissionState, PreEntry,
+};
 pub use universe::{check_universe_add, check_universe_add_listed, check_universe_remove_safe};
 
 use chrono::Utc;

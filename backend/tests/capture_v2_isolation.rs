@@ -77,9 +77,15 @@ fn production_capture_runs_only_capture_v2_and_is_not_recreated_by_default() {
         assert!(binary.contains(retired), "{retired} must be listed as retired");
     }
     let workflow =
+        std::fs::read_to_string(repo().join(".github/workflows/production-deploy.yml")).unwrap();
+    assert!(workflow.contains("RECREATE_CAPTURE: ${{ inputs.recreate_capture && '1' || '0' }}"));
+    assert!(!workflow.contains("PRODUCTION_RECREATE_CAPTURE"));
+    let release =
         std::fs::read_to_string(repo().join(".github/workflows/backend-image.yml")).unwrap();
-    assert!(workflow.contains("vars.PRODUCTION_RECREATE_CAPTURE || '0'"));
-    assert!(!workflow.contains("vars.PRODUCTION_RECREATE_CAPTURE || '1'"));
+    assert!(
+        !release.contains("ci-ssh-production-deploy"),
+        "publishing a backend image must never deploy it"
+    );
 }
 
 #[test]

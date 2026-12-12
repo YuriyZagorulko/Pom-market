@@ -101,8 +101,13 @@ grep -q "RECREATE_CAPTURE='\${RECREATE_CAPTURE:-0}'" scripts/deploy/ci-ssh-produ
   || fail "ci-ssh-production-deploy.sh must default RECREATE_CAPTURE to 0"
 grep -q 'export RECREATE_CAPTURE="${RECREATE_CAPTURE:-0}"' scripts/deploy/ci-remote-locked-cutover.sh \
   || fail "ci-remote-locked-cutover.sh must default RECREATE_CAPTURE to 0"
-grep -q "vars.PRODUCTION_RECREATE_CAPTURE || '0'" .github/workflows/backend-image.yml \
-  || fail "backend-image.yml must default RECREATE_CAPTURE to 0"
+grep -q "RECREATE_CAPTURE: \${{ inputs.recreate_capture && '1' || '0' }}" .github/workflows/production-deploy.yml \
+  || fail "production-deploy.yml must take RECREATE_CAPTURE from the recreate_capture input (default 0)"
+if grep -q "PRODUCTION_RECREATE_CAPTURE" .github/workflows/*.yml; then
+  fail "a repository variable must not turn capture recreation on for every deploy"
+fi
+grep -q 'POM_CUTOVER_CALLER_ONLY=(RECREATE_CAPTURE SKIP_BACKUP SKIP_MIGRATE)' scripts/deploy/production-remote-cutover.sh \
+  || fail "the host cutover env file must not be able to set RECREATE_CAPTURE"
 grep -q 'VERIFY_CAPTURE_DIGEST="$RECREATE_CAPTURE"' scripts/deploy/production-remote-cutover.sh \
   || fail "cutover must scope the capture digest check to recreated capture"
 grep -q 'clob-capture changed during a deploy that does not recreate it' scripts/deploy/production-remote-cutover.sh \

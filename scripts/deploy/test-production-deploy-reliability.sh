@@ -21,11 +21,15 @@ bash "$DEPLOY/test-ci-gdsm-release-gating.sh" && pass "GDSM DB release gating po
   || fail_test "GDSM DB release gating policy (see test-ci-gdsm-release-gating.sh)"
 
 # --- GitHub Actions deploy concurrency gate ---
-if grep -q 'group: pom-market-production-deploy' "$ROOT/.github/workflows/backend-image.yml"; then
+if grep -q 'group: pom-market-production-deploy' "$ROOT/.github/workflows/production-deploy.yml"; then
   pass "workflow deploy concurrency group present"
 else
-  fail_test "backend-image.yml missing production deploy concurrency group"
+  fail_test "production-deploy.yml missing production deploy concurrency group"
 fi
+
+# --- Release/deploy gates: manual deploy, preflight before mutation, tag immutability ---
+bash "$DEPLOY/test-production-deploy-gates.sh" && pass "release/deploy gates (test-production-deploy-gates.sh)" \
+  || fail_test "release/deploy gates (see test-production-deploy-gates.sh)"
 
 # --- D3: shared system lock path (not $HOME) ---
 if grep -q '/run/lock/pommarket' "$DEPLOY/production-deploy-lock-lib.sh"; then
