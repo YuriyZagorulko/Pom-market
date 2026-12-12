@@ -71,6 +71,7 @@ DEPLOY_BIN_FILES=(
   resolve-image-config-digest.sh
   verify-backend-fleet-digest.sh
   check-production-env.sh
+  coolify-env-sync.sh
   production-required-env.list
 )
 

@@ -78,7 +78,7 @@ A difference between the backend release and the running capture image is theref
 ### Preflight: nothing running changes until all of it passes
 
 1. Release identity: full SHA, published registry repository and manifest digest, config digest ≠ manifest digest, alias = config digest, no mutable tag (`latest`, `prod`, …); the manifest matches the env file; deploy root `HEAD` = release SHA.
-2. Coolify compose: when `COOLIFY_APP_UUID` is set, its `docker-compose.yaml` and `.env` are copied into the snapshot (read-only for Coolify).
+2. Coolify compose: when `COOLIFY_APP_UUID` is set, its `docker-compose.yaml` and `.env` are copied into the snapshot (read-only for Coolify), and `coolify-env-sync.sh check` proves the Coolify API answers for that application with the host's token (§6). When `COOLIFY_APP_UUID` is not set but the target compose project carries the `coolify.managed=true` label, the deploy is refused.
 3. Required environment, names only (`check-production-env.sh` with `production-required-env.list`), in the env file the backend containers are created from. See §5.
 4. Compose model: `docker compose config` with the release's `POM_*` exported (no file written) must contain migrate, api, worker, historical-replay-worker, each with exactly `POM_BACKEND_IMAGE`.
 5. Capture, only when `RECREATE_CAPTURE=1`: capture compose config and `capture-v2-preflight.sh` (HDD, budget, store directory).
@@ -95,10 +95,11 @@ A failure here prints `FAILED in phase preflight; no running service was changed
 4. Recreate api, worker, historical-replay-worker: `up -d --no-deps --no-build --pull never`, one service at a time, with bounded recovery for stale compose references.
 5. Capture: recreate only when `RECREATE_CAPTURE=1` (same flags, repo `.env`, as the supervisor uses); otherwise prove its container id and image did not change.
 6. `post-deploy-verify.sh`: fleet config digest, API/worker/replay/postgres/admin/user health, capture catalog mount read-only; capture digest only when capture was recreated.
+7. Coolify mode only: `coolify-env-sync.sh apply` writes the seven release `POM_*` keys into Coolify's stored application env (`PATCH /api/v1/applications/{uuid}/envs/bulk`) and reads them back. A failure here ends the deploy as `failed` in phase `coolify-env-sync` with `running_services_changed: true`: the backend runs the release and passed verification, so **do not roll back**; fix Coolify's env first and do not press Deploy/Redeploy in Coolify until it holds the release.
 
 ### Result record
 
-Every cutover that passes the identity check writes `~/pom-deploy-snapshots/<UTC time>/deployment-result.json` (`pom-market-deployment-result/v1`): `status` (`success`/`failed`), `phase` reached (`preflight`, `apply-env`, `backup`, `migrate`, `recreate-backend`, `capture`, `verify`, `done`), `running_services_changed`, the release identity, the containers and images before the deploy, and the backup path. The snapshot also keeps `backend-image.env` and `release-manifest.json` (identity only, no credentials) for rollback.
+Every cutover that passes the identity check writes `~/pom-deploy-snapshots/<UTC time>/deployment-result.json` (`pom-market-deployment-result/v1`): `status` (`success`/`failed`), `phase` reached (`preflight`, `apply-env`, `backup`, `migrate`, `recreate-backend`, `capture`, `verify`, `coolify-env-sync`, `done`), `running_services_changed`, `coolify_env_synced` (`yes`, `failed`, `not_applicable`), the release identity, the containers and images before the deploy, and the backup path. The snapshot also keeps `backend-image.env` and `release-manifest.json` (identity only, no credentials) for rollback.
 
 ## 4. Rollback
 
@@ -138,4 +139,14 @@ The supervisor's systemd unit reads `/etc/pommarket/capture-supervisor.env`; the
 - `validate-backend-image-compose.sh` (run in CI) fails if `build:` returns or `pull_policy` is not `never` on migrate, api, worker, historical-replay-worker, clob-capture.
 - Production backend services are recreated only by the cutover, with `--no-deps --no-build --pull never`. Do not use Coolify "Deploy"/"Redeploy" for the backend, and keep Coolify Git auto-deploy and webhooks off for this application. `ci-ssh-production-deploy.sh` never calls `COOLIFY_DEPLOY_WEBHOOK_URL`.
 - admin and user still have `build:` and floating `pom-market-*:prod` tags; they are not part of the backend release and a backend deploy does not change them.
+- **Coolify's stored env is the source of `POM_BACKEND_IMAGE` for any Coolify Deploy.** Coolify regenerates the application's `.env` from its own database on every Deploy/Redeploy. Until 2026-12-13 the cutover changed only a copy, so a Coolify Deploy (for example to rebuild admin/user) would have recreated api/worker/historical-replay-worker on the previous image, which is still on the host. The cutover now writes the release keys through the Coolify API after verification (`scripts/deploy/coolify-env-sync.sh`).
+- Host prerequisites for Coolify mode, in `$HOME/.config/pommarket/production-cutover.env` (names only; values are host configuration, never in Git):
+
+  | Name | Value |
+  |------|-------|
+  | `COOLIFY_APP_UUID` | the Coolify application of the production compose project |
+  | `COOLIFY_API_URL` | Coolify base URL reachable from the host, e.g. `http://127.0.0.1:8000` (no `/api/v1`) |
+  | `COOLIFY_API_TOKEN_FILE` | path of a file that holds only a Coolify API token with write access, owned by the deploy user, mode `0600` |
+
+  The token is created by the owner in Coolify → Keys & Tokens → API tokens and written to that file directly on the host. It is passed to curl on stdin and never printed. Check without changing anything: `COOLIFY_APP_UUID=… COOLIFY_API_URL=… COOLIFY_API_TOKEN_FILE=… bash scripts/deploy/coolify-env-sync.sh check <backend-image.env>`.
 - `docker-compose.coolify.yml` (staging) is unchanged.

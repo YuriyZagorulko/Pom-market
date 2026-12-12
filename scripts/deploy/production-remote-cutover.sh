@@ -15,6 +15,10 @@
 #        space, image pull by registry manifest digest + config digest check
 #   4. APPLY: merge POM_* into env files, backup, migrate, recreate backend services,
 #      capture (only when RECREATE_CAPTURE=1), post-deploy verify
+#   5. COOLIFY ENV SYNC (Coolify mode only): write the release POM_* keys into Coolify's
+#      stored application env through its API and read them back, so a later Coolify
+#      Deploy/Redeploy recreates the backend on this release, not on the previous image.
+#      Preflight already proved the API answers (coolify-env-sync.sh check).
 # A failure in steps 1-3 leaves the running release exactly as it was. Every run that gets
 # past step 2 writes $SNAP/deployment-result.json with the phase it reached.
 set -euo pipefail
@@ -180,11 +184,11 @@ pom_cutover_write_result() {
   python3 - "$SNAP/deployment-result.json" "$status" "$POM_CUTOVER_PHASE" "$POM_CUTOVER_MUTATED" \
     "${POM_GIT_SHA_FULL:-}" "${POM_BACKEND_IMAGE:-}" "${POM_REGISTRY_IMAGE:-}" \
     "${POM_REGISTRY_MANIFEST_DIGEST:-}" "${POM_BACKEND_IMAGE_CONFIG_DIGEST:-}" \
-    "$RECREATE_CAPTURE" "${DEPLOY_RUN_ID:-}" "$SNAP" <<'PY' || true
+    "$RECREATE_CAPTURE" "${DEPLOY_RUN_ID:-}" "$SNAP" "${POM_COOLIFY_ENV_SYNCED:-not_applicable}" <<'PY' || true
 import json, os, sys
 from datetime import datetime, timezone
 (out, status, phase, mutated, sha, image, repo, manifest, config,
- recreate_capture, run_id, snap) = sys.argv[1:13]
+ recreate_capture, run_id, snap, coolify_synced) = sys.argv[1:14]
 before = []
 try:
     before = [l.strip() for l in open(os.path.join(snap, "containers-before.txt")) if l.strip()]
@@ -205,6 +209,7 @@ doc = {
         "config_digest": config,
     },
     "recreate_capture": recreate_capture == "1",
+    "coolify_env_synced": coolify_synced,
     "deploy_run_id": run_id,
     "containers_before": before,
     "backup": dump if os.path.exists(dump) else None,
@@ -215,6 +220,8 @@ with open(out, "w") as f:
 PY
   if [[ "$status" == "success" ]]; then
     echo "production-remote-cutover: result success (snapshot $SNAP)"
+  elif [[ "$POM_CUTOVER_PHASE" == "coolify-env-sync" ]]; then
+    echo "production-remote-cutover: FAILED in phase coolify-env-sync: api/worker/historical-replay-worker run the release and passed post-deploy verification, but Coolify's stored env still names the previous image. Do NOT roll back and do NOT press Deploy/Redeploy in Coolify; set the release POM_* values in Coolify (see $SNAP/backend-image.env) or rerun coolify-env-sync.sh apply, then check it" >&2
   elif [[ "$POM_CUTOVER_MUTATED" == "1" ]]; then
     echo "production-remote-cutover: FAILED in phase ${POM_CUTOVER_PHASE} after services were changed; see $SNAP/deployment-result.json and roll back by the previous release (docs/deployment/BACKEND_IMAGE.md, Rollback)" >&2
   else
@@ -292,6 +299,20 @@ if [[ -n "$COOLIFY_APP_UUID" ]]; then
   ENV_FILE="$COOLIFY_COMPOSE_DIR/.env"
   COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-$COOLIFY_APP_UUID}"
   echo "production-remote-cutover: using Coolify compose project ${COMPOSE_PROJECT_NAME}"
+  # Coolify regenerates its .env from its own database on every Deploy. The cutover must be
+  # able to write the release there after the deploy; prove the API works before any change.
+  COOLIFY_SYNC="${SCRIPT_DIR}/coolify-env-sync.sh"
+  [[ -f "$COOLIFY_SYNC" ]] || COOLIFY_SYNC="scripts/deploy/coolify-env-sync.sh"
+  [[ -f "$COOLIFY_SYNC" ]] || fail "preflight: coolify-env-sync.sh missing"
+  COOLIFY_APP_UUID="$COOLIFY_APP_UUID" bash "$COOLIFY_SYNC" check "$BACKEND_IMAGE_ENV" \
+    || fail "preflight: Coolify API check failed (COOLIFY_API_URL / COOLIFY_API_TOKEN_FILE in the host cutover env); without it a later Coolify Deploy could roll the backend back"
+else
+  # Without COOLIFY_APP_UUID nothing is written to Coolify. Refuse that when Coolify manages
+  # the target compose project: its stored env would keep the previous image.
+  managed="$(docker ps -a --filter label=coolify.managed=true \
+    --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME:-ana3vk9g3iwfgwd9ydvxngan}" \
+    --format '{{.Names}}' | head -n 1)"
+  [[ -z "$managed" ]] || fail "preflight: compose project ${COMPOSE_PROJECT_NAME:-ana3vk9g3iwfgwd9ydvxngan} is managed by Coolify (${managed}); set COOLIFY_APP_UUID, COOLIFY_API_URL and COOLIFY_API_TOKEN_FILE in the host cutover env"
 fi
 [[ -f "$COMPOSE_FILE" ]] || fail "preflight: missing compose file ${COMPOSE_FILE}"
 
@@ -473,6 +494,15 @@ export USER_HEALTH_URL="${USER_HEALTH_URL:-https://pommarket.pomvix.com/health}"
 # Capture is only expected on the release digest when this deploy recreated it.
 BACKEND_IMAGE_ENV="$BACKEND_IMAGE_ENV" VERIFY_CAPTURE_DIGEST="$RECREATE_CAPTURE" \
   bash scripts/deploy/post-deploy-verify.sh "$BACKEND_IMAGE_ENV"
+
+POM_CUTOVER_PHASE="coolify-env-sync"
+if [[ -n "$COOLIFY_APP_UUID" ]]; then
+  POM_COOLIFY_ENV_SYNCED="failed"
+  COOLIFY_APP_UUID="$COOLIFY_APP_UUID" bash "$COOLIFY_SYNC" apply "$BACKEND_IMAGE_ENV" \
+    || fail "Coolify env sync failed"
+  POM_COOLIFY_ENV_SYNCED="yes"
+  echo "production-remote-cutover: Coolify stored env now names ${POM_BACKEND_IMAGE}"
+fi
 
 POM_CUTOVER_PHASE="done"
 echo "production-remote-cutover: OK snapshot=$SNAP"

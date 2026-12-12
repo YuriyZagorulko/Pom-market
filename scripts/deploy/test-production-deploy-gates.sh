@@ -275,6 +275,10 @@ case "$1" in
     else : >"$dest"; fi
     exit 0 ;;
   ps)
+    if [[ "$args" == *"label=coolify.managed=true"* ]]; then
+      [[ "${FAKE_COOLIFY_MANAGED:-0}" == 1 ]] && echo "api-coolify-managed"
+      exit 0
+    fi
     if [[ "$args" == *"service=clob-capture"* ]]; then echo "pom-market-capture-clob-capture-1"; exit 0; fi
     if [[ "$args" == *"service=postgres"* ]]; then echo "postgres-test-1"; exit 0; fi
     printf 'api-1\nworker-1\npom-market-capture-clob-capture-1\n'; exit 0 ;;
@@ -467,15 +471,165 @@ assert_untouched wrong-digest "pulled config digest mismatch"
 run_cutover_envcase pg-down "$WORK/env-ok" FAKE_PG_DOWN=1
 assert_untouched pg-down "postgres not ready"
 
-# F8: Coolify mode uses the Coolify env for the env check and removes its copy afterwards.
-run_cutover coolify COOLIFY_APP_UUID=testapp FAKE_COOLIFY_ENV="$WORK/env-ok"
+# ---------------------------------------------------------------- fake Coolify API
+# Stand-in for curl as used by coolify-env-sync.sh (COOLIFY_CURL). Stored envs live in
+# $FAKE_COOLIFY_STATE (JSON key -> value). FAKE_COOLIFY_MODE: ok | unauthorized | patch_fail
+# | patch_noop. The bearer token must arrive on stdin (--config -), never in argv.
+TOKEN_MARKER="coolify-token-must-never-print-7f3a"
+cat >"$FAKEBIN/fake-coolify-curl" <<'FAKE'
+#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+log = open(os.environ["FAKE_LOG"], "a")
+if any(os.environ["FAKE_TOKEN_MARKER"] in a for a in args):
+    log.write("coolify-curl TOKEN IN ARGV\n"); sys.exit(2)
+cfg = sys.stdin.read() if "--config" in args else ""
+authed = os.environ["FAKE_TOKEN_MARKER"] in cfg
+out = args[args.index("-o") + 1]
+method = args[args.index("-X") + 1] if "-X" in args else "GET"
+url = args[-1]
+mode = os.environ.get("FAKE_COOLIFY_MODE", "ok")
+state_path = os.environ["FAKE_COOLIFY_STATE"]
+state = json.load(open(state_path)) if os.path.exists(state_path) else {}
+log.write(f"coolify-curl {method} {url}\n")
+def reply(code, body):
+    open(out, "w").write(json.dumps(body)); sys.stdout.write(str(code)); sys.exit(0)
+if not authed or mode == "unauthorized":
+    reply(401, {"message": "Unauthenticated."})
+if not url.endswith("/api/v1/applications/testapp/envs") and not url.endswith("/api/v1/applications/testapp/envs/bulk"):
+    reply(404, {"message": "not found"})
+if method == "GET":
+    rows = [{"key": k, "value": v, "is_preview": False} for k, v in state.items()]
+    rows.append({"key": "POM_BACKEND_IMAGE", "value": "preview-only:x", "is_preview": True})
+    if mode == "stale_duplicate":
+        rows.append({"key": "POM_BACKEND_IMAGE", "value": "ghcr.io/x/pom-market-backend:0000000000aa", "is_preview": False})
+    reply(200, rows)
+if method == "PATCH":
+    if mode == "patch_fail":
+        reply(500, {"message": "boom"})
+    body = json.load(open(args[args.index("--data-binary") + 1][1:]))
+    if mode != "patch_noop":
+        for r in body["data"]:
+            state[r["key"]] = r["value"]
+        json.dump(state, open(state_path, "w"))
+    reply(201, {"message": "Environment variables updated."})
+reply(405, {})
+FAKE
+chmod +x "$FAKEBIN/fake-coolify-curl"
+mkdir -p "$WORK/coolify-home/.config/pommarket"
+printf '%s\n' "$TOKEN_MARKER" >"$WORK/coolify-home/.config/pommarket/coolify-api-token"
+chmod 600 "$WORK/coolify-home/.config/pommarket/coolify-api-token"
+# Coolify's stored env before a deploy: the previous release.
+printf '{"POM_BACKEND_IMAGE":"ghcr.io/x/pom-market-backend:0000000000aa","POM_GIT_SHA_FULL":"%s"}\n' \
+  "0000000000000000000000000000000000000000" >"$WORK/coolify-state-template.json"
+# run_coolify NAME HOME_TEMPLATE ENV_FILE extra...: Coolify mode with the API configured.
+run_coolify() {
+  local name="$1" home_src="$2" envsrc="$3"
+  shift 3
+  local st="$WORK/coolify-state-$name.json"
+  cp "$WORK/coolify-state-template.json" "$st"
+  run_cutover_full "$name" "$home_src" "$envsrc" COOLIFY_APP_UUID=testapp FAKE_COOLIFY_ENV="$envsrc" \
+    COOLIFY_API_URL=http://127.0.0.1:8000 COOLIFY_CURL="$FAKEBIN/fake-coolify-curl" \
+    COOLIFY_API_TOKEN_FILE="$WORK/cut-$name/home/.config/pommarket/coolify-api-token" \
+    FAKE_COOLIFY_STATE="$st" FAKE_TOKEN_MARKER="$TOKEN_MARKER" "$@"
+}
+no_token_leak() {
+  local name="$1"
+  if grep -qF "$TOKEN_MARKER" "$WORK/cut-$name/out" "$WORK/cut-$name/docker.log" 2>/dev/null \
+    || grep -rqF "$TOKEN_MARKER" "$WORK/cut-$name/snap" 2>/dev/null; then
+    fail_test "cutover: $name leaked the Coolify token"
+  else
+    pass "cutover: $name never prints or stores the Coolify token"
+  fi
+}
+cut_synced() { python3 -c 'import json,sys,glob; p=glob.glob(sys.argv[1]+"/snap/*/deployment-result.json"); print(json.load(open(p[0])).get("coolify_env_synced"))' "$WORK/cut-$1"; }
+
+# F8: Coolify mode uses the Coolify env for the env check, removes its copy afterwards and
+# writes the release into Coolify's stored env (its API) after post-deploy verification.
+run_coolify coolify "$WORK/coolify-home" "$WORK/env-ok"
 d="$WORK/cut-coolify"
 if [[ "$(cut_rc coolify)" == 0 ]]; then pass "cutover: Coolify compose path succeeds"; else fail_test "cutover: Coolify path failed"; show_out coolify; fi
 if compgen -G "$d/snap/*/coolify-compose/.env" >/dev/null; then fail_test "cutover: Coolify env copy left in the snapshot"; else pass "cutover: Coolify env copy removed from the snapshot"; fi
 compgen -G "$d/snap/*/coolify-compose/docker-compose.yaml" >/dev/null && pass "cutover: Coolify compose copy kept for audit" || fail_test "cutover: Coolify compose copy missing"
-run_cutover coolify-noenv COOLIFY_APP_UUID=testapp FAKE_COOLIFY_ENV="$WORK/env-no-token"
+run_coolify coolify-noenv "$WORK/coolify-home" "$WORK/env-no-token"
 assert_untouched coolify-noenv "Coolify env missing CAPTURE_SUPERVISOR_TOKEN"
 if compgen -G "$WORK/cut-coolify-noenv/snap/*/coolify-compose/.env" >/dev/null; then fail_test "cutover: Coolify env copy left after failed preflight"; else pass "cutover: Coolify env copy removed after failed preflight"; fi
+
+
+# F9: Coolify's stored env follows the release (root cause of a silent rollback on Coolify Deploy).
+d="$WORK/cut-coolify"
+python3 - "$WORK/coolify-state-coolify.json" "$d/rel/backend-image.env" <<'PY' && pass "cutover: Coolify stored env holds every release key after deploy" || fail_test "cutover: Coolify stored env not on the release"
+import json, sys
+state = json.load(open(sys.argv[1]))
+rel = dict(l.strip().split("=", 1) for l in open(sys.argv[2]) if "=" in l and not l.startswith("#"))
+keys = ["POM_BACKEND_IMAGE", "POM_BACKEND_IMAGE_CONFIG_DIGEST", "POM_BACKEND_IMAGE_DIGEST",
+        "POM_REGISTRY_IMAGE", "POM_REGISTRY_MANIFEST_DIGEST", "POM_GIT_SHA", "POM_GIT_SHA_FULL"]
+bad = [k for k in keys if state.get(k) != rel.get(k)]
+if bad:
+    raise SystemExit(f"differs: {bad}")
+PY
+[[ "$(cut_synced coolify)" == "yes" ]] && pass "cutover: deployment-result.json records coolify_env_synced=yes" || fail_test "cutover: coolify_env_synced $(cut_synced coolify)"
+python3 - "$d/docker.log" <<'PY' && pass "cutover: Coolify API checked in preflight, written only after post-deploy verify" || fail_test "cutover: Coolify sync order wrong"
+import sys
+log = open(sys.argv[1]).read().splitlines()
+idx = lambda pred: next(i for i, l in enumerate(log) if pred(l))
+first_get = idx(lambda l: l.startswith("coolify-curl GET"))
+dump = idx(lambda l: "pg_dump" in l)
+verify = idx(lambda l: l.startswith("post-deploy-verify"))
+patch = idx(lambda l: l.startswith("coolify-curl PATCH"))
+if not (first_get < dump < verify < patch):
+    raise SystemExit(f"order get={first_get} dump={dump} verify={verify} patch={patch}")
+PY
+no_token_leak coolify
+
+# F10: Coolify mode without a usable API fails in preflight and changes nothing.
+mkdir -p "$WORK/coolify-home-badperm/.config/pommarket"
+printf '%s\n' "$TOKEN_MARKER" >"$WORK/coolify-home-badperm/.config/pommarket/coolify-api-token"
+chmod 644 "$WORK/coolify-home-badperm/.config/pommarket/coolify-api-token"
+run_cutover coolify-noapi COOLIFY_APP_UUID=testapp FAKE_COOLIFY_ENV="$WORK/env-ok"
+assert_untouched coolify-noapi "Coolify mode without COOLIFY_API_URL / token file"
+run_coolify coolify-401 "$WORK/coolify-home" "$WORK/env-ok" FAKE_COOLIFY_MODE=unauthorized
+assert_untouched coolify-401 "Coolify API refusing the token"
+no_token_leak coolify-401
+run_coolify coolify-badperm "$WORK/coolify-home-badperm" "$WORK/env-ok"
+assert_untouched coolify-badperm "Coolify token file readable by others"
+
+run_cutover coolify-unset FAKE_COOLIFY_MANAGED=1
+assert_untouched coolify-unset "Coolify-managed project without COOLIFY_APP_UUID"
+grep -q "is managed by Coolify" "$WORK/cut-coolify-unset/out" && pass "cutover: Coolify-managed project without COOLIFY_APP_UUID names the cause" \
+  || fail_test "cutover: Coolify-managed message missing"
+
+# F11: a Coolify write that fails after the backend was replaced is a failed deploy that says
+# not to roll back and not to use Coolify Deploy.
+for m in patch_fail patch_noop stale_duplicate; do
+  run_coolify "coolify-$m" "$WORK/coolify-home" "$WORK/env-ok" FAKE_COOLIFY_MODE="$m"
+  d="$WORK/cut-coolify-$m"
+  [[ "$(cut_rc "coolify-$m")" != 0 ]] && pass "cutover: Coolify $m fails the deploy" || fail_test "cutover: Coolify $m reported success"
+  [[ "$(cut_result "coolify-$m")" == "failed coolify-env-sync True" ]] && pass "cutover: Coolify $m recorded in phase coolify-env-sync" \
+    || fail_test "cutover: Coolify $m result $(cut_result "coolify-$m")"
+  [[ "$(cut_synced "coolify-$m")" == "failed" ]] && pass "cutover: Coolify $m records coolify_env_synced=failed" || fail_test "cutover: Coolify $m synced=$(cut_synced "coolify-$m")"
+  grep -q "Do NOT roll back and do NOT press Deploy/Redeploy in Coolify" "$d/out" \
+    && pass "cutover: Coolify $m tells the operator not to roll back or redeploy" || { fail_test "cutover: Coolify $m message"; show_out "coolify-$m"; }
+  no_token_leak "coolify-$m"
+done
+
+# F12: coolify-env-sync refuses a floating release tag before calling the API.
+mkdir -p "$WORK/sync-float"
+make_release "$WORK/sync-float"
+sed -i 's#^POM_BACKEND_IMAGE=\(.*\):[^:]*$#POM_BACKEND_IMAGE=\1:latest#' "$WORK/sync-float/backend-image.env"
+: >"$WORK/sync-float/log"
+set +e
+env -i PATH="/usr/local/bin:/usr/bin:/bin" COOLIFY_APP_UUID=testapp COOLIFY_API_URL=http://127.0.0.1:8000 \
+  COOLIFY_API_TOKEN_FILE="$WORK/coolify-home/.config/pommarket/coolify-api-token" COOLIFY_CURL="$FAKEBIN/fake-coolify-curl" \
+  FAKE_LOG="$WORK/sync-float/log" FAKE_COOLIFY_STATE="$WORK/sync-float/state.json" FAKE_TOKEN_MARKER="$TOKEN_MARKER" \
+  bash "$DEPLOY/coolify-env-sync.sh" apply "$WORK/sync-float/backend-image.env" >"$WORK/sync-float/out" 2>&1
+rc=$?
+set -e
+if [[ "$rc" != 0 ]] && grep -q "not an immutable release tag" "$WORK/sync-float/out" && ! grep -q PATCH "$WORK/sync-float/log"; then
+  pass "coolify-env-sync: floating release tag refused, nothing written"
+else
+  fail_test "coolify-env-sync: floating tag not refused"; sed 's/^/    /' "$WORK/sync-float/out" >&2
+fi
 
 # F7: an unpublished release env (no manifest digest) is refused before a snapshot exists.
 run_cutover unpublished

@@ -186,6 +186,7 @@ Coolify may host Docker, networks, volumes, and routing.
 - Pre-pulled `POM_BACKEND_IMAGE` + pinned digests in env.
 - Compose start equivalent to: `up -d --no-build --pull never` for backend services.
 - See [docs/deployment/COOLIFY.md](../../../docs/deployment/COOLIFY.md) § deployment gate.
+- Coolify's **stored** application env is what a Coolify Deploy uses for `POM_BACKEND_IMAGE`. The cutover writes the release `POM_*` keys there through the Coolify API after post-deploy verification (`scripts/deploy/coolify-env-sync.sh`; host needs `COOLIFY_APP_UUID`, `COOLIFY_API_URL`, `COOLIFY_API_TOKEN_FILE` in `production-cutover.env`). Preflight refuses a Coolify-managed project when that API is not usable. Never press Coolify Deploy while its stored env names another release.
 
 **`COOLIFY_DEPLOY_WEBHOOK_URL`** (if set in deploy job) must **not** trigger a competing backend rebuild from Git. Use only for approved follow-up (e.g. frontend) aligned with the same release commit.
 
@@ -399,6 +400,7 @@ List **exact commands** executed. Never mark PASS for a check that was not run.
 
 | Date | Change |
 |------|--------|
+| 2026-12-13 | Coolify stored env kept on the running release (`coolify-env-sync.sh`); Coolify-managed project without API refused in preflight. |
 | 2026-12-12 | Deploy split into manual `production-deploy.yml`; preflight before mutation; immutable tags; no backend `build:` in prod compose. |
 | 2026-12-05 | §13 mandatory frontend lint/build/tests for local coding agents. |
 | 2026-12-04 | Initial canonical operating policy (Git, CI/CD, recovery, agent roles). |
