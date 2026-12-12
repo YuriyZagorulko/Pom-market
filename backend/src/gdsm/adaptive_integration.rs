@@ -14,6 +14,9 @@ fn cfg_fee(fee_bps: i32) -> GdsmConfig {
     let mut cfg = legacy_policy_paper_10k();
     cfg.adaptive_unpaired = true;
     cfg.fee_bps = fee_bps;
+    // Cancel mechanics with an in-sync feed: no late-print grace. The grace is covered by
+    // `late_print_scenarios.rs` (F1 2026-12-11).
+    cfg.late_print_grace_secs = 0;
     cfg
 }
 

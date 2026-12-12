@@ -73,6 +73,9 @@ fn cfg() -> GdsmConfig {
     c.max_event_group_unpaired_usd = d("3000");
     c.max_unpaired_total_usd = d("3000");
     c.shared_event_exposure_usd = None;
+    // Cancel mechanics with an in-sync feed: no late-print grace. The grace is covered by
+    // `late_print_scenarios.rs` (F1 2026-12-11).
+    c.late_print_grace_secs = 0;
     c
 }
 

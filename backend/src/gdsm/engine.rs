@@ -299,6 +299,17 @@ pub struct GdsmConfig {
     pub second_leg_timeout_secs: i64,
     pub book_stale_secs: i64,
     pub cancel_delay_secs: i64,
+    /// Paper fill model: how long a cancelled order waits, after its cancel became effective,
+    /// before it is finalized and its reserve released. The public trade feed lags the book
+    /// by tens of seconds, so a sweep through our bid shows in the book (and triggers a
+    /// stale-bid cancel) before its prints arrive. During this window the order still fills
+    /// from prints stamped **before** `cancel_effective_ts` (never after it). Seconds,
+    /// 0..=`MAX_LATE_PRINT_GRACE_SECS`; 0 restores finalization at `cancel_effective_ts`.
+    #[serde(default = "default_late_print_grace_secs")]
+    pub late_print_grace_secs: i64,
+    /// Market rotation and trade-flow admission gate (F3, `gdsm/rotation.rs`). Off unless set.
+    #[serde(default)]
+    pub market_rotation: super::rotation::MarketRotationConfig,
     pub event_jump: Decimal,
     pub trend_volatility: Decimal,
     pub categories: Vec<String>,
@@ -542,6 +553,28 @@ pub fn legacy_policy_paper_10k() -> GdsmConfig {
     c
 }
 
+/// Default late-print grace (`GdsmConfig::late_print_grace_secs`). The per-market Data API
+/// tape is served through CloudFront with `max-age=300`; measured print arrival lag reached
+/// 305 s (2026-12-11). 300 s cache + ingest + one tick, rounded up. See
+/// `reports/validation/F1-PAPER-FILL-LATE-PRINT-REPORT-2026-12-11.md`.
+pub const DEFAULT_LATE_PRINT_GRACE_SECS: i64 = 420;
+/// Upper bound for `late_print_grace_secs`.
+pub const MAX_LATE_PRINT_GRACE_SECS: i64 = 900;
+
+fn default_late_print_grace_secs() -> i64 {
+    DEFAULT_LATE_PRINT_GRACE_SECS
+}
+
+/// Rejects a late-print grace outside 0..=`MAX_LATE_PRINT_GRACE_SECS`. Called on create and patch.
+pub fn validate_late_print_grace(cfg: &GdsmConfig) -> Result<(), String> {
+    if !(0..=MAX_LATE_PRINT_GRACE_SECS).contains(&cfg.late_print_grace_secs) {
+        return Err(format!(
+            "late_print_grace_secs must be between 0 and {MAX_LATE_PRINT_GRACE_SECS}"
+        ));
+    }
+    Ok(())
+}
+
 fn default_stale_bid_cancel_ticks() -> Decimal {
     Decimal::from(super::hold_first::DEFAULT_STALE_BID_CANCEL_TICKS)
 }
@@ -647,6 +680,8 @@ pub fn paper_10k() -> GdsmConfig {
         second_leg_timeout_secs: 48 * 3600,
         book_stale_secs: 15,
         cancel_delay_secs: 2,
+        late_print_grace_secs: DEFAULT_LATE_PRINT_GRACE_SECS,
+        market_rotation: super::rotation::MarketRotationConfig::default(),
         event_jump: dec("0.08"),
         trend_volatility: dec("0.04"),
         categories: vec![
@@ -1302,6 +1337,27 @@ pub struct EngineState {
     /// for it. Cleared when a target reappears or the order stops resting (2026-12-10).
     #[serde(default)]
     pub no_target_since: BTreeMap<String, i64>,
+    /// Market rotation (F3): markets being drained before removal -> unix secs the drain began.
+    /// No new first leg rests there; a bid that completes an existing unpaired position still
+    /// may. Resting first-leg bids are cancelled through the normal delay and late-print grace.
+    #[serde(default)]
+    pub rotation_draining: BTreeMap<String, i64>,
+    /// Markets the venue's authoritative metadata (CLOB `/markets/{id}`: `closed` and not
+    /// `accepting_orders`) reports closed or resolved -> unix secs first confirmed (2026-12-12).
+    /// Nothing new is placed there; resting orders are withdrawn through the normal cancel
+    /// delay and late-print grace. Never set from a book 404 or a failed request alone.
+    #[serde(default)]
+    pub closed_markets: BTreeMap<String, i64>,
+    /// Venue minimum order size per leg (`"{condition_id}:yes"` / `":no"`), from the last book
+    /// the worker read (2026-12-12). Empty in replay and tests: the engine then uses only its own
+    /// whole-share granularity (`dust::ENGINE_MIN_ORDER_SHARES`).
+    #[serde(default)]
+    pub venue_min_order: BTreeMap<String, Decimal>,
+    /// Markets the venue confirmed resolved with a single winner -> the one-time recognition
+    /// record (2026-12-12, owner-approved valuation only). Held shares there are marked at
+    /// redemption value (`resolution::resolution_mark`); the cash ledger is not touched.
+    #[serde(default)]
+    pub resolved_markets: BTreeMap<String, super::resolution::MarketResolution>,
     /// Unpaired position lifecycle, rebuilt every step (`positions::refresh`).
     #[serde(default)]
     pub unpaired_report: BTreeMap<String, super::positions::UnpairedPosition>,
@@ -1380,6 +1436,10 @@ impl EngineState {
             liquidation_keys: BTreeMap::new(),
             account_control: AccountControl::Run,
             no_target_since: BTreeMap::new(),
+            rotation_draining: BTreeMap::new(),
+            closed_markets: BTreeMap::new(),
+            venue_min_order: BTreeMap::new(),
+            resolved_markets: BTreeMap::new(),
             unpaired_report: BTreeMap::new(),
             equity: Default::default(),
             shared_exposure: Default::default(),
@@ -2523,6 +2583,144 @@ pub(crate) fn account_buy_cap(
     }
 }
 
+/// Market rotation drain (F3): on a draining market only a bid that completes an existing
+/// unpaired position may rest, capped at that position. `Ok(None)`: market not draining.
+pub(crate) fn rotation_buy_cap(
+    state: &EngineState,
+    condition_id: &str,
+    leg: Leg,
+) -> Result<Option<Decimal>, (&'static str, &'static str)> {
+    if !state.rotation_draining.contains_key(condition_id) {
+        return Ok(None);
+    }
+    match state.markets.get(condition_id) {
+        Some(inv) if inv.unpaired(leg.other()) > dec("0.0000001") => {
+            Ok(Some(inv.unpaired(leg.other())))
+        }
+        _ => Err((
+            "REJECT_ROTATION_DRAIN",
+            "market rotation: this market is being drained; no new first leg",
+        )),
+    }
+}
+
+/// Schedules `CANCEL_ROTATION` for resting buys a drain no longer allows, and drops their
+/// queued replaces. Cancels go through `schedule_order_cancel`: delay plus late-print grace.
+fn enforce_rotation_drain(
+    state: &mut EngineState,
+    cfg: &GdsmConfig,
+    now: i64,
+    report: &mut StepReport,
+    regime: Regime,
+) {
+    if state.rotation_draining.is_empty() {
+        return;
+    }
+    let pending: Vec<PendingReplace> = state.pending_replaces.clone();
+    for req in pending {
+        let allowed = match rotation_buy_cap(state, &req.condition_id, req.leg) {
+            Ok(None) => true,
+            Ok(Some(cap)) => req.target_shares.is_some_and(|s| s <= cap + dec("0.0000001")),
+            Err(_) => false,
+        };
+        if !allowed {
+            state.pending_replaces.retain(|p| {
+                !(p.condition_id == req.condition_id
+                    && p.leg == req.leg
+                    && p.queued_ts == req.queued_ts)
+            });
+            *state
+                .stats
+                .replacements_failed
+                .entry("market_rotation".into())
+                .or_default() += 1;
+        }
+    }
+    for index in 0..state.orders.len() {
+        let order = &state.orders[index];
+        if order.side != OrderSide::Buy
+            || !matches!(order.status, OrderStatus::Open | OrderStatus::Partial)
+            || order.remaining() <= dec("0.0000001")
+        {
+            continue;
+        }
+        let cancel = match rotation_buy_cap(state, &order.condition_id, order.leg) {
+            Ok(None) => false,
+            Ok(Some(cap)) => order.remaining() > cap + dec("0.0000001"),
+            Err(_) => true,
+        };
+        if cancel {
+            schedule_order_cancel(
+                state,
+                cfg,
+                now,
+                index,
+                report,
+                regime,
+                "CANCEL_ROTATION",
+                "market rotation: first-leg bid withdrawn while the market is drained",
+            );
+        }
+    }
+}
+
+/// Records a market the venue's metadata confirmed closed or resolved (2026-12-12). Idempotent:
+/// the first confirmation time is kept. Returns true when newly recorded.
+pub fn mark_market_closed(state: &mut EngineState, condition_id: &str, now: i64) -> bool {
+    if state.closed_markets.contains_key(condition_id) {
+        return false;
+    }
+    state.closed_markets.insert(condition_id.to_string(), now);
+    true
+}
+
+/// Withdraws every resting order on a closed market and drops its queued replaces. Cancels go
+/// through `schedule_order_cancel` (delay plus late-print grace): a print that traded before the
+/// close can still fill, nothing later can. Inventory and its cost are never touched here.
+fn enforce_market_closures(
+    state: &mut EngineState,
+    cfg: &GdsmConfig,
+    now: i64,
+    report: &mut StepReport,
+    regime: Regime,
+) {
+    if state.closed_markets.is_empty() {
+        return;
+    }
+    let before = state.pending_replaces.len();
+    let closed = state.closed_markets.clone();
+    state
+        .pending_replaces
+        .retain(|p| !closed.contains_key(&p.condition_id));
+    let dropped = before - state.pending_replaces.len();
+    if dropped > 0 {
+        *state
+            .stats
+            .replacements_failed
+            .entry("market_closed".into())
+            .or_default() += dropped as u64;
+    }
+    for index in 0..state.orders.len() {
+        let order = &state.orders[index];
+        if !closed.contains_key(&order.condition_id)
+            || !matches!(order.status, OrderStatus::Open | OrderStatus::Partial)
+            || order.remaining() <= dec("0.0000001")
+        {
+            continue;
+        }
+        schedule_order_cancel(
+            state,
+            cfg,
+            now,
+            index,
+            report,
+            regime,
+            "CANCEL_MARKET_CLOSED",
+            "market closed or resolved at the venue: resting order withdrawn",
+        );
+    }
+}
+
 /// Schedule the cancels an account control requires. A cancel is a request: the order stays
 /// `CancelPending` (and can still fill) until `cancel_delay_secs` has passed.
 fn enforce_account_control(
@@ -2643,6 +2841,8 @@ fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
     if control != AccountControl::Run {
         enforce_account_control(state, input.config, input.now, &mut report, regime);
     }
+    enforce_rotation_drain(state, input.config, input.now, &mut report, regime);
+    enforce_market_closures(state, input.config, input.now, &mut report, regime);
     if control.blocks_strategy_logic() {
         // EMERGENCY STOP / HARD CLOSE: orders already resting may still fill until their
         // cancel is effective, exactly as at the venue. Nothing is placed, repriced or merged.
@@ -3162,7 +3362,11 @@ fn refresh_marks(state: &mut EngineState, cfg: &GdsmConfig, snaps: &[MarketSnap]
     for id in ids {
         let snap = by.get(id.as_str()).copied();
         if let Some(inv) = state.markets.get(&id) {
-            let mark = super::analytics::mark_inventory(inv, snap, cfg, now);
+            // A confirmed resolution values the position at redemption (no book exists).
+            let mark = match state.resolved_markets.get(&id) {
+                Some(res) => super::resolution::resolution_mark(inv, res.winner, now),
+                None => super::analytics::mark_inventory(inv, snap, cfg, now),
+            };
             state.marks.insert(id, mark);
         }
     }
@@ -3477,6 +3681,8 @@ fn refusal_bucket(audit: &super::audit::DecisionAudit) -> Option<String> {
         "REJECT_QUOTE_CAPITAL_LIMIT"
         | "REJECT_QUOTE_INSUFFICIENT_COLLATERAL"
         | "REJECT_QUOTE_CLIP_ZERO" => Some("insufficient_capital".into()),
+        "REJECT_QUOTE_DUST_RESIDUAL" => Some("dust_residual".into()),
+        "REJECT_MARKET_CLOSED" => Some("market_not_eligible".into()),
         "REJECT_QUOTE_UNPAIRED_MARKET"
         | "REJECT_QUOTE_UNPAIRED_TOTAL"
         | "REJECT_QUOTE_EVENT_GROUP"
@@ -3754,7 +3960,18 @@ fn apply_cancels(
         if state.orders[index].status != OrderStatus::CancelPending {
             continue;
         }
-        if state.orders[index].cancel_effective_ts.unwrap_or(i64::MAX) > now {
+        let effective = state.orders[index].cancel_effective_ts.unwrap_or(i64::MAX);
+        if effective > now {
+            continue;
+        }
+        // Late-print grace (F1, 2026-12-11): the public tape lags the book, so prints that
+        // traded through this bid before the cancel took effect can arrive after it. The order
+        // keeps its reserve and stays `CancelPending` (it is still `live()`), and
+        // `apply_trades` still refuses every print stamped at or after `effective`. Only prints
+        // that really happened while the order rested can fill it; nothing later can.
+        if state.orders[index].remaining() > dec("0.0000001")
+            && effective.saturating_add(cfg.late_print_grace_secs.max(0)) > now
+        {
             continue;
         }
         let order = state.orders[index].clone();
@@ -3792,7 +4009,9 @@ fn apply_cancels(
             Some(order.remaining()),
             Some(&cancel_reason),
         );
-        let lifetime = (now - order.placed_ts).max(0);
+        // The order stopped resting when the cancel took effect, not when the late-print grace
+        // ended. Never negative, even if the clock stepped back (F2).
+        let lifetime = (effective.min(now) - order.placed_ts).max(0);
         state.stats.order_lifetimes_secs.push(lifetime);
         if let Some(meta) = state.cancel_meta.get(&order.id) {
             *state
@@ -3982,7 +4201,11 @@ fn apply_sell_print(
                 order,
                 print,
                 "REJECT_FILL_PRICE",
-                "print did not clear the estimated queue at the resting ask",
+                if print.price == order.limit {
+                    "print at the resting ask did not clear the estimated queue"
+                } else {
+                    "print price is below the resting ask limit"
+                },
                 vec![],
             );
         }
@@ -4358,7 +4581,11 @@ fn apply_trades(
                             &order,
                             print,
                             "REJECT_FILL_PRICE",
-                            "print price did not clear the estimated queue at the resting bid",
+                            if print.price == order.limit {
+                                "print at the resting bid did not clear the estimated queue"
+                            } else {
+                                "print price is above the resting bid limit"
+                            },
                             vec![super::audit::AuditCheck {
                                 name: "limit_price".into(),
                                 passed: false,
@@ -7042,6 +7269,86 @@ fn place_leg_internal(
         );
         return;
     }
+    // Closed or resolved at the venue (2026-12-12): nothing new rests there.
+    if state.closed_markets.contains_key(&snap.condition_id) {
+        place_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            leg,
+            "REJECT_MARKET_CLOSED",
+            "market closed or resolved at the venue: nothing new rests here",
+            super::audit::AuditCheck {
+                name: "market_closed".into(),
+                passed: false,
+                explanation: "venue metadata reports the market closed".into(),
+                observed: Some("closed".into()),
+                limit: None,
+            },
+        );
+        return;
+    }
+    // Residual dust (2026-12-12): an order sized to complete a residual below the smallest
+    // tradable order could not be placed at the venue; the residual is reported as dust instead.
+    if let (Some(budget), Some((held, excess, min))) = (
+        share_budget,
+        super::dust::residual_dust(state, &snap.condition_id),
+    ) {
+        if held == leg.other() && budget <= excess + dec("0.0000001") {
+            let why = format!(
+                "completing a {} share dust residual needs less than the minimum order {}",
+                super::audit::dec_str(excess),
+                super::audit::dec_str(min)
+            );
+            place_reject(
+                state,
+                cfg,
+                snap,
+                now,
+                regime,
+                report,
+                leg,
+                "REJECT_QUOTE_DUST_RESIDUAL",
+                &why,
+                super::audit::AuditCheck {
+                    name: "min_tradable_shares".into(),
+                    passed: false,
+                    explanation: why.clone(),
+                    observed: Some(super::audit::dec_str(excess)),
+                    limit: Some(super::audit::dec_str(min)),
+                },
+            );
+            return;
+        }
+    }
+    let share_budget = match rotation_buy_cap(state, &snap.condition_id, leg) {
+        Ok(None) => share_budget,
+        Ok(Some(cap)) => Some(share_budget.map_or(cap, |budget| min_d(budget, cap))),
+        Err((code, reason)) => {
+            place_reject(
+                state,
+                cfg,
+                snap,
+                now,
+                regime,
+                report,
+                leg,
+                code,
+                reason,
+                super::audit::AuditCheck {
+                    name: "market_rotation".into(),
+                    passed: false,
+                    explanation: reason.into(),
+                    observed: Some("draining".into()),
+                    limit: None,
+                },
+            );
+            return;
+        }
+    };
     let share_budget = match account_buy_cap(state, &snap.condition_id, leg) {
         Ok(None) => share_budget,
         Ok(Some(cap)) => Some(share_budget.map_or(cap, |budget| min_d(budget, cap))),
@@ -7912,6 +8219,9 @@ mod tests {
         c.reserve_ratio = dec("0.30");
         c.book_stale_secs = 30;
         c.second_leg_timeout_secs = 100;
+        // Cancel mechanics with an in-sync feed: no late-print grace. The grace is covered
+        // by `late_print_scenarios.rs` (F1 2026-12-11).
+        c.late_print_grace_secs = 0;
         c
     }
 
@@ -8045,6 +8355,7 @@ mod tests {
         cfg.max_reprices_per_market = 12;
         cfg.reprice_cooldown_secs = 30;
         cfg.cancel_delay_secs = 0;
+        cfg.late_print_grace_secs = 0;
         cfg
     }
 
@@ -13508,6 +13819,16 @@ mod tests {
 #[cfg(test)]
 #[path = "fill_scenarios.rs"]
 mod fill_scenarios;
+
+#[cfg(test)]
+#[path = "late_print_scenarios.rs"]
+mod late_print_scenarios;
+#[cfg(test)]
+#[path = "rotation_drain_scenarios.rs"]
+mod rotation_drain_scenarios;
+#[cfg(test)]
+#[path = "dust_closure_scenarios.rs"]
+mod dust_closure_scenarios;
 
 #[cfg(test)]
 #[path = "replacement_scenarios.rs"]

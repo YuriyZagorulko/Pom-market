@@ -95,6 +95,9 @@ async fn fixture(env: &Env, label: &str) -> Fixture {
     .unwrap();
     let mut cfg = pommarket::gdsm::paper_10k();
     cfg.cancel_delay_secs = 0;
+    // Cancel mechanics with an in-sync feed: no late-print grace (F1 2026-12-11), so a
+    // cancelled order is final on the next tick.
+    cfg.late_print_grace_secs = 0;
     let strategy = create_strategy(
         &env.app,
         user,

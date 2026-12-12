@@ -81,7 +81,7 @@ pub fn classify_cancel_trigger(trigger: &str) -> CancelClass {
         }
         "REPRICE_REPLACE" => CancelClass::ExecutionEfficiency,
         "REPRICE_NO_TARGET" => CancelClass::Economics,
-        "UNWIND_CANCEL_BUYS" => CancelClass::Lifecycle,
+        "UNWIND_CANCEL_BUYS" | "CANCEL_ROTATION" | "CANCEL_MARKET_CLOSED" => CancelClass::Lifecycle,
         _ => CancelClass::ExchangeSync,
     }
 }

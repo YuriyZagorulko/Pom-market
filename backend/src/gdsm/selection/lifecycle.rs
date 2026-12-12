@@ -155,8 +155,12 @@ pub fn plan_lifecycle_with(
         if !market.closed {
             continue;
         }
+        // A closed market leaves only when nothing at all is left on it (2026-12-12): no
+        // position (dust included), no live order (a cancel in its grace is live), no replace.
         let safe = check_universe_remove_safe(&market.condition_id, engine);
-        if safe.safe_to_remove {
+        if safe.safe_to_remove
+            && super::super::rotation::removal_blocker(engine, &market.condition_id).is_none()
+        {
             removes.push(PlannedRemove {
                 condition_id: market.condition_id.clone(),
                 reason: "market_closed_safe",

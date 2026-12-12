@@ -7,6 +7,7 @@ pub const STALE_ISOLATION_REVISION: &str = "gdsm-stale-isolation-v1";
 
 mod analytics;
 mod audit;
+mod clock_guard;
 #[cfg(test)]
 mod adaptive_integration;
 #[cfg(test)]
@@ -33,6 +34,10 @@ mod orders;
 mod readiness;
 pub mod replacement;
 mod residual;
+pub mod rotation;
+pub mod dust;
+pub mod market_closure;
+pub mod resolution;
 mod runtime;
 mod selection;
 mod store;
@@ -90,6 +95,9 @@ pub use store::{
     load_engine_view, load_selection_context, patch_strategy, refresh_universe_metadata_worker,
     launch_three_market_paper, recover_orphaned_selection_scans, remove_market,
     remove_market_worker, running_ids_sql,
+    load_rotation_state, mark_market_closed_worker, record_market_resolution_worker, remove_closed_market_worker,
+    remove_rotated_market_worker, save_rotation_state,
+    set_rotation_drain_worker,
     selection_run_owns_lock, set_status, try_begin_selection_scan, ArchivedStrategySummary,
     CreateGdsm, ListedMarket, PatchGdsm,
     Persisted, SelectionLifecycleState, StrategyRow,

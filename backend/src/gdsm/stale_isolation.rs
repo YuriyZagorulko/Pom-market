@@ -206,13 +206,13 @@ fn a_stale_cancel_does_not_touch_a_healthy_bid_and_recovery_replaces_once() {
             .any(|order| order.id == *id && order.status == OrderStatus::CancelPending)
     }));
     let cfg = paper_10k();
+    // The cancelled bid is finalized only after the late-print grace (F1): until then it
+    // still counts as live on its leg, and no replacement may stack on top of it.
+    let back = now + 1 + cfg.cancel_delay_secs + cfg.late_print_grace_secs + 1;
     let restored = tick(
         &mut state,
-        now + 1 + cfg.cancel_delay_secs + 1,
-        &[
-            market(now + 1 + cfg.cancel_delay_secs + 1, "keep", 0),
-            market(now + 1 + cfg.cancel_delay_secs + 1, "drop", 0),
-        ],
+        back,
+        &[market(back, "keep", 0), market(back, "drop", 0)],
     );
     assert_eq!(restored.regime, Regime::Quiet);
     assert_eq!(live_buys(&state, "keep"), keep);
@@ -221,8 +221,8 @@ fn a_stale_cancel_does_not_touch_a_healthy_bid_and_recovery_replaces_once() {
     assert!(again.iter().all(|id| !drop.contains(id)));
     let third = tick(
         &mut state,
-        now + 20,
-        &[market(now + 20, "keep", 0), market(now + 20, "drop", 0)],
+        back + 18,
+        &[market(back + 18, "keep", 0), market(back + 18, "drop", 0)],
     );
     assert!(third.placed.is_empty());
     assert_eq!(live_buys(&state, "keep"), keep);

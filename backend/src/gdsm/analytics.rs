@@ -79,6 +79,13 @@ pub struct PerformanceSnapshot {
     pub avg_second_leg_secs: Option<Decimal>,
     pub pair_completion_rate: Option<Decimal>,
     pub marks_unavailable: bool,
+    /// Valuation of resolved positions at redemption minus their cost (2026-12-12). Already
+    /// inside `unrealized_*` / `net_pnl_*`; shown so it is never mistaken for trading P&L.
+    #[serde(default)]
+    pub resolution_valuation_pnl: Decimal,
+    /// Cost-basis equity corrected by `resolution_valuation_pnl`.
+    #[serde(default)]
+    pub valued_equity: Decimal,
 }
 
 pub fn mid_price(snap: &MarketSnap, leg: Leg) -> Option<Decimal> {
@@ -198,12 +205,15 @@ pub fn snapshot(
         let invested = inv.yes_cost + inv.no_cost;
         util_m.insert(inv.condition_id.clone(), invested);
         *util_e.entry(inv.event_group.clone()).or_insert(zero()) += invested;
-        let mark = mark_inventory(
-            inv,
-            snap_by.get(inv.condition_id.as_str()).copied(),
-            cfg,
-            now,
-        );
+        let mark = match state.resolved_markets.get(&inv.condition_id) {
+            Some(res) => super::resolution::resolution_mark(inv, res.winner, now),
+            None => mark_inventory(
+                inv,
+                snap_by.get(inv.condition_id.as_str()).copied(),
+                cfg,
+                now,
+            ),
+        };
         any_mark = true;
         match mark.mid_value {
             Some(v) => mid_sum += v,
@@ -346,6 +356,8 @@ pub fn snapshot(
         avg_second_leg_secs: avg_second,
         pair_completion_rate: pair_rate,
         marks_unavailable: any_mark && (!mid_ok || !exe_ok) || snaps.is_empty(),
+        resolution_valuation_pnl: super::resolution::summary(state).valuation_pnl,
+        valued_equity: super::resolution::valued_equity(state),
     }
 }
 

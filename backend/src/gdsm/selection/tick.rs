@@ -60,6 +60,16 @@ async fn tick_strategy_selection(
     data_api: &str,
     strategy_id: Uuid,
 ) -> Result<(), String> {
+    // F2 (2026-12-11): a scan stamps decisions and run durations with the local clock;
+    // while the paper tick has just seen that clock disagree with the venue, wait.
+    if let Some(skew) = super::super::clock_guard::recently_suspect(chrono::Utc::now().timestamp()) {
+        tracing::error!(
+            strategy = %strategy_id,
+            clock_skew_s = skew,
+            "gdsm selection scan skipped: local clock disagrees with the venue clock"
+        );
+        return Ok(());
+    }
     let interval = match store::peek_selection_interval(pool, strategy_id).await? {
         Some(secs) if secs > 0 => secs,
         _ => return Ok(()),
@@ -78,12 +88,21 @@ async fn tick_strategy_selection(
     };
 
     let scan_result = async {
+        // Closed / resolved markets first (2026-12-12): a confirmed close frees its slot before
+        // this scan counts the universe, so the walk below can admit a replacement.
+        let closure = super::closure_sweep::run(pool, client, strategy_id, run_id).await?;
         let (cfg, persisted) = store::load_selection_context_worker(pool, strategy_id).await?;
         let progress = Arc::new(tokio::sync::Mutex::new(ScanProgress::from_loaded(
             &persisted.universe,
             cfg.selection_auto_max_adds_per_scan,
             cfg.max_concurrent_markets,
         )));
+        progress.lock().await.closed_markets =
+            persisted.engine.closed_markets.keys().cloned().collect();
+        if cfg.market_rotation.enabled {
+            let rotation = store::load_rotation_state(pool, strategy_id).await?;
+            progress.lock().await.rotation_cooldown = rotation.cooldown_until;
+        }
         let admit_partial = cfg.admit_first_leg_on_partial_tape;
         let scan = scan_gamma_detail_with(gamma_host, &cfg, {
             let pool = pool.clone();
@@ -144,6 +163,26 @@ async fn tick_strategy_selection(
         )
         .await?;
         let progress = progress.lock().await.clone();
+        let rotation = if cfg.market_rotation.enabled {
+            match super::rotation_cycle::run(
+                pool,
+                client,
+                data_api,
+                strategy_id,
+                run_id,
+                &progress.rotation_candidates,
+            )
+            .await
+            {
+                Ok(stats) => stats,
+                Err(err) => {
+                    tracing::warn!(strategy = %strategy_id, error = %err, "gdsm market rotation cycle failed");
+                    json!({ "enabled": true, "error": err })
+                }
+            }
+        } else {
+            json!({ "enabled": false })
+        };
         let removes_executed = plan.removes.iter().filter(|r| r.execute).count();
         let milestone = admission_milestone(
             &persisted,
@@ -166,6 +205,8 @@ async fn tick_strategy_selection(
             "removes_executed": removes_executed,
             "admission_milestone": milestone,
             "gamma": scan.health,
+            "rotation": rotation,
+            "closure": closure,
         });
         // An incomplete catalog walk is never reported as a completed scan. Markets
         // admitted from the pages that did return stay admitted (each passed the
@@ -385,7 +426,10 @@ async fn apply_lifecycle_plan(
         if !store::selection_run_owns_lock(pool, strategy_id, run_id).await? {
             return Err("selection run superseded during auto-remove".into());
         }
-        if let Err(err) = store::remove_market_worker(pool, strategy_id, &rem.condition_id).await {
+        // Only confirmed-closed markets reach here; the strict check is repeated under the lock.
+        if let Err(err) =
+            store::remove_closed_market_worker(pool, strategy_id, &rem.condition_id).await
+        {
             tracing::info!(strategy = %strategy_id, market = %rem.condition_id, error = %err, "gdsm auto-remove skipped");
         }
     }
@@ -432,6 +476,13 @@ struct ScanProgress {
     skipped: BTreeMap<String, u32>,
     entered: Vec<String>,
     entry_notes: Vec<String>,
+    /// Market rotation (F3): capacity-blocked candidates that passed every filter and the
+    /// flow gate, with their flow metrics.
+    rotation_candidates: Vec<(String, super::super::rotation::FlowMetrics)>,
+    /// Markets rotated out recently: not re-admitted before the time stored here.
+    rotation_cooldown: BTreeMap<String, i64>,
+    /// Markets the venue confirmed closed (`engine.closed_markets`): never re-admitted.
+    closed_markets: std::collections::BTreeSet<String>,
 }
 
 impl ScanProgress {
@@ -451,6 +502,9 @@ impl ScanProgress {
             skipped: BTreeMap::new(),
             entered: Vec::new(),
             entry_notes: Vec::new(),
+            rotation_candidates: Vec::new(),
+            rotation_cooldown: BTreeMap::new(),
+            closed_markets: std::collections::BTreeSet::new(),
         }
     }
 
@@ -638,6 +692,49 @@ async fn consider_market(
         .await;
         return;
     }
+    if progress
+        .lock()
+        .await
+        .closed_markets
+        .contains(&market.condition_id)
+    {
+        progress.lock().await.bump("market_closed");
+        journal_candidate(
+            pool,
+            run_id,
+            strategy_id,
+            &market.condition_id,
+            false,
+            "rejected",
+            "market_closed",
+            json!({ "source": "engine.closed_markets", "order_id": serde_json::Value::Null }),
+        )
+        .await;
+        return;
+    }
+    if cfg.market_rotation.enabled {
+        let until = progress
+            .lock()
+            .await
+            .rotation_cooldown
+            .get(&market.condition_id)
+            .copied();
+        if let Some(until) = until.filter(|u| *u > Utc::now().timestamp()) {
+            progress.lock().await.bump("rotation_cooldown");
+            journal_candidate(
+                pool,
+                run_id,
+                strategy_id,
+                &market.condition_id,
+                false,
+                "rejected",
+                "rotation_cooldown",
+                json!({ "readmit_after": until, "order_id": serde_json::Value::Null }),
+            )
+            .await;
+            return;
+        }
+    }
     if has_live_buy(&persisted.engine, &market.condition_id) {
         progress.lock().await.note_skip("duplicate");
         journal_candidate(
@@ -733,6 +830,19 @@ async fn consider_market(
                 &decision_idempotency_key(strategy_id, run_id, "auto_add_skipped", &market.condition_id),
             )
             .await;
+            // `universe_cap` is the last eligibility check: a market refused only for the
+            // market cap passed every quality filter and is a rotation candidate.
+            if skip == "universe_cap"
+                && cfg.market_rotation.enabled
+                && ev
+                    .universe_add
+                    .reason_codes
+                    .iter()
+                    .all(|c| c == codes::UNIVERSE_MAX_CONCURRENT)
+            {
+                note_rotation_candidate(pool, client, data_api, strategy_id, run_id, &snap, &cfg, now, progress)
+                    .await;
+            }
             return;
         }
     }
@@ -767,6 +877,10 @@ async fn consider_market(
                 snap_decision_detail(&snap, &cfg, &persisted.engine, now, persisted.engine.regime),
             )
             .await;
+            if reason == "max_concurrent_markets" && cfg.market_rotation.enabled {
+                note_rotation_candidate(pool, client, data_api, strategy_id, run_id, &snap, &cfg, now, progress)
+                    .await;
+            }
             return;
         }
     }
@@ -786,6 +900,53 @@ async fn consider_market(
         )
         .await;
         return;
+    }
+    let mut flow_detail: Option<super::super::rotation::FlowMetrics> = None;
+    if cfg.market_rotation.enabled {
+        let gate = match super::flow::flow_for_snap(
+            client.http_client(),
+            data_api,
+            &snap,
+            now,
+            &cfg.market_rotation,
+        )
+        .await
+        {
+            Ok(m) => super::super::rotation::admission_check(&m, &cfg.market_rotation)
+                .map(|()| m.clone())
+                .map_err(|code| (code.to_string(), Some(m))),
+            // Fail closed: no tape, no admission.
+            Err(err) => Err(("flow_unavailable".to_string(), None)).inspect_err(|_| {
+                tracing::info!(market = %market.condition_id, error = %err, "gdsm flow gate: tape unavailable");
+            }),
+        };
+        match gate {
+            Ok(m) => flow_detail = Some(m),
+            Err((code, metrics)) => {
+                progress.lock().await.bump(&code);
+                let mut detail = snap_decision_detail(&snap, &cfg, &persisted.engine, now, persisted.engine.regime);
+                if let Some(obj) = detail.as_object_mut() {
+                    obj.insert("flow".into(), json!(metrics));
+                }
+                journal_candidate(pool, run_id, strategy_id, &market.condition_id, true, "rejected", &code, detail)
+                    .await;
+                let _ = store::insert_selection_decision(
+                    pool,
+                    run_id,
+                    strategy_id,
+                    &market.condition_id,
+                    "auto_add_skipped",
+                    None,
+                    None,
+                    None,
+                    &[code.clone()],
+                    json!({ "skip": code, "flow": metrics }),
+                    &decision_idempotency_key(strategy_id, run_id, "auto_add_skipped", &market.condition_id),
+                )
+                .await;
+                return;
+            }
+        }
     }
     let deploy = check_universe_add_listed(&market, &cfg, &persisted.engine, &persisted.universe);
     if !deploy.can_add {
@@ -877,6 +1038,9 @@ async fn consider_market(
                 .unwrap_or(serde_json::Value::Null),
         );
         obj.insert("tick_note".into(), json!(note.clone()));
+        if let Some(flow) = &flow_detail {
+            obj.insert("flow".into(), json!(flow));
+        }
     }
     let (outcome, reason) = if order_id.is_some() {
         ("order_placed", "first_leg_order")
@@ -897,6 +1061,59 @@ async fn consider_market(
     let mut guard = progress.lock().await;
     guard.entered.push(market.condition_id.clone());
     guard.entry_notes.push(note);
+}
+
+/// Rotation candidate (F3): a market that passed every admission filter and was skipped only
+/// for the market cap. Its flow is measured (bounded per scan) and kept if it passes the gate.
+#[allow(clippy::too_many_arguments)]
+async fn note_rotation_candidate(
+    pool: &sqlx::PgPool,
+    client: &crate::polymarket::http::PublicClient,
+    data_api: &str,
+    strategy_id: uuid::Uuid,
+    run_id: uuid::Uuid,
+    snap: &MarketSnap,
+    cfg: &GdsmConfig,
+    now: i64,
+    progress: &tokio::sync::Mutex<ScanProgress>,
+) {
+    {
+        let guard = progress.lock().await;
+        if guard.rotation_candidates.len() >= cfg.market_rotation.max_candidates_per_scan as usize
+            || guard.rotation_candidates.iter().any(|(id, _)| *id == snap.condition_id)
+        {
+            return;
+        }
+    }
+    let metrics = match super::flow::flow_for_snap(client.http_client(), data_api, snap, now, &cfg.market_rotation).await {
+        Ok(m) => m,
+        Err(err) => {
+            tracing::info!(market = %snap.condition_id, error = %err, "gdsm rotation candidate: tape unavailable");
+            return;
+        }
+    };
+    let gate = super::super::rotation::admission_check(&metrics, &cfg.market_rotation);
+    let _ = store::insert_selection_decision(
+        pool,
+        run_id,
+        strategy_id,
+        &snap.condition_id,
+        "rotation_candidate",
+        None,
+        None,
+        None,
+        &[gate.err().unwrap_or("flow_ok").to_string()],
+        json!({ "flow": metrics, "admissible": gate.is_ok() }),
+        &decision_idempotency_key(strategy_id, run_id, "rotation_candidate", &snap.condition_id),
+    )
+    .await;
+    if gate.is_ok() {
+        progress
+            .lock()
+            .await
+            .rotation_candidates
+            .push((snap.condition_id.clone(), metrics));
+    }
 }
 
 fn has_live_buy(engine: &EngineState, condition_id: &str) -> bool {

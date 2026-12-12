@@ -455,6 +455,16 @@ pub fn run_gdsm_with_records(
     )
 }
 
+/// The engine config a replay steps with. A replay hands every recorded print to the step
+/// whose clock has reached the print's own timestamp, so there is no feed lag to wait for:
+/// the live paper late-print grace (`late_print_grace_secs`, F1 2026-12-11) is forced to 0 and
+/// replay cancel timing stays exactly what it was. The stored run config is not changed.
+fn replay_engine_config(config: &crate::gdsm::GdsmConfig) -> crate::gdsm::GdsmConfig {
+    let mut engine = config.clone();
+    engine.late_print_grace_secs = 0;
+    engine
+}
+
 fn run_gdsm_sorted_iter<I>(
     sorted_events: I,
     total_seconds_hint: Option<usize>,
@@ -476,6 +486,7 @@ where
     for market in &spec.markets {
         validate_market(market)?;
     }
+    let engine_config = replay_engine_config(&spec.config);
     let snapshot_mode = resume
         .as_ref()
         .and_then(|item| item.replay_snapshot.clone());
@@ -704,7 +715,7 @@ where
                 now: second,
                 mode: spec.quote_mode,
                 sim: spec.sim_mode,
-                config: &spec.config,
+                config: &engine_config,
                 snaps: &snaps,
             },
         );

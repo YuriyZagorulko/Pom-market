@@ -2,6 +2,8 @@
 # One pattern per line (bash PATHNAME match). Lines starting with # are ignored.
 backend/src/gdsm/**
 backend/tests/gdsm_selection*
+backend/tests/gdsm_market_closure_db.rs
+backend/tests/gdsm_market_rotation_db.rs
 backend/migrations/**
 # The reusable DB job also runs the historical replay / integrity suites.
 backend/src/historical_replay/**

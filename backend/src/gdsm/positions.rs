@@ -31,6 +31,9 @@ pub enum CompletionStatus {
     WaitingForMissingSide,
     /// No usable book this step; economics not evaluated.
     BookUnavailable,
+    /// The excess is below the smallest order that could complete it (`dust.rs`): it cannot be
+    /// paired. Shares and cost stay in inventory and in this row (2026-12-12).
+    ResidualDust,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -70,6 +73,12 @@ pub struct UnpairedPosition {
     /// Less market life left than the passive first-leg horizon (`first_leg_horizon_secs`).
     pub approaching_resolution: bool,
     pub updated_ts: i64,
+    /// The excess is non-tradable residual dust (`dust.rs`). Accounting fields above are exact.
+    #[serde(default)]
+    pub dust: bool,
+    /// Smallest order that could buy the missing leg (venue minimum or one whole share).
+    #[serde(default)]
+    pub min_tradable_shares: Option<Decimal>,
 }
 
 /// Rebuilds `state.unpaired_report` from this step's books and marks.
@@ -112,7 +121,11 @@ pub fn refresh(state: &mut EngineState, cfg: &GdsmConfig, snaps: &[MarketSnap], 
             Leg::Yes => (avg, other),
             Leg::No => (other, avg),
         };
-        let status = if !usable {
+        let min_tradable = super::dust::min_tradable_shares(state, cid, missing_leg);
+        let dust = super::dust::is_dust(shares, min_tradable);
+        let status = if dust {
+            CompletionStatus::ResidualDust
+        } else if !usable {
             CompletionStatus::BookUnavailable
         } else if best_ask.is_some_and(|ask| {
             let (y, n) = pair(ask);
@@ -174,6 +187,8 @@ pub fn refresh(state: &mut EngineState, cfg: &GdsmConfig, snaps: &[MarketSnap], 
                 approaching_resolution: to_resolution
                     .is_some_and(|secs| secs <= cfg.first_leg_horizon_secs),
                 updated_ts: now,
+                dust,
+                min_tradable_shares: Some(min_tradable),
             },
         );
     }

@@ -1,6 +1,8 @@
 //! Clean paper launch helper (local only). Creates one new paper trading account and one new
 //! hold-first GDSM paper strategy through the normal store path (`store::create_strategy`,
 //! which validates the config and derives the dynamic exposure limits), or marks it running.
+//! The new strategy has market rotation and the trade-flow admission gate on (F3,
+//! `MarketRotationConfig::recommended`); every other parameter is `paper_10k()`.
 //!
 //! Reads `MIGRATION_DATABASE_URL` and `APP_DATABASE_URL` from the environment and never prints
 //! them. Refuses any database other than the one named by `--db`.
@@ -57,6 +59,7 @@ async fn main() {
             let mut cfg = paper_10k();
             cfg.selection_mode = pommarket::gdsm::SelectionMode::Automatic;
             assert!(cfg.hold_first && !cfg.adaptive_unpaired);
+            cfg.market_rotation = pommarket::gdsm::rotation::MarketRotationConfig::recommended();
             let id = create_strategy(
                 &app,
                 user,
@@ -77,6 +80,10 @@ async fn main() {
             println!("account_id={account}");
             println!("strategy_id={id}");
             println!("limits: {}", exposure_limits::describe(&r));
+            println!(
+                "market_rotation: {}",
+                serde_json::to_string(&cfg.market_rotation).expect("rotation config")
+            );
         }
         "start" => {
             let user = Uuid::parse_str(&args[4]).expect("user uuid");

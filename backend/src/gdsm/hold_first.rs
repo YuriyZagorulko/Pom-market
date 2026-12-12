@@ -69,6 +69,9 @@ pub enum HoldFirstDecision {
     MergeEligible,
     /// A buy that the strategy wanted was refused by a configured exposure limit.
     RiskLimitBlocked,
+    /// The unpaired excess is below the smallest order that could complete it (`dust.rs`).
+    /// Terminal for the episode: nothing is quoted for it; shares and cost stay in inventory.
+    ResidualDust,
 }
 
 impl HoldFirstDecision {
@@ -82,6 +85,7 @@ impl HoldFirstDecision {
             Self::PairCompleted => "PAIR_COMPLETED",
             Self::MergeEligible => "MERGE_ELIGIBLE",
             Self::RiskLimitBlocked => "RISK_LIMIT_BLOCKED",
+            Self::ResidualDust => "RESIDUAL_DUST",
         }
     }
 }
@@ -153,6 +157,10 @@ pub struct HoldFirstStats {
     pub risk_limit_blocks: u64,
     pub unpaired_episodes: u64,
     pub completed_episodes: u64,
+    /// Episodes that ended with a non-tradable dust residual (`dust.rs`, 2026-12-12). Each is
+    /// also counted in `completed_episodes`.
+    #[serde(default)]
+    pub dust_residual_episodes: u64,
     /// Seconds from first fill to completion, last `SAMPLE_CAP` episodes.
     pub completion_secs: Vec<i64>,
     pub decision_counts: BTreeMap<String, u64>,
@@ -719,6 +727,7 @@ pub fn record_step(
         });
         let risk_block = risk_block_in_step(report, &cid);
         let was_unpaired = prev.as_ref().is_some_and(|p| p.held_leg.is_some());
+        let dust = super::dust::residual_dust(state, &cid);
         let paired = inv.paired();
 
         let mut action = "none".to_string();
@@ -741,6 +750,17 @@ pub fn record_step(
                 state.hold_first.records.remove(&cid);
                 continue;
             }
+        } else if let Some((held, excess, min)) = dust.filter(|_| live_second.is_none()) {
+            (
+                HoldFirstDecision::ResidualDust,
+                format!(
+                    "residual dust: {} {} shares left, below the minimum order {} for the missing leg; \
+                     held at cost, not completable",
+                    super::audit::dec_str(excess),
+                    super::audit::leg_label(held),
+                    super::audit::dec_str(min)
+                ),
+            )
         } else if stale_cancel {
             action = "cancel stale second-leg bid".into();
             (
@@ -792,7 +812,12 @@ pub fn record_step(
             live_second.map(|o| (o.id.clone(), o.limit)),
         );
         let changed = prev.as_ref().map(|p| p.key() != rec.key()).unwrap_or(true);
-        if decision == HoldFirstDecision::PairCompleted {
+        let dust_now = decision == HoldFirstDecision::ResidualDust
+            && prev.as_ref().map(|p| p.decision) != Some(HoldFirstDecision::ResidualDust);
+        if dust_now {
+            state.hold_first.stats.dust_residual_episodes += 1;
+        }
+        if decision == HoldFirstDecision::PairCompleted || dust_now {
             state.hold_first.stats.completed_episodes += 1;
             // Age at the last unpaired record plus the time since that record.
             if let Some(p) = prev.as_ref() {
@@ -961,6 +986,12 @@ pub struct HoldFirstMetrics {
     pub median_unpaired_age_secs: Option<i64>,
     pub unpaired_episodes: u64,
     pub completed_episodes: u64,
+    /// Episodes closed as non-tradable dust (also in `completed_episodes`).
+    #[serde(default)]
+    pub dust_residual_episodes: u64,
+    /// Markets whose current excess is dust; its cost is still in `unpaired_capital_usd`.
+    #[serde(default)]
+    pub dust_residual_positions: u64,
     /// completed / started episodes; None before the first episode.
     pub completion_rate: Option<Decimal>,
     pub median_completion_secs: Option<i64>,
@@ -1041,6 +1072,12 @@ pub fn compute_metrics(state: &EngineState, now: i64) -> HoldFirstMetrics {
         median_unpaired_age_secs: median(ages),
         unpaired_episodes: st.unpaired_episodes,
         completed_episodes: st.completed_episodes,
+        dust_residual_episodes: st.dust_residual_episodes,
+        dust_residual_positions: state
+            .markets
+            .keys()
+            .filter(|cid| super::dust::residual_dust(state, cid).is_some())
+            .count() as u64,
         completion_rate: (st.unpaired_episodes > 0).then(|| {
             Decimal::from(st.completed_episodes) / Decimal::from(st.unpaired_episodes)
         }),

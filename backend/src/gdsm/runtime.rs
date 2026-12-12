@@ -93,6 +93,9 @@ pub struct CollectedSnaps {
     /// step uses this as its `now`. A clock read before the reads would stamp
     /// placements and cancels earlier than the data they act on.
     pub collected_at: i64,
+    /// The same read in milliseconds. Read-to-decision lag is measured against this: the
+    /// whole-second `collected_at` made it negative by up to 999 ms (audit 2026-12-11).
+    pub collected_at_ms: i64,
     /// One entry per requested market, in request order.
     pub observations: Vec<MarketObservation>,
     pub stats: CollectStats,
@@ -103,6 +106,37 @@ pub struct CollectedSnaps {
 pub(crate) const VENUE_MAX_IN_FLIGHT: usize = 16;
 static VENUE_PERMITS: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(VENUE_MAX_IN_FLIGHT);
+/// Venue `min_order_size` per token from the last book read (2026-12-12). Copied into
+/// `EngineState::venue_min_order` before each step (`note_venue_minimums`), so the dust policy
+/// uses the exchange's own minimum. Process-local: a fresh worker learns it on its first read.
+static VENUE_MIN_ORDER: std::sync::Mutex<BTreeMap<String, Decimal>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn remember_venue_min(token: &str, fetch: &BookFetch) {
+    let min = fetch.book.min_order_size;
+    if min > Decimal::ZERO && !token.is_empty() {
+        if let Ok(mut map) = VENUE_MIN_ORDER.lock() {
+            map.insert(token.to_string(), min);
+        }
+    }
+}
+
+/// Copies the venue minimum order size of each snapped market's tokens into the engine state.
+pub(crate) fn note_venue_minimums(state: &mut super::engine::EngineState, snaps: &[MarketSnap]) {
+    let Ok(map) = VENUE_MIN_ORDER.lock() else {
+        return;
+    };
+    for snap in snaps {
+        for (leg, token) in [(Leg::Yes, &snap.yes_token), (Leg::No, &snap.no_token)] {
+            if let Some(min) = map.get(token.as_str()) {
+                state
+                    .venue_min_order
+                    .insert(super::dust::leg_key(&snap.condition_id, leg), *min);
+            }
+        }
+    }
+}
+
 static VENUE_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Markets whose prints are read at once within one pass.
 pub(crate) const TRADES_CONCURRENCY: usize = 8;
@@ -144,7 +178,7 @@ async fn venue_permit(peak: &std::sync::atomic::AtomicUsize) -> (VenuePermit, u6
 }
 
 /// Waits for the next Data API rate slot. Returns the wait in ms.
-async fn trades_rate_slot() -> u64 {
+pub(crate) async fn trades_rate_slot() -> u64 {
     let interval = std::time::Duration::from_millis(1000 / TRADES_PER_SECOND.max(1));
     let now = tokio::time::Instant::now();
     let slot = {
@@ -250,6 +284,7 @@ pub async fn collect_snaps(
         misses: vec![],
         timings: vec![],
         collected_at: now,
+        collected_at_ms: now.saturating_mul(1000),
         observations: vec![],
         stats: CollectStats {
             markets: markets.len(),
@@ -449,7 +484,8 @@ pub async fn collect_snaps(
     }
     out.stats.peak_in_flight = peak.load(std::sync::atomic::Ordering::Relaxed);
     out.stats.total_ms = started.elapsed().as_millis() as u64;
-    out.collected_at = Utc::now().timestamp();
+    out.collected_at_ms = Utc::now().timestamp_millis();
+    out.collected_at = out.collected_at_ms.div_euclid(1000);
     out
 }
 
@@ -525,11 +561,32 @@ pub(crate) async fn tick_strategy(
     for miss in &collected.misses {
         tracing::info!(market = %miss.condition_id, error = %miss.error, "gdsm book unavailable");
     }
+    // F2 (2026-12-11): every judgement in the step (book age, cancel timing, print
+    // eligibility) is made on the local clock. When the venue clocks in this very pass
+    // disagree with it, nothing is applied: no fill, cancel, placement or merge. Prints stay
+    // unseen and are matched on the next tick whose clock agrees. Operator controls (SOFT
+    // CLOSE / EMERGENCY STOP / HARD CLOSE) are still enforced.
+    let clock = super::clock_guard::assess(&clock_samples(&collected.observations));
+    super::clock_guard::note(&clock, now);
+    if clock.verdict.suspect() {
+        tracing::error!(
+            strategy = %id,
+            verdict = ?clock.verdict,
+            clock_skew_s = ?clock.skew_secs,
+            date_samples = clock.date_samples,
+            books_from_the_future = clock.books_from_the_future,
+            local_now = now,
+            "gdsm paper tick not applied: local clock disagrees with the venue clock"
+        );
+        store::enforce_control_tick(pool, id, now).await?;
+        return Ok(());
+    }
     let snaps = collected.snaps;
     if snaps.is_empty() {
         tracing::info!(
             strategy = %id,
             markets = persisted.universe.len(),
+            misses = collected.misses.len(),
             "gdsm paper tick skipped: no usable books"
         );
         // SOFT CLOSE / EMERGENCY STOP / HARD CLOSE still cancel resting orders while the
@@ -540,8 +597,32 @@ pub(crate) async fn tick_strategy(
     let apply_started = Instant::now();
     let report = store::apply_snaps(pool, None, "worker", id, &snaps, now).await?;
     let apply_ms = apply_started.elapsed().as_millis() as u64;
-    log_tick_decisions(id, &collected.observations, &collected.stats, &snaps, &report, now, apply_ms);
+    log_tick_decisions(
+        id,
+        &collected.observations,
+        &collected.stats,
+        &snaps,
+        &report,
+        now,
+        apply_ms,
+        collected.collected_at_ms,
+        clock.skew_secs,
+    );
     Ok(())
+}
+
+/// Clock evidence from every book read of a pass.
+fn clock_samples(observations: &[MarketObservation]) -> Vec<super::clock_guard::ClockSample> {
+    observations
+        .iter()
+        .flat_map(|o| [o.yes.as_ref(), o.no.as_ref()])
+        .flatten()
+        .map(|b| super::clock_guard::ClockSample {
+            local_completed_ms: b.completed_at_ms,
+            venue_served_at: b.venue_served_at,
+            book_ts_ms: b.book_ts_ms,
+        })
+        .collect()
 }
 
 /// Book-level state the engine settled on for one market this tick, from its own audits.
@@ -590,8 +671,10 @@ fn log_tick_decisions(
     report: &super::engine::StepReport,
     now: i64,
     apply_ms: u64,
+    collected_at_ms: i64,
+    clock_skew_s: Option<i64>,
 ) {
-    let now_ms = now.saturating_mul(1000);
+    let now_ms = collected_at_ms;
     let by_market: BTreeMap<&str, &MarketObservation> = observations
         .iter()
         .map(|o| (o.condition_id.as_str(), o))
@@ -626,6 +709,8 @@ fn log_tick_decisions(
         trades_ms = stats.trades_ms,
         books_ms = stats.books_ms,
         apply_ms,
+        clock_skew_s = clock_skew_s.unwrap_or(0),
+        clock_samples = clock_skew_s.is_some(),
         peak_in_flight = stats.peak_in_flight,
         trade_requests = stats.trade_requests,
         trade_retries = stats.trade_retries,
@@ -762,6 +847,8 @@ fn snap_from_reads(
         no_fetch.served_at_secs,
         Utc::now().timestamp(),
     );
+    remember_venue_min(&market.yes_token, yes_fetch);
+    remember_venue_min(&market.no_token, no_fetch);
     let yes = fetch_to_book(&yes_fetch);
     let no = fetch_to_book(&no_fetch);
     let jump = match (prev_yes_mid, yes.microprice()) {

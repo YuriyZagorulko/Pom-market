@@ -129,6 +129,8 @@ pub async fn create_strategy(
     let mut cfg = config_for(body.bankroll_usd, body.config);
     super::replacement::validate(&cfg)?;
     super::hold_first::validate(&cfg)?;
+    super::engine::validate_late_print_grace(&cfg)?;
+    cfg.market_rotation.validate()?;
     super::exposure_limits::materialize(&mut cfg, body.bankroll_usd)?;
     let persisted = Persisted {
         engine: EngineState::new(body.bankroll_usd),
@@ -431,6 +433,8 @@ pub async fn patch_strategy(
     if let Some(mut cfg) = body.config {
         super::replacement::validate(&cfg)?;
         super::hold_first::validate(&cfg)?;
+        super::engine::validate_late_print_grace(&cfg)?;
+        cfg.market_rotation.validate()?;
         // Dynamic caps: the stored dollars always match the bankroll (never a stale fallback).
         super::exposure_limits::materialize(&mut cfg, bankroll)?;
         let cfg_json = serde_json::to_value(&cfg).map_err(|e| e.to_string())?;
@@ -683,6 +687,7 @@ pub async fn apply_snaps(
     // Owner-wide exposure: serialise this owner's strategy steps, then read the others'
     // committed state. Never persisted; the engine compares it with its own on placement.
     persisted.engine.shared_exposure = load_shared_exposure(&mut tx, owner, id).await?;
+    super::runtime::note_venue_minimums(&mut persisted.engine, snaps);
     let report = step_controlled(
         &mut persisted.engine,
         StepInput {
@@ -1370,6 +1375,9 @@ pub struct SelectionLifecycleState {
     pub rejected_before_entry: u32,
     #[serde(default)]
     pub removed_from_eligibility: u32,
+    /// Market rotation (F3): evaluations, drains, cooldowns and decision history.
+    #[serde(default)]
+    pub rotation: super::rotation::RotationState,
 }
 
 pub async fn peek_selection_interval(
@@ -1466,7 +1474,7 @@ pub async fn try_begin_selection_scan(
         }
         if let Some(prev) = lifecycle.last_run_id {
             sqlx::query(
-                "UPDATE gdsm_selection_runs SET status = 'failed', finished_at = now(), error = $2
+                "UPDATE gdsm_selection_runs SET status = 'failed', finished_at = GREATEST(now(), started_at), error = $2
                  WHERE id = $1 AND status = 'running'",
             )
             .bind(prev)
@@ -1567,7 +1575,7 @@ pub async fn recover_orphaned_selection_scans(pool: &PgPool) -> Result<u64, Stri
         if let Some(run_id) = run_id {
             sqlx::query(
                 "UPDATE gdsm_selection_runs
-                 SET status = 'failed', finished_at = now(), error = $2
+                 SET status = 'failed', finished_at = GREATEST(now(), started_at), error = $2
                  WHERE id = $1 AND status = 'running'",
             )
             .bind(run_id)
@@ -1604,7 +1612,7 @@ pub async fn finish_selection_scan(
         .await
         .map_err(|e| e.to_string())?;
     sqlx::query(
-        "UPDATE gdsm_selection_runs SET status = $2, finished_at = now(), stats = $3, error = $4
+        "UPDATE gdsm_selection_runs SET status = $2, finished_at = GREATEST(now(), started_at), stats = $3, error = $4
          WHERE id = $1 AND status = 'running'",
     )
     .bind(run_id)
@@ -1817,6 +1825,234 @@ pub async fn remove_market_worker(
     Ok(())
 }
 
+/// Records a market the venue's metadata confirmed closed or resolved (2026-12-12): sets the
+/// universe entry's `closed` flag and `engine.closed_markets`. Idempotent; never removes,
+/// cancels or settles anything itself (the engine withdraws resting orders on its next step).
+/// Returns true when the market was newly recorded.
+pub async fn mark_market_closed_worker(
+    pool: &PgPool,
+    id: Uuid,
+    condition_id: &str,
+    now: i64,
+) -> Result<bool, String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let owner = lock_owner(&mut tx, id).await?;
+    let (status, _, _, _, mut persisted) = lock_parts(&mut tx, id).await?;
+    let Some(entry) = persisted
+        .universe
+        .iter_mut()
+        .find(|m| m.condition_id == condition_id)
+    else {
+        return Err("market not on this strategy".into());
+    };
+    let flag_changed = !entry.closed;
+    entry.closed = true;
+    let newly = super::engine::mark_market_closed(&mut persisted.engine, condition_id, now);
+    if !flag_changed && !newly {
+        tx.commit().await.map_err(|e| e.to_string())?;
+        return Ok(false);
+    }
+    save_locked(&mut tx, owner, id, &persisted, &status).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(newly)
+}
+
+/// Records a venue-confirmed resolution for a market already confirmed closed (2026-12-12,
+/// owner-approved valuation only). Idempotent: returns the recognition record only the first
+/// time. Nothing is settled, redeemed or deleted, and the cash ledger is not touched; the next
+/// engine step marks the held shares at redemption value.
+pub async fn record_market_resolution_worker(
+    pool: &PgPool,
+    id: Uuid,
+    condition_id: &str,
+    winner: super::engine::Leg,
+    source: &str,
+    now: i64,
+) -> Result<Option<super::resolution::MarketResolution>, String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let owner = lock_owner(&mut tx, id).await?;
+    let (status, _, _, _, mut persisted) = lock_parts(&mut tx, id).await?;
+    if !persisted.engine.closed_markets.contains_key(condition_id) {
+        return Err("market is not confirmed closed".into());
+    }
+    if !super::resolution::record_resolution(&mut persisted.engine, condition_id, winner, source, now) {
+        tx.commit().await.map_err(|e| e.to_string())?;
+        return Ok(None);
+    }
+    let recorded = persisted.engine.resolved_markets.get(condition_id).cloned();
+    save_locked(&mut tx, owner, id, &persisted, &status).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(recorded)
+}
+
+/// Removes a confirmed-closed market from the universe (2026-12-12). Rechecked under the row
+/// lock: the market must be flagged closed and have no position (shares, hold-first record or
+/// unpaired row, dust included), no live order (a cancel in its delay or late-print grace is
+/// live) and no queued replace. Inventory history, fills, merges and the journal are kept;
+/// only the universe entry goes.
+pub async fn remove_closed_market_worker(
+    pool: &PgPool,
+    id: Uuid,
+    condition_id: &str,
+) -> Result<(), String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let owner = lock_owner(&mut tx, id).await?;
+    let (status, _, _, _, mut persisted) = lock_parts(&mut tx, id).await?;
+    let Some(entry) = persisted
+        .universe
+        .iter()
+        .find(|m| m.condition_id == condition_id)
+    else {
+        return Err("market not on this strategy".into());
+    };
+    if !entry.closed || !persisted.engine.closed_markets.contains_key(condition_id) {
+        return Err("market is not confirmed closed".into());
+    }
+    if let Some(blocker) = super::rotation::removal_blocker(&persisted.engine, condition_id) {
+        return Err(format!("closed market not safe to remove: {blocker}"));
+    }
+    let safe = super::selection::check_universe_remove_safe(condition_id, &persisted.engine);
+    if !safe.safe_to_remove {
+        return Err(format!(
+            "closed market not safe to remove: {}",
+            safe.reason_codes.join(",")
+        ));
+    }
+    persisted
+        .universe
+        .retain(|m| m.condition_id != condition_id);
+    persisted.engine.rotation_draining.remove(condition_id);
+    save_locked(&mut tx, owner, id, &persisted, &status).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Market rotation state (F3) from `selection_lifecycle.rotation`.
+pub async fn load_rotation_state(
+    pool: &PgPool,
+    strategy_id: Uuid,
+) -> Result<super::rotation::RotationState, String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let raw: Option<Value> =
+        sqlx::query_scalar("SELECT selection_lifecycle FROM gdsm_strategies WHERE id = $1")
+            .bind(strategy_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    let lifecycle: SelectionLifecycleState = raw
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    Ok(lifecycle.rotation)
+}
+
+/// Writes `selection_lifecycle.rotation` only; every other lifecycle field is kept.
+pub async fn save_rotation_state(
+    pool: &PgPool,
+    strategy_id: Uuid,
+    rotation: &super::rotation::RotationState,
+) -> Result<(), String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let raw: Value = sqlx::query_scalar(
+        "SELECT selection_lifecycle FROM gdsm_strategies WHERE id = $1 FOR UPDATE",
+    )
+    .bind(strategy_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut lifecycle: SelectionLifecycleState = serde_json::from_value(raw).unwrap_or_default();
+    lifecycle.rotation = rotation.clone();
+    let value = serde_json::to_value(&lifecycle).map_err(|e| e.to_string())?;
+    sqlx::query("UPDATE gdsm_strategies SET selection_lifecycle = $2, updated_at = now() WHERE id = $1")
+        .bind(strategy_id)
+        .bind(value)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Starts (`Some(since)`) or stops (`None`) a rotation drain on one market of a running
+/// strategy. Starting refuses a market with a position (F3 guard, rechecked under the lock).
+pub async fn set_rotation_drain_worker(
+    pool: &PgPool,
+    id: Uuid,
+    condition_id: &str,
+    since: Option<i64>,
+) -> Result<(), String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let owner = lock_owner(&mut tx, id).await?;
+    let (status, _, _, _, mut persisted) = lock_parts(&mut tx, id).await?;
+    match since {
+        Some(at) => {
+            if status != "running" {
+                return Err("strategy is not running".into());
+            }
+            if !persisted.universe.iter().any(|m| m.condition_id == condition_id) {
+                return Err("market not on this strategy".into());
+            }
+            if super::rotation::has_position(&persisted.engine, condition_id) {
+                return Err("market has a position".into());
+            }
+            persisted
+                .engine
+                .rotation_draining
+                .insert(condition_id.to_string(), at);
+        }
+        None => {
+            persisted.engine.rotation_draining.remove(condition_id);
+        }
+    }
+    save_locked(&mut tx, owner, id, &persisted, &status).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Removes a drained market (F3). Under the lock: it must be draining and have no position,
+/// no live order (an order in its cancel delay or late-print grace is live) and no queued
+/// replace.
+pub async fn remove_rotated_market_worker(
+    pool: &PgPool,
+    id: Uuid,
+    condition_id: &str,
+) -> Result<(), String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let owner = lock_owner(&mut tx, id).await?;
+    let (status, _, _, _, mut persisted) = lock_parts(&mut tx, id).await?;
+    if !persisted.engine.rotation_draining.contains_key(condition_id) {
+        return Err("market is not draining".into());
+    }
+    if let Some(blocker) = super::rotation::removal_blocker(&persisted.engine, condition_id) {
+        return Err(format!("market not removable: {blocker}"));
+    }
+    let before = persisted.universe.len();
+    persisted
+        .universe
+        .retain(|m| m.condition_id != condition_id);
+    if persisted.universe.len() == before {
+        return Err("market not on this strategy".into());
+    }
+    persisted.engine.rotation_draining.remove(condition_id);
+    save_locked(&mut tx, owner, id, &persisted, &status).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub async fn get_selection_status(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<Value, String> {
     use super::selection::{
         estimate_next_scan_at, selection_surface_label, selection_surface_status,
@@ -1928,6 +2164,20 @@ pub async fn get_selection_status(pool: &PgPool, user_id: Uuid, id: Uuid) -> Res
         "surface_status": surface,
         "surface_label": selection_surface_label(surface),
         "active_markets": persisted.universe.len(),
+        "market_rotation": {
+            "enabled": cfg.market_rotation.enabled,
+            "config": cfg.market_rotation,
+            "universe": persisted.universe.iter().map(|m| json!({
+                "condition_id": m.condition_id,
+                "title": m.title,
+                "draining_since": persisted.engine.rotation_draining.get(&m.condition_id),
+                "admitted_at": lifecycle.rotation.admitted_at.get(&m.condition_id),
+                "evaluation": lifecycle.rotation.evaluations.get(&m.condition_id),
+            })).collect::<Vec<_>>(),
+            "draining": lifecycle.rotation.draining,
+            "cooldown_until": lifecycle.rotation.cooldown_until,
+            "history": lifecycle.rotation.history.iter().rev().take(50).collect::<Vec<_>>(),
+        },
         "max_active_markets": cfg.max_concurrent_markets,
         "scan_interval_secs": cfg.selection_scan_interval_secs,
         "max_adds_per_scan": cfg.selection_auto_max_adds_per_scan,

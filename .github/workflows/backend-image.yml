@@ -305,8 +305,11 @@ jobs:
       - name: Checkout CI scripts only
         uses: actions/checkout@v4
         with:
+          # Full history so the release guard below can prove ancestry of origin/main.
+          fetch-depth: 0
           sparse-checkout: |
             scripts/deploy
+            scripts/ci
             .github/workflows
 
       - name: Resolve artifact run id
@@ -329,6 +332,16 @@ jobs:
           path: .deploy
           run-id: ${{ steps.artifact_run.outputs.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Publish (and therefore deploy-production, which needs this job) only for a source
+      # commit already on origin/main. Covers workflow_dispatch from a feature branch, a
+      # git_ref override, and publish_only of a prior run's artifact.
+      - name: Refuse a release source that is not on origin/main
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source .deploy/backend-image.env
+          bash scripts/ci/assert-release-sha-on-main.sh "${POM_GIT_SHA_FULL:?backend-image.env has no POM_GIT_SHA_FULL}"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3

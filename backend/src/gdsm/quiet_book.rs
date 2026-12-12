@@ -176,7 +176,8 @@ fn a_disconnected_feed_cancels_even_with_a_recent_venue_clock_and_recovery_quote
     assert!(resting(&state, "feed").is_empty());
 
     let cfg = paper_10k();
-    let back = later + cfg.cancel_delay_secs + 1;
+    // Recovery waits for the cancelled bid to be finalized after the late-print grace (F1).
+    let back = later + cfg.cancel_delay_secs + cfg.late_print_grace_secs + 1;
     tick(&mut state, back, &[market(back, "feed", 0, Some(0))]);
     let again = resting(&state, "feed");
     assert_eq!(

@@ -16,6 +16,9 @@ fn cfg() -> GdsmConfig {
     c.reserve_ratio = dec("0.30");
     c.book_stale_secs = 30;
     c.second_leg_timeout_secs = 100;
+    // Cancel mechanics with an in-sync feed: no late-print grace. The grace is covered by
+    // `late_print_scenarios.rs` (F1 2026-12-11).
+    c.late_print_grace_secs = 0;
     c
 }
 

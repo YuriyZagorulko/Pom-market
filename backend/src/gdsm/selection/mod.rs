@@ -5,6 +5,9 @@ pub mod fixtures;
 
 mod evaluate;
 mod execution;
+mod closure_sweep;
+pub(crate) mod flow;
+mod rotation_cycle;
 mod incremental;
 mod lifecycle;
 mod metadata;
@@ -167,6 +170,7 @@ pub async fn run_strategy_selection_scan(
             misses: vec![],
             timings: vec![],
             collected_at: now,
+            collected_at_ms: now.saturating_mul(1000),
             observations: vec![],
             stats: Default::default(),
         }

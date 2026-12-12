@@ -146,6 +146,9 @@ pub struct UnpairedMetrics {
     pub passive_completion_available: u64,
     pub completable_now: u64,
     pub book_unavailable: u64,
+    /// Rows whose excess is non-tradable dust (`dust.rs`); still counted in `positions`/`cost_usd`.
+    #[serde(default)]
+    pub residual_dust: u64,
     pub approaching_resolution: u64,
     pub unrealized_mid: Option<Decimal>,
     pub unrealized_executable: Option<Decimal>,
@@ -167,6 +170,24 @@ pub struct FinancialMetrics {
     pub max_drawdown_mid: Option<Decimal>,
     pub max_drawdown_bid: Option<Decimal>,
     pub equity_samples: u64,
+    /// Cash ledger equity: available + reserved + invested, shares at acquisition cost.
+    #[serde(default)]
+    pub equity_at_cost: Decimal,
+    /// Resolved positions still held, valued at redemption (`resolution.rs`, 2026-12-12).
+    #[serde(default)]
+    pub resolved_positions: u64,
+    #[serde(default)]
+    pub resolved_cost: Decimal,
+    #[serde(default)]
+    pub resolved_redemption_value: Decimal,
+    /// `resolved_redemption_value - resolved_cost`. Included in `unrealized_*` and marked
+    /// equity; never in `realized`, and no cash moved.
+    #[serde(default)]
+    pub resolution_valuation_pnl: Decimal,
+    /// `equity_at_cost + resolution_valuation_pnl`: equity with resolved positions at
+    /// redemption value instead of cost.
+    #[serde(default)]
+    pub valued_equity: Decimal,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
@@ -328,6 +349,7 @@ pub fn compute(state: &EngineState, cfg: &GdsmConfig, now: i64) -> StrategyMetri
             S::PassiveCompletionAvailable => u.passive_completion_available += 1,
             S::WaitingForMissingSide => u.waiting_for_missing_side += 1,
             S::BookUnavailable => u.book_unavailable += 1,
+            S::ResidualDust => u.residual_dust += 1,
         }
         if r.approaching_resolution {
             u.approaching_resolution += 1;
@@ -354,6 +376,19 @@ pub fn compute(state: &EngineState, cfg: &GdsmConfig, now: i64) -> StrategyMetri
     f.unrealized_mid = mid.map(|e| e - c.equity());
     f.unrealized_executable = bid.map(|e| e - c.equity());
     f.equity_samples = state.equity.samples;
+    let res = super::resolution::summary(state);
+    f.equity_at_cost = c.equity();
+    f.resolved_positions = res.positions;
+    f.resolved_cost = res.cost;
+    f.resolved_redemption_value = res.redemption_value;
+    f.resolution_valuation_pnl = res.valuation_pnl;
+    f.valued_equity = c.equity() + res.valuation_pnl;
+    if res.positions > 0 {
+        m.notes.push(format!(
+            "{} resolved position(s) valued at redemption value ({} vs cost {}): valuation only, not settled, no cash moved, not realized P&L",
+            res.positions, res.redemption_value, res.cost
+        ));
+    }
     if state.equity.samples > 0 {
         f.drawdown_now_mid = state.equity.mid_drawdown_now();
         f.max_drawdown_mid = state.equity.mid_peak.map(|_| state.equity.mid_max_drawdown);
