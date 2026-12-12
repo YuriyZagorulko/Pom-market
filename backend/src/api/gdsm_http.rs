@@ -40,8 +40,9 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/gdsm/{id}/selection/scan", post(selection_scan))
 }
 
+/// The config a strategy created without `config` starts with (`paper_strategy_defaults`).
 async fn profile() -> Json<GdsmConfig> {
-    Json(paper_10k())
+    Json(crate::gdsm::paper_strategy_defaults())
 }
 
 async fn admin_list(

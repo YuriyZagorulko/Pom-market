@@ -5,6 +5,7 @@ import { FormEvent, useState } from "react";
 import { Desk, useResource } from "@/components/desk";
 import { SimpleFieldLabel } from "@/components/simple-field-label";
 import { useSession } from "@/lib/session";
+import { creationDefaultRows } from "@/lib/gdsm-settings";
 
 type Row = {
   id: string;
@@ -41,6 +42,8 @@ function List() {
   const { data, error, reload } = useResource<Row[]>("/api/v1/gdsm");
   const archived = useResource<ArchivedRow[]>("/api/v1/gdsm/archived");
   const accounts = useResource<Account[]>("/api/v1/accounts");
+  // What a strategy created here starts with (paper_strategy_defaults on the server).
+  const profile = useResource<Record<string, unknown>>("/api/v1/gdsm/profile");
   const { client } = useSession();
   const [name, setName] = useState("Geopolitical Dual-Sided + Merge");
   const [accountId, setAccountId] = useState("");
@@ -143,6 +146,23 @@ function List() {
           <SimpleFieldLabel htmlFor="gdsm-bankroll">Virtual bankroll</SimpleFieldLabel>
           <input id="gdsm-bankroll" value={bankroll} onChange={(e) => setBankroll(e.target.value)} inputMode="decimal" />
         </div>
+        {profile.data && (
+          <div className="form-field" style={{ gridColumn: "1 / -1" }}>
+            <p className="muted">
+              Starts with these settings (paper only). Market selection, scan pause and limits can be changed on the
+              strategy page before it is started.
+            </p>
+            <ul className="gdsm-list">
+              {creationDefaultRows(profile.data).map((row) => (
+                <li key={row.label} className="gdsm-list-row">
+                  <span>
+                    <b>{row.label}:</b> {row.value}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         <div className="form-grid-actions">
           <button type="submit">Create GDSM</button>
         </div>

@@ -180,7 +180,7 @@ mod migration_source_tests {
         let fresh = release_migrator_for(&[]);
         assert!(fresh.iter().all(|m| m.version != 71));
         assert_eq!(fresh.iter().count(), MIGRATOR.iter().count());
-        // A release database (1..=70, 72) gets nothing extra either.
+        // A release database (1..=70, 72..) gets nothing extra either.
         let release: Vec<i64> = MIGRATOR.iter().map(|m| m.version).collect();
         assert!(release_migrator_for(&release)
             .iter()
@@ -189,7 +189,7 @@ mod migration_source_tests {
 
     #[test]
     fn a_database_that_already_applied_0071_keeps_validating_it() {
-        let applied: Vec<i64> = (1..=72).collect();
+        let applied: Vec<i64> = (1..=embedded_migration_head_version()).collect();
         let m = release_migrator_for(&applied);
         let versions: Vec<i64> = m.iter().map(|m| m.version).collect();
         assert_eq!(versions, applied);

@@ -12,6 +12,7 @@ mod incremental;
 mod lifecycle;
 mod metadata;
 mod rank;
+pub mod retention;
 mod revalidate;
 mod score;
 mod status;

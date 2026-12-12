@@ -328,7 +328,10 @@ pub struct GdsmConfig {
     /// Worker/API selection lifecycle; default `manual` keeps Stage 1 behavior.
     #[serde(default)]
     pub selection_mode: SelectionMode,
-    /// Minimum seconds between automatic selection scans for one strategy.
+    /// Pause, in seconds, between the end of one automatic discovery pass and the start of
+    /// the next (`last_scan_at` is stamped when a pass finishes). Not the trading cadence:
+    /// resting orders, books and fills are evaluated by the paper tick every
+    /// `WORKER_POLL_SECONDS`. Bounds: `MIN_SELECTION_SCAN_INTERVAL_SECS`..=`MAX_SELECTION_SCAN_INTERVAL_SECS`.
     #[serde(default = "default_selection_scan_interval")]
     pub selection_scan_interval_secs: i64,
     /// Cap automatic adds per scan (Excellent/Good only, unless partial-tape first legs are enabled).
@@ -531,9 +534,27 @@ pub enum SelectionMode {
     Automatic,
 }
 
+/// Stored configs without the field keep 900 s. New paper strategies get
+/// `RECOMMENDED_SELECTION_SCAN_INTERVAL_SECS` through `paper_strategy_defaults`.
 fn default_selection_scan_interval() -> i64 {
     900
 }
+
+/// Lowest accepted `selection_scan_interval_secs`. The worker's selection loop wakes every
+/// `GDSM_SELECTION_POLL_SECONDS` (60 s by default), so a shorter interval cannot start a pass
+/// any sooner; `store::peek_selection_interval` also clamps older stored rows to it.
+pub const MIN_SELECTION_SCAN_INTERVAL_SECS: i64 = 60;
+/// Highest accepted `selection_scan_interval_secs` (one day).
+pub const MAX_SELECTION_SCAN_INTERVAL_SECS: i64 = 86_400;
+/// Pause between discovery passes for a new paper strategy. A full pass took a median 713 s
+/// (p90 827 s) on 2026-12-12, so 300 s gives a pass about every 17 minutes instead of 27
+/// while the selection loop stays idle about 30 % of the time and the paper tick keeps its
+/// Data API share (`reports/validation/BOT-CREATION-SETTINGS-OPTIMIZATION.md`).
+pub const RECOMMENDED_SELECTION_SCAN_INTERVAL_SECS: i64 = 300;
+/// Upper bound for `selection_auto_max_adds_per_scan`.
+pub const MAX_SELECTION_ADDS_PER_SCAN: u32 = 50;
+/// Hard cap for `selection_max_candidates` (`selection::MAX_CANDIDATES_CAP`).
+pub const MAX_SELECTION_CANDIDATES: u32 = super::selection::MAX_CANDIDATES_CAP as u32;
 
 fn default_selection_max_adds() -> u32 {
     3
@@ -563,6 +584,195 @@ pub const MAX_LATE_PRINT_GRACE_SECS: i64 = 900;
 
 fn default_late_print_grace_secs() -> i64 {
     DEFAULT_LATE_PRINT_GRACE_SECS
+}
+
+/// Rejects user-editable settings that the engine cannot act on as written: a scan interval
+/// outside the range the worker honours, an inverted clip or horizon range, a pair ceiling or
+/// edge outside a price, a negative limit. Called on create and patch, next to the other
+/// validators. It loosens nothing: every value `paper_10k` and stored strategies use passes.
+pub fn validate_settings(cfg: &GdsmConfig) -> Result<(), String> {
+    let fail = |msg: String| Err(msg);
+    if !(MIN_SELECTION_SCAN_INTERVAL_SECS..=MAX_SELECTION_SCAN_INTERVAL_SECS)
+        .contains(&cfg.selection_scan_interval_secs)
+    {
+        return fail(format!(
+            "selection_scan_interval_secs must be between {MIN_SELECTION_SCAN_INTERVAL_SECS} and \
+             {MAX_SELECTION_SCAN_INTERVAL_SECS} (the selection loop wakes every 60 s; the paper \
+             tick re-evaluates resting orders every few seconds regardless)"
+        ));
+    }
+    if cfg.selection_auto_max_adds_per_scan > MAX_SELECTION_ADDS_PER_SCAN {
+        return fail(format!(
+            "selection_auto_max_adds_per_scan must be at most {MAX_SELECTION_ADDS_PER_SCAN}"
+        ));
+    }
+    if cfg.selection_max_candidates > MAX_SELECTION_CANDIDATES {
+        return fail(format!(
+            "selection_max_candidates must be at most {MAX_SELECTION_CANDIDATES}"
+        ));
+    }
+    let non_negative = [
+        ("max_deployed_usd", cfg.max_deployed_usd),
+        ("merge_fee_per_share", cfg.merge_fee_per_share),
+        ("max_unpaired_per_market_usd", cfg.max_unpaired_per_market_usd),
+        ("max_unpaired_total_usd", cfg.max_unpaired_total_usd),
+        ("max_event_group_unpaired_usd", cfg.max_event_group_unpaired_usd),
+        ("min_liquidity_usd", cfg.min_liquidity_usd),
+        ("min_depth_usd", cfg.min_depth_usd),
+        ("max_daily_loss_usd", cfg.max_daily_loss_usd),
+        ("unwind_max_loss_usd", cfg.unwind_max_loss_usd),
+        ("min_meaningful_improve_ticks", cfg.min_meaningful_improve_ticks),
+        ("reprice_hysteresis_ticks", cfg.reprice_hysteresis_ticks),
+    ];
+    for (name, value) in non_negative {
+        if value < zero() {
+            return fail(format!("{name} must not be negative"));
+        }
+    }
+    if cfg.reserve_ratio < zero() || cfg.reserve_ratio >= one() {
+        return fail("reserve_ratio must be at least 0 and below 1".into());
+    }
+    if cfg.min_clip_usd <= zero() {
+        return fail("min_clip_usd must be positive".into());
+    }
+    if cfg.max_clip_usd < cfg.min_clip_usd {
+        return fail("max_clip_usd must be at least min_clip_usd".into());
+    }
+    if cfg.max_pair_cost <= zero() || cfg.max_pair_cost > one() {
+        return fail("max_pair_cost must be above 0 and at most 1".into());
+    }
+    if cfg.min_net_edge < zero() || cfg.min_net_edge >= one() {
+        return fail("min_net_edge must be at least 0 and below 1".into());
+    }
+    for (name, value) in [
+        ("max_spread", cfg.max_spread),
+        ("max_volatility", cfg.max_volatility),
+        ("event_jump", cfg.event_jump),
+        ("trend_volatility", cfg.trend_volatility),
+    ] {
+        if value <= zero() || value > one() {
+            return fail(format!("{name} must be above 0 and at most 1"));
+        }
+    }
+    if cfg.unwind_max_fraction <= zero() || cfg.unwind_max_fraction > one() {
+        return fail("unwind_max_fraction must be above 0 and at most 1".into());
+    }
+    if !(0..=10_000).contains(&cfg.fee_bps) || !(0..=10_000).contains(&cfg.capital_cost_bps) {
+        return fail("fee_bps and capital_cost_bps must be between 0 and 10000".into());
+    }
+    if cfg.horizon_min_days < 0
+        || cfg.horizon_max_days < cfg.horizon_min_days
+        || cfg.horizon_max_days > 3_650
+    {
+        return fail(
+            "horizon days must satisfy 0 <= horizon_min_days <= horizon_max_days <= 3650".into(),
+        );
+    }
+    if cfg.second_leg_timeout_secs <= 0 {
+        return fail("second_leg_timeout_secs must be positive".into());
+    }
+    if cfg.book_stale_secs < 1 {
+        return fail("book_stale_secs must be at least 1".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    fn all_validators(cfg: &GdsmConfig) -> Result<(), String> {
+        super::super::replacement::validate(cfg)?;
+        super::super::hold_first::validate(cfg)?;
+        validate_late_print_grace(cfg)?;
+        cfg.market_rotation.validate()?;
+        validate_settings(cfg)
+    }
+
+    #[test]
+    fn creation_defaults_pass_every_create_validator() {
+        assert_eq!(all_validators(&paper_10k()), Ok(()));
+        assert_eq!(all_validators(&paper_strategy_defaults()), Ok(()));
+    }
+
+    #[test]
+    fn creation_defaults_change_only_the_market_selection_settings() {
+        let base = serde_json::to_value(paper_10k()).unwrap();
+        let new = serde_json::to_value(paper_strategy_defaults()).unwrap();
+        let mut changed: Vec<&str> = base
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(k, v)| new.get(k.as_str()) != Some(v))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        changed.sort_unstable();
+        assert_eq!(
+            changed,
+            ["market_rotation", "selection_mode", "selection_scan_interval_secs"],
+            "trading economics, filters and limits must stay paper_10k"
+        );
+        let cfg = paper_strategy_defaults();
+        assert_eq!(cfg.selection_mode, SelectionMode::Automatic);
+        assert_eq!(cfg.selection_scan_interval_secs, RECOMMENDED_SELECTION_SCAN_INTERVAL_SECS);
+        assert!(cfg.market_rotation.enabled);
+        assert!(cfg.hold_first && cfg.first_leg_passive_entry);
+        assert_eq!(cfg.max_pair_cost, dec("0.98"));
+        assert_eq!(cfg.min_net_edge, dec("0.01"));
+        assert_eq!(cfg.second_leg_window_secs, 30 * 86_400);
+        assert_eq!(cfg.max_order_age_secs, 0, "no artificial order lifetime");
+    }
+
+    #[test]
+    fn stored_configs_without_the_selection_fields_keep_their_old_behaviour() {
+        let mut json = serde_json::to_value(paper_10k()).unwrap();
+        let obj = json.as_object_mut().unwrap();
+        obj.remove("selection_mode");
+        obj.remove("selection_scan_interval_secs");
+        obj.remove("market_rotation");
+        let cfg: GdsmConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(cfg.selection_mode, SelectionMode::Manual);
+        assert_eq!(cfg.selection_scan_interval_secs, 900);
+        assert!(!cfg.market_rotation.enabled);
+    }
+
+    #[test]
+    fn scan_interval_bounds_match_what_the_worker_can_honour() {
+        let mut cfg = paper_strategy_defaults();
+        for ok in [MIN_SELECTION_SCAN_INTERVAL_SECS, 300, 900, MAX_SELECTION_SCAN_INTERVAL_SECS] {
+            cfg.selection_scan_interval_secs = ok;
+            assert_eq!(validate_settings(&cfg), Ok(()), "{ok}");
+        }
+        for bad in [0, 5, 15, 30, 59, MAX_SELECTION_SCAN_INTERVAL_SECS + 1, -1] {
+            cfg.selection_scan_interval_secs = bad;
+            assert!(validate_settings(&cfg).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn settings_that_the_engine_cannot_act_on_are_refused() {
+        let cases: Vec<(&str, Box<dyn Fn(&mut GdsmConfig)>)> = vec![
+            ("inverted clip", Box::new(|c| c.max_clip_usd = dec("10"))),
+            ("zero clip", Box::new(|c| c.min_clip_usd = zero())),
+            ("pair ceiling above $1", Box::new(|c| c.max_pair_cost = dec("1.01"))),
+            ("zero pair ceiling", Box::new(|c| c.max_pair_cost = zero())),
+            ("negative edge", Box::new(|c| c.min_net_edge = dec("-0.01"))),
+            ("reserve 100 %", Box::new(|c| c.reserve_ratio = one())),
+            ("inverted horizon", Box::new(|c| c.horizon_min_days = 120)),
+            ("negative depth", Box::new(|c| c.min_depth_usd = dec("-1"))),
+            ("negative unpaired cap", Box::new(|c| c.max_unpaired_total_usd = dec("-5"))),
+            ("spread above $1", Box::new(|c| c.max_spread = dec("1.5"))),
+            ("zero unwind fraction", Box::new(|c| c.unwind_max_fraction = zero())),
+            ("fee above 100 %", Box::new(|c| c.fee_bps = 10_001)),
+            ("too many adds", Box::new(|c| c.selection_auto_max_adds_per_scan = 51)),
+            ("too many candidates", Box::new(|c| c.selection_max_candidates = 121)),
+        ];
+        for (name, mutate) in cases {
+            let mut cfg = paper_strategy_defaults();
+            mutate(&mut cfg);
+            assert!(validate_settings(&cfg).is_err(), "{name} must be refused");
+        }
+    }
 }
 
 /// Rejects a late-print grace outside 0..=`MAX_LATE_PRINT_GRACE_SECS`. Called on create and patch.
@@ -650,6 +860,21 @@ const REPRICE_WINDOW_SECS: i64 = 3600;
 
 pub fn has_inventory(shares: Decimal) -> bool {
     shares > dec("0.0000001")
+}
+
+/// What a new live paper strategy gets when it is created without a `config` (UI create and
+/// `GET /api/v1/gdsm/profile`): `paper_10k` plus the market-selection settings the owner runs
+/// (strategy `ae933ce9`, 2026-12-11): automatic discovery, a 300 s pause between passes and
+/// the recommended market rotation. Rotation only adds an admission gate and drains slow,
+/// flat markets; it relaxes no filter. Trading economics, filters and limits are exactly
+/// `paper_10k`. Historical replay, backtests and the strategy lab keep `paper_10k`, which has
+/// no selection loop, so their fingerprints do not change.
+pub fn paper_strategy_defaults() -> GdsmConfig {
+    let mut cfg = paper_10k();
+    cfg.selection_mode = SelectionMode::Automatic;
+    cfg.selection_scan_interval_secs = RECOMMENDED_SELECTION_SCAN_INTERVAL_SECS;
+    cfg.market_rotation = super::rotation::MarketRotationConfig::recommended();
+    cfg
 }
 
 pub fn paper_10k() -> GdsmConfig {

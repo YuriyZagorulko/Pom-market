@@ -352,6 +352,55 @@ async fn main() -> anyhow::Result<()> {
         }
         tracing::info!("gdsm selection loop stopped");
     });
+    // Retention of the detailed GDSM selection journal (2026-12-12). Its own task: never
+    // inside the paper tick or a selection scan; small batches, short transactions.
+    let retention_cfg = pommarket::gdsm::selection_retention::RetentionConfig::from_env();
+    tracing::info!(
+        retention_days = retention_cfg.retention_days,
+        batch_rows = retention_cfg.batch_rows,
+        interval_s = retention_cfg.interval.as_secs(),
+        "gdsm selection decision retention configured"
+    );
+    let retention_db = db.clone();
+    let mut retention_stop = shutdown_rx.clone();
+    tokio::spawn(async move {
+        // Let startup reconciliation and the first ticks go first.
+        tokio::select! {
+            _ = retention_stop.changed() => return,
+            _ = sleep(Duration::from_secs(60)) => {}
+        }
+        loop {
+            if *retention_stop.borrow() {
+                break;
+            }
+            if retention_cfg.enabled() && pommarket::worker_lease::held() {
+                let pool = retention_db.pool().await;
+                match pommarket::gdsm::selection_retention::prune_once(
+                    &pool,
+                    &retention_cfg,
+                    chrono::Utc::now(),
+                )
+                .await
+                {
+                    Ok(summary) if summary.deleted > 0 || !summary.caught_up => {
+                        tracing::info!(?summary, "gdsm selection decision retention pass")
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        refresh_if_transient(&retention_db, &err).await;
+                        tracing::warn!(
+                            error = %pommarket::security::redact(&err),
+                            "gdsm selection decision retention pass failed"
+                        );
+                    }
+                }
+            }
+            tokio::select! {
+                _ = retention_stop.changed() => break,
+                _ = sleep(retention_cfg.interval) => {}
+            }
+        }
+    });
     let mut last_watchlist_retention = Instant::now() - Duration::from_secs(3_600);
     loop {
         let pool = db.pool().await;

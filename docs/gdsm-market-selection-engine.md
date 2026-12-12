@@ -496,11 +496,12 @@ Lib `#[cfg(test)]` in `selection/*` also present; full `cargo test --lib` may fa
 | Item | Implementation |
 |------|----------------|
 | Worker loop | Second `tokio::spawn` in `worker.rs` calls `gdsm::tick_selection` every `GDSM_SELECTION_POLL_SECONDS` (default 60s) |
-| Per-strategy cadence | `GdsmConfig.selection_scan_interval_secs` (default **900** = 15m), only when `selection_mode = automatic` and `status = running` |
+| Per-strategy cadence | `GdsmConfig.selection_scan_interval_secs`: pause after a pass finishes before the next starts (serde default **900**; strategies created without `config` get **300**; accepted 60..=86400 s, the floor being this loop's 60 s wake period), only when `selection_mode = automatic` and `status = running` |
 | Parallel scan guard | `gdsm_strategies.selection_lifecycle.scan_in_progress` + `FOR UPDATE` in `try_begin_selection_scan`; stale lock recovery after **30m** (`SELECTION_SCAN_STALE_SECS`) |
 | Auto add | Excellent/Good + `pair_ok` + `tape_quality = dual_confirmed` + `universe_add.can_add` + cap `selection_auto_max_adds_per_scan` (default 3) |
 | Auto remove | **Only** `ListedMarket.closed` **and** `check_universe_remove_safe` — never on low rescore |
 | Persistence | Migration `0065_*`: `selection_lifecycle` jsonb, `gdsm_selection_runs`, `gdsm_selection_decisions` (idempotency_key) |
+| Decision retention | Per-candidate detail rows of `gdsm_selection_decisions` older than 7 days (`GDSM_SELECTION_DECISIONS_RETENTION_DAYS`, `0` = off) are deleted by a worker task in 2,000-row advisory-locked batches every 10 min (`gdsm/selection/retention.rs`, migration `0073`). Lifecycle rows and `gdsm_selection_runs` are kept |
 | Worker mutations | `add_market_worker` / `remove_market_worker` via `pommarket_worker` RLS |
 
 Default `selection_mode = manual` preserves pre-2.2 behavior.

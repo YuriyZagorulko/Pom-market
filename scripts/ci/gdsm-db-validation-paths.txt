@@ -30,6 +30,8 @@ backend/src/clob_capture/**
 backend/migrations-capture-v2/**
 backend/tests/worker_lease_*
 backend/tests/trading_lifecycle_*
+backend/tests/gdsm_creation_defaults_api.rs
+backend/tests/gdsm_selection_retention_db.rs
 backend/tests/account_trading_control.rs
 backend/tests/hard_close_safety.rs
 backend/tests/gdsm_cash_isolation_db.rs

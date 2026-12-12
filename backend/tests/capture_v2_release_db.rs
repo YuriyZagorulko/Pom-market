@@ -200,6 +200,9 @@ async fn capture_v2_tokens_follow_the_watchlist_and_survive_a_database_outage() 
 /// The documented rollback of migration 0072 (single source of truth for the runbook).
 const ROLLBACK_0072: &str =
     include_str!("../../docs/deployment/0072_trading_lifecycle_rollback.sql");
+/// The documented rollback of migration 0073 (run before the 0072 rollback).
+const ROLLBACK_0073: &str =
+    include_str!("../../docs/deployment/0073_gdsm_selection_decisions_retention_rollback.sql");
 
 const CAPTURE_V2_TABLES: [&str; 6] = [
     "capture_v2_sessions",
@@ -305,7 +308,7 @@ async fn the_release_migration_never_creates_the_capture_v2_catalog() {
         .expect("second migrate is idempotent");
     assert_no_capture_v2_catalog(&fresh_pool).await;
     assert_eq!(ledger(&fresh_pool).await, release_versions());
-    assert_eq!(*release_versions().last().unwrap(), 72);
+    assert_eq!(*release_versions().last().unwrap(), 73);
     assert!(relation_exists(&fresh_pool, "clob_capture_segments").await);
     assert!(relation_exists(&fresh_pool, "worker_leases").await);
     pommarket::db::verify_migration_ledger(&fresh_pool)
@@ -339,7 +342,7 @@ async fn the_release_migration_never_creates_the_capture_v2_catalog() {
     assert_eq!(
         applied,
         release_versions(),
-        "0069, 0070 and 0072 applied; 0071 not"
+        "0069, 0070, 0072 and 0073 applied; 0071 not"
     );
     assert_no_capture_v2_catalog(&upgrade_pool).await;
     let kept: (i64, String) = sqlx::query_as(
@@ -363,10 +366,24 @@ async fn the_release_migration_never_creates_the_capture_v2_catalog() {
         .run(&upgrade_pool)
         .await
         .expect_err("pre-0072 migrator");
-    assert!(refused.to_string().contains("72"), "{refused}");
+    assert!(
+        refused.to_string().contains("72") || refused.to_string().contains("73"),
+        "{refused}"
+    );
     // SQLx returns before pg_advisory_unlock when the ledger check fails.
     upgrade_pool.close().await;
     let upgrade_pool = connect(&db_url(upgrade)).await.unwrap();
+    // Newest first: 0073 (indexes and grant only), then 0072.
+    sqlx::raw_sql(ROLLBACK_0073)
+        .execute(&upgrade_pool)
+        .await
+        .expect("0073 rollback script");
+    let index: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('public.gdsm_selection_decisions_created')::text")
+            .fetch_one(&upgrade_pool)
+            .await
+            .unwrap();
+    assert_eq!(index, None, "0073 rollback drops its indexes");
     sqlx::raw_sql(ROLLBACK_0072)
         .execute(&upgrade_pool)
         .await
@@ -378,7 +395,7 @@ async fn the_release_migration_never_creates_the_capture_v2_catalog() {
         .expect("pre-0072 binary boots after the rollback");
     migrate(&db_url(upgrade))
         .await
-        .expect("release binary re-applies 0072");
+        .expect("release binary re-applies 0072 and 0073");
     assert_eq!(ledger(&upgrade_pool).await, release_versions());
     assert_no_capture_v2_catalog(&upgrade_pool).await;
     let still: i64 = sqlx::query_scalar(

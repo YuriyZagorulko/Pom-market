@@ -104,16 +104,19 @@ async fn tick_strategy_selection(
             progress.lock().await.rotation_cooldown = rotation.cooldown_until;
         }
         let admit_partial = cfg.admit_first_leg_on_partial_tape;
+        let context_cache = Arc::new(store::SelectionContextCache::default());
         let scan = scan_gamma_detail_with(gamma_host, &cfg, {
             let pool = pool.clone();
             let client = client.clone();
             let data_api = data_api.to_string();
             let progress = progress.clone();
+            let context_cache = context_cache.clone();
             move |market| {
                 let pool = pool.clone();
                 let client = client.clone();
                 let data_api = data_api.clone();
                 let progress = progress.clone();
+                let context_cache = context_cache.clone();
                 async move {
                     consider_market(
                         &pool,
@@ -124,12 +127,14 @@ async fn tick_strategy_selection(
                         admit_partial,
                         market,
                         &progress,
+                        &context_cache,
                     )
                     .await;
                 }
             }
         })
         .await?;
+        let (context_loads, context_reuses) = context_cache.counts();
         let meta_updates = store::refresh_universe_metadata_worker(
             pool,
             strategy_id,
@@ -207,6 +212,8 @@ async fn tick_strategy_selection(
             "gamma": scan.health,
             "rotation": rotation,
             "closure": closure,
+            "context_loads": context_loads,
+            "context_reuses": context_reuses,
         });
         // An incomplete catalog walk is never reported as a completed scan. Markets
         // admitted from the pages that did return stay admitted (each passed the
@@ -626,6 +633,7 @@ async fn consider_market(
     admit_partial: bool,
     market: ListedMarket,
     progress: &tokio::sync::Mutex<ScanProgress>,
+    context_cache: &store::SelectionContextCache,
 ) {
     {
         let skip = {
@@ -656,7 +664,7 @@ async fn consider_market(
             return;
         }
     }
-    let (cfg, persisted) = match store::load_selection_context_worker(pool, strategy_id).await {
+    let context = match context_cache.load(pool, strategy_id).await {
         Ok(loaded) => loaded,
         Err(err) => {
             progress.lock().await.bump(&err);
@@ -674,6 +682,7 @@ async fn consider_market(
             return;
         }
     };
+    let (cfg, persisted) = (&context.0, &context.1);
     if saved_regime_blocks_candidate(persisted.engine.regime) {
         progress.lock().await.bump("strategy_halted");
         journal_candidate(

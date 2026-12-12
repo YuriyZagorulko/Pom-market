@@ -22,6 +22,13 @@ import {
   isDynamicLimitKey,
   type ExposureLimitsView,
 } from "@/lib/gdsm-exposure-limits";
+import {
+  SCAN_INTERVAL_HELP,
+  inactiveReason,
+  inputBounds,
+  replacementRows,
+  settingsError,
+} from "@/lib/gdsm-settings";
 
 type CompareResult = {
   frames: number;
@@ -135,7 +142,7 @@ type SelectionStatus = {
   next_scan_at: string | null;
   consecutive_scan_failures: number;
   lifecycle: { scan_in_progress?: boolean };
-  counts: { admitted: number; rejected_or_skipped: number; decision_rows: number };
+  counts: { admitted: number; rejected_or_skipped: number; decision_rows: number; window_hours?: number };
   last_run?: { status: string; error?: string | null; stats?: Record<string, unknown> } | null;
   recent_decisions: Array<{
     condition_id: string;
@@ -282,6 +289,12 @@ function Detail() {
   if (!data) return <p>Loading…</p>;
   const s = data.strategy;
   const dynamicLimits = Boolean(s.config.exposure_limits_pct);
+  // Shown under a field the engine does not read under the strategy's current policy.
+  const inactiveNote = (key: string) => {
+    const reason = inactiveReason(s.config, key);
+    return reason ? <p className="muted">{reason}</p> : null;
+  };
+  const smartReplacement = replacementRows(s.config);
   const engine = s.engine_state.engine;
   const markets = Object.entries(engine.markets ?? {});
   const unpaired = markets.filter(([, m]) => Number(m.yes_shares) !== Number(m.no_shares) && (Number(m.yes_shares) > 0 || Number(m.no_shares) > 0));
@@ -348,8 +361,18 @@ function Detail() {
             const form = new FormData(event.currentTarget);
             const mode = String(form.get("selection_mode") || "manual");
             const config: Record<string, unknown> = { ...s.config, selection_mode: mode };
-            config.selection_scan_interval_secs = Number(form.get("selection_scan_interval_secs") || 900);
-            config.selection_auto_max_adds_per_scan = Number(form.get("selection_auto_max_adds_per_scan") || 3);
+            // An empty field keeps the stored value; the server refuses anything outside the bounds.
+            config.selection_scan_interval_secs = Number(
+              form.get("selection_scan_interval_secs") || s.config.selection_scan_interval_secs,
+            );
+            config.selection_auto_max_adds_per_scan = Number(
+              form.get("selection_auto_max_adds_per_scan") ?? s.config.selection_auto_max_adds_per_scan,
+            );
+            const invalid = settingsError(config);
+            if (invalid) {
+              setMessage(invalid);
+              return;
+            }
             await act(`/api/v1/gdsm/${id}`, { config }, "PATCH");
             reloadSelection();
           }}
@@ -384,10 +407,12 @@ function Detail() {
               id="gdsm-scan-interval"
               name="selection_scan_interval_secs"
               type="number"
-              min={60}
+              {...inputBounds("selection_scan_interval_secs")}
               defaultValue={String(s.config.selection_scan_interval_secs ?? 900)}
               disabled={isPaperRunning(s.status)}
+              aria-describedby="gdsm-scan-interval-help"
             />
+            <p id="gdsm-scan-interval-help" className="muted">{SCAN_INTERVAL_HELP}</p>
           </div>
           <div className="form-field">
             <label className="simple-field-label" htmlFor="gdsm-max-adds">Max markets added per scan</label>
@@ -395,7 +420,7 @@ function Detail() {
               id="gdsm-max-adds"
               name="selection_auto_max_adds_per_scan"
               type="number"
-              min={0}
+              {...inputBounds("selection_auto_max_adds_per_scan")}
               defaultValue={String(s.config.selection_auto_max_adds_per_scan ?? 3)}
               disabled={isPaperRunning(s.status)}
             />
@@ -428,7 +453,8 @@ function Detail() {
             )}
             <div className="card"><b>Active markets</b><div>{selectionStatus.active_markets} / {selectionStatus.max_active_markets || "∞"}</div></div>
             <div className="card"><b>Admitted (all time)</b><div>{selectionStatus.counts.admitted}</div></div>
-            <div className="card"><b>Skipped / rejected rows</b><div>{selectionStatus.counts.rejected_or_skipped}</div></div>
+            <div className="card"><b>Skipped / rejected rows (last {selectionStatus.counts.window_hours ?? 24} h)</b><div>{selectionStatus.counts.rejected_or_skipped}</div></div>
+            <div className="card"><b>Scan pause (worker)</b><div>{selectionStatus.scan_interval_secs} s</div></div>
             <div className="card"><b>Last scan</b><div>{selectionStatus.last_scan_at ? new Date(selectionStatus.last_scan_at).toLocaleString() : "—"}</div></div>
             <div className="card"><b>Next scan (est.)</b><div>{selectionStatus.next_scan_at ? new Date(selectionStatus.next_scan_at).toLocaleString() : selectionStatus.lifecycle.scan_in_progress ? "In progress" : "—"}</div></div>
             <div className="card"><b>Scan failures</b><div>{selectionStatus.consecutive_scan_failures}</div></div>
@@ -734,6 +760,11 @@ function Detail() {
           config.all_binary = form.get("all_binary") === "on";
           config.max_open_orders = Number(form.get("max_open_orders") || 0);
           config.max_concurrent_markets = Number(form.get("max_concurrent_markets") || 0);
+          const invalid = settingsError(config);
+          if (invalid) {
+            setMessage(invalid);
+            return;
+          }
           void act(`/api/v1/gdsm/${id}`, { config }, "PATCH");
         }}
       >
@@ -763,6 +794,8 @@ function Detail() {
             <input
               id={`gdsm-limit-${key}`}
               name={key}
+              type="number"
+              {...inputBounds(key)}
               defaultValue={String(s.config[key] ?? "")}
               readOnly={isDynamicLimitKey(dynamicLimits, key)}
               title={isDynamicLimitKey(dynamicLimits, key) ? "Derived from the bankroll (dynamic exposure limits)" : undefined}
@@ -771,23 +804,24 @@ function Detail() {
         ))}
         <div className="form-field">
           <label className="simple-field-label" htmlFor="gdsm-horizon_min_days">Horizon min days</label>
-          <input id="gdsm-horizon_min_days" name="horizon_min_days" defaultValue={String(s.config.horizon_min_days ?? "")} />
+          <input id="gdsm-horizon_min_days" name="horizon_min_days" type="number" {...inputBounds("horizon_min_days")} defaultValue={String(s.config.horizon_min_days ?? "")} />
         </div>
         <div className="form-field">
           <label className="simple-field-label" htmlFor="gdsm-horizon_max_days">Horizon max days</label>
-          <input id="gdsm-horizon_max_days" name="horizon_max_days" defaultValue={String(s.config.horizon_max_days ?? "")} />
+          <input id="gdsm-horizon_max_days" name="horizon_max_days" type="number" {...inputBounds("horizon_max_days")} defaultValue={String(s.config.horizon_max_days ?? "")} />
         </div>
         <div className="form-field">
           <label className="simple-field-label" htmlFor="gdsm-fee_bps">Fee bps</label>
-          <input id="gdsm-fee_bps" name="fee_bps" defaultValue={String(s.config.fee_bps ?? 0)} />
+          <input id="gdsm-fee_bps" name="fee_bps" type="number" {...inputBounds("fee_bps")} defaultValue={String(s.config.fee_bps ?? 0)} />
         </div>
         <div className="form-field">
           <label className="simple-field-label" htmlFor="gdsm-capital_cost_bps">Capital cost bps</label>
-          <input id="gdsm-capital_cost_bps" name="capital_cost_bps" defaultValue={String(s.config.capital_cost_bps ?? 0)} />
+          <input id="gdsm-capital_cost_bps" name="capital_cost_bps" type="number" {...inputBounds("capital_cost_bps")} defaultValue={String(s.config.capital_cost_bps ?? 0)} />
         </div>
         <div className="form-field">
           <label className="simple-field-label" htmlFor="gdsm-second_leg_timeout_secs">Second-leg timeout seconds</label>
-          <input id="gdsm-second_leg_timeout_secs" name="second_leg_timeout_secs" defaultValue={String(s.config.second_leg_timeout_secs ?? "")} />
+          <input id="gdsm-second_leg_timeout_secs" name="second_leg_timeout_secs" type="number" {...inputBounds("second_leg_timeout_secs")} defaultValue={String(s.config.second_leg_timeout_secs ?? "")} />
+          {inactiveNote("second_leg_timeout_secs")}
         </div>
         <div className="form-field">
           <label className="simple-field-label" htmlFor="gdsm-residual_policy">Residual policy</label>
@@ -796,28 +830,34 @@ function Detail() {
             <option value="controlled_unwind">Controlled unwind (requires loss budget)</option>
             <option value="manual_review">Manual review</option>
           </select>
+          {inactiveNote("residual_policy")}
         </div>
         <div className="form-field">
           <label className="gdsm-check">
             <input name="unwind_enabled" type="checkbox" defaultChecked={Boolean(s.config.unwind_enabled)} />
             <span>Enable paper unwind (never live)</span>
           </label>
+          {inactiveNote("unwind_enabled")}
         </div>
         <div className="form-field">
           <label className="simple-field-label" htmlFor="gdsm-unwind_max_loss_usd">Unwind max loss USD</label>
-          <input id="gdsm-unwind_max_loss_usd" name="unwind_max_loss_usd" defaultValue={String(s.config.unwind_max_loss_usd ?? "0")} />
+          <input id="gdsm-unwind_max_loss_usd" name="unwind_max_loss_usd" type="number" {...inputBounds("unwind_max_loss_usd")} defaultValue={String(s.config.unwind_max_loss_usd ?? "0")} />
+          {inactiveNote("unwind_max_loss_usd")}
         </div>
         <div className="form-field">
           <label className="simple-field-label" htmlFor="gdsm-unwind_max_fraction">Unwind max fraction</label>
-          <input id="gdsm-unwind_max_fraction" name="unwind_max_fraction" defaultValue={String(s.config.unwind_max_fraction ?? "1")} />
+          <input id="gdsm-unwind_max_fraction" name="unwind_max_fraction" type="number" {...inputBounds("unwind_max_fraction")} defaultValue={String(s.config.unwind_max_fraction ?? "1")} />
+          {inactiveNote("unwind_max_fraction")}
         </div>
         <div className="form-field">
           <label className="simple-field-label" htmlFor="gdsm-min_meaningful_improve_ticks">Min reprice ticks</label>
-          <input id="gdsm-min_meaningful_improve_ticks" name="min_meaningful_improve_ticks" defaultValue={String(s.config.min_meaningful_improve_ticks ?? "2")} />
+          <input id="gdsm-min_meaningful_improve_ticks" name="min_meaningful_improve_ticks" type="number" {...inputBounds("min_meaningful_improve_ticks")} defaultValue={String(s.config.min_meaningful_improve_ticks ?? "2")} />
+          {inactiveNote("min_meaningful_improve_ticks")}
         </div>
         <div className="form-field">
           <label className="simple-field-label" htmlFor="gdsm-reprice_hysteresis_ticks">Reprice hysteresis ticks</label>
-          <input id="gdsm-reprice_hysteresis_ticks" name="reprice_hysteresis_ticks" defaultValue={String(s.config.reprice_hysteresis_ticks ?? "1")} />
+          <input id="gdsm-reprice_hysteresis_ticks" name="reprice_hysteresis_ticks" type="number" {...inputBounds("reprice_hysteresis_ticks")} defaultValue={String(s.config.reprice_hysteresis_ticks ?? "1")} />
+          {inactiveNote("reprice_hysteresis_ticks")}
         </div>
         <div className="form-field">
           <label className="gdsm-check">
@@ -833,12 +873,29 @@ function Detail() {
         </div>
         <div className="form-field">
           <label className="simple-field-label" htmlFor="gdsm-max_open_orders">Max open orders</label>
-          <input id="gdsm-max_open_orders" name="max_open_orders" defaultValue={String(s.config.max_open_orders ?? 0)} />
+          <input id="gdsm-max_open_orders" name="max_open_orders" type="number" {...inputBounds("max_open_orders")} defaultValue={String(s.config.max_open_orders ?? 0)} />
         </div>
         <div className="form-field">
           <label className="simple-field-label" htmlFor="gdsm-max_concurrent_markets">Max concurrent markets</label>
-          <input id="gdsm-max_concurrent_markets" name="max_concurrent_markets" defaultValue={String(s.config.max_concurrent_markets ?? 0)} />
+          <input id="gdsm-max_concurrent_markets" name="max_concurrent_markets" type="number" {...inputBounds("max_concurrent_markets")} defaultValue={String(s.config.max_concurrent_markets ?? 0)} />
         </div>
+        {smartReplacement.length > 0 && (
+          <div className="form-field" style={{ gridColumn: "1 / -1" }}>
+            <h3>Order replacement (smart, read-only)</h3>
+            <p className="muted">
+              These settings decide when a resting bid is kept, replaced or cancelled. Order books and resting
+              orders are re-evaluated on every paper tick.
+            </p>
+            <div className="cards">
+              {smartReplacement.map((row) => (
+                <div key={row.label} className="card">
+                  <b>{row.label}</b>
+                  <div>{row.value}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
         <div className="form-grid-actions">
           <button type="submit">Save limits</button>
         </div>
