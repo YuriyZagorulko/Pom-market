@@ -87,7 +87,9 @@ pub struct StrategyRow {
 
 fn config_for(bankroll: Decimal, override_cfg: Option<GdsmConfig>) -> GdsmConfig {
     let custom = override_cfg.is_some();
-    let mut cfg = override_cfg.unwrap_or_else(paper_10k);
+    // A create without `config` gets the live paper defaults (paper_10k + automatic selection);
+    // a supplied `config` is taken as written, as before.
+    let mut cfg = override_cfg.unwrap_or_else(super::engine::paper_strategy_defaults);
     if !custom && bankroll != dec_10000() {
         let reserve = bankroll * cfg.reserve_ratio;
         cfg.max_deployed_usd = bankroll - reserve;
@@ -130,6 +132,7 @@ pub async fn create_strategy(
     super::replacement::validate(&cfg)?;
     super::hold_first::validate(&cfg)?;
     super::engine::validate_late_print_grace(&cfg)?;
+    super::engine::validate_settings(&cfg)?;
     cfg.market_rotation.validate()?;
     super::exposure_limits::materialize(&mut cfg, body.bankroll_usd)?;
     let persisted = Persisted {
@@ -434,6 +437,7 @@ pub async fn patch_strategy(
         super::replacement::validate(&cfg)?;
         super::hold_first::validate(&cfg)?;
         super::engine::validate_late_print_grace(&cfg)?;
+        super::engine::validate_settings(&cfg)?;
         cfg.market_rotation.validate()?;
         // Dynamic caps: the stored dollars always match the bankroll (never a stale fallback).
         super::exposure_limits::materialize(&mut cfg, bankroll)?;
@@ -1404,8 +1408,92 @@ pub async fn peek_selection_interval(
     if cfg.selection_mode != SelectionMode::Automatic {
         return Ok(None);
     }
-    Ok(Some(cfg.selection_scan_interval_secs.max(60)))
+    Ok(Some(effective_scan_interval_secs(&cfg)))
 }
+
+/// The pause the worker actually waits between discovery passes. Create and patch reject
+/// values below the floor; a row stored before that validation is clamped here, and the
+/// selection status reports this value so the UI shows what the worker uses.
+pub fn effective_scan_interval_secs(cfg: &GdsmConfig) -> i64 {
+    cfg.selection_scan_interval_secs
+        .max(super::engine::MIN_SELECTION_SCAN_INTERVAL_SECS)
+}
+
+/// Strategy context for the candidates of one selection scan, reused while the strategy row
+/// is unchanged (2026-12-12).
+///
+/// A scan used to read and parse the whole `config` + `engine_state` (~1.5 MB of JSON) once per
+/// candidate: ~1,650 times a scan. Each call now reads the row version (`xmin`) first and reuses
+/// the parsed context when it is the same row version: any `UPDATE` (the paper tick saves every
+/// ~10 s, an admission, a stop) writes a new version, so a reused context is exactly what a full
+/// read would return at that moment. A changed version, or a strategy that stopped running,
+/// reads in full as before. Lives for one scan only.
+#[derive(Default)]
+pub struct SelectionContextCache {
+    entry: tokio::sync::Mutex<Option<(String, std::sync::Arc<(GdsmConfig, Persisted)>)>>,
+    hits: std::sync::atomic::AtomicU64,
+    loads: std::sync::atomic::AtomicU64,
+}
+
+impl SelectionContextCache {
+    pub async fn load(
+        &self,
+        pool: &PgPool,
+        strategy_id: Uuid,
+    ) -> Result<std::sync::Arc<(GdsmConfig, Persisted)>, String> {
+        use std::sync::atomic::Ordering;
+        let mut tx = begin_as(pool, None, "worker")
+            .await
+            .map_err(|e| e.to_string())?;
+        let version: Option<String> = sqlx::query_scalar(
+            "SELECT xmin::text FROM gdsm_strategies WHERE id = $1 AND status = 'running' AND deleted_at IS NULL",
+        )
+        .bind(strategy_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let Some(version) = version else {
+            tx.commit().await.map_err(|e| e.to_string())?;
+            return Err("strategy not running".into());
+        };
+        if let Some((cached, ctx)) = self.entry.lock().await.as_ref() {
+            if *cached == version {
+                tx.commit().await.map_err(|e| e.to_string())?;
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(ctx.clone());
+            }
+        }
+        let row: Option<(String, Value, Value)> = sqlx::query_as(
+            "SELECT xmin::text, config, engine_state FROM gdsm_strategies WHERE id = $1 AND status = 'running' AND deleted_at IS NULL",
+        )
+        .bind(strategy_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        let Some((version, cfg_json, state_json)) = row else {
+            return Err("strategy not running".into());
+        };
+        let cfg: GdsmConfig = serde_json::from_value(cfg_json).map_err(|e| e.to_string())?;
+        let persisted: Persisted = persisted_from_json(state_json)?;
+        let ctx = std::sync::Arc::new((cfg, persisted));
+        *self.entry.lock().await = Some((version, ctx.clone()));
+        self.loads.fetch_add(1, Ordering::Relaxed);
+        Ok(ctx)
+    }
+
+    /// `(full reads, reuses)` so far.
+    pub fn counts(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        (
+            self.loads.load(Ordering::Relaxed),
+            self.hits.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Window of the skipped / total decision counts in the selection status.
+pub const SELECTION_COUNTS_WINDOW_HOURS: i32 = 24;
 
 pub async fn load_selection_context_worker(
     pool: &PgPool,
@@ -2085,7 +2173,7 @@ pub async fn get_selection_status(pool: &PgPool, user_id: Uuid, id: Uuid) -> Res
     );
     let next_scan = estimate_next_scan_at(
         lifecycle.last_scan_at,
-        cfg.selection_scan_interval_secs,
+        effective_scan_interval_secs(&cfg),
         lifecycle.scan_in_progress,
     );
 
@@ -2104,14 +2192,21 @@ pub async fn get_selection_status(pool: &PgPool, user_id: Uuid, id: Uuid) -> Res
     .await
     .map_err(|e| e.to_string())?;
 
+    // `admitted` is all time: `auto_add` rows are never pruned (selection::retention) and have
+    // their own partial index. Skipped / total rows are the last SELECTION_COUNTS_WINDOW_HOURS:
+    // the detail is pruned after the retention window, and an all-time count was a sequential
+    // scan of the whole journal on every status poll.
     let decision_counts: (i64, i64, i64) = sqlx::query_as(
         "SELECT
-            COUNT(*) FILTER (WHERE action = 'auto_add')::bigint,
+            (SELECT COUNT(*) FROM gdsm_selection_decisions
+              WHERE strategy_id = $1 AND action = 'auto_add')::bigint,
             COUNT(*) FILTER (WHERE action LIKE 'auto_add%skipped%' OR action = 'auto_add_revalidate_skipped')::bigint,
             COUNT(*)::bigint
-         FROM gdsm_selection_decisions WHERE strategy_id = $1",
+         FROM gdsm_selection_decisions
+         WHERE strategy_id = $1 AND created_at >= now() - make_interval(hours => $2)",
     )
     .bind(id)
+    .bind(SELECTION_COUNTS_WINDOW_HOURS)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
@@ -2179,7 +2274,8 @@ pub async fn get_selection_status(pool: &PgPool, user_id: Uuid, id: Uuid) -> Res
             "history": lifecycle.rotation.history.iter().rev().take(50).collect::<Vec<_>>(),
         },
         "max_active_markets": cfg.max_concurrent_markets,
-        "scan_interval_secs": cfg.selection_scan_interval_secs,
+        "scan_interval_secs": effective_scan_interval_secs(&cfg),
+        "configured_scan_interval_secs": cfg.selection_scan_interval_secs,
         "max_adds_per_scan": cfg.selection_auto_max_adds_per_scan,
         "minimum_auto_tier": "good",
         "auto_admission": {
@@ -2197,6 +2293,7 @@ pub async fn get_selection_status(pool: &PgPool, user_id: Uuid, id: Uuid) -> Res
             "admitted": decision_counts.0,
             "rejected_or_skipped": decision_counts.1,
             "decision_rows": decision_counts.2,
+            "window_hours": SELECTION_COUNTS_WINDOW_HOURS,
         },
         "last_run": last_run.map(|(run_id, st, fin, stats, err)| json!({
             "id": run_id,
@@ -2222,6 +2319,38 @@ pub async fn get_selection_status(pool: &PgPool, user_id: Uuid, id: Uuid) -> Res
             "at": at,
         })).collect::<Vec<_>>(),
     }))
+}
+
+#[cfg(test)]
+mod creation_defaults_tests {
+    use super::{config_for, effective_scan_interval_secs};
+    use crate::gdsm::engine::{paper_10k, paper_strategy_defaults, SelectionMode};
+    use rust_decimal::Decimal;
+
+    #[test]
+    fn a_create_without_config_gets_the_live_paper_defaults() {
+        let cfg = config_for(Decimal::from(10_000), None);
+        assert_eq!(cfg, paper_strategy_defaults());
+        assert_eq!(cfg.selection_mode, SelectionMode::Automatic);
+        // Bankroll rescaling of max_deployed_usd is unchanged.
+        let small = config_for(Decimal::from(2_000), None);
+        assert_eq!(small.max_deployed_usd, Decimal::from(1_400));
+    }
+
+    #[test]
+    fn a_create_with_config_is_taken_as_written() {
+        let supplied = paper_10k();
+        assert_eq!(config_for(Decimal::from(10_000), Some(supplied.clone())), supplied);
+    }
+
+    #[test]
+    fn the_worker_never_scans_more_often_than_the_floor_even_for_old_rows() {
+        let mut cfg = paper_strategy_defaults();
+        cfg.selection_scan_interval_secs = 30;
+        assert_eq!(effective_scan_interval_secs(&cfg), 60);
+        cfg.selection_scan_interval_secs = 300;
+        assert_eq!(effective_scan_interval_secs(&cfg), 300);
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,210 @@
+//! GDSM strategy creation through the HTTP API (`pommarket_test` only):
+//! - `GET /api/v1/gdsm/profile` serves what a create without `config` stores;
+//! - a UI-style create (no `config`) gets automatic selection, a 300 s scan pause, market
+//!   rotation, and otherwise exactly `paper_10k` (hold-first, 0.98 / 0.01, bankroll-derived caps);
+//! - patch refuses a scan interval the worker cannot honour and keeps the stored value;
+//! - the selection status reports the interval the worker uses;
+//! - a strategy stored before these defaults keeps its manual selection and 900 s pause.
+
+mod common;
+mod test_support;
+
+use common::TestApi;
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+async fn paper_account(migration: &sqlx::PgPool, email: &str) -> Uuid {
+    let user: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+        .bind(email)
+        .fetch_one(migration)
+        .await
+        .unwrap();
+    sqlx::query_scalar(
+        "INSERT INTO trading_accounts (user_id, name, operating_mode, account_type, status)
+         VALUES ($1,'Paper','paper_trading','paper','connected') RETURNING id",
+    )
+    .bind(user)
+    .fetch_one(migration)
+    .await
+    .unwrap()
+}
+
+async fn get(api: &TestApi, token: &str, path: &str) -> Value {
+    let (st, body) = api.request_json("GET", path, Some(token), None).await;
+    assert_eq!(st, StatusCode::OK, "{path}: {body}");
+    body
+}
+
+/// A decimal served as a JSON string, compared by value ("500" == "500.00").
+fn usd(v: &Value) -> rust_decimal::Decimal {
+    v.as_str().unwrap_or_else(|| panic!("not a decimal string: {v}")).parse().unwrap()
+}
+
+fn cfg_of(detail: &Value) -> &Value {
+    &detail["strategy"]["config"]
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL pommarket_test"]
+async fn new_strategies_start_with_the_live_paper_defaults() {
+    let api = TestApi::boot().await;
+    let migration = pommarket::db::connect(&std::env::var("MIGRATION_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let admin = api
+        .login_user(
+            &std::env::var("BOOTSTRAP_ADMIN_EMAIL").unwrap(),
+            &std::env::var("BOOTSTRAP_ADMIN_PASSWORD").unwrap(),
+        )
+        .await;
+    let email = "gdsm-defaults@example.com";
+    let pass = api.invite_user(&admin, email, "Defaults").await;
+    let user = api.login_user(email, &pass).await;
+    let account = paper_account(&migration, email).await;
+
+    // Profile = what a create without config stores.
+    let (st, profile) = api
+        .request_json("GET", "/api/v1/gdsm/profile", Some(&user), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(profile["selection_mode"], "automatic");
+    assert_eq!(profile["selection_scan_interval_secs"], 300);
+    assert_eq!(profile["market_rotation"]["enabled"], true);
+
+    // UI-style create: name, account, modes, bankroll; no config.
+    let created = api
+        .send(
+            "POST",
+            "/api/v1/gdsm",
+            &user,
+            json!({
+                "trading_account_id": account,
+                "name": "Defaults",
+                "quote_mode": "hybrid",
+                "sim_mode": "conservative",
+                "bankroll_usd": "10000"
+            }),
+        )
+        .await;
+    assert_eq!(created["execution"], "paper");
+    let id = created["id"].as_str().unwrap().to_string();
+    let detail = get(&api, &user, &format!("/api/v1/gdsm/{id}")).await;
+    let cfg = cfg_of(&detail);
+    assert_eq!(cfg["selection_mode"], "automatic");
+    assert_eq!(cfg["selection_scan_interval_secs"], 300);
+    assert_eq!(cfg["market_rotation"]["enabled"], true);
+    assert_eq!(cfg["hold_first"], true);
+    assert_eq!(cfg["first_leg_passive_entry"], true);
+    assert_eq!(cfg["order_replacement_policy"], "smart");
+    assert_eq!(cfg["max_pair_cost"], "0.98");
+    assert_eq!(cfg["min_net_edge"], "0.01");
+    assert_eq!(cfg["max_order_age_secs"], 0);
+    assert_eq!(cfg["second_leg_window_secs"], 2_592_000);
+    assert_eq!(usd(&cfg["max_unpaired_per_market_usd"]), "500.00".parse().unwrap());
+    assert_eq!(usd(&cfg["max_unpaired_total_usd"]), "2100.00".parse().unwrap());
+    assert_eq!(detail["strategy"]["status"], "draft");
+    // Everything except the three selection settings is the stored profile.
+    let mut expected = profile.clone();
+    let mut stored = cfg.clone();
+    for c in [&mut expected, &mut stored] {
+        for k in [
+            "max_unpaired_per_market_usd",
+            "max_unpaired_total_usd",
+            "max_event_group_unpaired_usd",
+            "shared_event_exposure_usd",
+        ] {
+            c.as_object_mut().unwrap().remove(k); // bankroll-derived, formatted to the cent
+        }
+    }
+    assert_eq!(stored, expected, "stored config must equal the served profile");
+
+    // A smaller bankroll rescales deployment and the derived caps; filters stay.
+    let small = api
+        .send(
+            "POST",
+            "/api/v1/gdsm",
+            &user,
+            json!({ "trading_account_id": account, "name": "Small", "bankroll_usd": "2000" }),
+        )
+        .await;
+    let small_id = small["id"].as_str().unwrap();
+    let small_detail = get(&api, &user, &format!("/api/v1/gdsm/{small_id}")).await;
+    let small_cfg = cfg_of(&small_detail);
+    assert_eq!(usd(&small_cfg["max_deployed_usd"]), "1400.00".parse().unwrap());
+    assert_eq!(usd(&small_cfg["max_unpaired_per_market_usd"]), "100.00".parse().unwrap());
+    assert_eq!(usd(&small_cfg["max_unpaired_total_usd"]), "420.00".parse().unwrap());
+    assert_eq!(small_cfg["min_depth_usd"], "50");
+
+    // Patch: an interval the worker cannot honour is refused and nothing changes.
+    for bad in [5, 15, 30, 59] {
+        let mut patched = cfg.clone();
+        patched["selection_scan_interval_secs"] = json!(bad);
+        let (st, body) = api
+            .request_json(
+                "PATCH",
+                &format!("/api/v1/gdsm/{id}"),
+                Some(&user),
+                Some(json!({ "config": patched })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        assert!(body.to_string().contains("selection_scan_interval_secs"), "{body}");
+    }
+    let mut inverted = cfg.clone();
+    inverted["min_clip_usd"] = json!("50");
+    let (st, _) = api
+        .request_json(
+            "PATCH",
+            &format!("/api/v1/gdsm/{id}"),
+            Some(&user),
+            Some(json!({ "config": inverted })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let after = get(&api, &user, &format!("/api/v1/gdsm/{id}")).await;
+    assert_eq!(cfg_of(&after), cfg, "a refused patch changes nothing");
+
+    let mut ok = cfg.clone();
+    ok["selection_scan_interval_secs"] = json!(120);
+    let (st, body) = api
+        .request_json(
+            "PATCH",
+            &format!("/api/v1/gdsm/{id}"),
+            Some(&user),
+            Some(json!({ "config": ok })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (st, selection) = api
+        .request_json("GET", &format!("/api/v1/gdsm/{id}/selection"), Some(&user), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{selection}");
+    assert_eq!(selection["scan_interval_secs"], 120);
+    assert_eq!(selection["configured_scan_interval_secs"], 120);
+    assert_eq!(selection["selection_mode"], "automatic");
+
+    // A strategy stored before these defaults (config without the selection fields).
+    let mut legacy = serde_json::to_value(pommarket::gdsm::paper_10k()).unwrap();
+    for k in ["selection_mode", "selection_scan_interval_secs", "market_rotation"] {
+        legacy.as_object_mut().unwrap().remove(k);
+    }
+    sqlx::query("UPDATE gdsm_strategies SET config = $2 WHERE id = $1")
+        .bind(Uuid::parse_str(small_id).unwrap())
+        .bind(&legacy)
+        .execute(&migration)
+        .await
+        .unwrap();
+    let (st, legacy_sel) = api
+        .request_json("GET", &format!("/api/v1/gdsm/{small_id}/selection"), Some(&user), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{legacy_sel}");
+    assert_eq!(legacy_sel["selection_mode"], "manual");
+    assert_eq!(legacy_sel["scan_interval_secs"], 900);
+    let stored: Value = sqlx::query_scalar("SELECT config FROM gdsm_strategies WHERE id = $1")
+        .bind(Uuid::parse_str(small_id).unwrap())
+        .fetch_one(&migration)
+        .await
+        .unwrap();
+    assert_eq!(stored, legacy, "reading an existing strategy never rewrites its config");
+}

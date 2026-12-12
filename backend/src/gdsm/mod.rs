@@ -40,6 +40,8 @@ pub mod market_closure;
 pub mod resolution;
 mod runtime;
 mod selection;
+/// Retention of the detailed selection journal (`gdsm_selection_decisions`).
+pub use selection::retention as selection_retention;
 mod store;
 
 pub use analytics::{
@@ -52,7 +54,9 @@ pub use audit::{
 };
 pub use engine::{
     enforce_control_without_books, friction, max_second_leg_price, normalize_engine_after_load,
-    pair_ok, paper_10k, post_only_bid, step_controlled, AccountControl, OrderLegRole,
+    pair_ok, paper_10k, paper_strategy_defaults, post_only_bid, step_controlled, AccountControl,
+    OrderLegRole, MAX_SELECTION_SCAN_INTERVAL_SECS, MIN_SELECTION_SCAN_INTERVAL_SECS,
+    RECOMMENDED_SELECTION_SCAN_INTERVAL_SECS,
     reconcile_duplicates_after_load, release_orders, release_orders_for_market, replay,
     resting_pair_economics, screen_market,
     screen_market_checks, screen_meta, step, Aggressor, Book, EngineState, FillQuality, FillRecord,
@@ -99,6 +103,7 @@ pub use store::{
     remove_rotated_market_worker, save_rotation_state,
     set_rotation_drain_worker,
     selection_run_owns_lock, set_status, try_begin_selection_scan, ArchivedStrategySummary,
+    SelectionContextCache, SELECTION_COUNTS_WINDOW_HOURS,
     CreateGdsm, ListedMarket, PatchGdsm,
     Persisted, SelectionLifecycleState, StrategyRow,
 };

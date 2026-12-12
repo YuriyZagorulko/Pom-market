@@ -3,7 +3,9 @@
 #
 # Covers the release's capital-protection layer against a real database:
 #   worker lease acquire / renew / expiry / takeover fencing  worker_lease_fencing, worker_lease_race
-#   startup reconciliation, kill switch, reduce-only, residuals trading_lifecycle_db, trading_lifecycle_api
+#   startup reconciliation, kill switch, reduce-only, residuals trading_lifecycle_db, trading_lifecycle_api,
+#   GDSM creation defaults and settings validation (gdsm_creation_defaults_api)
+#   GDSM selection decision retention (gdsm_selection_retention_db)
 #   per-account control                                    account_trading_control
 #   HARD CLOSE (idempotency, retry, GDSM inventory)        hard_close_safety, trading_lifecycle_db
 #   cash identity and per-account / per-market isolation   gdsm_cash_isolation_db
@@ -110,6 +112,8 @@ tests=(
   worker_lease_race
   trading_lifecycle_db
   trading_lifecycle_api
+  gdsm_creation_defaults_api
+  gdsm_selection_retention_db
   account_trading_control
   hard_close_safety
   gdsm_cash_isolation_db
