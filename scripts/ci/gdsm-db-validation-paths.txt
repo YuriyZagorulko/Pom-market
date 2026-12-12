@@ -2,6 +2,8 @@
 # One pattern per line (bash PATHNAME match). Lines starting with # are ignored.
 backend/src/gdsm/**
 backend/tests/gdsm_selection*
+backend/tests/gdsm_market_closure_db.rs
+backend/tests/gdsm_market_rotation_db.rs
 backend/migrations/**
 # The reusable DB job also runs the historical replay / integrity suites.
 backend/src/historical_replay/**
@@ -15,3 +17,24 @@ scripts/ensure-test-databases.sh
 scripts/lib/postgres-test-readiness.sh
 scripts/ci/requires-gdsm-db-validation.sh
 scripts/ci/gdsm-db-validation-paths.txt
+# The reusable workflow also runs the trading safety DB suite (scripts/test-trading-safety-db.sh).
+backend/src/worker_lease.rs
+backend/src/hard_close.rs
+backend/src/db.rs
+backend/src/lib.rs
+backend/src/bin/worker.rs
+backend/src/bin/clob_capture.rs
+backend/src/api/trading_lifecycle_http.rs
+backend/src/api/account_control.rs
+backend/src/clob_capture/**
+backend/migrations-capture-v2/**
+backend/tests/worker_lease_*
+backend/tests/trading_lifecycle_*
+backend/tests/account_trading_control.rs
+backend/tests/hard_close_safety.rs
+backend/tests/gdsm_cash_isolation_db.rs
+backend/tests/gdsm_fill_e2e_db.rs
+backend/tests/capture_v2_release_db.rs
+backend/tests/test_support.rs
+scripts/test-trading-safety-db.sh
+.github/workflows/gdsm-selection-db-reusable.yml

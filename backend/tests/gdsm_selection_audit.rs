@@ -256,7 +256,8 @@ fn universe_event_group_and_deploy_checks() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-    });
+                                       ..Default::default()
+                                   });
     let market = listed(&snap);
     let v = check_universe_add(&market, &snap, &cfg, &state, &[]);
     assert!(!v.can_add);
@@ -283,7 +284,8 @@ fn remove_unsafe_with_orders_or_unpaired() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-    });
+                                       ..Default::default()
+                                   });
     assert!(!check_universe_remove_safe("c1", &state).safe_to_remove);
 
     let mut state2 = EngineState::new(Decimal::from(10_000));

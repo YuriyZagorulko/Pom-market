@@ -23,6 +23,9 @@ python3 "${ROOT}/scripts/ci/evaluate-backend-publish-gate.py" && pass "semantic 
 bash "${ROOT}/scripts/ci/test-resolve-release-source.sh" && pass "resolve-release-source scenarios" \
   || fail_test "resolve-release-source scenarios"
 
+bash "${ROOT}/scripts/ci/test-assert-release-sha-on-main.sh" && pass "release source must be on origin/main" \
+  || fail_test "release source must be on origin/main"
+
 python3 - <<'PY' "$BACKEND" "$GDSM" "$REUSABLE"
 import re
 import sys

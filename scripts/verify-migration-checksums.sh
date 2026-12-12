@@ -10,6 +10,12 @@ if ! command -v psql >/dev/null; then
   exit 1
 fi
 
+# Fail closed: without a readable ledger every version below would look "not applied" and
+# the script would report success. The URL is never printed (it carries a password).
+if ! psql "$URL" -tAc "SELECT count(*) FROM _sqlx_migrations" >/dev/null 2>&1; then
+  echo "cannot read _sqlx_migrations (connection, password or permission); nothing was verified" >&2
+  exit 2
+fi
 failed=0
 while IFS= read -r file; do
   ver=$(basename "$file" | sed -E 's/^0*([0-9]+).*/\1/')
@@ -24,7 +30,7 @@ while IFS= read -r file; do
     echo "MISMATCH migration $ver: file edited after apply — api/worker will refuse to start" >&2
     failed=1
   fi
-done < <(ls -1 "$MIG_DIR"/*.sql 2>/dev/null | sort)
+done < <(ls -1 "$MIG_DIR"/*.sql "$ROOT/backend/migrations-capture-v2"/*.sql 2>/dev/null | sort)
 
 if [ "$failed" -ne 0 ]; then
   exit 1

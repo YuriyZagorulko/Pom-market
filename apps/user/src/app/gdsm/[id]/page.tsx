@@ -16,6 +16,12 @@ import {
   type GdsmPaperBusy,
 } from "@/lib/gdsm-paper-controls";
 import { useSession } from "@/lib/session";
+import {
+  exposureLimitRows,
+  exposureLimitsHeadline,
+  isDynamicLimitKey,
+  type ExposureLimitsView,
+} from "@/lib/gdsm-exposure-limits";
 
 type CompareResult = {
   frames: number;
@@ -32,7 +38,7 @@ type MarketDiag = {
   unpaired_cost?: string;
   residual_age_secs?: number | null;
   quote_block?: { action?: string; reason?: string } | null;
-  last_residual?: { action?: string; rejection_reason?: string; policy?: string } | null;
+  last_residual?: { action?: string; decision?: string; rejection_reason?: string; policy?: string; sim_mode?: string; estimated_pair_cost?: string; expected_pair_profit?: string; estimated_unwind_pnl?: string; sell_roi?: string; rejected?: string[]; next_review_secs?: number } | null;
   mark?: {
     mid_value?: string | null;
     executable_bid_value?: string | null;
@@ -48,6 +54,7 @@ type Detail = {
     performance?: Record<string, unknown>;
     markets?: MarketDiag[];
     residual_policy?: string;
+    exposure_limits?: ExposureLimitsView;
   };
   strategy: {
     id: string;
@@ -77,7 +84,7 @@ type Detail = {
           realized: string;
           unpaired_since: number | null;
           phase?: string;
-          last_residual?: { action?: string; rejection_reason?: string; policy?: string } | null;
+          last_residual?: { action?: string; decision?: string; rejection_reason?: string; policy?: string; sim_mode?: string; estimated_pair_cost?: string; expected_pair_profit?: string; estimated_unwind_pnl?: string; sell_roi?: string; rejected?: string[]; next_review_secs?: number } | null;
         }>;
         quote_blocks?: Record<string, { action?: string; reason?: string }>;
         marks?: Record<string, {
@@ -274,6 +281,7 @@ function Detail() {
   if (error) return <p className="error">{error}</p>;
   if (!data) return <p>Loading…</p>;
   const s = data.strategy;
+  const dynamicLimits = Boolean(s.config.exposure_limits_pct);
   const engine = s.engine_state.engine;
   const markets = Object.entries(engine.markets ?? {});
   const unpaired = markets.filter(([, m]) => Number(m.yes_shares) !== Number(m.no_shares) && (Number(m.yes_shares) > 0 || Number(m.no_shares) > 0));
@@ -486,7 +494,11 @@ function Detail() {
             <details className="gdsm-diag">
               <summary>Diagnostics</summary>
               <div>Why not quoting: {block ? `${block.action ?? ""} — ${block.reason ?? ""}` : "no quote block this tick"}</div>
-              <div>Residual: {residual ? `${residual.action ?? "—"} (${residual.policy ?? ""}) ${residual.rejection_reason ?? ""}` : "n/a"}</div>
+              <div>Residual: {residual ? `${residual.decision ?? residual.action ?? "—"} (${residual.sim_mode ?? s.sim_mode}) ${residual.rejection_reason ?? ""}` : "n/a"}</div>
+              {residual?.estimated_pair_cost != null && <div>Pair cost {String(residual.estimated_pair_cost)} · merge profit {String(residual.expected_pair_profit ?? "—")}</div>}
+              {residual?.estimated_unwind_pnl != null && <div>Sell pnl {String(residual.estimated_unwind_pnl)} · roi {String(residual.sell_roi ?? "—")}</div>}
+              {residual?.rejected?.length ? <div className="muted">Rejected: {residual.rejected.join(" | ")}</div> : null}
+              {residual?.next_review_secs ? <div className="muted">Next review hint {residual.next_review_secs}s. The paper tick still re-reads the book every cycle.</div> : null}
               <div>
                 Marks:
                 {" "}
@@ -663,6 +675,21 @@ function Detail() {
       </div>
 
       <h2>Limits</h2>
+      {data.diagnostics?.exposure_limits && (
+        <div className="panel gdsm-section">
+          <h3>Unpaired exposure limits</h3>
+          <p className="muted">{exposureLimitsHeadline(data.diagnostics.exposure_limits)}</p>
+          <div className="cards">
+            {exposureLimitRows(data.diagnostics.exposure_limits).map((row) => (
+              <div key={row.label} className="card">
+                <b>{row.label}</b>
+                <div>{row.dollars}</div>
+                <div className="muted">{row.share}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       <form
         className="panel gdsm-section form-grid"
         onSubmit={(event) => {
@@ -688,6 +715,8 @@ function Detail() {
             "merge_fee_per_share",
             "max_daily_loss_usd",
           ]) {
+            // Dynamic limits: the server derives these from the bankroll; keep the stored value.
+            if (isDynamicLimitKey(dynamicLimits, key)) continue;
             config[key] = String(form.get(key) || "");
           }
           config.horizon_min_days = Number(form.get("horizon_min_days"));
@@ -731,7 +760,13 @@ function Detail() {
         ).map(([key, label]) => (
           <div key={key} className="form-field">
             <label className="simple-field-label" htmlFor={`gdsm-limit-${key}`}>{label}</label>
-            <input id={`gdsm-limit-${key}`} name={key} defaultValue={String(s.config[key] ?? "")} />
+            <input
+              id={`gdsm-limit-${key}`}
+              name={key}
+              defaultValue={String(s.config[key] ?? "")}
+              readOnly={isDynamicLimitKey(dynamicLimits, key)}
+              title={isDynamicLimitKey(dynamicLimits, key) ? "Derived from the bankroll (dynamic exposure limits)" : undefined}
+            />
           </div>
         ))}
         <div className="form-field">

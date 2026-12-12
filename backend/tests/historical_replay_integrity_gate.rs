@@ -1,4 +1,7 @@
-//! Replay must never silently use a segment the archive already recorded as damaged.
+//! The V1 capture is retired. Replay must never read a V1 (`l2_capture`) tape, neither as
+//! the default source nor as a fallback when no Capture V2 store is published, and it must
+//! never complete on one. (The former V1 per-segment integrity-verdict gate had nothing left to
+//! gate: Capture V2 verifies every seal hash when its store is opened.)
 //!
 //! ```text
 //! cargo test --test historical_replay_integrity_gate -- --ignored --test-threads=1
@@ -9,7 +12,7 @@
 mod test_support;
 
 use pommarket::db::{begin_as, connect, migrate};
-use pommarket::historical_backtest::{refresh_catalog, write_synthetic_tape};
+use pommarket::historical_backtest::{refresh_catalog, write_synthetic_tape, V1_RETIRED};
 use pommarket::historical_replay::{get_run, queue_replay_from_config, tick_replay_runs};
 use serde_json::json;
 use sqlx::PgPool;
@@ -58,29 +61,6 @@ fn config(capital: &str) -> serde_json::Value {
     })
 }
 
-async fn seed_integrity_row(pool: &PgPool, path: &str, status: &str, bytes: i64, modified_ms: i64) {
-    sqlx::query(
-        "INSERT INTO historical_integrity_files
-             (path, bytes, modified_ms, sha256, seal_sha256, status, error, detail, checked_at)
-         VALUES ($1, $2, $3, NULL, NULL, $4, $5, '{}'::jsonb, now())
-         ON CONFLICT (path) DO UPDATE
-            SET bytes = EXCLUDED.bytes, modified_ms = EXCLUDED.modified_ms,
-                status = EXCLUDED.status, error = EXCLUDED.error, checked_at = now()",
-    )
-    .bind(path)
-    .bind(bytes)
-    .bind(modified_ms)
-    .bind(status)
-    .bind(if status == "ok" {
-        None
-    } else {
-        Some("recorded by test".to_string())
-    })
-    .execute(pool)
-    .await
-    .expect("seed integrity row");
-}
-
 async fn run_once(
     pool: &PgPool,
     user: Uuid,
@@ -97,66 +77,40 @@ async fn run_once(
 
 #[tokio::test]
 #[ignore = "requires pommarket_test on 127.0.0.1:5440"]
-async fn replay_refuses_known_damaged_segments_but_never_requires_a_full_check() {
+async fn replay_never_falls_back_to_a_v1_tape() {
     let dir = std::env::temp_dir().join(format!("replay-gate-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
+    // A complete, catalogued V1 tape and no Capture V2 store.
     write_synthetic_tape(&dir).unwrap();
-    let catalog = refresh_catalog(&dir).unwrap();
+    refresh_catalog(&dir).unwrap();
     std::env::set_var("CLOB_CAPTURE_DATA_DIR", dir.to_string_lossy().to_string());
-    let segment = catalog
-        .segments
-        .keys()
-        .next()
-        .cloned()
-        .expect("fixture segment");
 
     let urls = local_pommarket_test_urls();
     migrate(&urls.migration).await.unwrap();
     let pool = connect(&urls.migration).await.unwrap();
     let user = create_user(&pool).await;
 
-    // 1. No integrity check has ever run: replay works and says so.
-    sqlx::query("DELETE FROM historical_integrity_files")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let (status, error, progress) = run_once(&pool, user, "1000").await;
-    assert_eq!(status, "completed", "error: {error:?}");
-    assert_eq!(progress["integrity_archive_checked"], false);
-    assert_eq!(progress["integrity_verified_files"], 0);
-
-    // 2. The archive recorded this segment as corrupt: replay refuses to use it.
-    seed_integrity_row(&pool, &segment, "corrupt", 1, 1).await;
-    let (status, error, _) = run_once(&pool, user, "1001").await;
-    assert_eq!(status, "failed");
+    // Default source: the run fails because no V2 store exists; the V1 tape is not read.
+    let (status, error, _) = run_once(&pool, user, "1000").await;
+    assert_eq!(status, "failed", "error: {error:?}");
     let message = error.unwrap_or_default();
-    assert!(
-        message.contains("integrity check blocks this replay"),
-        "unexpected error: {message}"
-    );
-    assert!(message.contains("corrupt"), "unexpected error: {message}");
-    assert!(
-        message.contains("cond-hist"),
-        "market must be named: {message}"
-    );
-    assert!(message.contains("Check data integrity"), "{message}");
+    assert!(message.contains("will not fall back to V1"), "{message}");
 
-    // 3. `unreadable` blocks the same way.
-    seed_integrity_row(&pool, &segment, "unreadable", 1, 1).await;
-    let (status, error, _) = run_once(&pool, user, "1002").await;
-    assert_eq!(status, "failed");
-    assert!(error.unwrap_or_default().contains("unreadable"));
-
-    // 4. A stored `ok` verdict that no longer matches the file is NOT treated as
-    //    verified, and does not block either (integrity is not a prerequisite).
-    seed_integrity_row(&pool, &segment, "ok", 1, 1).await;
-    let (status, error, progress) = run_once(&pool, user, "1003").await;
-    assert_eq!(status, "completed", "error: {error:?}");
-    assert_eq!(progress["integrity_archive_checked"], true);
-    assert!(
-        progress["integrity_unverified_files"].as_u64().unwrap_or(0) >= 1,
-        "a stale verdict must not be reported as verified: {progress}"
-    );
-
-    std::fs::remove_dir_all(dir).ok();
+    // Explicit V1 source: refused outright with the retirement message.
+    reset_test_runs(&pool).await;
+    let mut v1 = config("1000");
+    v1["sources"] = json!(["polymarket_clob/l2_capture"]);
+    match queue_replay_from_config(&pool, user, &v1).await {
+        Err(err) => assert!(err.to_string().contains(V1_RETIRED), "{err}"),
+        Ok(run_id) => {
+            tick_replay_runs(&pool).await.unwrap();
+            let row = get_run(&pool, user, run_id).await.unwrap().unwrap();
+            assert_eq!(row.status, "failed");
+            assert!(
+                row.error.unwrap_or_default().contains(V1_RETIRED),
+                "a V1 source must be refused"
+            );
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }

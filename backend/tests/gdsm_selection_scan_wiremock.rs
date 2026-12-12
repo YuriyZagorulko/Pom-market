@@ -45,13 +45,15 @@ fn gamma_events_body(markets: Vec<Value>) -> Value {
     }])
 }
 
+/// One short events page per tag at offset 0. Any later page, or a page size the
+/// scan chooses, is answered with an empty list, which ends the walk as complete.
 async fn mount_gamma(server: &MockServer, markets: Vec<Value>) {
     let body = gamma_events_body(markets);
     for tag in ["geopolitics", "politics"] {
         Mock::given(method("GET"))
             .and(path("/events"))
             .and(query_param("closed", "false"))
-            .and(query_param("limit", "40"))
+            .and(query_param("offset", "0"))
             .and(query_param("tag_slug", tag))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(if tag == "geopolitics" {
@@ -60,9 +62,16 @@ async fn mount_gamma(server: &MockServer, markets: Vec<Value>) {
                     json!([])
                 }),
             )
+            .with_priority(1)
             .mount(server)
             .await;
     }
+    Mock::given(method("GET"))
+        .and(path("/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .with_priority(10)
+        .mount(server)
+        .await;
 }
 
 async fn mount_clob_and_trades(clob: &MockServer, data_api: &MockServer, expected_books: u64) {
@@ -131,16 +140,18 @@ async fn selection_scan_batches_clob_to_max_candidates() {
 }
 
 #[tokio::test]
-async fn selection_scan_respects_hard_cap_50() {
+async fn selection_scan_respects_the_hard_candidate_cap() {
+    // The hard cap is 120 since dbe01f2 (documented in the GDSM skill). A request
+    // above it is clamped, and CLOB reads stay at two books per capped candidate.
+    const CAP: usize = 120;
     let gamma = MockServer::start().await;
     let clob = MockServer::start().await;
     let data_api = MockServer::start().await;
-    let markets: Vec<Value> = (0..80).map(|i| gamma_market(i, "2000")).collect();
+    let markets: Vec<Value> = (0..160).map(|i| gamma_market(i, "2000")).collect();
     mount_gamma(&gamma, markets).await;
-    mount_clob_and_trades(&clob, &data_api, 100).await;
+    mount_clob_and_trades(&clob, &data_api, 2 * CAP as u64).await;
     let client = PublicClient::new(data_api.uri(), clob.uri(), gamma.uri());
-    let limits = normalize_scan_limits(Some(100));
-    const CAP: usize = 50;
+    let limits = normalize_scan_limits(Some(200));
     assert_eq!(limits.max_candidates, CAP);
     let report = run_strategy_selection_scan(
         &gamma.uri(),

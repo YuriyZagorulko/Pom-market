@@ -119,7 +119,7 @@ export function GdsmHistoricalBacktestPanel({ showTitle = true }: { showTitle?: 
           trades_present: false,
           manifest_ok: true,
           tokens,
-          providers: ["polymarket_clob/l2_capture"],
+          providers: ["capture_v2"],
           title: row.question || row.condition_id,
           end_ts_sec: row.end_ts_sec,
           backtest_ready: row.backtest_ready,
@@ -233,7 +233,7 @@ export function GdsmHistoricalBacktestPanel({ showTitle = true }: { showTitle?: 
     try {
       const gate = await client.request<{ ready: boolean; reasons: string[] }>("/api/v1/historical-backtests/preflight", {
         method: "POST",
-        body: JSON.stringify({ markets, sources: ["polymarket_clob/l2_capture"], ...period }),
+        body: JSON.stringify({ markets, sources: [], ...period }),
       });
       if (!gate.ready) {
         setStatus("blocked");
@@ -242,7 +242,7 @@ export function GdsmHistoricalBacktestPanel({ showTitle = true }: { showTitle?: 
       }
       const body = await client.request<{ report: Report }>("/api/v1/historical-backtests", {
         method: "POST",
-        body: JSON.stringify({ capital, fee_bps: Number(fee), markets, sources: ["polymarket_clob/l2_capture"], ...period }),
+        body: JSON.stringify({ capital, fee_bps: Number(fee), markets, sources: [], ...period }),
       });
       setReport(body.report);
       setStatus("completed");

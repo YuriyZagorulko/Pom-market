@@ -132,11 +132,8 @@ fn fairness_from_create(body: &CreateExperimentBody) -> Result<Value, ApiError> 
     Ok(json!({
         "capital": body.capital.clone().unwrap_or_else(|| "10000".into()),
         "markets": markets,
-        "sources": if body.sources.is_empty() {
-            json!(["polymarket_clob/l2_capture"])
-        } else {
-            json!(body.sources)
-        },
+        // An empty list selects Capture V2, the only replay source.
+        "sources": json!(body.sources),
         "from_ms": body.from_ms,
         "to_ms": body.to_ms,
         "fee_bps": body.fee_bps.unwrap_or(0),

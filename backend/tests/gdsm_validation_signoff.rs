@@ -48,6 +48,8 @@ fn metrics(label: &str, out: &pommarket::historical_backtest::RunOutput) -> Repl
 
 fn legacy_production_cfg() -> GdsmConfig {
     let mut cfg = paper_10k();
+    // Pre-hold-first residual policy: hold-first never places an unwind sell.
+    cfg.hold_first = false;
     cfg.residual_policy = ResidualPolicy::ManualReview;
     cfg.min_meaningful_improve_ticks = Decimal::ONE;
     cfg.reprice_hysteresis_ticks = Decimal::ZERO;
@@ -68,6 +70,8 @@ fn wait_cfg() -> GdsmConfig {
 
 fn unwind_cfg(loss: &str) -> GdsmConfig {
     let mut cfg = paper_10k();
+    // Pre-hold-first residual policy: hold-first never places an unwind sell.
+    cfg.hold_first = false;
     cfg.residual_policy = ResidualPolicy::ControlledUnwind;
     cfg.unwind_enabled = true;
     cfg.unwind_max_loss_usd = dec(loss);
@@ -290,7 +294,7 @@ fn scenario_timeout_wait_not_liquidation() {
     );
     assert_eq!(
         state.markets[NETANYAHU_CID].phase,
-        InventoryPhase::ResidualWaiting
+        InventoryPhase::SecondLegCompletion
     );
     assert!(state.orders.iter().all(|o| o.side != OrderSide::Sell));
 }
@@ -315,7 +319,8 @@ fn scenario_partial_second_leg_no_overbuy() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-    });
+                                       ..Default::default()
+                                   });
     let need = pommarket::gdsm::remaining_second_leg_shares(
         &state.markets[NETANYAHU_CID],
         dec("50"),
@@ -346,7 +351,8 @@ fn scenario_correlated_event_group_exposure() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-    });
+                                       ..Default::default()
+                                   });
     let exposure = pommarket::gdsm::event_group_exposure(&state, "netanyahu");
     let target = dec("64.35") + dec("8") + dec("4");
     assert!(
@@ -376,7 +382,8 @@ fn scenario_restart_unwind_no_duplicate_sell() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-    });
+                                       ..Default::default()
+                                   });
     let raw = serde_json::to_value(&state).unwrap();
     let mut restored: EngineState = serde_json::from_value(raw).unwrap();
     normalize_engine_after_load(&mut restored);

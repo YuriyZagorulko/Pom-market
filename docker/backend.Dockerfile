@@ -5,9 +5,14 @@
 FROM rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS build
 ENV CARGO_BUILD_JOBS=1
 WORKDIR /src
+# Path dependency in backend/Cargo.toml: ../prototype/capture-v2 → /prototype/capture-v2.
+COPY prototype/capture-v2 /prototype/capture-v2
 COPY backend/Cargo.toml backend/Cargo.lock ./
 COPY backend/src ./src
+COPY backend/build.rs ./build.rs
 COPY backend/migrations ./migrations
+# Capture V2 schema: embedded for checksum validation only, never applied by this release.
+COPY backend/migrations-capture-v2 ./migrations-capture-v2
 COPY backend/tests ./tests
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
@@ -27,13 +32,15 @@ ARG GIT_SHA=unknown
 ARG GIT_SHA_FULL=unknown
 ARG BUILD_TIME=unknown
 ARG REQUIRE_GIT_SHA=0
+ARG SOURCE_IDENTITY=unidentified
 
 LABEL org.opencontainers.image.title="pom-market-backend" \
       org.opencontainers.image.vendor="pom-market" \
       org.opencontainers.image.revision="${GIT_SHA_FULL}" \
       org.opencontainers.image.created="${BUILD_TIME}" \
       io.pommarket.git.sha="${GIT_SHA}" \
-      io.pommarket.git.sha.full="${GIT_SHA_FULL}"
+      io.pommarket.git.sha.full="${GIT_SHA_FULL}" \
+      io.pommarket.source.identity="${SOURCE_IDENTITY}"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl coreutils \

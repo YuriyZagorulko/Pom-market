@@ -1,4 +1,8 @@
-# Reusable GDSM selection DB test job (main release gate + PR/feature via gdsm-selection-db.yml).
+# Reusable DB test jobs (main release gate + PR/feature via gdsm-selection-db.yml):
+#   gdsm-selection-db   GDSM selection lifecycle + historical replay / integrity suites
+#   trading-safety-db   worker lease, startup reconciliation, kill switch, HARD CLOSE, cash
+#                       isolation, fills/idempotency/restart, unused-0071 migration guard
+# Every database is disposable and lives on the runner; nothing connects to production.
 name: GDSM selection DB tests (reusable)
 
 on:
@@ -32,3 +36,24 @@ jobs:
         run: bash scripts/test-gdsm-selection-db.sh
       - name: Run historical replay / integrity DB tests
         run: bash scripts/test-historical-replay-integrity-db.sh
+
+  trading-safety-db:
+    name: Trading safety DB tests
+    runs-on: ubuntu-latest
+    env:
+      POSTGRES_PASSWORD: pommarket_ci_password
+      POSTGRES_PORT: "5440"
+      APP_DB_PASSWORD: app_ci_password
+      WORKER_DB_PASSWORD: worker_ci_password
+      JWT_SECRET: ci-jwt-secret-0123456789abcdef
+      ENCRYPTION_MASTER_KEY: ci-master-key-32-chars-minimum
+      ENCRYPTION_KEY_ID: k1
+      CONFIRM_LIVE_TRADING: "false"
+      ENVIRONMENT: test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run trading safety DB tests (disposable PostgreSQL)
+        run: bash scripts/test-trading-safety-db.sh

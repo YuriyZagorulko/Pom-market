@@ -11,7 +11,7 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::Cell;
 use std::time::Instant;
 
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -21,20 +21,29 @@ use super::execute::MarketSpec;
 use super::replay::{parquet_segment_format, EventFilter, ParquetSegmentFormat};
 use crate::historical_data::integrity::ScopedFileMeta;
 
-static FOOTER_OPENS: AtomicU64 = AtomicU64::new(0);
-static VALIDATIONS: AtomicU64 = AtomicU64::new(0);
-
-/// `(scoped parquet footers opened, validations run)`.
-pub fn catalog_validation_probe() -> (u64, u64) {
-    (
-        FOOTER_OPENS.load(Ordering::Relaxed),
-        VALIDATIONS.load(Ordering::Relaxed),
-    )
+// The probe counters are **per thread**. `validate_for_replay` runs entirely on the calling
+// thread, and a unit test must be able to assert "this validation opened exactly N
+// footers" while other tests validate in parallel. Process-global counters made that
+// assertion racy (parallel validations inflated the count and the scope test failed
+// intermittently). Same pattern as the merge reader/heap counters (82aa900).
+thread_local! {
+    static FOOTER_OPENS: Cell<u64> = const { Cell::new(0) };
+    static VALIDATIONS: Cell<u64> = const { Cell::new(0) };
 }
 
+fn bump(counter: &'static std::thread::LocalKey<Cell<u64>>) {
+    counter.with(|n| n.set(n.get() + 1));
+}
+
+/// `(scoped parquet footers opened, validations run)` on the current thread.
+pub fn catalog_validation_probe() -> (u64, u64) {
+    (FOOTER_OPENS.with(Cell::get), VALIDATIONS.with(Cell::get))
+}
+
+/// Reset the current thread's probe counters.
 pub fn reset_catalog_validation_probe() {
-    FOOTER_OPENS.store(0, Ordering::Relaxed);
-    VALIDATIONS.store(0, Ordering::Relaxed);
+    FOOTER_OPENS.with(|n| n.set(0));
+    VALIDATIONS.with(|n| n.set(0));
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -189,7 +198,7 @@ pub fn validate_for_replay_with_progress(
         markets_requested: markets.len() as u64,
         ..CatalogValidation::default()
     };
-    VALIDATIONS.fetch_add(1, Ordering::Relaxed);
+    bump(&VALIDATIONS);
 
     // 1. Archive directory / HDD mount.
     if let Err(err) = std::fs::read_dir(root) {
@@ -389,7 +398,7 @@ pub fn validate_for_replay_with_progress(
         };
         match ParquetRecordBatchReaderBuilder::try_new(file) {
             Ok(builder) => {
-                FOOTER_OPENS.fetch_add(1, Ordering::Relaxed);
+                bump(&FOOTER_OPENS);
                 let schema = builder.schema().clone();
                 let format = parquet_segment_format(schema.as_ref());
                 let missing: Vec<&str> = required_columns(format)

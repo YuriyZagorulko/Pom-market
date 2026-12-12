@@ -76,13 +76,19 @@ fn timeout_wait_policy_is_not_liquidation() {
             snaps: &[snap],
         },
     );
-    assert_eq!(state.markets["c1"].phase, InventoryPhase::ResidualWaiting);
+    assert_eq!(
+        state.markets["c1"].phase,
+        InventoryPhase::SecondLegCompletion
+    );
     assert!(state.orders.iter().all(|o| o.side != pommarket::gdsm::OrderSide::Sell));
 }
 
 #[test]
 fn timeout_manual_review_holds() {
     let mut cfg = paper_10k();
+    // Legacy residual policy under test; hold-first (the paper_10k default) never
+    // unwinds and never parks a residual in ManualResidual.
+    cfg.hold_first = false;
     cfg.residual_policy = ResidualPolicy::ManualReview;
     let now = cfg.second_leg_timeout_secs + 50;
     let mut state = one_sided_no("40", "16", 1);
@@ -105,6 +111,9 @@ fn timeout_manual_review_holds() {
 #[test]
 fn controlled_unwind_places_sell_within_budget() {
     let mut cfg = paper_10k();
+    // Legacy residual policy under test; hold-first (the paper_10k default) never
+    // unwinds and never parks a residual in ManualResidual.
+    cfg.hold_first = false;
     cfg.residual_policy = ResidualPolicy::ControlledUnwind;
     cfg.unwind_enabled = true;
     cfg.unwind_max_loss_usd = dec("50");
@@ -237,6 +246,9 @@ fn executable_mark_not_mid() {
 #[test]
 fn residual_eval_wait_vs_unwind() {
     let mut cfg = paper_10k();
+    // Legacy residual policy under test; hold-first (the paper_10k default) never
+    // unwinds and never parks a residual in ManualResidual.
+    cfg.hold_first = false;
     cfg.residual_policy = ResidualPolicy::WaitForSecondLeg;
     let mut inv = Inventory::new("c1", "g", "t");
     inv.no_shares = dec("171.83");

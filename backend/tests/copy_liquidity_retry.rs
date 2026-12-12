@@ -113,6 +113,7 @@ async fn retry_eventually_fills_when_book_appears() {
     migrate(&migration_url).await.unwrap();
     let migration = connect(&migration_url).await.unwrap();
     truncate_integration_tables(&migration, &migration_url).await;
+    test_support::ensure_local_test_login_roles(&migration).await;
     pommarket::bootstrap_admin(&migration, &pommarket::config::Config::from_env().unwrap())
         .await
         .unwrap();

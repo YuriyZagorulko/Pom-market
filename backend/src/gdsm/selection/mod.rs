@@ -4,6 +4,11 @@ pub mod codes;
 pub mod fixtures;
 
 mod evaluate;
+mod execution;
+mod closure_sweep;
+pub(crate) mod flow;
+mod rotation_cycle;
+mod incremental;
 mod lifecycle;
 mod metadata;
 mod rank;
@@ -19,6 +24,7 @@ pub use status::{
 };
 
 pub use evaluate::{evaluate_candidate, CandidateEvaluation, EvaluateInput};
+pub use execution::{assess_execution_suitability, ExecutionSuitability};
 pub use lifecycle::{auto_add_eligible, plan_lifecycle, LifecyclePlan};
 pub use metadata::merge_listing_metadata;
 pub use revalidate::{revalidate_auto_add, revalidate_snap, ApplyRevalidation};
@@ -59,7 +65,9 @@ impl Default for SelectionScanLimits {
 }
 
 pub const DEFAULT_MAX_CANDIDATES: usize = 25;
-pub const MAX_CANDIDATES_CAP: usize = 50;
+/// Upper bound for one CLOB batch. 120 is 4.8× the historical 25 and still a
+/// shortlist of a ~766 listing feed, not a full-catalog fetch.
+pub const MAX_CANDIDATES_CAP: usize = 120;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SelectionScanReport {
@@ -89,6 +97,9 @@ pub struct GammaScanReport {
     pub listed: usize,
     pub rejected: BTreeMap<String, u64>,
     pub error: Option<String>,
+    /// False when any catalog page failed or a pagination gap stayed open.
+    pub complete: bool,
+    pub health: super::runtime::GammaScanHealth,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -158,6 +169,10 @@ pub async fn run_strategy_selection_scan(
             snaps: vec![],
             misses: vec![],
             timings: vec![],
+            collected_at: now,
+            collected_at_ms: now.saturating_mul(1000),
+            observations: vec![],
+            stats: Default::default(),
         }
     };
 
@@ -251,6 +266,8 @@ pub async fn run_strategy_selection_scan(
             seen: gamma.seen,
             listed: listed_count,
             rejected: gamma.rejected,
+            complete: gamma_error.is_none() && gamma.health.complete,
+            health: gamma.health,
             error: gamma_error,
         },
         clob: ClobScanReport {
@@ -307,8 +324,9 @@ mod tests {
 
     #[test]
     fn scan_limits_cap() {
+        assert_eq!(normalize_scan_limits(Some(80)).max_candidates, 80);
         assert_eq!(
-            normalize_scan_limits(Some(100)).max_candidates,
+            normalize_scan_limits(Some(500)).max_candidates,
             MAX_CANDIDATES_CAP
         );
         assert_eq!(

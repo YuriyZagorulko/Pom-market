@@ -11,7 +11,37 @@ description: >-
 
 # Historical Data Recording — POM Market
 
-**Status:** Live CLOB L2 collection is **production-oriented** on a **dedicated HDD**, orchestrated by **Capture Supervisor**. Historical Replay and GDSM backtests **consume** the archive; they do not replace capture.
+**Status (2026-12-10): V1 capture is permanently retired. Capture V2 is the only capture architecture and the sole system of record.** V1 data has been deleted. Never restore V1, recreate V1 data, add a V1 fallback, or add V1 compatibility. Deployment and activation: [docs/deployment/CAPTURE_V2_RELEASE.md](../../../docs/deployment/CAPTURE_V2_RELEASE.md).
+
+* **Recorder.** `pom-clob-capture` runs Capture V2 only (`prototype/capture-v2`, `capture-v2.2`). It writes under `<capture dir>/v2` after the HDD mount guard passes. There is no `CAPTURE_RECORDER` switch. The V1 subcommands `probe`, `rtds`, `data-api`, `polygon`, `retain` and `rollup` exit with an error. On the production HDD (mount guard on), recording refuses to start without a positive `CAPTURE_V2_MAX_BYTES`.
+* **Store.** The authoritative V2 record is `.seal.json` plus the Parquet it names. `catalog.jsonl` is the reader index; compaction replaces it with one fsynced rename. `verified.jsonl` records hashes after they are computed. An open still hashes every seal, because a same-length rewrite would otherwise look unchanged.
+* **Compaction.** An open writer may compact seals that `catalog.jsonl` already names, on its own thread (`Store::compact_open`). A second process cannot compact or write the directory until the writer drops the lock. Compaction never selects a seal the catalog does not yet name.
+  * Before a new batch writes `compact.journal`, compaction calls `statvfs` and refuses when free bytes are below `source_bytes * 3 + 64 MiB`. This is a preflight, not a reservation.
+  * A write that fails after the journal exists leaves the journal at `planned`; the next run removes the unfinished output and retries.
+  * Sources and the previous catalog stay in place until the replacement catalog is published.
+* **Part numbers.** `part-cursor.json` is fsynced before a live part or a compaction output is created, and the writer and `Store::compact_open` share it. A crash burns the reserved number. Compaction refuses to replace an existing parquet file.
+* **Token-less events.** A missing or blank `token_id` uses `event::shard_key`, which keeps the event id, on append, WAL compaction and recovery.
+* **When a seal counts as done.** A seal is not successful until `committed.ids`, the dedup log and `catalog.jsonl` are fsynced. If the catalog append fails, the seal returns an error and the watermark does not advance; the next open publishes the existing `.seal.json` once.
+* **Gap markers.** A dropped socket writes one `gap` row per token that had a book on that connection (`collector::outage_markers`). Its raw payload carries the outage receive time (`received_us`) and a process-wide outage number (`outage_seq`), so every outage of a token has its own `event_id`. The same marker delivered twice is still one row. Before 2026-12-10 the payload had neither field, every outage of a token hashed to one id, and dedup kept only the first outage per token: tapes recorded before the fix understate outages.
+* **Reconnects.** Socket reconnects run in batches of 32, with backoff capped at shift 5. `status.json` records the phase: `starting`, `reconnecting`, `stopped`, `failed`, `disk_full` or `ingest_error`.
+* **Retention.** Sealed parts are deleted only under `CAPTURE_V2_MAX_BYTES`, and never while `replay.active` holds a guard file of a live pid.
+* **Replay.** Capture V2 is the only replay source (`historical_backtest::v2_source::classify`).
+  * An empty source list means `<CLOB_CAPTURE_DATA_DIR>/v2`; `V2_ONLY:/path` selects another store.
+  * An `l2_capture` (V1) source is refused, and so is any unknown source.
+  * The worker runs `finish_v2_replay` → `run_gdsm_v2` → `run_gdsm` → `gdsm::step`, keeps the run lease fresh, and runs the replay on a blocking thread.
+  * The production replay worker mounts the HDD read-only, so the `replay.active` guard cannot be written there. The replay then reports `retention_guard: false`, and a part deleted mid-run fails the run.
+  * There is no V1 batch replay path.
+  * **Tick size.** A V2 `book` row carries the CLOB tick it was published with (`tick_size`), and `tick_size_change` rows carry the new one. `v2_source::to_replay` keeps both (`ReplayKind::Book { tick }`, `ReplayKind::TickSize`). The replay book takes a usable tick (`gdsm::valid_tick`) from a snapshot. A snapshot without one keeps the token's tick since its last gap, a gap clears it, and an unusable `tick_size_change` clears it. A token with no tick is passed to the engine with tick 0, which refuses to quote it. There is no 0.01 default on the V2 path (checkpoints restore an unusable tick as 0 as well).
+  * **Row types.** `book`, `price_change` (side BUY = bid, SELL = ask), `last_trade_price` and `trade` (side SELL = taker sold), `tick_size_change` and `gap` are replay input. `best_bid_ask`, `new_market` and `market_resolved` are counted in `V2Replay.skipped_events` and never become book state. Any other type, or an unknown side, fails the run instead of being guessed.
+* **Retired V1 archive operations.** `POST /historical-data/archive/purge` and `POST /historical-data/integrity/check` return 400. The V1 catalog walk and the integrity walk skip `v2/`.
+* **Migration `0071`.** It creates `capture_v2_*` tables that no code reads. It stays outside the release chain (`backend/migrations-capture-v2/`) and is embedded only so databases that already applied it pass the checksum check. Never move it back, edit it or delete it. Applied migrations `0044`–`0064` (V1-era tables) also stay, because editing or removing an applied file breaks checksum startup.
+* **Remaining V1 library code (inactive).** The V1 Parquet writer, drive and recovery (`clob_capture::{drive, recovery, parquet, logic, segment_lock, archive, audit, analytics, retention}`) and the V1 tape readers (`historical_backtest::{streaming, merge_fanin, segment_stream, catalog_validation}`) are no longer reachable from any production entrypoint. Shared types, the `clob_capture_*` settings, health and watchlist tables, and their tests still use them. Remove them in a dedicated cleanup PR together with the V1 catalog views in the historical-data API and UI. Never re-enable them.
+
+Do not build a compatibility layer that pretends a V1 tape is a V2 tape. A path under `capture_v2/` or `<capture dir>/v2` is the V2 tape.
+
+Trade backfill (`capture-v2-backfill`) reads Data API v2 `/v2/trades` only. It does not open the market socket. A backfilled trade is `BACKFILLED`. It is not an L2 observation, and it must not be turned into a reconstructed book. Replay has two explicit modes, `Strict` and `Research`. Strict refuses a book-dependent decision when L2 is missing, gapped, or only `RECOVERED`. Research may continue and must mark the decision lower confidence. Neither mode claims a hypothetical order filled because a trade printed at that price.
+
+The sections below describe the retired V1 system. They are kept as background for the shared supervisor, health, gap and watchlist parts that V2 still uses. They are not a reason to extend or re-enable V1.
 
 **Companion doc (paths, APIs, on-disk layout):** [reference.md](./reference.md)
 
@@ -114,6 +144,43 @@ Recording should run continuously and **resume automatically** after transient f
 
 ## 5. Data integrity (non-negotiable)
 
+### 5.1 What the archive actually contains (measured, not declared)
+
+Audited with `clob_capture::audit_dir` / `cargo run --example capture_audit -- <dir> [parts]`
+on the read-only validation copy (`/tmp/gdsm-validation/archive`, 2,000 parts / 130,729 rows /
+2 tokens / 471 sessions):
+
+| Metric | Measured |
+|---|---|
+| `book` snapshots | 935 |
+| `price_change` (aggregate level updates) | 127,967 |
+| `last_trade_price` prints | **9** (≈0.007 %) |
+| `best_bid_ask` | 20 |
+| `tick_size_change` | 0 in sample |
+| `gap` markers written by capture | 1,798 |
+| duplicate fact keys | 0 |
+| malformed rows (book without levels) | 0 |
+| exchange-ts regressions (non-monotonic) | 932 |
+| receive-vs-exchange skew | p50 **79.8 s**, p95 254 s, max 1,334 s |
+| parts starting without a snapshot | 1,079 / 2,000 |
+
+**Consequences that must never be forgotten:**
+
+* Polymarket publishes **aggregated price-level** updates (`price_change` = absolute size at that
+  price), not individual resting orders. There is **no public order id, no per-order queue
+  position, no trader identity**. Exact queue reconstruction is therefore impossible; the engine
+  uses `queue_ahead = best_bid().size` as a conservative proxy.
+* **Trades are extremely sparse** (`last_trade_price` fires on price change, not per fill). A
+  passive fill model cannot depend on prints alone; book-level disappearance is the primary
+  observable. Any fill inferred without a print must stay labelled estimated.
+* **Exchange timestamps are unreliable for ordering** (p50 skew ≈80 s, thousands of regressions).
+  Ordering must use `receive_ordinal`/`received_at_us`; the replay sort key
+  `(ts, ordinal, sha, row)` keeps determinism, and the audit exposes the regression count.
+* A part that does not start with a `book` cannot be applied standalone — reconstruction needs the
+  session-opening snapshot, otherwise the token must stay `AwaitingSnapshot` (no cross-gap book).
+
+### 5.2 Integrity rules
+
 | Rule | Implementation hint |
 |------|-------------------|
 | Confirmed data never silently dropped | Segments sealed only after fsync + manifest `confirmed: true` |
@@ -123,6 +190,7 @@ Recording should run continuously and **resume automatically** after transient f
 | Incomplete files detected on startup | `reconcile_capture` → `unfinished_segment`, etc. |
 | Dedup on ingest | `fact_keys` in manifests + drive dedup |
 | Preserve exchange / receive timestamps | Parquet columns; replay sort key `(ts, ordinal, sha, row)` |
+| Audit is read-only and reproducible | `clob_capture::audit_dir` (no socket, no write, no delete) |
 | Preserve event order | `historical_backtest::sort_events` |
 | Distinguish ORIGINAL vs BACKFILLED vs MISSING | WS L2 gaps: **MISSING** for outage window; archive datasets may backfill with provenance in manifest `backfill` field |
 
@@ -248,6 +316,77 @@ Progress exposes `integrity_verified_files`, `integrity_unverified_files`, `inte
 
 Seal integrity on write: `PartWriter::close` fsyncs the temp file, reads the final bytes back, hashes them, renames, then `seal_segment` → `seal_verified` recomputes `file_sha256` on the renamed file and refuses to publish a manifest on mismatch. Archive datasets go through `seal_verified` the same way. So a manifest SHA-256 always describes the final on-disk Parquet content.
 
+
+### 9.4 Run catalog: pagination, deletion and what a run owns
+
+**Listing** — `GET /api/v1/historical-replay?page=&page_size=` returns `{ runs, pagination }`
+(unchanged `runs` key for old clients). `page_size` ∈ {10, 25, 50, 100} (default 25), page ≥ 1.
+Ordering is `created_at DESC, id DESC` (deterministic across identical requests) with
+`LIMIT`/`OFFSET` plus a `COUNT(*)`, both inside one user-scoped transaction. Index
+`gdsm_replay_runs_user_created_id` (migration `0070`) covers that order. A page beyond the end
+returns an empty `runs` with an accurate `total_items`.
+
+**Deletion** — `DELETE /api/v1/historical-replay/{id}` and `POST /api/v1/historical-replay/bulk-delete`
+(`{ "ids": [...] }`, max **100** per request). Each run is deleted in its own transaction after a
+`SELECT … FOR UPDATE` on the row:
+
+| Status | Delete |
+|---|---|
+| `draft`, `completed`, `failed`, `stopped` | allowed |
+| `ready`, `running`, `paused` | **409 conflict** (`replay is <status>; stop it before deleting`) — deletion never cancels a job |
+
+**What a run owns (and only this):** `gdsm_replay_journal` and `gdsm_replay_decisions`
+(`ON DELETE CASCADE`). `gdsm_strategy_experiment_variants.replay_run_id` is `ON DELETE SET NULL`,
+so a Strategy Lab variant survives with a null link.
+
+**What a run never owns — must never be deleted with it:**
+
+* Historical Capture segments, Parquet files, manifests and datasets (read-only inputs referenced
+  by absolute paths in the run `config`; shared by many runs and strategies).
+* `historical_integrity_runs` / `historical_integrity_files` (they describe the archive).
+* Anything belonging to another user or strategy.
+
+Replay writes **no run-specific files** (the module only reads `/proc/self/statm`), so deletion
+performs **no filesystem cleanup at all** — that is why no cleanup outbox exists. If a future
+change introduces per-run artifacts, it must add an ownership table plus a retryable cleanup
+record before the delete is exposed.
+
+Bulk deletion reports `deleted`, `rejected[{id, reason, status, message}]` (reasons:
+`invalid_id`, `not_found`, `active`, `delete_failed`), `invalid`, `duplicates`. Duplicate ids are
+collapsed, invalid UUIDs are reported instead of skipped, and repeating a request is safe
+(already-deleted ids come back as `not_found`).
+
+### 9.5 Worker reliability rules (lease runtime, queue admission, finalization memory)
+
+These rules are load-bearing; violating them reintroduces real production defects.
+
+* **The lease heartbeat must own its DB connection.** `RunLease` keeps the lease fresh from a
+  dedicated OS thread with its **own** `current_thread` runtime. A tokio `TcpStream` is bound to the
+  reactor that created it, so a pooled connection created by the main runtime must never be used
+  from that thread: the readiness wakeup goes to the wrong driver and a **later borrower of that
+  connection waits forever** for a reply the server already sent (observed as an `idle in
+  transaction` connection, 0 % CPU, `futex_wait`, restart required). The thread therefore opens a
+  single-connection pool on `WORKER_DATABASE_URL` inside its own runtime and sets
+  `statement_timeout` so a stuck beat errors instead of parking. The batch never waits on the
+  heartbeat: `RunLease::shutdown` is bounded (detach after 500 ms, never an unbounded `join`).
+* **Admission counts running jobs only.** `GDSM_REPLAY_MAX_CONCURRENT_JOBS` limits *live
+  `running`* jobs (`status='running'` with a lease refreshed inside `lock_stale_secs`) owned by
+  **other** workers. Queued `ready` jobs never consume a slot, a worker's own batch continuation
+  does not block its next claim, and an expired lease is reclaimable (a crashed worker cannot leak
+  a slot). `store::claim_run` performs admission + claim in **one transaction** guarded by
+  `pg_advisory_xact_lock(hashtext('gdsm-replay-admission'))`, then claims FIFO
+  (`ORDER BY created_at, id`) with `FOR UPDATE SKIP LOCKED`. Never split capacity check from claim.
+* **A batch continuation keeps ownership.** A `running` checkpoint (`persist_replay_batch`) keeps
+  `worker_id`/`locked_at`; only `paused`/`stopped` release the run. The worker re-claims its own row
+  (`worker_id = $1`) on the next tick. Fenced writes (`touch_lock`, `update_running_progress`)
+  return `LEASE_LOST_ERROR` instead of silently succeeding when the worker no longer owns the run.
+* **Finalization streams decisions.** Never materialize every decision payload to build the audit
+  summary/analytics (`list_all_decisions_worker` did: ~4.7 GiB at 13 markets × 6 h). Page with
+  `list_decisions_page_worker` (keyset on `(step_index, decision_id)`) and feed `SummaryBuilder` /
+  `AnalyticsBuilder` incrementally. Measured peak with streaming: ~0.8 GiB execution, ~1.31 GiB
+  including the 52 MB analytics document, inside a 3 GiB budget.
+
+---
 
 ---
 
@@ -377,6 +516,13 @@ When implementing new fault-tolerance features, update this table and the Change
 
 | Date | Change | Reason |
 |------|--------|--------|
+| 2026-12-10 | V2 replay keeps each token's recorded tick (book rows, `tick_size_change`) and never assumes 0.01; a missing or unusable tick fails closed (no quotes). `last_trade_price` is replayed as a print, `price_change` SELL is an ask level, `best_bid_ask`/lifecycle rows are counted and skipped, unknown types or sides fail | Replay priced every market on a 0.01 grid, rejected real tapes containing `last_trade_price`/`best_bid_ask`/`tick_size_change`, and read SELL levels as bids |
+| 2026-12-10 | Gap markers carry `received_us` and `outage_seq`; every outage of a token gets its own event id. Regression tests cover repeated, simultaneous and duplicate-delivered outages, socket reconnects, dedup after reopen, compaction and V2 replay | Repeated outages of the same token were rejected as duplicates and vanished from the record |
+| 2026-12-10 | V1 permanently retired. `pom-clob-capture` is V2-only. The V1 subcommands and compose collectors are removed. Replay refuses `l2_capture` and defaults to the V2 store, and there is no V1 batch path. V2 replay holds the run lease and runs on a blocking thread. Production recording requires `CAPTURE_V2_MAX_BYTES`. The V1 purge and integrity-check endpoints are retired. V1 walks skip `v2/`. 0071 is documented as unused (out of chain) | Owner decision: V2 is the sole system of record, with no V1 fallback |
+| 2026-12-08 | Part numbers are reserved in `part-cursor.json` before a file is created. Token-less events shard by event id on every path. Sealed ids are loaded from `committed.ids`. A catalog append failure fails the seal. `CAPTURE_RECORDER=v2` records under `<capture>/v2`; production compose stays `v1` | Compaction could reuse the writer's next part, a token-less gap could be dropped by another shard's watermark, the dedup tail and `committed.ids` did not survive restart, and a failed catalog append was ignored |
+| 2026-12-08 | The next capture compose selects V2. Reconnects are batches of 32, not `u32::MAX`. An active replay writes `replay.active` and retention will not delete sealed parts while that directory has a guard file | The production file still started V1, a refused socket could spin without a bounded batch, and retention did not know a replay was reading the store |
+| 2026-12-08 | After a dropped socket the recorder subscribes again and the next market event is durable. `status.json` records phase, reconnects, last event, last durable sequence, WAL and dedup backlog, free and used bytes, retention, and whether a live replay pid holds the store. A database outage keeps the current subscription. `replay.active` counts only a pid that is still alive. Migration `0071` is additive; a binary that does not contain it fails startup with `VersionMissing` until that ledger row is removed. The `capture_v2_*` and `clob_capture_*` tables stay | Reconnect tests stopped at the socket, a database error was treated as an empty watchlist, a dead replay pid blocked retention, and booting a pre-0071 binary after `0071` is applied refuses to start |
+| 2026-12-06 | Replay catalog management (§9.4): server-side pagination (`page`/`page_size`, `pagination` block, index `0070`), `DELETE /api/v1/historical-replay/{id}`, `POST /api/v1/historical-replay/bulk-delete` (max 100, per-run transactions, structured rejections), active-run protection (`ready`/`running`/`paused` → 409), and the explicit "a run owns only its journal + decisions" rule | Replay runs accumulated forever (no delete endpoint) and the list was capped at a hard-coded `LIMIT 50` |
 | 2025-12-01 | Initial skill | Agent source of truth for Historical Data Recording architecture and rules |
 | 2025-12-02 | Self-healing supervisor + fast reconcile | PG retry, status health, single drive reconcile, disk cache |
 | 2025-12-03 | Capture scope vs copy strategies | `desired_tokens()` is watchlist-only; `strategy_market_tokens()` for catalog; `sync_subscriptions` filters out of scope; Historical Markets API `scope=watchlist\|archive\|all` (default watchlist) |

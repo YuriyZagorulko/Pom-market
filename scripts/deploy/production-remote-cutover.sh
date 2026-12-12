@@ -36,7 +36,9 @@ CAPTURE_COMPOSE="${CAPTURE_COMPOSE:-docker-compose.capture.yml}"
 CAPTURE_PROJECT="${CAPTURE_PROJECT:-pom-market-capture}"
 SKIP_BACKUP="${SKIP_BACKUP:-0}"
 SKIP_MIGRATE="${SKIP_MIGRATE:-0}"
-RECREATE_CAPTURE="${RECREATE_CAPTURE:-1}"
+# Capture is not part of a backend release by default. Set RECREATE_CAPTURE=1 only for an
+# approved capture release; otherwise the running clob-capture container must stay untouched.
+RECREATE_CAPTURE="${RECREATE_CAPTURE:-0}"
 COOLIFY_APP_UUID="${COOLIFY_APP_UUID:-}"
 COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-${POM_COMPOSE_PROJECT:-}}"
 API_HEALTH_URL="${API_HEALTH_URL:-https://pommarket-api.pomvix.com/health}"
@@ -70,6 +72,17 @@ mkdir -p "$SNAP"
 for c in $(docker ps -a --format '{{.Names}}' | grep -E 'api|worker|migrate|clob-capture' || true); do
   docker inspect "$c" --format '{{.Name}} image={{.Image}}' >>"$SNAP/containers-before.txt"
 done
+
+# Container id + image of clob-capture ("" when absent), to prove a deploy left it alone.
+capture_identity() {
+  local name
+  name="$(docker ps -a --filter "label=com.docker.compose.project=${CAPTURE_PROJECT}" \
+    --filter "label=com.docker.compose.service=clob-capture" --format '{{.Names}}' | head -n 1)"
+  [[ -n "$name" ]] || return 0
+  docker inspect "$name" --format '{{.Id}} {{.Image}}'
+}
+CAPTURE_BEFORE="$(capture_identity)"
+echo "capture_before=${CAPTURE_BEFORE:-absent} recreate_capture=${RECREATE_CAPTURE}" >>"$SNAP/release.txt"
 
 merge_pom_env() {
   local src="$1" dst="$2"
@@ -191,6 +204,12 @@ compose_capture() {
 
 if [[ "$RECREATE_CAPTURE" == "1" && -f "$CAPTURE_COMPOSE" ]]; then
   recreate_compose_service compose_capture clob-capture || fail "clob-capture recreate failed"
+else
+  CAPTURE_AFTER="$(capture_identity)"
+  if [[ "$CAPTURE_AFTER" != "$CAPTURE_BEFORE" ]]; then
+    fail "clob-capture changed during a deploy that does not recreate it (before=${CAPTURE_BEFORE:-absent} after=${CAPTURE_AFTER:-absent})"
+  fi
+  echo "production-remote-cutover: clob-capture left untouched (${CAPTURE_BEFORE:-absent})"
 fi
 
 for c in $(docker ps -a --format '{{.Names}}' | grep -E 'api|worker|migrate|clob-capture' || true); do
@@ -204,7 +223,8 @@ export ADMIN_HEALTH_URL="${ADMIN_HEALTH_URL:-https://pommarket-admin.pomvix.com/
 export USER_HEALTH_URL="${USER_HEALTH_URL:-https://pommarket.pomvix.com/health}"
 [[ -n "${POM_COMPOSE_PROJECT:-${COMPOSE_PROJECT_NAME:-}}" ]] \
   || fail "COMPOSE_PROJECT_NAME / POM_COMPOSE_PROJECT required for post-deploy verification"
-BACKEND_IMAGE_ENV="$BACKEND_IMAGE_ENV" \
+# Capture is only expected on the release digest when this deploy recreated it.
+BACKEND_IMAGE_ENV="$BACKEND_IMAGE_ENV" VERIFY_CAPTURE_DIGEST="$RECREATE_CAPTURE" \
   bash scripts/deploy/post-deploy-verify.sh "$BACKEND_IMAGE_ENV"
 
 echo "production-remote-cutover: OK snapshot=$SNAP"

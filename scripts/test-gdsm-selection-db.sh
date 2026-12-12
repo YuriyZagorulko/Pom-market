@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GDSM selection lifecycle DB tests — pommarket_test only (port 5440).
+# GDSM selection lifecycle, market closure and market rotation DB tests — pommarket_test only (port 5440).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -27,4 +27,6 @@ export WORKER_DATABASE_URL="postgres://pommarket_worker:${WORKER_DB_PASSWORD}@lo
 
 cargo test --manifest-path backend/Cargo.toml \
   --test gdsm_selection_lifecycle_db \
+  --test gdsm_market_closure_db \
+  --test gdsm_market_rotation_db \
   -- --ignored --test-threads=1 --nocapture

@@ -40,6 +40,7 @@ pub fn rich_snap(now: i64) -> MarketSnap {
         ],
         data_ok: true,
         book_ts: now,
+        venue_confirmed_ts: 0,
         jump: d("0.01"),
         volatility: d("0.01"),
         neg_risk: false,
@@ -100,6 +101,24 @@ pub fn invalid_book_snap(now: i64) -> MarketSnap {
         asks: vec![],
         tick_size: d("0.01"),
     };
+    s
+}
+
+/// Quality-passing but execution-infeasible: heavily skewed books where the cheap side plus
+/// the expensive side's ask cannot complete a pair (2026-12-06 production shape).
+pub fn skewed_execution_infeasible_snap(now: i64) -> MarketSnap {
+    let mut s = rich_snap(now);
+    s.condition_id = "cond-skewed".into();
+    s.title = "Ceasefire by 2027?".into();
+    s.liquidity_usd = d("9000");
+    // Bids 0.02 + 0.96 = 0.98 pass pair_ok, but a NO first leg at 0.96 leaves a 0.02 YES
+    // cap and no YES ask at or below it. (With 0.95 the corrected 0.03 cap reaches the ask.)
+    s.yes = book("0.02", "5000", "0.03", "5000");
+    s.no = book("0.96", "5000", "0.97", "5000");
+    s.trades = vec![
+        sell_print("p1", Leg::Yes, "0.02", "10", now - 60),
+        sell_print("p2", Leg::No, "0.96", "10", now - 30),
+    ];
     s
 }
 

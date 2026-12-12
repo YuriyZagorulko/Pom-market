@@ -1,17 +1,39 @@
-# GDSM selection DB tests on feature branches and pull requests.
+# GDSM selection and trading safety DB tests on feature branches and pull requests.
 # Main-branch pushes run the same suite inside backend-image.yml (release gate); excluded here to avoid duplicate runs.
-name: GDSM selection DB tests
+name: GDSM selection and trading safety DB tests
 
 on:
   push:
     branches-ignore:
       - main
     paths:
+      - "backend/src/worker_lease.rs"
+      - "backend/src/hard_close.rs"
+      - "backend/src/db.rs"
+      - "backend/src/lib.rs"
+      - "backend/src/bin/worker.rs"
+      - "backend/src/bin/clob_capture.rs"
+      - "backend/src/api/trading_lifecycle_http.rs"
+      - "backend/src/api/account_control.rs"
+      - "backend/src/clob_capture/**"
+      - "backend/migrations-capture-v2/**"
+      - "backend/tests/worker_lease_*"
+      - "backend/tests/trading_lifecycle_*"
+      - "backend/tests/account_trading_control.rs"
+      - "backend/tests/hard_close_safety.rs"
+      - "backend/tests/gdsm_cash_isolation_db.rs"
+      - "backend/tests/gdsm_fill_e2e_db.rs"
+      - "backend/tests/capture_v2_release_db.rs"
+      - "backend/tests/test_support.rs"
+      - "scripts/test-trading-safety-db.sh"
+      - ".github/workflows/gdsm-selection-db-reusable.yml"
       - "backend/src/gdsm/**"
       - "backend/src/historical_backtest/**"
       - "backend/src/historical_data/**"
       - "backend/src/historical_replay/**"
       - "backend/tests/gdsm_selection*.rs"
+      - "backend/tests/gdsm_market_closure_db.rs"
+      - "backend/tests/gdsm_market_rotation_db.rs"
       - "backend/tests/gdsm_replay*.rs"
       - "backend/tests/historical_*.rs"
       - "backend/migrations/**"
@@ -23,11 +45,33 @@ on:
       - "scripts/ci/requires-gdsm-db-validation.sh"
   pull_request:
     paths:
+      - "backend/src/worker_lease.rs"
+      - "backend/src/hard_close.rs"
+      - "backend/src/db.rs"
+      - "backend/src/lib.rs"
+      - "backend/src/bin/worker.rs"
+      - "backend/src/bin/clob_capture.rs"
+      - "backend/src/api/trading_lifecycle_http.rs"
+      - "backend/src/api/account_control.rs"
+      - "backend/src/clob_capture/**"
+      - "backend/migrations-capture-v2/**"
+      - "backend/tests/worker_lease_*"
+      - "backend/tests/trading_lifecycle_*"
+      - "backend/tests/account_trading_control.rs"
+      - "backend/tests/hard_close_safety.rs"
+      - "backend/tests/gdsm_cash_isolation_db.rs"
+      - "backend/tests/gdsm_fill_e2e_db.rs"
+      - "backend/tests/capture_v2_release_db.rs"
+      - "backend/tests/test_support.rs"
+      - "scripts/test-trading-safety-db.sh"
+      - ".github/workflows/gdsm-selection-db-reusable.yml"
       - "backend/src/gdsm/**"
       - "backend/src/historical_backtest/**"
       - "backend/src/historical_data/**"
       - "backend/src/historical_replay/**"
       - "backend/tests/gdsm_selection*.rs"
+      - "backend/tests/gdsm_market_closure_db.rs"
+      - "backend/tests/gdsm_market_rotation_db.rs"
       - "backend/tests/gdsm_replay*.rs"
       - "backend/tests/historical_*.rs"
       - "backend/migrations/**"

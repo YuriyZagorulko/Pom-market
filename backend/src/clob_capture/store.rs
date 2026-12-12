@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use super::logic::{merge_targets, DesiredToken};
@@ -976,8 +976,4 @@ pub async fn sync_subscriptions(tx: &mut Tx<'_>, desired: &[DesiredToken]) -> Re
         .map_err(|err| err.to_string())?;
     }
     Ok(())
-}
-
-pub async fn pool_tx(pool: &PgPool) -> Result<Tx<'_>, String> {
-    pool.begin().await.map_err(|err| err.to_string())
 }

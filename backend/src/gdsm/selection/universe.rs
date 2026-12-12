@@ -48,6 +48,12 @@ fn check_universe_add_inner(
 ) -> UniverseAddVerdict {
     let mut reason_codes = Vec::new();
     let mut explanations = Vec::new();
+    // Same dollar caps the step will enforce: derived from the configured bankroll.
+    let dynamic = crate::gdsm::exposure_limits::effective_config(cfg, state.capital.bankroll);
+    let cfg = match &dynamic {
+        Some((resolved, _)) => resolved,
+        None => cfg,
+    };
 
     if universe
         .iter()
@@ -234,6 +240,7 @@ mod tests {
             cancel_effective_ts: None,
             queue_ahead: None,
             queue_estimated: false,
+            ..Default::default()
         });
         let v = check_universe_remove_safe("c1", &state);
         assert!(!v.safe_to_remove);

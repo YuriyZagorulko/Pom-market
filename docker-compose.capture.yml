@@ -1,8 +1,9 @@
 # Capture only. This file does not define postgres, api, worker, admin, or user.
 # Start CLOB capture only through scripts/clob-capture-up.sh so the host UUID check runs first.
 # restart is "no": a reboot does not start capture while the HDD is absent.
-# RTDS, Data API, and Polygon collectors use the archive profile and stay stopped
-# until that profile is requested. They do not replace clob-capture.
+# pom-clob-capture runs Capture V2, the only recorder. It writes the V2 store under
+# /data/market_capture/v2 after the mount guard confirms the HDD marker. The V1 recorder
+# and the V1 archive collectors (rtds, data-api, polygon) are retired.
 #
 # Same backend image digest as api/worker — source .deploy/backend-image.env on the capture host.
 
@@ -56,21 +57,6 @@ services:
   clob-capture:
     <<: *capture
     command: ["pom-clob-capture"]
-
-  rtds-archive:
-    <<: *capture
-    profiles: ["archive"]
-    command: ["pom-clob-capture", "rtds"]
-
-  data-api-archive:
-    <<: *capture
-    profiles: ["archive"]
-    command: ["pom-clob-capture", "data-api"]
-
-  polygon-archive:
-    <<: *capture
-    profiles: ["archive"]
-    command: ["pom-clob-capture", "polygon"]
 
 networks:
   market:

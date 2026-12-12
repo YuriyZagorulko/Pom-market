@@ -107,7 +107,7 @@ ssh "${ssh_opts[@]}" "${SSH_USER}@${SSH_HOST}" \
    BACKEND_IMAGE_ENV='${REMOTE_STAGE}/backend-image.env' \
    RELEASE_MANIFEST='${REMOTE_STAGE}/release-manifest.json' \
    POM_DEPLOY_STAGING_DIR='${REMOTE_STAGE}' \
-   RECREATE_CAPTURE='${RECREATE_CAPTURE:-1}' \
+   RECREATE_CAPTURE='${RECREATE_CAPTURE:-0}' \
    DEPLOY_RUN_ID='${DEPLOY_RUN_ID}' \
    '${REMOTE_DEPLOY_BIN}/with-production-deploy-lock.sh' \
    '${REMOTE_DEPLOY_BIN}/production-deploy-entry.sh'" \

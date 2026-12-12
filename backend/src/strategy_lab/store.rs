@@ -377,7 +377,7 @@ pub async fn lock_experiment(
         .fairness_bundle
         .get("sources")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_else(|| vec!["polymarket_clob/l2_capture".to_string()]);
+        .unwrap_or_default();
     if !sources.is_empty() {
         filter.providers = sources
             .iter()

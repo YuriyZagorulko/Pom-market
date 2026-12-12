@@ -1,6 +1,8 @@
 //! Persistence for GDSM. The engine JSON is the accounting source of truth.
 //! Capital columns are a projection of that state. Copy-strategy ledgers are not touched.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use chrono::Utc;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -11,7 +13,8 @@ use uuid::Uuid;
 use crate::db::begin_as;
 
 use super::engine::{
-    normalize_engine_after_load, paper_10k, release_orders, replay, screen_meta, step, EngineState,
+    normalize_engine_after_load, paper_10k, release_orders, release_orders_for_market, replay,
+    screen_meta, step_controlled, AccountControl, EngineState,
     GdsmConfig, MarketSnap, QuoteMode, SelectionMode, SimMode, StepInput, StepReport,
 };
 
@@ -123,7 +126,12 @@ pub async fn create_strategy(
     if account_type != "paper" {
         return Err("GDSM can be attached only to a paper account".into());
     }
-    let cfg = config_for(body.bankroll_usd, body.config);
+    let mut cfg = config_for(body.bankroll_usd, body.config);
+    super::replacement::validate(&cfg)?;
+    super::hold_first::validate(&cfg)?;
+    super::engine::validate_late_print_grace(&cfg)?;
+    cfg.market_rotation.validate()?;
+    super::exposure_limits::materialize(&mut cfg, body.bankroll_usd)?;
     let persisted = Persisted {
         engine: EngineState::new(body.bankroll_usd),
         universe: vec![],
@@ -152,6 +160,14 @@ pub async fn create_strategy(
     .await
     .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
+    if let Some(Ok(r)) = super::exposure_limits::resolved_for(&cfg, body.bankroll_usd) {
+        tracing::info!(
+            target: "gdsm::exposure_limits",
+            strategy_id = %id,
+            "gdsm exposure limits on create: {}",
+            super::exposure_limits::describe(&r)
+        );
+    }
     Ok(id)
 }
 
@@ -283,7 +299,40 @@ pub async fn list_archived_strategies(
     Ok(rows)
 }
 
-pub async fn get_archived_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<Value, String> {
+/// Loads the persisted engine state and universe for a strategy.
+///
+/// Read-only projection for the order ledger endpoint: `EngineState::orders` is the single
+/// source of truth for the order book, so the API never keeps a second order store.
+pub async fn load_engine_view(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<(super::engine::EngineState, Vec<ListedMarket>), String> {
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
+    let raw: Option<Value> = sqlx::query_scalar(
+        "SELECT engine_state FROM gdsm_strategies
+          WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    let Some(raw) = raw else {
+        return Err("strategy not found".into());
+    };
+    let persisted: Persisted = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+    Ok((persisted.engine, persisted.universe))
+}
+
+pub async fn get_archived_strategy(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<Value, String> {
     let mut tx = begin_as(pool, Some(user_id), "user")
         .await
         .map_err(|e| e.to_string())?;
@@ -333,7 +382,8 @@ pub async fn get_archived_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Re
 }
 
 fn diagnostics_from_row(row: &StrategyRow) -> Value {
-    let cfg: GdsmConfig = serde_json::from_value(row.config.clone()).unwrap_or_else(|_| paper_10k());
+    let cfg: GdsmConfig =
+        serde_json::from_value(row.config.clone()).unwrap_or_else(|_| paper_10k());
     let persisted: Result<Persisted, _> = serde_json::from_value(row.engine_state.clone());
     let Ok(p) = persisted else {
         return json!({ "available": false });
@@ -350,17 +400,17 @@ pub async fn patch_strategy(
     let mut tx = begin_as(pool, Some(user_id), "user")
         .await
         .map_err(|e| e.to_string())?;
-    let status: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL FOR UPDATE",
+    let row: Option<(String, Decimal)> = sqlx::query_as(
+        "SELECT status, bankroll_usd FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL FOR UPDATE",
     )
     .bind(id)
     .bind(user_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
-    if status.is_none() {
+    let Some((_status, bankroll)) = row else {
         return Err("strategy not found".into());
-    }
+    };
     if let Some(name) = body.name {
         sqlx::query("UPDATE gdsm_strategies SET name = $3, updated_at = now() WHERE id = $1 AND user_id = $2")
             .bind(id)
@@ -380,7 +430,13 @@ pub async fn patch_strategy(
             .bind(id).bind(user_id).bind(sim_str(sim))
             .execute(&mut *tx).await.map_err(|e| e.to_string())?;
     }
-    if let Some(cfg) = body.config {
+    if let Some(mut cfg) = body.config {
+        super::replacement::validate(&cfg)?;
+        super::hold_first::validate(&cfg)?;
+        super::engine::validate_late_print_grace(&cfg)?;
+        cfg.market_rotation.validate()?;
+        // Dynamic caps: the stored dollars always match the bankroll (never a stale fallback).
+        super::exposure_limits::materialize(&mut cfg, bankroll)?;
         let cfg_json = serde_json::to_value(&cfg).map_err(|e| e.to_string())?;
         sqlx::query("UPDATE gdsm_strategies SET config = $3, updated_at = now() WHERE id = $1 AND user_id = $2")
             .bind(id).bind(user_id).bind(cfg_json)
@@ -415,6 +471,7 @@ fn selection_lifecycle_ready_for_immediate_scan() -> SelectionLifecycleState {
         last_scan_at: None,
         last_run_id: None,
         consecutive_failures: 0,
+        ..SelectionLifecycleState::default()
     }
 }
 
@@ -452,6 +509,17 @@ pub async fn set_status(
     let cfg: GdsmConfig = serde_json::from_value(cfg_json).map_err(|e| e.to_string())?;
     let mut persisted: Persisted = persisted_from_json(state_json)?;
     if running {
+        // Dynamic exposure caps need a valid configured bankroll: refuse to start without one.
+        let bankroll = persisted.engine.capital.bankroll;
+        super::exposure_limits::validate_for_start(&cfg, bankroll)?;
+        if let Some(Ok(r)) = super::exposure_limits::resolved_for(&cfg, bankroll) {
+            tracing::info!(
+                target: "gdsm::exposure_limits",
+                strategy_id = %id,
+                "gdsm exposure limits on start: {}",
+                super::exposure_limits::describe(&r)
+            );
+        }
         match paper_start_transition(&current, persisted.universe.len(), cfg.selection_mode)? {
             None => {
                 tx.commit().await.map_err(|e| e.to_string())?;
@@ -540,14 +608,30 @@ pub async fn remove_market(
         .await
         .map_err(|e| e.to_string())?;
     let mut persisted = lock_state(&mut tx, user_id, id).await?;
-    let before = persisted.universe.len();
+    let present = persisted
+        .universe
+        .iter()
+        .any(|market| market.condition_id == condition_id);
+    let live = persisted
+        .engine
+        .orders
+        .iter()
+        .any(|order| order.live() && order.condition_id == condition_id);
+    if !present && !live {
+        return Ok(());
+    }
     persisted
         .universe
-        .retain(|m| m.condition_id != condition_id);
-    if persisted.universe.len() == before {
-        return Err("market not on this strategy".into());
+        .retain(|market| market.condition_id != condition_id);
+    if let Err(err) = release_orders_for_market(&mut persisted.engine, condition_id) {
+        tracing::warn!(
+            strategy = %id,
+            market = %condition_id,
+            error = %err,
+            "gdsm market removal rolled back; orders were not cancelled"
+        );
+        return Err(err);
     }
-    release_orders(&mut persisted.engine);
     let status = current_status(&mut tx, id).await?;
     save_locked(&mut tx, user_id, id, &persisted, &status).await?;
     tx.commit().await.map_err(|e| e.to_string())?;
@@ -565,6 +649,9 @@ pub async fn apply_snaps(
     let mut tx = begin_as(pool, user_id, role)
         .await
         .map_err(|e| e.to_string())?;
+    crate::worker_lease::ensure_held(&mut tx).await?;
+    // Account lock first (share), then the strategy row: the same order as every API path.
+    let account = super::control::lock_account_for_strategy(&mut tx, id).await?;
     let owner = lock_owner(&mut tx, id).await?;
     if user_id.is_some_and(|u| u != owner) {
         return Err("strategy not found".into());
@@ -573,7 +660,35 @@ pub async fn apply_snaps(
     if status != "running" {
         return Err("strategy is not running".into());
     }
-    let report = step(
+    super::replacement::log_applied_settings(id, &cfg);
+    let mut control = super::control::effective_control(
+        &account.state,
+        account.global_kill,
+        account.reconciliation_failed(),
+        &cfg,
+    );
+    let failures = super::control::pretrade_failures(&persisted.engine, control, now);
+    if !failures.is_empty() {
+        tracing::error!(
+            strategy = %id,
+            account = %account.account_id,
+            failures = ?failures,
+            "gdsm pre-trade reconciliation failed: new buys blocked for the account"
+        );
+        super::control::mark_reconciliation_failed(&mut tx, &account, id, &failures).await?;
+        if control == AccountControl::Run
+            || matches!(control, AccountControl::ReduceOnly { complete_second_leg: true })
+        {
+            control = AccountControl::ReduceOnly {
+                complete_second_leg: false,
+            };
+        }
+    }
+    // Owner-wide exposure: serialise this owner's strategy steps, then read the others'
+    // committed state. Never persisted; the engine compares it with its own on placement.
+    persisted.engine.shared_exposure = load_shared_exposure(&mut tx, owner, id).await?;
+    super::runtime::note_venue_minimums(&mut persisted.engine, snaps);
+    let report = step_controlled(
         &mut persisted.engine,
         StepInput {
             now,
@@ -582,6 +697,7 @@ pub async fn apply_snaps(
             config: &cfg,
             snaps,
         },
+        control,
     );
     for fill in &report.new_fills {
         let key = format!("{id}:{}", fill.id);
@@ -609,8 +725,128 @@ pub async fn apply_snaps(
         .await?;
     }
     save_locked(&mut tx, owner, id, &persisted, "running").await?;
+    super::residuals::sync_from_engine(&mut tx, owner, account.account_id, id, &persisted, now)
+        .await?;
+    super::control::record_observation(&mut tx, &account, control).await?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(report)
+}
+
+/// First-leg exposure of the owner's *other* running GDSM strategies (2026-12-10).
+///
+/// Takes a transaction-scoped advisory lock per owner first, so two strategies of the same
+/// owner never both pass the owner-wide caps on the same stale view: the second step waits
+/// for the first to commit and then reads its new orders. Lock order is unchanged for every
+/// existing path (lease, account, strategy row, then this advisory lock); no other path takes
+/// it, and the reads below take no row locks.
+///
+/// Only the parts of `engine_state` the aggregate needs are extracted in SQL: inventory,
+/// live orders and the universe's event groups. Each strategy's ledger is only read.
+pub async fn load_shared_exposure(
+    tx: &mut crate::db::Tx<'_>,
+    owner: Uuid,
+    id: Uuid,
+) -> Result<super::exposure::SharedExposure, String> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('gdsm_shared_exposure:' || $1::text, 0))")
+        .bind(owner)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<(Uuid, Value, Value, Value)> = sqlx::query_as(
+        "SELECT s.id,
+                COALESCE(s.engine_state->'engine'->'markets', '{}'::jsonb),
+                COALESCE((
+                    SELECT jsonb_agg(o)
+                    FROM jsonb_array_elements(COALESCE(s.engine_state->'engine'->'orders', '[]'::jsonb)) o
+                    WHERE o->>'status' IN ('pending_submission', 'open', 'partial', 'cancel_pending')
+                ), '[]'::jsonb),
+                COALESCE((
+                    SELECT jsonb_object_agg(m->>'condition_id', m->>'event_group')
+                    FROM jsonb_array_elements(COALESCE(s.engine_state->'universe', '[]'::jsonb)) m
+                    WHERE m ? 'condition_id' AND m ? 'event_group'
+                ), '{}'::jsonb)
+         FROM gdsm_strategies s
+         WHERE s.user_id = $1 AND s.id <> $2 AND s.status = 'running' AND s.deleted_at IS NULL",
+    )
+    .bind(owner)
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut total = super::exposure::SharedExposure::default();
+    for (other, markets, orders, groups) in rows {
+        let parsed = (|| -> Result<_, serde_json::Error> {
+            let markets: BTreeMap<String, super::engine::Inventory> = serde_json::from_value(markets)?;
+            let orders: Vec<super::engine::RestingOrder> = serde_json::from_value(orders)?;
+            let groups: BTreeMap<String, String> = serde_json::from_value(groups)?;
+            Ok((markets, orders, groups))
+        })();
+        let (markets, orders, groups) = match parsed {
+            Ok(p) => p,
+            Err(err) => {
+                // Fail closed for new exposure only: an unreadable sibling must not look like
+                // zero exposure, but fills, cancels and second legs of this strategy go on.
+                tracing::error!(
+                    strategy = %id,
+                    sibling = %other,
+                    error = %err,
+                    "gdsm shared exposure: sibling engine state unreadable; new first legs blocked"
+                );
+                total.unreadable += 1;
+                continue;
+            }
+        };
+        let part = super::exposure::contribution(markets.values(), orders.iter(), |cid| {
+            groups.get(cid).cloned()
+        });
+        total.merge(&part);
+    }
+    Ok(total)
+}
+
+/// Apply the account control to a running strategy on a tick without usable books, so a
+/// SOFT CLOSE or EMERGENCY STOP still cancels resting orders while the venue is unreachable.
+pub async fn enforce_control_tick(pool: &PgPool, id: Uuid, now: i64) -> Result<usize, String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::worker_lease::ensure_held(&mut tx).await?;
+    let account = super::control::lock_account_for_strategy(&mut tx, id).await?;
+    let owner = lock_owner(&mut tx, id).await?;
+    let (status, _, _, cfg, mut persisted) = lock_parts(&mut tx, id).await?;
+    let control = super::control::effective_control(
+        &account.state,
+        account.global_kill,
+        account.reconciliation_failed(),
+        &cfg,
+    );
+    if control == AccountControl::Run || status != "running" {
+        tx.commit().await.map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
+    let report = super::engine::enforce_control_without_books(&mut persisted.engine, &cfg, now, control);
+    let changed = report.cancelled.len() + report.order_events.len();
+    if changed > 0 {
+        let key = format!("control:{id}:{now}:{}", persisted.engine.seq);
+        insert_journal(
+            &mut tx,
+            owner,
+            id,
+            "step",
+            &key,
+            json!({
+                "regime": persisted.engine.regime,
+                "placed": [],
+                "cancelled": report.cancelled,
+                "notes": [format!("account control {} enforced without market data", control.label())],
+            }),
+        )
+        .await?;
+        save_locked(&mut tx, owner, id, &persisted, &status).await?;
+    }
+    super::control::record_observation(&mut tx, &account, control).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(changed)
 }
 
 pub async fn compare_modes(
@@ -679,7 +915,7 @@ async fn load_config(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<GdsmConfi
     serde_json::from_value(row.config).map_err(|e| e.to_string())
 }
 
-async fn lock_owner(tx: &mut crate::db::Tx<'_>, id: Uuid) -> Result<Uuid, String> {
+pub(super) async fn lock_owner(tx: &mut crate::db::Tx<'_>, id: Uuid) -> Result<Uuid, String> {
     sqlx::query_scalar("SELECT user_id FROM gdsm_strategies WHERE id = $1 FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut **tx)
@@ -707,13 +943,13 @@ async fn lock_state(
     persisted_from_json(raw)
 }
 
-fn persisted_from_json(raw: Value) -> Result<Persisted, String> {
+pub(super) fn persisted_from_json(raw: Value) -> Result<Persisted, String> {
     let mut persisted: Persisted = serde_json::from_value(raw).map_err(|e| e.to_string())?;
     normalize_engine_after_load(&mut persisted.engine);
     Ok(persisted)
 }
 
-async fn lock_parts(
+pub(super) async fn lock_parts(
     tx: &mut crate::db::Tx<'_>,
     id: Uuid,
 ) -> Result<(String, QuoteMode, SimMode, GdsmConfig, Persisted), String> {
@@ -747,7 +983,7 @@ async fn lock_parts(
     ))
 }
 
-async fn current_status(tx: &mut crate::db::Tx<'_>, id: Uuid) -> Result<String, String> {
+pub(super) async fn current_status(tx: &mut crate::db::Tx<'_>, id: Uuid) -> Result<String, String> {
     sqlx::query_scalar("SELECT status FROM gdsm_strategies WHERE id = $1")
         .bind(id)
         .fetch_one(&mut **tx)
@@ -755,7 +991,7 @@ async fn current_status(tx: &mut crate::db::Tx<'_>, id: Uuid) -> Result<String, 
         .map_err(|e| e.to_string())
 }
 
-async fn save_locked(
+pub(super) async fn save_locked(
     tx: &mut crate::db::Tx<'_>,
     user_id: Uuid,
     id: Uuid,
@@ -763,6 +999,12 @@ async fn save_locked(
     status: &str,
 ) -> Result<(), String> {
     let cap = &persisted.engine.capital;
+    if !cap.identity_ok() {
+        return Err(
+            "cash identity failed: bankroll + realized must equal available + reserved + invested"
+                .into(),
+        );
+    }
     let state = serde_json::to_value(persisted).map_err(|e| e.to_string())?;
     sqlx::query(
         "UPDATE gdsm_strategies SET
@@ -793,7 +1035,7 @@ async fn save_locked(
     Ok(())
 }
 
-async fn insert_journal(
+pub(super) async fn insert_journal(
     tx: &mut crate::db::Tx<'_>,
     user_id: Uuid,
     strategy_id: Uuid,
@@ -948,6 +1190,165 @@ pub async fn delete_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<(
     Ok(())
 }
 
+/// Restore one soft-deleted paper strategy and start it with the verified markets.
+/// Capital, fills, and historical orders are not rewritten. An empty book of orders
+/// and a flat inventory are required, so this cannot paper over an open position.
+pub async fn launch_three_market_paper(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+    markets: &[ListedMarket],
+) -> Result<(), String> {
+    if markets.len() != 3 {
+        return Err("three distinct markets are required".into());
+    }
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_tokens = BTreeSet::new();
+    for market in markets {
+        if !seen_ids.insert(market.condition_id.clone()) {
+            return Err("duplicate market".into());
+        }
+        if market.yes_token.is_empty()
+            || market.no_token.is_empty()
+            || market.yes_token == market.no_token
+            || !seen_tokens.insert(market.yes_token.clone())
+            || !seen_tokens.insert(market.no_token.clone())
+        {
+            return Err("yes and no token ids must be distinct".into());
+        }
+    }
+
+    let mut tx = begin_as(pool, Some(user_id), "user")
+        .await
+        .map_err(|e| e.to_string())?;
+    let row: Option<(
+        String,
+        Option<chrono::DateTime<Utc>>,
+        Decimal,
+        Decimal,
+        Decimal,
+        Decimal,
+        Decimal,
+        String,
+        String,
+        Value,
+        Value,
+    )> = sqlx::query_as(
+        "SELECT g.status, g.deleted_at, g.bankroll_usd, g.available_cash_usd, g.reserved_cash_usd,
+                g.invested_capital_usd, g.realized_pnl_usd, a.account_type, a.operating_mode,
+                g.config, g.engine_state
+         FROM gdsm_strategies g
+         JOIN trading_accounts a ON a.id = g.trading_account_id AND a.user_id = g.user_id
+         WHERE g.id = $1 AND g.user_id = $2
+         FOR UPDATE OF g",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((
+        status,
+        _deleted_at,
+        bankroll,
+        available,
+        reserved,
+        invested,
+        realized,
+        account_type,
+        operating_mode,
+        cfg_json,
+        state_json,
+    )) = row
+    else {
+        return Err("strategy not found".into());
+    };
+    if account_type != "paper" || operating_mode != "paper_trading" {
+        return Err("strategy account is not paper".into());
+    }
+    if status != "stopped" {
+        return Err(format!("strategy status is {status}"));
+    }
+    let cfg: GdsmConfig = serde_json::from_value(cfg_json).map_err(|e| e.to_string())?;
+    let mut persisted = persisted_from_json(state_json)?;
+    let cap = &persisted.engine.capital;
+    if !cap.identity_ok()
+        || !same_money(cap.bankroll, bankroll)
+        || !same_money(cap.available, available)
+        || !same_money(cap.reserved, reserved)
+        || !same_money(cap.invested, invested)
+        || !same_money(cap.realized, realized)
+    {
+        return Err("strategy accounting does not match the stored columns".into());
+    }
+    if !persisted.universe.is_empty()
+        || !persisted.engine.orders.is_empty()
+        || !persisted.engine.fills.is_empty()
+        || persisted.engine.markets.values().any(|inv| {
+            inv.yes_shares.abs() > Decimal::new(1, 7) || inv.no_shares.abs() > Decimal::new(1, 7)
+        })
+    {
+        return Err("strategy already has markets, orders, or inventory".into());
+    }
+    let now = Utc::now().timestamp();
+    for market in markets {
+        screen_meta(
+            &market.condition_id,
+            &market.tags,
+            market.neg_risk,
+            market.closed,
+            false,
+            true,
+            market.end_ts,
+            &cfg,
+            now,
+        )?;
+        persisted.universe.push(market.clone());
+    }
+    sqlx::query(
+        "UPDATE gdsm_strategies SET deleted_at = NULL, updated_at = now() WHERE id = $1 AND user_id = $2",
+    )
+    .bind(id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    save_locked(&mut tx, user_id, id, &persisted, "running").await?;
+    if cfg.selection_mode == SelectionMode::Automatic {
+        let lc = serde_json::to_value(selection_lifecycle_ready_for_immediate_scan())
+            .map_err(|e| e.to_string())?;
+        sqlx::query(
+            "UPDATE gdsm_strategies SET selection_lifecycle = $3, updated_at = now() WHERE id = $1 AND user_id = $2",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(lc)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    let ids: Vec<&str> = markets.iter().map(|m| m.condition_id.as_str()).collect();
+    insert_journal(
+        &mut tx,
+        user_id,
+        id,
+        "launched",
+        &format!("launch:{id}"),
+        json!({
+            "paper": true,
+            "markets": ids,
+            "reason": "three markets qualified"
+        }),
+    )
+    .await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn same_money(left: Decimal, right: Decimal) -> bool {
+    (left - right).abs() <= Decimal::new(1, 7)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SelectionLifecycleState {
     #[serde(default)]
@@ -960,6 +1361,23 @@ pub struct SelectionLifecycleState {
     pub last_run_id: Option<Uuid>,
     #[serde(default)]
     pub consecutive_failures: u32,
+    /// Initial readiness milestone. Set once three distinct markets have been admitted.
+    /// It does not stop later admissions.
+    #[serde(default)]
+    pub initial_three_complete: bool,
+    #[serde(default)]
+    pub admitted_count: u32,
+    #[serde(default)]
+    pub first_leg_order_count: u32,
+    #[serde(default)]
+    pub fill_market_count: u32,
+    #[serde(default)]
+    pub rejected_before_entry: u32,
+    #[serde(default)]
+    pub removed_from_eligibility: u32,
+    /// Market rotation (F3): evaluations, drains, cooldowns and decision history.
+    #[serde(default)]
+    pub rotation: super::rotation::RotationState,
 }
 
 pub async fn peek_selection_interval(
@@ -1056,7 +1474,7 @@ pub async fn try_begin_selection_scan(
         }
         if let Some(prev) = lifecycle.last_run_id {
             sqlx::query(
-                "UPDATE gdsm_selection_runs SET status = 'failed', finished_at = now(), error = $2
+                "UPDATE gdsm_selection_runs SET status = 'failed', finished_at = GREATEST(now(), started_at), error = $2
                  WHERE id = $1 AND status = 'running'",
             )
             .bind(prev)
@@ -1121,6 +1539,66 @@ pub async fn selection_run_owns_lock(
     Ok(lifecycle.scan_in_progress && lifecycle.last_run_id == Some(run_id))
 }
 
+/// A scan lives only in the worker process. After a restart the database row is still
+/// `running`, and the next process would otherwise wait out the stale window.
+pub fn release_orphaned_scan(lifecycle: &mut SelectionLifecycleState) -> bool {
+    if !lifecycle.scan_in_progress {
+        return false;
+    }
+    lifecycle.scan_in_progress = false;
+    lifecycle.scan_started_at = None;
+    lifecycle.consecutive_failures = lifecycle.consecutive_failures.saturating_add(1);
+    true
+}
+
+pub async fn recover_orphaned_selection_scans(pool: &PgPool) -> Result<u64, String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<(Uuid, Value)> = sqlx::query_as(
+        "SELECT id, selection_lifecycle FROM gdsm_strategies
+         WHERE deleted_at IS NULL
+           AND COALESCE(selection_lifecycle->>'scan_in_progress', 'false') = 'true'
+         FOR UPDATE",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut recovered = 0u64;
+    for (id, raw) in rows {
+        let mut lifecycle: SelectionLifecycleState =
+            serde_json::from_value(raw).unwrap_or_default();
+        let run_id = lifecycle.last_run_id;
+        if !release_orphaned_scan(&mut lifecycle) {
+            continue;
+        }
+        if let Some(run_id) = run_id {
+            sqlx::query(
+                "UPDATE gdsm_selection_runs
+                 SET status = 'failed', finished_at = GREATEST(now(), started_at), error = $2
+                 WHERE id = $1 AND status = 'running'",
+            )
+            .bind(run_id)
+            .bind("worker restarted before the scan finished")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        let value = serde_json::to_value(&lifecycle).map_err(|e| e.to_string())?;
+        sqlx::query(
+            "UPDATE gdsm_strategies SET selection_lifecycle = $2, updated_at = now() WHERE id = $1",
+        )
+        .bind(id)
+        .bind(value)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        recovered += 1;
+    }
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(recovered)
+}
+
 pub async fn finish_selection_scan(
     pool: &PgPool,
     strategy_id: Uuid,
@@ -1134,12 +1612,12 @@ pub async fn finish_selection_scan(
         .await
         .map_err(|e| e.to_string())?;
     sqlx::query(
-        "UPDATE gdsm_selection_runs SET status = $2, finished_at = now(), stats = $3, error = $4
+        "UPDATE gdsm_selection_runs SET status = $2, finished_at = GREATEST(now(), started_at), stats = $3, error = $4
          WHERE id = $1 AND status = 'running'",
     )
     .bind(run_id)
     .bind(status)
-    .bind(stats)
+    .bind(&stats)
     .bind(error.as_deref())
     .execute(&mut *tx)
     .await
@@ -1165,6 +1643,28 @@ pub async fn finish_selection_scan(
         lifecycle.consecutive_failures = lifecycle.consecutive_failures.saturating_add(1);
     } else if status == "completed" {
         lifecycle.consecutive_failures = 0;
+    }
+    if let Some(milestone) = stats.get("admission_milestone") {
+        if milestone.get("initial_three_complete").and_then(|v| v.as_bool()) == Some(true) {
+            lifecycle.initial_three_complete = true;
+        }
+        if let Some(n) = milestone.get("admitted").and_then(|v| v.as_u64()) {
+            lifecycle.admitted_count = n.min(u32::MAX as u64) as u32;
+        }
+        if let Some(n) = milestone.get("first_leg_orders").and_then(|v| v.as_u64()) {
+            lifecycle.first_leg_order_count = n.min(u32::MAX as u64) as u32;
+        }
+        if let Some(n) = milestone.get("fills").and_then(|v| v.as_u64()) {
+            lifecycle.fill_market_count = n.min(u32::MAX as u64) as u32;
+        }
+        if let Some(n) = milestone.get("rejected_before_entry").and_then(|v| v.as_u64()) {
+            lifecycle.rejected_before_entry = n.min(u32::MAX as u64) as u32;
+        }
+        if let Some(n) = milestone.get("removed").and_then(|v| v.as_u64()) {
+            let added = n.min(u32::MAX as u64) as u32;
+            lifecycle.removed_from_eligibility =
+                lifecycle.removed_from_eligibility.saturating_add(added);
+        }
     }
     let lifecycle_val = serde_json::to_value(&lifecycle).map_err(|e| e.to_string())?;
     sqlx::query(
@@ -1319,7 +1819,235 @@ pub async fn remove_market_worker(
     if persisted.universe.len() == before {
         return Err("market not on this strategy".into());
     }
-    release_orders(&mut persisted.engine);
+    release_orders_for_market(&mut persisted.engine, condition_id)?;
+    save_locked(&mut tx, owner, id, &persisted, &status).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Records a market the venue's metadata confirmed closed or resolved (2026-12-12): sets the
+/// universe entry's `closed` flag and `engine.closed_markets`. Idempotent; never removes,
+/// cancels or settles anything itself (the engine withdraws resting orders on its next step).
+/// Returns true when the market was newly recorded.
+pub async fn mark_market_closed_worker(
+    pool: &PgPool,
+    id: Uuid,
+    condition_id: &str,
+    now: i64,
+) -> Result<bool, String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let owner = lock_owner(&mut tx, id).await?;
+    let (status, _, _, _, mut persisted) = lock_parts(&mut tx, id).await?;
+    let Some(entry) = persisted
+        .universe
+        .iter_mut()
+        .find(|m| m.condition_id == condition_id)
+    else {
+        return Err("market not on this strategy".into());
+    };
+    let flag_changed = !entry.closed;
+    entry.closed = true;
+    let newly = super::engine::mark_market_closed(&mut persisted.engine, condition_id, now);
+    if !flag_changed && !newly {
+        tx.commit().await.map_err(|e| e.to_string())?;
+        return Ok(false);
+    }
+    save_locked(&mut tx, owner, id, &persisted, &status).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(newly)
+}
+
+/// Records a venue-confirmed resolution for a market already confirmed closed (2026-12-12,
+/// owner-approved valuation only). Idempotent: returns the recognition record only the first
+/// time. Nothing is settled, redeemed or deleted, and the cash ledger is not touched; the next
+/// engine step marks the held shares at redemption value.
+pub async fn record_market_resolution_worker(
+    pool: &PgPool,
+    id: Uuid,
+    condition_id: &str,
+    winner: super::engine::Leg,
+    source: &str,
+    now: i64,
+) -> Result<Option<super::resolution::MarketResolution>, String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let owner = lock_owner(&mut tx, id).await?;
+    let (status, _, _, _, mut persisted) = lock_parts(&mut tx, id).await?;
+    if !persisted.engine.closed_markets.contains_key(condition_id) {
+        return Err("market is not confirmed closed".into());
+    }
+    if !super::resolution::record_resolution(&mut persisted.engine, condition_id, winner, source, now) {
+        tx.commit().await.map_err(|e| e.to_string())?;
+        return Ok(None);
+    }
+    let recorded = persisted.engine.resolved_markets.get(condition_id).cloned();
+    save_locked(&mut tx, owner, id, &persisted, &status).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(recorded)
+}
+
+/// Removes a confirmed-closed market from the universe (2026-12-12). Rechecked under the row
+/// lock: the market must be flagged closed and have no position (shares, hold-first record or
+/// unpaired row, dust included), no live order (a cancel in its delay or late-print grace is
+/// live) and no queued replace. Inventory history, fills, merges and the journal are kept;
+/// only the universe entry goes.
+pub async fn remove_closed_market_worker(
+    pool: &PgPool,
+    id: Uuid,
+    condition_id: &str,
+) -> Result<(), String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let owner = lock_owner(&mut tx, id).await?;
+    let (status, _, _, _, mut persisted) = lock_parts(&mut tx, id).await?;
+    let Some(entry) = persisted
+        .universe
+        .iter()
+        .find(|m| m.condition_id == condition_id)
+    else {
+        return Err("market not on this strategy".into());
+    };
+    if !entry.closed || !persisted.engine.closed_markets.contains_key(condition_id) {
+        return Err("market is not confirmed closed".into());
+    }
+    if let Some(blocker) = super::rotation::removal_blocker(&persisted.engine, condition_id) {
+        return Err(format!("closed market not safe to remove: {blocker}"));
+    }
+    let safe = super::selection::check_universe_remove_safe(condition_id, &persisted.engine);
+    if !safe.safe_to_remove {
+        return Err(format!(
+            "closed market not safe to remove: {}",
+            safe.reason_codes.join(",")
+        ));
+    }
+    persisted
+        .universe
+        .retain(|m| m.condition_id != condition_id);
+    persisted.engine.rotation_draining.remove(condition_id);
+    save_locked(&mut tx, owner, id, &persisted, &status).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Market rotation state (F3) from `selection_lifecycle.rotation`.
+pub async fn load_rotation_state(
+    pool: &PgPool,
+    strategy_id: Uuid,
+) -> Result<super::rotation::RotationState, String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let raw: Option<Value> =
+        sqlx::query_scalar("SELECT selection_lifecycle FROM gdsm_strategies WHERE id = $1")
+            .bind(strategy_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    let lifecycle: SelectionLifecycleState = raw
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    Ok(lifecycle.rotation)
+}
+
+/// Writes `selection_lifecycle.rotation` only; every other lifecycle field is kept.
+pub async fn save_rotation_state(
+    pool: &PgPool,
+    strategy_id: Uuid,
+    rotation: &super::rotation::RotationState,
+) -> Result<(), String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let raw: Value = sqlx::query_scalar(
+        "SELECT selection_lifecycle FROM gdsm_strategies WHERE id = $1 FOR UPDATE",
+    )
+    .bind(strategy_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut lifecycle: SelectionLifecycleState = serde_json::from_value(raw).unwrap_or_default();
+    lifecycle.rotation = rotation.clone();
+    let value = serde_json::to_value(&lifecycle).map_err(|e| e.to_string())?;
+    sqlx::query("UPDATE gdsm_strategies SET selection_lifecycle = $2, updated_at = now() WHERE id = $1")
+        .bind(strategy_id)
+        .bind(value)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Starts (`Some(since)`) or stops (`None`) a rotation drain on one market of a running
+/// strategy. Starting refuses a market with a position (F3 guard, rechecked under the lock).
+pub async fn set_rotation_drain_worker(
+    pool: &PgPool,
+    id: Uuid,
+    condition_id: &str,
+    since: Option<i64>,
+) -> Result<(), String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let owner = lock_owner(&mut tx, id).await?;
+    let (status, _, _, _, mut persisted) = lock_parts(&mut tx, id).await?;
+    match since {
+        Some(at) => {
+            if status != "running" {
+                return Err("strategy is not running".into());
+            }
+            if !persisted.universe.iter().any(|m| m.condition_id == condition_id) {
+                return Err("market not on this strategy".into());
+            }
+            if super::rotation::has_position(&persisted.engine, condition_id) {
+                return Err("market has a position".into());
+            }
+            persisted
+                .engine
+                .rotation_draining
+                .insert(condition_id.to_string(), at);
+        }
+        None => {
+            persisted.engine.rotation_draining.remove(condition_id);
+        }
+    }
+    save_locked(&mut tx, owner, id, &persisted, &status).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Removes a drained market (F3). Under the lock: it must be draining and have no position,
+/// no live order (an order in its cancel delay or late-print grace is live) and no queued
+/// replace.
+pub async fn remove_rotated_market_worker(
+    pool: &PgPool,
+    id: Uuid,
+    condition_id: &str,
+) -> Result<(), String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let owner = lock_owner(&mut tx, id).await?;
+    let (status, _, _, _, mut persisted) = lock_parts(&mut tx, id).await?;
+    if !persisted.engine.rotation_draining.contains_key(condition_id) {
+        return Err("market is not draining".into());
+    }
+    if let Some(blocker) = super::rotation::removal_blocker(&persisted.engine, condition_id) {
+        return Err(format!("market not removable: {blocker}"));
+    }
+    let before = persisted.universe.len();
+    persisted
+        .universe
+        .retain(|m| m.condition_id != condition_id);
+    if persisted.universe.len() == before {
+        return Err("market not on this strategy".into());
+    }
+    persisted.engine.rotation_draining.remove(condition_id);
     save_locked(&mut tx, owner, id, &persisted, &status).await?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(())
@@ -1436,6 +2164,20 @@ pub async fn get_selection_status(pool: &PgPool, user_id: Uuid, id: Uuid) -> Res
         "surface_status": surface,
         "surface_label": selection_surface_label(surface),
         "active_markets": persisted.universe.len(),
+        "market_rotation": {
+            "enabled": cfg.market_rotation.enabled,
+            "config": cfg.market_rotation,
+            "universe": persisted.universe.iter().map(|m| json!({
+                "condition_id": m.condition_id,
+                "title": m.title,
+                "draining_since": persisted.engine.rotation_draining.get(&m.condition_id),
+                "admitted_at": lifecycle.rotation.admitted_at.get(&m.condition_id),
+                "evaluation": lifecycle.rotation.evaluations.get(&m.condition_id),
+            })).collect::<Vec<_>>(),
+            "draining": lifecycle.rotation.draining,
+            "cooldown_until": lifecycle.rotation.cooldown_until,
+            "history": lifecycle.rotation.history.iter().rev().take(50).collect::<Vec<_>>(),
+        },
         "max_active_markets": cfg.max_concurrent_markets,
         "scan_interval_secs": cfg.selection_scan_interval_secs,
         "max_adds_per_scan": cfg.selection_auto_max_adds_per_scan,
@@ -1484,7 +2226,26 @@ pub async fn get_selection_status(pool: &PgPool, user_id: Uuid, id: Uuid) -> Res
 
 #[cfg(test)]
 mod paper_status_tests {
-    use super::{paper_start_transition, paper_stop_transition};
+    use super::{paper_start_transition, paper_stop_transition, release_orphaned_scan, SelectionLifecycleState};
+
+    #[test]
+    fn a_restart_releases_an_orphaned_scan_without_moving_the_scan_clock() {
+        let last = chrono::Utc::now();
+        let mut lifecycle = SelectionLifecycleState {
+            scan_in_progress: true,
+            scan_started_at: Some(last),
+            last_scan_at: Some(last),
+            last_run_id: None,
+            consecutive_failures: 1,
+            ..SelectionLifecycleState::default()
+        };
+        assert!(release_orphaned_scan(&mut lifecycle));
+        assert!(!lifecycle.scan_in_progress);
+        assert!(lifecycle.scan_started_at.is_none());
+        assert_eq!(lifecycle.last_scan_at, Some(last));
+        assert_eq!(lifecycle.consecutive_failures, 2);
+        assert!(!release_orphaned_scan(&mut lifecycle));
+    }
     use crate::gdsm::SelectionMode;
 
     #[test]
@@ -1549,6 +2310,7 @@ mod delete_tests {
             cancel_effective_ts: None,
             queue_ahead: None,
             queue_estimated: false,
+            ..Default::default()
         });
         state.capital.reserved = Decimal::ONE;
         state.capital.available = Decimal::from(9_999);

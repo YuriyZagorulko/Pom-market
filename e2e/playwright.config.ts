@@ -56,5 +56,11 @@ export default defineConfig({
     },
     { name: "danger-zone", testMatch: /danger-zone\.spec\.ts/, use: { baseURL: userBase } },
     { name: "trading-data", testMatch: /trading-data\.spec\.ts/, use: { baseURL: userBase } },
+    // Host-run only (scripts/e2e-lifecycle-host.sh): needs the mock exchange and the seed binary.
+    {
+      name: "trading-lifecycle",
+      testMatch: /trading-lifecycle\.spec\.ts/,
+      use: { baseURL: userBase },
+    },
   ],
 });

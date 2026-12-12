@@ -56,7 +56,7 @@ hkdf = "0.12"
 http = "1"
 jsonwebtoken = "9"
 rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rust_decimal = { version = "1", features = ["serde-with-str", "maths"] }
 secrecy = "0.10"
@@ -64,6 +64,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = "0.10"
 parquet = { version = "53", default-features = false, features = ["arrow", "snap"] }
+capture-v2 = { path = "../prototype/capture-v2" }
 arrow-array = "53"
 arrow-schema = "53"
 sha3 = "0.10"

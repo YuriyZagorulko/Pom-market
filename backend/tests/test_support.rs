@@ -55,9 +55,13 @@ pub fn assert_local_test_postgres_host(url: &str) {
         "refusing non-local database url {url}"
     );
     let port = if url.contains("@127.0.0.1:") {
-        url.split('@').nth(1).and_then(|rest| rest.split('/').next())
+        url.split('@')
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
     } else {
-        url.split('@').nth(1).and_then(|rest| rest.split('/').next())
+        url.split('@')
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
     }
     .unwrap_or("");
     assert!(
@@ -78,13 +82,14 @@ pub fn local_pommarket_test_urls() -> LocalTestDatabaseUrls {
     let port = std::env::var("POSTGRES_PORT").unwrap_or_else(|_| "5440".into());
     assert_eq!(port, "5440", "integration tests require POSTGRES_PORT=5440");
     let host = "127.0.0.1";
-    let postgres_password = std::env::var("POSTGRES_PASSWORD")
-        .unwrap_or_else(|_| "pommarket_dev_password".into());
+    let postgres_password =
+        std::env::var("POSTGRES_PASSWORD").unwrap_or_else(|_| "pommarket_dev_password".into());
     let app_password =
         std::env::var("APP_DB_PASSWORD").unwrap_or_else(|_| "app_dev_password".into());
     let worker_password =
         std::env::var("WORKER_DB_PASSWORD").unwrap_or_else(|_| "worker_dev_password".into());
-    let migration = format!("postgres://pommarket:{postgres_password}@{host}:{port}/pommarket_test");
+    let migration =
+        format!("postgres://pommarket:{postgres_password}@{host}:{port}/pommarket_test");
     let app = format!("postgres://pommarket_app:{app_password}@{host}:{port}/pommarket_test");
     let worker =
         format!("postgres://pommarket_worker:{worker_password}@{host}:{port}/pommarket_test");
@@ -97,6 +102,21 @@ pub fn local_pommarket_test_urls() -> LocalTestDatabaseUrls {
         app,
         worker,
     }
+}
+
+/// Give `pommarket_app` / `pommarket_worker` their login passwords on the test database.
+///
+/// Migrations create both roles `NOLOGIN`; the services set the passwords at startup. A test
+/// that connects as those roles must do the same, or it only passes when another suite
+/// happened to run first on the same database.
+pub async fn ensure_local_test_login_roles(migration: &PgPool) {
+    let app_password =
+        std::env::var("APP_DB_PASSWORD").unwrap_or_else(|_| "app_dev_password".into());
+    let worker_password =
+        std::env::var("WORKER_DB_PASSWORD").unwrap_or_else(|_| "worker_dev_password".into());
+    pommarket::ensure_login_roles(migration, &app_password, &worker_password)
+        .await
+        .expect("set test login role passwords");
 }
 
 pub fn assert_all_test_database_urls() {

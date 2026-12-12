@@ -44,7 +44,7 @@ async fn replay_worker_marks_failed_when_capture_dir_missing() {
             "title": "Missing tape",
             "end_ts": 1_700_000_000
         }],
-        "sources": ["polymarket_clob/l2_capture"],
+        "sources": [],
         "playback_speed": "max",
         "batch_steps": 1
     });
@@ -61,10 +61,10 @@ async fn replay_worker_marks_failed_when_capture_dir_missing() {
     }
     let row = get_run(&pool, user, run_id).await.unwrap().expect("run");
     assert_eq!(row.status, "failed");
-    assert!(
-        row.error.as_deref().unwrap_or("").len() > 0,
-        "expected persisted error message"
-    );
+    let error = row.error.as_deref().unwrap_or("");
+    assert!(!error.is_empty(), "expected persisted error message");
+    // The missing directory is reported as a missing Capture V2 store, never a V1 fallback.
+    assert!(error.contains("V2"), "{error}");
     assert!(row.worker_id.is_none());
     assert!(row.finished_at.is_some());
 }

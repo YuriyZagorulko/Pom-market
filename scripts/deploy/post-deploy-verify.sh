@@ -118,8 +118,14 @@ USER_HEALTH_URL="${USER_HEALTH_URL:-}"
 POST_DEPLOY_VERIFY_ATTEMPTS="${POST_DEPLOY_VERIFY_ATTEMPTS:-24}"
 POST_DEPLOY_VERIFY_INTERVAL_SEC="${POST_DEPLOY_VERIFY_INTERVAL_SEC:-10}"
 
+# 1 (default): clob-capture must run the release digest too. 0: this deploy did not
+# recreate capture (production-remote-cutover.sh proved it untouched), so its digest is
+# reported, not required.
+VERIFY_CAPTURE_DIGEST="${VERIFY_CAPTURE_DIGEST:-1}"
+
 export POM_COMPOSE_PROJECT="$COMPOSE_PROJECT"
-bash "${ROOT}/scripts/deploy/verify-backend-fleet-digest.sh" "$ENV_FILE"
+FLEET_INCLUDE_CAPTURE="$VERIFY_CAPTURE_DIGEST" \
+  bash "${ROOT}/scripts/deploy/verify-backend-fleet-digest.sh" "$ENV_FILE"
 
 if ! command -v curl >/dev/null; then
   fail "curl is required for HTTP post-deploy verification"
@@ -180,12 +186,16 @@ if [[ -n "${CAPTURE_SUPERVISOR_URL:-}" && -n "${CAPTURE_SUPERVISOR_TOKEN:-}" ]];
     status="$(curl -fsS --max-time 15 \
       -H "Authorization: Bearer ${CAPTURE_SUPERVISOR_TOKEN}" \
       "${CAPTURE_SUPERVISOR_URL%/}/status")" || fail "capture supervisor /status failed"
-    EXPECTED_CAPTURE_DIGEST="$POM_BACKEND_IMAGE_CONFIG_DIGEST" \
+    EXPECTED_CAPTURE_DIGEST="$POM_BACKEND_IMAGE_CONFIG_DIGEST" VERIFY_CAPTURE_DIGEST="$VERIFY_CAPTURE_DIGEST" \
       python3 -c '
 import json, os, sys
 expected = os.environ["EXPECTED_CAPTURE_DIGEST"]
 doc = json.load(sys.stdin)
 bi = doc.get("backend_image") or {}
+if os.environ.get("VERIFY_CAPTURE_DIGEST") != "1":
+    running = bi.get("running_container_image") or bi.get("config_digest") or "none"
+    print(f"post-deploy-verify: capture not recreated by this release; running image {running}")
+    raise SystemExit(0)
 if bi.get("digest_mismatch") is True:
     raise SystemExit("post-deploy-verify: capture supervisor digest_mismatch=true")
 running = bi.get("running_container_image") or bi.get("config_digest") or ""

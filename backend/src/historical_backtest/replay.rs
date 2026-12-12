@@ -57,6 +57,11 @@ pub enum ReplayKind {
     Gap {
         reason: String,
     },
+    /// The token's CLOB tick changed (`tick_size_change`). Zero means the new value was missing
+    /// or not a usable tick: the replay book then has no tick and the engine does not quote it.
+    TickSize {
+        tick: Decimal,
+    },
 }
 
 pub fn cmp_events(left: &ReplayEvent, right: &ReplayEvent) -> std::cmp::Ordering {
@@ -168,7 +173,7 @@ pub(crate) fn apply_book(
             bids.clear();
             asks.clear();
         }
-        ReplayKind::Trade { .. } => {}
+        ReplayKind::Trade { .. } | ReplayKind::TickSize { .. } => {}
     }
 }
 

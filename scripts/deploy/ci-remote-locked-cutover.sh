@@ -14,7 +14,7 @@ REMOTE_DEPLOY_BIN="${REMOTE_DEPLOY_BIN:?}"
 
 export POM_DEPLOY_STAGING_DIR="${POM_DEPLOY_STAGING_DIR:-$(dirname "$BACKEND_IMAGE_ENV")}"
 export RELEASE_MANIFEST="${RELEASE_MANIFEST:-${POM_DEPLOY_STAGING_DIR}/release-manifest.json}"
-export RECREATE_CAPTURE="${RECREATE_CAPTURE:-1}"
+export RECREATE_CAPTURE="${RECREATE_CAPTURE:-0}"
 
 [[ -x "${REMOTE_DEPLOY_BIN}/with-production-deploy-lock.sh" ]] \
   || fail "missing ${REMOTE_DEPLOY_BIN}/with-production-deploy-lock.sh"

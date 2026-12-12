@@ -43,6 +43,13 @@ fn spec(capital: &str, fee_bps: i32, sim: SimMode) -> RunSpec {
     config.max_daily_loss_usd = Decimal::ZERO;
     config.min_clip_usd = dec("10");
     config.max_clip_usd = dec("40");
+    // These audits test cash, fills and replay invariants on tiny bankrolls; keep the
+    // unpaired caps fixed so 5 % of a $40 bankroll does not hide the cash checks.
+    config.exposure_limits_pct = None;
+    config.max_unpaired_per_market_usd = dec("2000");
+    config.max_event_group_unpaired_usd = dec("3000");
+    config.max_unpaired_total_usd = dec("3000");
+    config.shared_event_exposure_usd = None;
     RunSpec {
         capital: dec(capital),
         markets: vec![market(BASE + 30 * 86_400)],
@@ -257,34 +264,43 @@ fn manual_fill_merge_and_residual_match_the_hand_calculation() {
         .iter()
         .find(|fill| fill.leg == crate::gdsm::Leg::No)
         .unwrap();
-    assert_eq!(yes.price, dec("0.39"));
+    // Resting bids fill at their own limits (0.40 / 0.50), not at the 0.39 / 0.49 prints
+    // that swept through them (2026-12-10).
+    assert_eq!(yes.price, dec("0.40"));
+    assert_eq!(yes.print_price, Some(dec("0.39")));
     assert_eq!(yes.shares, dec("100"));
     assert_eq!(yes.fee, Decimal::ZERO);
-    assert_eq!(no.price, dec("0.49"));
+    assert_eq!(no.price, dec("0.50"));
+    assert_eq!(no.print_price, Some(dec("0.49")));
     assert_eq!(no.shares, dec("80"));
     assert_eq!(output.state.merges.len(), 1);
     assert_eq!(output.state.merges[0].shares, dec("80"));
-    assert_eq!(output.state.merges[0].pnl, dec("9.6"));
+    // 80 x (1 - 0.40 - 0.50) = 8.0 (was 9.6 when the prints were booked).
+    assert_eq!(output.state.merges[0].pnl, dec("8.0"));
     let inventory = &output.report.open_inventory[0];
     assert_eq!(inventory.paired, Decimal::ZERO);
     assert_eq!(inventory.residual_yes, dec("20"));
     assert_eq!(inventory.residual_no, Decimal::ZERO);
     assert_eq!(output.report.unrealized_pnl, Decimal::ZERO);
-    assert_eq!(output.report.realized_pnl, dec("9.6"));
-    assert_eq!(output.report.net_pnl, dec("9.6"));
-    assert_eq!(output.report.roi, dec("9.6") / dec("10000"));
-    assert_eq!(output.state.capital.invested, dec("7.8"));
+    assert_eq!(output.report.realized_pnl, dec("8.0"));
+    assert_eq!(output.report.net_pnl, dec("8.0"));
+    assert_eq!(output.report.roi, dec("8.0") / dec("10000"));
+    // 20 residual YES at 0.40.
+    assert_eq!(output.state.capital.invested, dec("8.0"));
     assert_eq!(output.report.fees, Decimal::ZERO);
     assert_eq!(output.report.max_drawdown, Decimal::ZERO);
     assert!(output.state.capital.identity_ok());
+    // Hold-first (`paper_10k`): the 20 residual YES are held, the missing NO is still
+    // sought with a resting bid, and YES is not bid again (no add to the held leg). The
+    // legacy policy kept quoting both legs here (two live orders).
+    let live: Vec<_> = output.state.orders.iter().filter(|order| order.live()).collect();
     assert!(
-        output
-            .state
-            .orders
-            .iter()
-            .filter(|order| order.live())
-            .count()
-            >= 2
+        live.iter().any(|o| o.leg == crate::gdsm::Leg::No),
+        "second leg must still be sought: {live:?}"
+    );
+    assert!(
+        !live.iter().any(|o| o.leg == crate::gdsm::Leg::Yes),
+        "no new bid on the held leg: {live:?}"
     );
 }
 
@@ -334,14 +350,13 @@ fn equal_timestamps_keep_every_row_and_the_later_ordinal_wins_the_book() {
         .state
         .fills
         .iter()
-        .find(|fill| fill.price == dec("0.29"))
+        .find(|fill| fill.print_price == Some(dec("0.29")))
         .unwrap();
     assert_eq!(fill.shares, dec("100"));
-    assert!(later
-        .state
-        .fills
-        .iter()
-        .all(|fill| fill.price == dec("0.29") || fill.price == dec("0.49")));
+    // The 0.30 bid fills at its limit; the 0.29 print is kept beside it (2026-12-10).
+    assert_eq!(fill.price, dec("0.30"));
+    assert!(later.state.fills.iter().all(|fill| fill.print_price == Some(dec("0.29"))
+        || fill.print_price == Some(dec("0.49"))));
 }
 
 #[test]
@@ -444,12 +459,17 @@ fn partial_fills_fees_cancel_and_reopen_keep_the_cash_identity() {
         .map(|fill| fill.shares)
         .sum();
     assert_eq!(yes, dec("25"));
-    assert_eq!(output.report.fees, dec("0.0975"));
+    // 25 x 0.40 limit = 10.00 notional, 1% fee = 0.10 (0.0975 when the 0.39 prints were booked).
+    assert_eq!(output.report.fees, dec("0.10"));
     assert_eq!(output.report.partial_fills, 1);
-    assert_eq!(output.report.realized_pnl, dec("-0.0975"));
+    assert_eq!(output.report.realized_pnl, dec("-0.10"));
     assert_eq!(output.report.unrealized_pnl, Decimal::ZERO);
     assert_eq!(output.report.net_pnl, output.report.realized_pnl);
-    assert_eq!(output.report.max_drawdown, dec("0.0975"));
+    // Drawdown is on marked equity (2026-12-10): at the mid the 25 YES are worth more than
+    // the 10.10 paid, so the mid curve never dips; at the executable bid it dips by the fee.
+    assert_eq!(output.report.max_drawdown, Decimal::ZERO);
+    assert!(output.state.equity.samples > 0);
+    assert_eq!(output.state.equity.bid_max_drawdown, dec("0.10"));
     assert!(output.state.capital.identity_ok());
     assert!(output.state.capital.available >= Decimal::ZERO);
 
@@ -491,19 +511,21 @@ fn partial_fills_fees_cancel_and_reopen_keep_the_cash_identity() {
     priced.config.fee_bps = 0;
     let halted = run(gap, &priced);
     assert_eq!(halted.state.markets["cond"].yes_shares, dec("10"));
+    // Only the pre-gap 0.39 print filled (at the 0.40 limit); the 0.01 print in the gap did not.
     assert!(halted
         .state
         .fills
         .iter()
-        .all(|fill| fill.price == dec("0.39")));
+        .all(|fill| fill.print_price == Some(dec("0.39")) && fill.price == dec("0.40")));
     assert!(halted
         .state
         .orders
         .iter()
         .any(|order| order.status == crate::gdsm::OrderStatus::Cancelled));
     assert_eq!(halted.state.capital.reserved, Decimal::ZERO);
-    assert_eq!(halted.state.capital.invested, dec("3.9"));
-    assert_eq!(halted.state.capital.available, dec("9996.1"));
+    // 10 YES at the 0.40 limit.
+    assert_eq!(halted.state.capital.invested, dec("4.0"));
+    assert_eq!(halted.state.capital.available, dec("9996.0"));
     assert!(halted.state.capital.identity_ok());
 }
 
@@ -524,7 +546,29 @@ fn capital_limits_do_not_spend_more_than_cash() {
 }
 
 #[test]
-fn optimistic_fills_at_the_touch_and_conservative_does_not() {
+fn a_touch_fills_only_the_size_beyond_the_displayed_bid() {
+    let mut small = Vec::new();
+    small.extend(pair_books(0));
+    small.extend(pair_books(1));
+    small.push(trade(
+        "yes-tok",
+        BASE_MS + 1_000,
+        9,
+        "touch-small",
+        "0.40",
+        "40",
+        true,
+    ));
+    let missed = run(small, &spec("10000", 0, SimMode::Conservative));
+    assert!(
+        missed
+            .state
+            .fills
+            .iter()
+            .all(|fill| fill.price != dec("0.40")),
+        "40 shares do not clear a displayed bid of 1000"
+    );
+
     let mut events = Vec::new();
     events.extend(pair_books(0));
     events.extend(pair_books(1));
@@ -539,23 +583,16 @@ fn optimistic_fills_at_the_touch_and_conservative_does_not() {
     ));
     let conservative = run(events.clone(), &spec("10000", 0, SimMode::Conservative));
     let optimistic = run(events, &spec("10000", 0, SimMode::Optimistic));
-    assert!(conservative
-        .state
-        .fills
-        .iter()
-        .all(|fill| fill.price != dec("0.40")));
-    let fill = optimistic
-        .state
-        .fills
-        .iter()
-        .find(|fill| fill.price == dec("0.40"))
-        .unwrap();
-    assert_eq!(fill.shares, dec("100"));
-    assert_eq!(fill.quality, crate::gdsm::FillQuality::EstimatedQueue);
-    assert_ne!(
-        conservative.report.fingerprint,
-        optimistic.report.fingerprint
-    );
+    for output in [&conservative, &optimistic] {
+        let fill = output
+            .state
+            .fills
+            .iter()
+            .find(|fill| fill.price == dec("0.40"))
+            .expect("the 100 shares past the displayed bid are a maker fill");
+        assert_eq!(fill.shares, dec("100"));
+        assert_eq!(fill.quality, crate::gdsm::FillQuality::EstimatedQueue);
+    }
 }
 
 #[test]
@@ -670,7 +707,7 @@ fn gaps_block_decisions_until_both_books_return_and_positions_remain() {
         .state
         .fills
         .iter()
-        .any(|fill| fill.price == dec("0.39")));
+        .any(|fill| fill.print_price == Some(dec("0.39")) && fill.price >= dec("0.39")));
     assert!(opened
         .state
         .fills
@@ -919,11 +956,11 @@ fn fingerprint_changes_with_market_config_and_execution() {
         .state
         .fills
         .iter()
-        .any(|fill| fill.leg == crate::gdsm::Leg::No && fill.price == dec("0.39")));
+        .any(|fill| fill.leg == crate::gdsm::Leg::No && fill.print_price == Some(dec("0.39"))));
 }
 
 #[test]
-fn preflight_rejects_trade_only_gaps_and_a_short_period() {
+fn preflight_refuses_the_retired_v1_catalog_for_every_window() {
     let entry = MarketEntry {
         condition_id: "cond".into(),
         manifest_ok: true,
@@ -957,45 +994,20 @@ fn preflight_rejects_trade_only_gaps_and_a_short_period() {
         ..Catalog::default()
     };
     let markets = spec("10000", 0, SimMode::Conservative).markets;
-    let ready = preflight(
-        &catalog,
-        &markets,
-        &["polymarket_clob/l2_capture".into()],
-        &Coverage {
-            from_ms: Some(BASE_MS),
-            to_ms: Some(BASE_MS + 4_000),
-        },
-    );
-    assert!(ready.ready, "{:?}", ready.reasons);
-    let early = preflight(
-        &catalog,
-        &markets,
-        &["polymarket_clob/l2_capture".into()],
-        &Coverage {
-            from_ms: Some(BASE_MS - 1),
-            to_ms: None,
-        },
-    );
-    assert!(!early.ready);
-    let late = preflight(
-        &catalog,
-        &markets,
-        &["polymarket_clob/l2_capture".into()],
-        &Coverage {
-            from_ms: None,
-            to_ms: Some(BASE_MS + 5_000),
-        },
-    );
-    assert!(!late.ready);
+    // V1 is retired: whatever the V1 catalog says (complete, early, late, gappy), a V1 source
+    // is refused with the retirement reason and never evaluated for coverage.
     let mut gappy = catalog.clone();
     gappy.markets.get_mut("cond").unwrap().gaps = 2;
-    let blocked = preflight(
-        &gappy,
-        &markets,
-        &["polymarket_clob/l2_capture".into()],
-        &Coverage::default(),
-    );
-    assert!(!blocked.ready);
+    for (cat, coverage) in [
+        (&catalog, Coverage { from_ms: Some(BASE_MS), to_ms: Some(BASE_MS + 4_000) }),
+        (&catalog, Coverage { from_ms: Some(BASE_MS - 1), to_ms: None }),
+        (&catalog, Coverage { from_ms: None, to_ms: Some(BASE_MS + 5_000) }),
+        (&gappy, Coverage::default()),
+    ] {
+        let gate = preflight(cat, &markets, &["polymarket_clob/l2_capture".into()], &coverage);
+        assert!(!gate.ready);
+        assert_eq!(gate.reasons, vec![crate::historical_backtest::V1_RETIRED.to_string()]);
+    }
 }
 
 #[test]

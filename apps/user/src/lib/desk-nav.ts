@@ -9,6 +9,8 @@ export const mainLinks: NavItem[] = [
   { href: "/strategies", label: "Copy Strategies", icon: "⟡" },
   { href: "/trades", label: "Leader Trades", icon: "↗" },
   { href: "/trading", label: "Trading", icon: "⇄" },
+  { href: "/control-center", label: "Control Center", icon: "⏻" },
+  { href: "/residuals", label: "Residuals", icon: "⚑" },
   { href: "/gdsm", label: "GDSM", icon: "⊞" },
   { href: "/backtesting", label: "Backtesting", icon: "▤" },
   { href: "/historical-replay", label: "Historical Replay", icon: "⏵" },

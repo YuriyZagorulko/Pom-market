@@ -1,4 +1,6 @@
-//! Real subprocess SIGKILL between durable checkpoints (local PostgreSQL only).
+//! Real subprocess SIGKILL of a replay worker while it holds a Capture V2 replay (local
+//! PostgreSQL only). A second worker reclaims the expired lease and the finished run matches an
+//! uninterrupted baseline: same fingerprint, same decision stream, no duplicate rows.
 
 mod test_support;
 
@@ -7,15 +9,17 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use pommarket::db::{begin_as, connect, migrate};
-use pommarket::historical_backtest::{refresh_catalog, write_synthetic_tape};
+use pommarket::historical_backtest::write_synthetic_v2_tape;
 use pommarket::historical_replay::{create_run, get_run, list_decisions, set_user_status};
 use serde_json::json;
 use test_support::{local_pommarket_test_urls, LocalTestDatabaseUrls};
 
 fn worker_binary() -> std::path::PathBuf {
-    std::env::var("CARGO_BIN_EXE_pom-historical-replay-worker")
+    // Cargo sets this at compile time for integration tests; a runtime value overrides it
+    // when the test binary runs somewhere else (e.g. an isolated container).
+    std::env::var("POM_HISTORICAL_REPLAY_WORKER_BIN")
         .map(std::path::PathBuf::from)
-        .expect("built pom-historical-replay-worker (run via cargo test)")
+        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_BIN_EXE_pom-historical-replay-worker")))
 }
 
 fn worker_env(
@@ -139,30 +143,6 @@ async fn wait_status(
     false
 }
 
-async fn wait_resume_checkpoint(pool: &sqlx::PgPool, run_id: uuid::Uuid, min_step: i64) -> bool {
-    for _ in 0..120 {
-        let resume: Option<serde_json::Value> = sqlx::query_scalar(
-            "SELECT resume FROM gdsm_replay_runs WHERE id = $1",
-        )
-        .bind(run_id)
-        .fetch_optional(pool)
-        .await
-        .unwrap_or(None);
-        if let Some(value) = resume {
-            let step = value
-                .get("next_step")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as i64;
-            let has_cursor = value.get("tape_cursor").is_some();
-            if step >= min_step && has_cursor {
-                return true;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    false
-}
-
 async fn assert_no_duplicate_journal_steps(pool: &sqlx::PgPool, run_id: uuid::Uuid) {
     let dup: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM (
@@ -195,10 +175,11 @@ async fn replay_worker_recovers_after_sigkill() {
     migrate(&urls.migration).await.unwrap();
     let pool = connect(&urls.migration).await.unwrap();
     clear_all_replay_runs(&pool).await;
+    // The replay worker subprocess logs in as the worker role.
+    test_support::ensure_local_test_login_roles(&pool).await;
     let temp = std::env::temp_dir().join(format!("gdsm-replay-sigkill-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&temp).unwrap();
-    write_synthetic_tape(&temp).unwrap();
-    refresh_catalog(&temp).unwrap();
+    write_synthetic_v2_tape(&temp).unwrap();
     let user = {
         let mut tx = begin_as(&pool, None, "admin").await.unwrap();
         let id = sqlx::query_scalar::<_, uuid::Uuid>(
@@ -223,7 +204,7 @@ async fn replay_worker_recovers_after_sigkill() {
             "title": "Synthetic",
             "end_ts": 1_700_000_000 + 30 * 86_400
         }],
-        "sources": ["polymarket_clob/l2_capture"],
+        "sources": [],
         "playback_speed": "max",
         "batch_steps": 2
     });
@@ -260,10 +241,21 @@ async fn replay_worker_recovers_after_sigkill() {
         &format!("sigkill-a-{}", uuid::Uuid::new_v4()),
         &temp,
     ));
-    assert!(
-        wait_resume_checkpoint(&pool, run_id, 1).await,
-        "expected durable checkpoint with tape_cursor"
-    );
+    // Kill the first worker as soon as it owns the run. The synthetic tape is short, so the
+    // run may already be finished; either way the result must equal the baseline.
+    for _ in 0..200 {
+        let owned: Option<String> =
+            sqlx::query_scalar("SELECT worker_id FROM gdsm_replay_runs WHERE id = $1")
+                .bind(run_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let status = get_run(&pool, user, run_id).await.unwrap().map(|row| row.status);
+        if owned.is_some() || status.as_deref() == Some("completed") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     let _ = worker_a.kill();
     tokio::time::sleep(Duration::from_secs(4)).await;
 

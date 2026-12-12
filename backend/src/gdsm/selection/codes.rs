@@ -42,6 +42,16 @@ pub const APPLY_REVALIDATE_TAPE: &str = "apply_revalidate_tape_not_dual";
 pub const APPLY_REVALIDATE_CAPITAL: &str = "apply_revalidate_capital";
 pub const APPLY_REVALIDATE_FENCE: &str = "apply_revalidate_fence_lost";
 
+// Execution suitability — orthogonal to market quality (tier/score/tape). A market can be
+// `Excellent` on data quality and still be unable to complete a GDSM pair.
+pub const EXEC_NOT_EXECUTABLE: &str = "exec_not_executable";
+pub const EXEC_NO_POST_ONLY_BID: &str = "exec_no_post_only_bid";
+pub const EXEC_NO_SIMULTANEOUS_PAIR: &str = "exec_no_simultaneous_pair";
+pub const EXEC_SECOND_LEG_CAP_FAILED: &str = "exec_second_leg_cap_failed";
+pub const EXEC_LIQUIDITY_FAILED: &str = "exec_executable_liquidity_failed";
+pub const EXEC_EXPOSURE_LIMIT: &str = "exec_exposure_limit";
+pub const EXEC_RESIDUAL_HORIZON: &str = "exec_residual_horizon_failed";
+
 pub fn meta_code_from_err(msg: &str) -> &'static str {
     if msg.contains("blocklist") {
         META_BLOCKLIST

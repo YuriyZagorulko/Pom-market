@@ -11,8 +11,8 @@ use std::str::FromStr;
 
 use crate::gdsm::{paper_10k, QuoteMode, SimMode};
 use crate::historical_backtest::{
-    idempotency_key, load_events, preflight, refresh_catalog, run_gdsm, synthetic_spec,
-    write_synthetic_tape, Coverage, EventFilter, MarketSpec, RunSpec, STRATEGY_VERSION,
+    idempotency_key, preflight, refresh_catalog, run_gdsm_v2, synthetic_spec, v2_dataset_id, v2_root,
+    write_synthetic_v2_tape, Catalog, Coverage, MarketSpec, RunSpec, STRATEGY_VERSION,
 };
 
 use super::{bad, require_user, ApiError, AppState};
@@ -116,39 +116,27 @@ async fn run(
     Json(body): Json<RunBody>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let dir = capture_dir().map_err(bad)?;
-    let catalog = refresh_catalog(&dir).map_err(bad)?;
     let markets = specs(&body.markets)?;
     let coverage = Coverage {
         from_ms: body.from_ms,
         to_ms: body.to_ms,
     };
-    let gate = preflight(&catalog, &markets, &body.sources, &coverage);
+    // Capture V2 is the only source: `preflight` refuses a V1 source and an absent V2 store.
+    let gate = preflight(&Catalog::default(), &markets, &body.sources, &coverage);
     if !gate.ready {
         return Err(bad(gate.reasons.join("; ")));
     }
-    let mut filter = EventFilter::default();
-    filter.from_ms = body.from_ms;
-    filter.to_ms = body.to_ms;
-    filter.conditions = markets
-        .iter()
-        .map(|market| market.condition_id.clone())
-        .collect();
-    if !body.sources.is_empty() {
-        filter.providers = body
-            .sources
-            .iter()
-            .filter_map(|source| source.split('/').next().map(str::to_string))
-            .collect();
-    }
-    let events = load_events(&dir, &filter).map_err(bad)?;
+    let root = v2_root(&body.sources)
+        .ok_or_else(|| bad("no Capture V2 store: set CLOB_CAPTURE_DATA_DIR".to_string()))?;
     let spec = run_spec(&body, markets)?;
-    let shas: Vec<String> = events
-        .iter()
-        .map(|event| event.segment_sha.clone())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let (from_ms, to_ms) = (body.from_ms, body.to_ms);
+    let id_root = root.clone();
+    let dataset_id =
+        tokio::task::spawn_blocking(move || v2_dataset_id(&id_root, from_ms, to_ms))
+            .await
+            .map_err(|err| bad(err.to_string()))?
+            .map_err(bad)?;
+    let shas = vec![dataset_id];
     let key = idempotency_key(&spec, &shas);
     if let Ok(Some(existing)) =
         crate::historical_backtest::find_by_fingerprint(&state.pool.get(), user.id, &key).await
@@ -159,11 +147,17 @@ async fn run(
             ));
         }
     }
-    let output = run_gdsm(events, &spec, None).map_err(bad)?;
-    let report = serde_json::to_value(&output.report).unwrap_or(json!({}));
+    let run_spec_owned = spec.clone();
+    let replay = tokio::task::spawn_blocking(move || {
+        run_gdsm_v2(&root, &run_spec_owned, from_ms, to_ms)
+    })
+    .await
+    .map_err(|err| bad(err.to_string()))?
+    .map_err(bad)?;
+    let report = serde_json::to_value(&replay.output.report).unwrap_or(json!({}));
     let persisted = persist(&state, user.id, &key, &body, &shas, &report).await;
     Ok(Json(
-        json!({ "persisted": persisted, "report": report, "ledger": "historical_backtest" }),
+        json!({ "persisted": persisted, "report": report, "ledger": "historical_backtest", "source": "capture_v2" }),
     ))
 }
 
@@ -176,11 +170,16 @@ async fn demo(
     let capital = Decimal::from_str(&body.capital)
         .map_err(|_| bad("capital must be a decimal".to_string()))?;
     let dir = std::env::temp_dir().join(format!("hist-demo-{}", uuid::Uuid::new_v4()));
-    write_synthetic_tape(&dir).map_err(bad)?;
     let spec = synthetic_spec(capital, body.fee_bps.unwrap_or(0));
-    let events = load_events(&dir, &EventFilter::default()).map_err(bad)?;
-    let output = run_gdsm(events, &spec, None).map_err(bad)?;
+    let demo_dir = dir.clone();
+    let replay = tokio::task::spawn_blocking(move || {
+        let root = write_synthetic_v2_tape(&demo_dir)?;
+        run_gdsm_v2(&root, &spec, None, None)
+    })
+    .await
+    .map_err(|err| bad(err.to_string()))?;
     let _ = std::fs::remove_dir_all(&dir);
+    let output = replay.map_err(bad)?.output;
     let report = serde_json::to_value(&output.report).unwrap_or(json!({}));
     let key = format!(
         "synthetic:{STRATEGY_VERSION}:{}:{}",

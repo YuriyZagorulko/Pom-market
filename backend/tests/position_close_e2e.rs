@@ -547,6 +547,7 @@ async fn e2e_hard_close_partial_no_closed_event() {
     migrate(&migration_url).await.unwrap();
     let migration = connect(&migration_url).await.unwrap();
     truncate_integration_tables(&migration, &migration_url).await;
+    test_support::ensure_local_test_login_roles(&migration).await;
     let worker = connect(&env::var("WORKER_DATABASE_URL").unwrap())
         .await
         .unwrap();
@@ -609,6 +610,7 @@ async fn e2e_hard_close_full_one_closed() {
     migrate(&migration_url).await.unwrap();
     let migration = connect(&migration_url).await.unwrap();
     truncate_integration_tables(&migration, &migration_url).await;
+    test_support::ensure_local_test_login_roles(&migration).await;
     let worker = connect(&env::var("WORKER_DATABASE_URL").unwrap())
         .await
         .unwrap();

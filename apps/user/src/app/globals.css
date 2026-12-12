@@ -469,6 +469,54 @@ button.danger { background: var(--bad); color: #fff; }
   border: 1px solid var(--line);
   border-radius: 10px;
 }
+
+/* Runs list management: pagination, selection and bulk actions. */
+.historical-replay-runs-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin: 0 0 8px;
+}
+
+.historical-replay-bulk-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.historical-replay-page-size select {
+  margin-left: 4px;
+}
+
+.historical-replay-select-cell {
+  width: 32px;
+  text-align: center;
+}
+
+.historical-replay-runs-hint {
+  margin: 0 0 8px;
+}
+
+.historical-replay-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.historical-replay-pagination button.active {
+  font-weight: 600;
+  border-color: var(--ink);
+}
+
+.historical-replay-pagination button:disabled {
+  opacity: 0.5;
+}
 .historical-replay-page table.data.historical-replay-runs-table {
   table-layout: fixed;
   width: 100%;

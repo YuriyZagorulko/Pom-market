@@ -4,7 +4,7 @@ mod test_support;
 
 use pommarket::db::{begin_as, connect, migrate};
 use pommarket::historical_replay::{
-    claim_run, checkpoint_in_batch, create_run, finish_run_with_journal, get_run, list_journal,
+    checkpoint_in_batch, claim_run, create_run, finish_run_with_journal, get_run, list_journal,
     set_user_status,
 };
 use serde_json::json;
@@ -44,7 +44,7 @@ async fn finish_run_with_journal_is_atomic() {
         .await
         .unwrap();
     let worker_id = "finalize-test-worker";
-    let claimed = claim_run(&pool, worker_id, 60)
+    let claimed = claim_run(&pool, worker_id, 60, usize::MAX)
         .await
         .unwrap()
         .expect("claim");
@@ -72,9 +72,7 @@ async fn finish_run_with_journal_is_atomic() {
     assert_eq!(row.status, "completed");
     assert!(row.worker_id.is_none());
     assert_eq!(row.fingerprint.as_deref(), Some("fp-test"));
-    let journal = list_journal(&pool, user, run_id, -1, 100)
-        .await
-        .unwrap();
+    let journal = list_journal(&pool, user, run_id, -1, 100).await.unwrap();
     assert_eq!(journal.len(), 2);
     finish_run_with_journal(
         &pool,
@@ -125,7 +123,7 @@ async fn in_batch_checkpoint_keeps_lease_for_terminal_finish() {
         .await
         .unwrap();
     let worker_id = "checkpoint-lease-worker";
-    claim_run(&pool, worker_id, 60)
+    claim_run(&pool, worker_id, 60, usize::MAX)
         .await
         .unwrap()
         .expect("claim");

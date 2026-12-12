@@ -8,12 +8,12 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::gdsm::{
-    add_market, compare_modes, create_strategy, delete_strategy, get_archived_strategy,
-    get_selection_status, get_strategy, list_admin, list_archived_strategies, list_strategies,
-    load_selection_context, normalize_scan_limits,
-    paper_10k, patch_strategy, remove_market, run_strategy_selection_scan, scan_gamma,
-    selection_context_from_persisted, set_status, CreateGdsm, GdsmConfig, ListedMarket, MarketSnap,
-    PatchGdsm, SelectionScanReport,
+    add_market, capital_summary, compare_modes, create_strategy, delete_strategy,
+    get_archived_strategy, get_selection_status, get_strategy, list_admin,
+    list_archived_strategies, list_strategies, load_engine_view, load_selection_context,
+    normalize_scan_limits, order_rows, paper_10k, patch_strategy, remove_market,
+    run_strategy_selection_scan, scan_gamma, selection_context_from_persisted, set_status,
+    CreateGdsm, GdsmConfig, ListedMarket, MarketSnap, PatchGdsm, SelectionScanReport,
 };
 
 use super::{bad, internal, require_user, ApiError, AppState};
@@ -35,6 +35,7 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/gdsm/{id}/markets/{condition}",
             axum::routing::delete(remove),
         )
+        .route("/api/v1/gdsm/{id}/orders", get(orders))
         .route("/api/v1/gdsm/{id}/selection", get(selection_status))
         .route("/api/v1/gdsm/{id}/selection/scan", post(selection_scan))
 }
@@ -194,6 +195,26 @@ struct ScanBody {
 #[derive(Deserialize)]
 struct SelectionScanBody {
     max_candidates: Option<usize>,
+}
+
+/// Persistent order book of one strategy: every order with its full lifecycle plus the capital
+/// and exposure summary the dashboard shows next to it.
+async fn orders(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    let (engine, universe) = load_engine_view(&state.pool.get(), user.id, id)
+        .await
+        .map_err(bad)?;
+    let now = chrono::Utc::now().timestamp();
+    let rows = order_rows(&engine, &universe, now, &Default::default());
+    Ok(Json(json!({
+        "orders": rows,
+        "capital": capital_summary(&engine),
+        "generated_at": now,
+    })))
 }
 
 async fn selection_status(

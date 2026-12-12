@@ -14,6 +14,7 @@ mod replay_integrity;
 mod segment_stream;
 mod store;
 mod streaming;
+mod v2_source;
 
 pub use catalog::{
     list_sorted_parquet_paths_for_filter, load_catalog, refresh_catalog,
@@ -27,14 +28,18 @@ pub use catalog_validation::{
 pub use execute::{
     assumptions, catalog_period_overlaps_request, group_seconds, idempotency_key, preflight,
     run_gdsm, run_gdsm_streaming, run_gdsm_with_records, synthetic_spec, write_multi_market_tape,
-    write_stress_tape, write_synthetic_tape, Coverage, ExecutionModel, HistoricalReport, MarketSpec,
-    Preflight, ReplayExecutionProgress, ReplaySnapshot, Resume, RunOutput, RunSpec, SecondGrouper,
-    StepAuditEnvelope, StepRecord, STRATEGY_VERSION,
+    write_stress_tape, write_synthetic_tape, BookFreshnessCounters, Coverage, ExecutionModel,
+    HistoricalReport, MarketSpec, Preflight, ReplayExecutionProgress, ReplaySnapshot, Resume,
+    RunOutput, RunSpec, SecondGrouper, StepAuditEnvelope, StepRecord, STRATEGY_VERSION,
 };
 pub use merge_fanin::{
     FanInPrepListener, FanInPrepSnapshot, CANCELLED_MSG as REPLAY_PREP_CANCELLED,
 };
 pub use merge_stats::{reset_merge_stats, snapshot_merge_stats};
+pub use v2_source::{
+    classify, run_gdsm_v2, v2_dataset_id, v2_root, write_synthetic_v2_tape, ReplaySource,
+    V1_RETIRED,
+};
 pub use replay::{
     load_events, load_segment_events, sort_events, visible_book, EventFilter, ReplayEvent,
     ReplayKind,

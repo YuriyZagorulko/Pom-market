@@ -53,7 +53,9 @@ class FakeClient {
   }
 
   callsTo(path: string) {
-    return this.calls.filter((call) => call.path === path);
+    return this.calls.filter(
+      (call) => call.path === path || call.path.startsWith(`${path}?`),
+    );
   }
 }
 
