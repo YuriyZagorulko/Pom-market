@@ -123,7 +123,7 @@ Tune waits: `POST_DEPLOY_VERIFY_ATTEMPTS` (default 24), `POST_DEPLOY_VERIFY_INTE
 1. Install `deploy/systemd/pommarket-deploy.conf` on the VPS (reboot test: `/run/lock/pommarket` exists, mode `2775`, group `docker`).
 2. Confirm deploy user is in group `docker` and can create files in `/run/lock/pommarket`.
 3. Confirm Coolify is **not** auto-building migrate/api/worker on git push for the production compose project.
-4. Set `PRODUCTION_MANUAL_DEPLOY_ENABLED=true` only when SSH secrets and `PRODUCTION_DEPLOY_ROOT` are correct. Keep the legacy `PRODUCTION_DEPLOY_ENABLED` unset or `false`.
+4. Set `PRODUCTION_MANUAL_DEPLOY_ENABLED=true` only when SSH secrets and `PRODUCTION_DEPLOY_ROOT` are correct. `PRODUCTION_AUTO_DEPLOY_ENABLED=true` is the permanent state (one-time switch: [RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md) §7). Keep the legacy `PRODUCTION_DEPLOY_ENABLED` unset or `false`.
 5. Ensure `API_HEALTH_URL`, `ADMIN_HEALTH_URL`, `USER_HEALTH_URL`, and `POM_COMPOSE_PROJECT` are set in host cutover env.
 6. Run a workflow deploy; confirm single staging dir under `/tmp/pom-backend-release-<run_id>` and successful `post-deploy-verify`.
 

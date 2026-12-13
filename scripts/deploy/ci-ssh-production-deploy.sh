@@ -18,8 +18,21 @@ ENV_FILE="${DEPLOY_DIR}/backend-image.env"
 
 bash scripts/deploy/verify-release-manifest.sh "$MANIFEST" "$ENV_FILE"
 
-# shellcheck disable=SC1090
-source "$ENV_FILE"
+# The release env is an artifact: read only POM_* identity keys with plain values, never
+# source it (a crafted value would run on the runner, next to the SSH key).
+while IFS= read -r line || [[ -n "$line" ]]; do
+  [[ -z "$line" || "$line" == \#* ]] && continue
+  [[ "$line" =~ ^(POM_[A-Z0-9_]+)=([A-Za-z0-9:/@._+-]*)$ ]] || fail "unexpected line in ${ENV_FILE}"
+  printf -v "${BASH_REMATCH[1]}" '%s' "${BASH_REMATCH[2]}"
+done <"$ENV_FILE"
+DEPLOY_MODE="${DEPLOY_MODE:-manual}"
+DEPLOY_ORDER_AT="${DEPLOY_ORDER_AT:-}"
+[[ "$DEPLOY_MODE" == automatic || "$DEPLOY_MODE" == manual ]] || fail "DEPLOY_MODE must be automatic or manual"
+[[ -z "$DEPLOY_ORDER_AT" || "$DEPLOY_ORDER_AT" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \
+  || fail "DEPLOY_ORDER_AT must be UTC YYYY-MM-DDTHH:MM:SSZ"
+[[ "$DEPLOY_MODE" == manual || -n "$DEPLOY_ORDER_AT" ]] || fail "automatic deploy needs DEPLOY_ORDER_AT"
+[[ "${RECREATE_CAPTURE:-0}" == 0 || "${RECREATE_CAPTURE:-0}" == 1 ]] || fail "RECREATE_CAPTURE must be 0 or 1"
+[[ "$DEPLOY_MODE" == manual || "${RECREATE_CAPTURE:-0}" == 0 ]] || fail "an automatic deploy never recreates capture"
 EXPECTED_GIT_SHA_FULL="${POM_GIT_SHA_FULL:-}"
 [[ -n "$EXPECTED_GIT_SHA_FULL" ]] || fail "POM_GIT_SHA_FULL missing in $ENV_FILE"
 
@@ -65,6 +78,7 @@ DEPLOY_BIN_FILES=(
   verify-release-manifest.sh
   sync-production-deploy-root.sh
   production-deploy-entry.sh
+  production-deploy-order-gate.sh
   production-remote-cutover.sh
   compose-backend-recovery.sh
   post-deploy-verify.sh
@@ -113,6 +127,8 @@ ssh "${ssh_opts[@]}" "${SSH_USER}@${SSH_HOST}" \
    POM_DEPLOY_STAGING_DIR='${REMOTE_STAGE}' \
    RECREATE_CAPTURE='${RECREATE_CAPTURE:-0}' \
    DEPLOY_RUN_ID='${DEPLOY_RUN_ID}' \
+   DEPLOY_MODE='${DEPLOY_MODE}' \
+   DEPLOY_ORDER_AT='${DEPLOY_ORDER_AT}' \
    '${REMOTE_DEPLOY_BIN}/with-production-deploy-lock.sh' \
    '${REMOTE_DEPLOY_BIN}/production-deploy-entry.sh'" \
   || ssh_rc=$?
@@ -123,7 +139,18 @@ else
   echo "ci-ssh-production-deploy: kept staging ${REMOTE_STAGE} (POM_DEPLOY_STAGING_KEEP=1)"
 fi
 
+result_out() {
+  if [[ -n "${GITHUB_OUTPUT:-}" ]]; then printf '%s=%s\n' "$1" "$2" >>"$GITHUB_OUTPUT"; fi
+}
+if [[ "$ssh_rc" == "75" ]]; then
+  # The host order rule skipped an automatic release older than the last manual deploy.
+  result_out result skipped
+  result_out reason "skipped on host: a manual deploy started after this release was pushed; production keeps it until the next push to main"
+  echo "ci-ssh-production-deploy: skipped by the host deploy order rule; production unchanged"
+  exit 0
+fi
 [[ "$ssh_rc" == "0" ]] || fail "remote deployment failed (exit ${ssh_rc})"
+result_out result deployed
 
 if [[ -n "${COOLIFY_DEPLOY_WEBHOOK_URL:-}" ]]; then
   echo "ci-ssh-production-deploy: COOLIFY_DEPLOY_WEBHOOK_URL set but auto-invoke disabled"

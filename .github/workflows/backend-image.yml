@@ -120,6 +120,7 @@ jobs:
         run: |
           bash scripts/deploy/test-production-deploy-reliability.sh
           bash scripts/deploy/test-production-deploy-integration.sh
+          bash scripts/deploy/test-production-deploy-gates.sh
 
       - name: Checkout build source
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.git_ref != ''

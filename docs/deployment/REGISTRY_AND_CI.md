@@ -126,10 +126,16 @@ scripts/deploy/verify-backend-binaries.sh
 1. Merge approved code to `main` (app + CI paths).  
 2. **Qualified build** workflow runs on push (`Backend image` → job **Qualified build**).  
 3. **Publish to GHCR** runs on the same push (environment `registry-publish` if protected).  
-4. **Deploy production** never runs on push. An operator dispatches `.github/workflows/production-deploy.yml` from `main` with the publishing run id and the confirmed full commit SHA; it also needs `PRODUCTION_MANUAL_DEPLOY_ENABLED=true` (keep the old `PRODUCTION_DEPLOY_ENABLED` unset/false so re-runs of pre-split runs cannot deploy) and the `production-deploy` environment secrets (see below). Rules, preflight and rollback: [RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md).  
+4. **Deploy production** is a separate workflow, `.github/workflows/production-deploy.yml`.
+   - **Automatic path** (permanent; `PRODUCTION_AUTO_DEPLOY_ENABLED=true`). It starts after a successful **Backend image** push run on `main` (workflow id 440216163) and deploys that release when its commit is still the tip of `main` and no manual deploy started after the push. It never recreates capture.
+   - **Manual path.** For rollback and special operations, an operator dispatches it from `main` with the publishing run id and the confirmed full commit SHA. This needs `PRODUCTION_MANUAL_DEPLOY_ENABLED=true`. `recreate_capture=true` runs in the `production-capture` environment, which requires approval.
+   - Keep the old `PRODUCTION_DEPLOY_ENABLED` unset or false, so re-runs of pre-split runs cannot deploy.
+   - SSH secrets live in the `production-deploy` and `production-capture` environments (see below).
+
+   Rules, preflight and rollback: [RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md).  
 5. Manual fallback: download `pom-backend-release-published-*` artifact → unique `/tmp/pom-backend-release-<run_id>/` staging → `with-production-deploy-lock.sh` exec `production-deploy-entry.sh` on VPS (see [DEPLOYMENT_RELIABILITY.md](DEPLOYMENT_RELIABILITY.md)).
 
-**Deploy secrets (Environment `production-deploy`):**
+**Deploy secrets (Environments `production-deploy` and `production-capture`, same values):**
 
 | Secret | Purpose |
 |--------|---------|

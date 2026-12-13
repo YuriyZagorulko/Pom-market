@@ -111,9 +111,9 @@ Agents must:
 | VERIFYING | `post-deploy-verify.sh`, fleet digest |
 | SUCCESS | All required jobs + verification passed |
 | FAILED | Stop; keep last good release |
-| BLOCKED | Missing secrets, `PRODUCTION_MANUAL_DEPLOY_ENABLED`, environment approval, or manual gate |
+| BLOCKED | Missing secrets, deploy switch off (`PRODUCTION_AUTO_DEPLOY_ENABLED` / `PRODUCTION_MANUAL_DEPLOY_ENABLED`), `production-capture` approval, or manual gate |
 
-Never report SUCCESS for a backend change that needs production until `production-deploy.yml` was dispatched for its release and verified. A green publish is not a deploy.
+Never report SUCCESS for a backend change that needs production until `production-deploy.yml` deployed its release (automatic run or dispatch) and it was verified. A green publish is not a deploy; an automatic run that resolved to "skipped" (superseded, switch off) is not a deploy either.
 
 **Jobs (conceptual)**
 
@@ -122,7 +122,11 @@ Never report SUCCESS for a backend change that needs production until `productio
 3. `qualified-build` — `docker/backend.Dockerfile`, binary manifest; build SHA must match resolve output.
 4. `gdsm-db-validation` — reusable GDSM tests at **`inputs.source_sha`** when `required=true` on **`main` push** or **`workflow_dispatch` publish** only (not on PR — PR uses `gdsm-selection-db.yml` once).
 5. `publish-registry` — GHCR (`environment: registry-publish`); **blocked** when required GDSM validation failed, detector failed, or required validation was skipped unexpectedly.
-6. Deploy is **not** in this workflow. `.github/workflows/production-deploy.yml` (`workflow_dispatch` only, `environment: production-deploy`, needs `vars.PRODUCTION_MANUAL_DEPLOY_ENABLED == 'true'`; the legacy `PRODUCTION_DEPLOY_ENABLED` must stay unset/false so re-runs of pre-split runs cannot deploy) takes `release_run_id` + `confirm_git_sha` (+ `recreate_capture`, default false), checks them with `verify-deploy-authorization.sh`, then runs the SSH cutover. Preflight, identity, rollback: [docs/deployment/RELEASE_AND_DEPLOY.md](../../../docs/deployment/RELEASE_AND_DEPLOY.md).
+6. Deploy is **not** in this workflow. `.github/workflows/production-deploy.yml` has two triggers.
+   - **Automatic** (`workflow_run` after a successful **Backend image** push run on `main`, workflow id 440216163): needs `vars.PRODUCTION_AUTO_DEPLOY_ENABLED == 'true'`. It deploys only when the commit is still the tip of `main` (`resolve-deploy-request.sh`) and no manual deploy started after that push (host order rule, `production-deploy-order-gate.sh`). It never recreates capture.
+   - **Manual** (`workflow_dispatch`, for rollback and special operations): needs `vars.PRODUCTION_MANUAL_DEPLOY_ENABLED == 'true'`, takes `release_run_id` + `confirm_git_sha` (+ `recreate_capture`, default false). `recreate_capture=true` runs in the `production-capture` environment, which requires approval.
+   - Separate queues: `pom-market-production-deploy-auto` / `-manual`. A running deploy is never cancelled, an automatic run never replaces a waiting manual one, and the host flock serializes cutovers.
+   - Both paths check the publish run's provenance (`check-release-run.py`), `verify-deploy-authorization.sh` and ancestry on `main`, then run the SSH cutover. The legacy `PRODUCTION_DEPLOY_ENABLED` must stay unset or false, so re-runs of pre-split runs cannot deploy. Preflight, identity, rollback: [docs/deployment/RELEASE_AND_DEPLOY.md](../../../docs/deployment/RELEASE_AND_DEPLOY.md).
 
 **GDSM DB release gate (mandatory for agents)**
 
@@ -139,7 +143,12 @@ Never report SUCCESS for a backend change that needs production until `productio
 - **Every push to `main`** must run the backend release pipeline (workflow runs on all `main` pushes — path filters must not skip production-relevant backend/deploy changes).
 - PRs may use narrower path filters to save CI cost.
 - `workflow_dispatch` remains for `publish_only`, `git_ref` override, and manual publish.
-- **No automatic production deploy.** Publishing never authorizes a deploy; only a dispatch of `production-deploy.yml` with the confirmed full SHA does. The host cutover env file cannot set `RECREATE_CAPTURE`, `SKIP_BACKUP` or `SKIP_MIGRATE`.
+- **Automatic deploy from `main` is a permanent rule.** Every successful push to `main` deploys itself to production; that is the normal release path, not an option.
+  - Agents must **not** switch it off: no setting `PRODUCTION_AUTO_DEPLOY_ENABLED` to anything but `true`, no removing the `workflow_run` trigger or its conditions.
+  - Agents must not cancel, re-run against an older commit, or otherwise block an automatic deploy run, and must not add an approval to `production-deploy`, without the owner's **explicit** permission for that specific action.
+  - A rollback does not need it switched off: a manual deploy holds production until the next push (host order rule).
+  - Problems with a release are fixed by a new commit on `main` or a manual rollback dispatch, not by disabling the pipeline.
+- **Automatic deploy only of the tip of `main`.** Only `production-deploy.yml` deploys: automatically for the current tip of `main` after its own successful publish (switch `PRODUCTION_AUTO_DEPLOY_ENABLED`), or by a dispatch with the confirmed full SHA. A backend deploy pins capture (`POM_CAPTURE_IMAGE` in the repo `.env`) to its current image; only an approved capture release moves it. The host cutover env file cannot set `RECREATE_CAPTURE`, `SKIP_BACKUP` or `SKIP_MIGRATE`.
 - Backend services in `docker-compose.prod.yml` / `docker-compose.capture.yml` have no `build:` and `pull_policy: never` (enforced by `validate-backend-image-compose.sh`). Image tags are immutable (`push-backend-image.sh` refuses a different image under an existing tag).
 
 **Rebuild policy**
@@ -312,7 +321,7 @@ Own the task end-to-end: fix → test → push (when authorized) → monitor CI 
 
 | Old shorthand | Reconciled policy |
 |---------------|-------------------|
-| “Do not deploy unless user asks” (AGENTS.md) | **Local agents** do not run production cutover/reboot/webhook without explicit user request. **System design** still requires GHA-driven deploy from `main` when enable flags and secrets are set. |
+| “Do not deploy unless user asks” (AGENTS.md) | **Local agents** do not run production cutover, reboot or webhook without an explicit user request. Pushing to `main`, when the user asked for a push, **is** a production deploy: GitHub Actions deploys every successful `main` push automatically, and that is permanent. Tell the user so before pushing. Never disable or cancel it without the owner's explicit permission. |
 | Coolify “git push deploy” | Allowed only if it does **not** rebuild backend independently; backend from GHCR digest. |
 | Capture supervisor only on server | Still true — supervisor binary may need separate install on capture host; image digest must match fleet. |
 
@@ -400,6 +409,8 @@ List **exact commands** executed. Never mark PASS for a check that was not run.
 
 | Date | Change |
 |------|--------|
+| 2026-12-13 | Automatic deploy from `main` is a permanent rule; agents never disable or cancel it without explicit owner permission. Separate auto/manual queues; host deploy order rule (a manual deploy holds until the next push); release-run provenance check (workflow id 440216163). |
+| 2026-12-13 | Automatic deploy after a successful `main` publish (`workflow_run`, `PRODUCTION_AUTO_DEPLOY_ENABLED`, tip-of-main only); `production-capture` environment for capture releases; capture pin `POM_CAPTURE_IMAGE`. |
 | 2026-12-13 | Coolify stored env kept on the running release (`coolify-env-sync.sh`); Coolify-managed project without API refused in preflight. |
 | 2026-12-12 | Deploy split into manual `production-deploy.yml`; preflight before mutation; immutable tags; no backend `build:` in prod compose. |
 | 2026-12-05 | §13 mandatory frontend lint/build/tests for local coding agents. |

@@ -25,6 +25,15 @@ export RELEASE_MANIFEST="${RELEASE_MANIFEST:-${POM_DEPLOY_STAGING_DIR}/release-m
 echo "production-deploy-entry: staging=${POM_DEPLOY_STAGING_DIR} git=${EXPECTED_GIT_SHA_FULL} pid=$$"
 
 bash "${SCRIPT_DIR}/verify-deployment-handoff.sh"
+# Order rule before anything on the host changes (the deploy root is not moved yet). Exit 75
+# = an automatic release older than the last manual deploy: skipped, nothing changed.
+gate_rc=0
+bash "${SCRIPT_DIR}/production-deploy-order-gate.sh" || gate_rc=$?
+if [[ "$gate_rc" == 75 ]]; then
+  echo "production-deploy-entry: skipped by the deploy order rule; production unchanged"
+  exit 75
+fi
+[[ "$gate_rc" == 0 ]] || fail "deploy order gate refused (exit ${gate_rc})"
 bash "${SCRIPT_DIR}/sync-production-deploy-root.sh"
 
 # shellcheck disable=SC1091

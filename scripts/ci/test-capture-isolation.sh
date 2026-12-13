@@ -101,12 +101,22 @@ grep -q "RECREATE_CAPTURE='\${RECREATE_CAPTURE:-0}'" scripts/deploy/ci-ssh-produ
   || fail "ci-ssh-production-deploy.sh must default RECREATE_CAPTURE to 0"
 grep -q 'export RECREATE_CAPTURE="${RECREATE_CAPTURE:-0}"' scripts/deploy/ci-remote-locked-cutover.sh \
   || fail "ci-remote-locked-cutover.sh must default RECREATE_CAPTURE to 0"
-grep -q "RECREATE_CAPTURE: \${{ inputs.recreate_capture && '1' || '0' }}" .github/workflows/production-deploy.yml \
-  || fail "production-deploy.yml must take RECREATE_CAPTURE from the recreate_capture input (default 0)"
+grep -q "MANUAL_RECREATE: \${{ inputs.recreate_capture && '1' || '0' }}" .github/workflows/production-deploy.yml \
+  || fail "production-deploy.yml must take a manual RECREATE_CAPTURE from the recreate_capture input (default 0)"
+grep -q "RECREATE_CAPTURE: \${{ steps.release.outputs.recreate_capture }}" .github/workflows/production-deploy.yml \
+  || fail "production-deploy.yml must pass the resolved recreate_capture to the deploy"
+grep -q "emit recreate_capture 0" scripts/deploy/resolve-deploy-request.sh \
+  || fail "an automatic deploy must never recreate capture"
+grep -q "'production-capture' || 'production-deploy'" .github/workflows/production-deploy.yml \
+  || fail "a capture release must run in the production-capture environment (approval)"
+grep -q 'image: ${POM_CAPTURE_IMAGE:-${POM_BACKEND_IMAGE:?' docker-compose.capture.yml \
+  || fail "docker-compose.capture.yml must run the capture pin (POM_CAPTURE_IMAGE) when set"
+grep -q 'CAPTURE_PIN_ACTION="pin-previous"' scripts/deploy/production-remote-cutover.sh \
+  || fail "cutover must pin capture to its previous image on a backend deploy"
 if grep -q "PRODUCTION_RECREATE_CAPTURE" .github/workflows/*.yml; then
   fail "a repository variable must not turn capture recreation on for every deploy"
 fi
-grep -q 'POM_CUTOVER_CALLER_ONLY=(RECREATE_CAPTURE SKIP_BACKUP SKIP_MIGRATE)' scripts/deploy/production-remote-cutover.sh \
+grep -q 'POM_CUTOVER_CALLER_ONLY=(RECREATE_CAPTURE SKIP_BACKUP SKIP_MIGRATE DEPLOY_MODE DEPLOY_ORDER_AT)' scripts/deploy/production-remote-cutover.sh \
   || fail "the host cutover env file must not be able to set RECREATE_CAPTURE"
 grep -q 'VERIFY_CAPTURE_DIGEST="$RECREATE_CAPTURE"' scripts/deploy/production-remote-cutover.sh \
   || fail "cutover must scope the capture digest check to recreated capture"

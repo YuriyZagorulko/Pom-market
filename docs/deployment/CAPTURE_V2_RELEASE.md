@@ -80,12 +80,12 @@ It runs the HDD check and verifies four things:
 - the `v2` directory is owned or creatable by uid 65534;
 - which image the running `clob-capture` uses.
 
-It reads only `CAPTURE_V2_MAX_BYTES` and `POM_BACKEND_IMAGE` from the env file. It never starts, stops or writes anything. Any `FAIL` line means: do not activate.
+It reads only `CAPTURE_V2_MAX_BYTES`, `POM_CAPTURE_IMAGE` (the capture pin) and `POM_BACKEND_IMAGE` from the env file. It never starts, stops or writes anything. Any `FAIL` line means: do not activate.
 
 ### To activate
 
 1. Confirm the four prerequisites and a clean preflight.
-2. Recreate capture through the existing pipeline. Dispatch `production-deploy.yml` for the published release with `recreate_capture=true` (see [RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md)). The host cutover env file cannot turn capture recreation on. That run also recreates migrate, api and worker on the same image, so the production paper worker restarts once. It resumes from PostgreSQL through the worker lease and startup reconciliation. Alternatively, let the capture supervisor start the container on its next supervised start.
+2. Recreate capture through the existing pipeline. Dispatch `production-deploy.yml` for the published release with `recreate_capture=true` (see [RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md)). That run waits for the `production-capture` approval and moves the capture pin (`POM_CAPTURE_IMAGE`) to the release. An automatic deploy never does either. The host cutover env file cannot turn capture recreation on. That run also recreates migrate, api and worker on the same image, so the production paper worker restarts once. It resumes from PostgreSQL through the worker lease and startup reconciliation. A supervised start alone does not move capture to a new release. It starts the pinned image.
 3. Check the supervisor `/status` (Bearer token): `capture.recorder.state` must be `running` and `backend_image.digest_mismatch` false (`matched_by` is `config_digest` or `manifest_digest`). Then check `<capture dir>/v2/status.json`. Its `phase` must be `running` (not `failed`, `disk_full` or `ingest_error`), `updated_ms` must advance about every 5 s, and `last_durable_seq` must keep rising over several minutes. On a clean stop the file goes `stopping` → `stopped` and records `stop_requested_ms`, `stopped_ms` and `shutdown_flush_ms`.
 4. Run the preflight again. The image line must now read "runs the release image".
 

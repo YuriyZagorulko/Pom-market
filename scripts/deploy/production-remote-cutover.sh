@@ -33,7 +33,7 @@ fail() {
 # Controls that only the caller (CI or an operator's own shell) may set. The host cutover
 # env file may provide defaults for anything else, but a value it sets for one of these is
 # ignored with a warning (a host file turned capture recreation on for every deploy).
-POM_CUTOVER_CALLER_ONLY=(RECREATE_CAPTURE SKIP_BACKUP SKIP_MIGRATE)
+POM_CUTOVER_CALLER_ONLY=(RECREATE_CAPTURE SKIP_BACKUP SKIP_MIGRATE DEPLOY_MODE DEPLOY_ORDER_AT)
 # Paths the caller normally passes; the host file may fill them only when the caller did not.
 POM_CUTOVER_CALLER_FIRST=(BACKEND_IMAGE_ENV POM_DEPLOY_ROOT EXPECTED_GIT_SHA_FULL RELEASE_MANIFEST)
 
@@ -167,6 +167,8 @@ mkdir -m 700 "$SNAP"
   echo "config_digest=${POM_BACKEND_IMAGE_CONFIG_DIGEST:-}"
   echo "manifest_digest=${POM_REGISTRY_MANIFEST_DIGEST:-}"
   echo "deploy_run_id=${DEPLOY_RUN_ID:-}"
+  echo "deploy_mode=${DEPLOY_MODE:-manual}"
+  echo "deploy_order_at=${DEPLOY_ORDER_AT:-}"
 } >"$SNAP/release.txt"
 # Release handoff files hold identity only (no credentials); kept for rollback by digest.
 cp "$BACKEND_IMAGE_ENV" "$SNAP/backend-image.env"
@@ -286,11 +288,78 @@ dst.write_text("\n".join(out).rstrip() + "\n")
 PY
 }
 
+# Value of KEY in an env file ("" when absent). Used only for image names and digests.
+env_file_value() {
+  local file="$1" key="$2"
+  [[ -f "$file" ]] || return 0
+  { grep -E "^${key}=" "$file" || true; } | tail -n 1 | cut -d= -f2- | sed -E 's/^"(.*)"$/\1/; s/^'"'"'(.*)'"'"'$/\1/'
+}
+
+# Write KEY=VALUE pairs into one env file, replacing existing keys, keeping every other line.
+set_env_keys() {
+  local dst="$1"
+  shift
+  python3 - "$dst" "$@" <<'PY'
+import pathlib, sys
+dst = pathlib.Path(sys.argv[1])
+updates = dict(arg.split("=", 1) for arg in sys.argv[2:])
+lines = dst.read_text().splitlines() if dst.exists() else []
+out, seen = [], set()
+for line in lines:
+    if "=" in line and not line.strip().startswith("#"):
+        k = line.split("=", 1)[0]
+        if k in updates:
+            if k not in seen:
+                out.append(f"{k}={updates[k]}")
+                seen.add(k)
+            continue
+    out.append(line)
+for k, v in updates.items():
+    if k not in seen:
+        out.append(f"{k}={v}")
+dst.write_text("\n".join(out).rstrip() + "\n")
+PY
+}
+
 # ===================== PREFLIGHT (no running service is changed) =====================
 echo "production-remote-cutover: preflight start"
 
 REPO_ENV_FILE="$ENV_FILE"
 [[ -f "$REPO_ENV_FILE" ]] || fail "preflight: missing repo env file ${REPO_ENV_FILE}"
+
+# Capture pin. docker-compose.capture.yml runs ${POM_CAPTURE_IMAGE:-${POM_BACKEND_IMAGE}}, and
+# the capture supervisor reads the repo .env on every start. Without a pin, merging the release
+# into the repo .env would move capture to the new backend image at its next (re)start, outside
+# any capture approval. So a deploy that does not recreate capture pins capture to the image
+# the repo .env named before this deploy (once; an existing pin is kept), and only a deploy
+# with RECREATE_CAPTURE=1 moves the pin to the release. The pin lives only in the repo .env:
+# the supervisor env and the Coolify env never carry it.
+CAPTURE_PIN_ACTION="keep"
+CAPTURE_PIN_IMAGE="$(env_file_value "$REPO_ENV_FILE" POM_CAPTURE_IMAGE)"
+CAPTURE_PIN_CONFIG="$(env_file_value "$REPO_ENV_FILE" POM_CAPTURE_IMAGE_CONFIG_DIGEST)"
+CAPTURE_PIN_MANIFEST="$(env_file_value "$REPO_ENV_FILE" POM_CAPTURE_REGISTRY_MANIFEST_DIGEST)"
+if [[ "$RECREATE_CAPTURE" == "1" ]]; then
+  CAPTURE_PIN_ACTION="release"
+  CAPTURE_PIN_IMAGE="$POM_BACKEND_IMAGE"
+  CAPTURE_PIN_CONFIG="${POM_BACKEND_IMAGE_CONFIG_DIGEST:-}"
+  CAPTURE_PIN_MANIFEST="${POM_REGISTRY_MANIFEST_DIGEST:-}"
+elif [[ -z "$CAPTURE_PIN_IMAGE" ]]; then
+  CAPTURE_PIN_IMAGE="$(env_file_value "$REPO_ENV_FILE" POM_BACKEND_IMAGE)"
+  CAPTURE_PIN_CONFIG="$(env_file_value "$REPO_ENV_FILE" POM_BACKEND_IMAGE_CONFIG_DIGEST)"
+  CAPTURE_PIN_MANIFEST="$(env_file_value "$REPO_ENV_FILE" POM_REGISTRY_MANIFEST_DIGEST)"
+  if [[ -n "$CAPTURE_PIN_IMAGE" ]]; then
+    CAPTURE_PIN_ACTION="pin-previous"
+  else
+    CAPTURE_PIN_ACTION="none"
+  fi
+fi
+if [[ "$CAPTURE_PIN_ACTION" == "keep" || "$CAPTURE_PIN_ACTION" == "pin-previous" ]]; then
+  # pull_policy never: capture can only start on an image already on this host.
+  docker image inspect "$CAPTURE_PIN_IMAGE" >/dev/null 2>&1 \
+    || fail "preflight: capture image ${CAPTURE_PIN_IMAGE} (pinned in ${REPO_ENV_FILE}) is not on this host; capture could not restart on it. Recreate capture on the release with a deploy that sets recreate_capture=true (production-capture approval)"
+fi
+echo "capture_pin=${CAPTURE_PIN_ACTION} image=${CAPTURE_PIN_IMAGE:-none}" >>"$SNAP/release.txt"
+echo "production-remote-cutover: capture pin ${CAPTURE_PIN_ACTION} (${CAPTURE_PIN_IMAGE:-capture follows POM_BACKEND_IMAGE})"
 
 if [[ -n "$COOLIFY_APP_UUID" ]]; then
   COOLIFY_COMPOSE_DIR="${COOLIFY_COMPOSE_DIR:-$SNAP/coolify-compose}"
@@ -388,9 +457,15 @@ echo "production-remote-cutover: preflight compose OK (migrate api worker histor
 
 if [[ "$RECREATE_CAPTURE" == "1" ]]; then
   [[ -f "$CAPTURE_COMPOSE" ]] || fail "preflight: RECREATE_CAPTURE=1 but ${CAPTURE_COMPOSE} is missing"
-  with_release_env compose_capture config -q || fail "preflight: capture compose config failed"
+  # The repo .env may still hold the previous pin; validate against the release pin.
+  capture_image="$(POM_CAPTURE_IMAGE="$CAPTURE_PIN_IMAGE" with_release_env compose_capture config --format json \
+    | python3 -c 'import json,sys; print((json.load(sys.stdin).get("services") or {}).get("clob-capture",{}).get("image",""))')" \
+    || fail "preflight: capture compose config failed"
+  [[ "$capture_image" == "$POM_BACKEND_IMAGE" ]] \
+    || fail "preflight: capture compose resolves to ${capture_image:-nothing}, not the release ${POM_BACKEND_IMAGE}"
   if [[ -f scripts/deploy/capture-v2-preflight.sh ]]; then
-    bash scripts/deploy/capture-v2-preflight.sh "$REPO_ENV_FILE" || fail "preflight: capture preflight failed"
+    POM_CAPTURE_IMAGE="$CAPTURE_PIN_IMAGE" bash scripts/deploy/capture-v2-preflight.sh "$REPO_ENV_FILE" \
+      || fail "preflight: capture preflight failed"
   fi
   echo "production-remote-cutover: preflight capture OK (capture will be recreated)"
 else
@@ -436,6 +511,13 @@ echo "production-remote-cutover: preflight passed"
 POM_CUTOVER_PHASE="apply-env"
 merge_pom_env "$BACKEND_IMAGE_ENV" "$REPO_ENV_FILE"
 echo "production-remote-cutover: merged POM_* into $REPO_ENV_FILE"
+if [[ "$CAPTURE_PIN_ACTION" == "release" || "$CAPTURE_PIN_ACTION" == "pin-previous" ]]; then
+  pin=("POM_CAPTURE_IMAGE=${CAPTURE_PIN_IMAGE}")
+  [[ -z "$CAPTURE_PIN_CONFIG" ]] || pin+=("POM_CAPTURE_IMAGE_CONFIG_DIGEST=${CAPTURE_PIN_CONFIG}")
+  [[ -z "$CAPTURE_PIN_MANIFEST" ]] || pin+=("POM_CAPTURE_REGISTRY_MANIFEST_DIGEST=${CAPTURE_PIN_MANIFEST}")
+  set_env_keys "$REPO_ENV_FILE" "${pin[@]}"
+  echo "production-remote-cutover: capture pinned to ${CAPTURE_PIN_IMAGE} in $REPO_ENV_FILE"
+fi
 if [[ "$ENV_FILE" != "$REPO_ENV_FILE" ]]; then
   merge_pom_env "$BACKEND_IMAGE_ENV" "$ENV_FILE"
   echo "production-remote-cutover: merged POM_* into the Coolify compose env copy"
