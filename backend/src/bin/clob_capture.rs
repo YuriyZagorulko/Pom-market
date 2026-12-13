@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use pommarket::clob_capture::{
-    health, load_capture_v2_tokens, subscription_should_restart, write_health, Health, TokenLoad,
+    health, health_from_v2_status, load_capture_v2_tokens, session_start_health,
+    subscription_should_restart, write_health, Health, TokenLoad,
 };
 use pommarket::db::{begin_as, migrate};
 use pommarket::db_resilience::{is_transient_anyhow, PoolConnectOptions, ResilientDbPool};
@@ -21,6 +22,15 @@ use std::sync::Arc;
 /// Subcommands of the retired V1 recorder. They are refused so an old compose file or
 /// script cannot start a V1 writer.
 const RETIRED_V1_COMMANDS: &[&str] = &["probe", "rtds", "data-api", "polygon", "retain", "rollup"];
+
+/// How often the session watcher looks at the stop signal. The recorder itself notices the
+/// stop flag within `capture_v2::collector::STOP_POLL`, so a SIGTERM reaches it in well
+/// under a second instead of the previous 2 s poll.
+const HALT_POLL: Duration = Duration::from_millis(200);
+/// Database token-set check, as before.
+const TOKEN_CHECK_EVERY: Duration = Duration::from_secs(2);
+/// `status.json` → `clob_capture_health` copy interval (the recorder heartbeat is 5 s).
+const HEALTH_MIRROR_EVERY: Duration = Duration::from_secs(5);
 
 async fn with_worker_pool<T, F, Fut>(db: &Arc<ResilientDbPool>, mut f: F) -> anyhow::Result<T>
 where
@@ -145,7 +155,7 @@ async fn run_capture_v2(
             continue;
         }
         if let Some(db) = &db {
-            let _ = write_v2_health(db, "connected", tokens.len() as i32, "capture v2").await;
+            let _ = write_session_start(db, tokens.len()).await;
         }
         tracing::info!(tokens = tokens.len(), "capture v2 session starting");
         let session_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -153,13 +163,37 @@ async fn run_capture_v2(
         let halt_watch = Arc::clone(&halt);
         let db_watch = db.clone();
         let expected = tokens.clone();
+        let status_file = capture_v2::service::v2_dir(&cache).join("status.json");
+        let mirror_file = status_file.clone();
         let watch = tokio::spawn(async move {
+            let mut last_token_check = tokio::time::Instant::now();
+            let mut last_mirror = tokio::time::Instant::now();
             loop {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(HALT_POLL).await;
                 if halt_watch.load(std::sync::atomic::Ordering::Relaxed) {
                     watch_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                    break;
+                    tracing::info!("capture v2 stop requested; recorder is flushing");
+                    // Keep mirroring the recorder (stopping → stopped) until the session ends;
+                    // the task is aborted after the blocking recorder returns.
+                    loop {
+                        if let Some(db) = &db_watch {
+                            let _ = mirror_v2_health(db, &mirror_file, expected.len()).await;
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
                 }
+                if let Some(db) = &db_watch {
+                    if last_mirror.elapsed() >= HEALTH_MIRROR_EVERY {
+                        last_mirror = tokio::time::Instant::now();
+                        if let Err(err) = mirror_v2_health(db, &mirror_file, expected.len()).await {
+                            tracing::warn!(error = %err, "capture v2 health mirror failed");
+                        }
+                    }
+                }
+                if last_token_check.elapsed() < TOKEN_CHECK_EVERY {
+                    continue;
+                }
+                last_token_check = tokio::time::Instant::now();
                 if let Some(db) = &db_watch {
                     let load = load_v2_tokens(db).await;
                     if subscription_should_restart(&expected, &load) {
@@ -194,6 +228,11 @@ async fn run_capture_v2(
         .await
         .map_err(|err| anyhow::anyhow!(err.to_string()))?;
         watch.abort();
+        if let Some(db) = &db {
+            // Final copy: the recorder's own last phase (stopped, failed, …).
+            let _ = mirror_v2_health(db, &status_file, tokens.len()).await;
+        }
+        log_shutdown_timing(&status_file);
         if let Err(err) = joined {
             tracing::error!(error = %err, "capture v2 session failed");
             if let Some(db) = &db {
@@ -206,9 +245,6 @@ async fn run_capture_v2(
             continue;
         }
         if halt.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Some(db) = &db {
-                let _ = write_v2_health(db, "stopped", tokens.len() as i32, "stopped").await;
-            }
             tracing::info!("capture v2 stopped");
             return Ok(());
         }
@@ -252,6 +288,58 @@ async fn write_v2_health(
         }
     })
     .await
+}
+
+/// Session start: a fresh row, so counters of an earlier recorder do not survive.
+async fn write_session_start(db: &Arc<ResilientDbPool>, tokens: usize) -> anyhow::Result<()> {
+    with_worker_pool(db, |pool| async move {
+        let mut tx = begin_as(&pool, None, "worker").await?;
+        let previous = health(&mut tx).await.ok();
+        let row = session_start_health(tokens, previous.as_ref(), Utc::now());
+        write_health(&mut tx, &row).await.map_err(anyhow::Error::msg)?;
+        tx.commit().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Copy `status.json` into `clob_capture_health`. A missing or unreadable file changes
+/// nothing: the row keeps its last heartbeat and ages into "not running" on its own.
+async fn mirror_v2_health(
+    db: &Arc<ResilientDbPool>,
+    status_file: &std::path::Path,
+    tokens: usize,
+) -> anyhow::Result<()> {
+    let path = status_file.to_path_buf();
+    let status = tokio::task::spawn_blocking(move || capture_v2::status::read(&path))
+        .await
+        .map_err(|err| anyhow::anyhow!(err.to_string()))?
+        .map_err(anyhow::Error::msg)?;
+    with_worker_pool(db, |pool| {
+        let status = status.clone();
+        async move {
+            let mut tx = begin_as(&pool, None, "worker").await?;
+            let previous = health(&mut tx).await.ok();
+            let row = health_from_v2_status(&status, tokens, previous.as_ref(), Utc::now());
+            write_health(&mut tx, &row).await.map_err(anyhow::Error::msg)?;
+            tx.commit().await?;
+            Ok(())
+        }
+    })
+    .await
+}
+
+fn log_shutdown_timing(status_file: &std::path::Path) {
+    if let Ok(status) = capture_v2::status::read(status_file) {
+        if let (Some(requested), Some(stopped)) = (status.stop_requested_ms, status.stopped_ms) {
+            tracing::info!(
+                phase = status.phase.label(),
+                stop_to_stopped_ms = stopped - requested,
+                flush_ms = status.shutdown_flush_ms.unwrap_or(0),
+                "capture v2 recorder shutdown timing"
+            );
+        }
+    }
 }
 
 fn idle_health() -> Health {

@@ -68,6 +68,7 @@ DEPLOY_BIN_FILES=(
   production-remote-cutover.sh
   compose-backend-recovery.sh
   post-deploy-verify.sh
+  verify-capture-supervisor-image.sh
   resolve-image-config-digest.sh
   verify-backend-fleet-digest.sh
   check-production-env.sh

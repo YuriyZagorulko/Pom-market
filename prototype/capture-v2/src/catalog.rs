@@ -100,6 +100,7 @@ pub fn load(root: &Path) -> Result<Vec<Entry>, String> {
 
 /// Append catalog rows for every valid `.seal.json` that is not yet published.
 pub fn reconcile(root: &Path) -> Result<usize, String> {
+    let retired = crate::compact::retired_paths(root);
     let mut known = HashSet::new();
     for entry in load(root)? {
         known.insert(entry.sha256);
@@ -129,6 +130,9 @@ pub fn reconcile(root: &Path) -> Result<usize, String> {
             let Some(rel) = value.get("path").and_then(|v| v.as_str()) else {
                 continue;
             };
+            if retired.contains(rel) {
+                continue;
+            }
             let parquet = root.join(rel);
             if !parquet.is_file() {
                 return Err(format!("sealed parquet is missing: {rel}"));
@@ -365,7 +369,15 @@ fn read_snapshot(root: &Path, query: &Query) -> Result<Loaded, SnapError> {
             .then(left.event_id.cmp(&right.event_id))
     });
     if query.contiguous && !events.is_empty() {
-        let mut seqs: Vec<i64> = events.iter().map(|event| event.ingest_seq).collect();
+        // Retention removes the oldest parts by `wal_seq_end`. Shards interleave, so
+        // a kept part can still hold rows at or below the highest retired sequence
+        // next to rows that went; continuity is checked above that floor.
+        let floor = retention_floor(root);
+        let mut seqs: Vec<i64> = events
+            .iter()
+            .map(|event| event.ingest_seq)
+            .filter(|seq| *seq > floor)
+            .collect();
         seqs.sort();
         seqs.dedup();
         for pair in seqs.windows(2) {
@@ -453,10 +465,23 @@ pub fn describe(root: &Path) -> Result<Summary, String> {
 /// Replace catalog rows for `remove_paths` with `add`. The previous catalog
 /// file remains until the new file has been fsynced and renamed.
 pub fn publish_replacement(root: &Path, remove_paths: &[String], add: &Entry) -> Result<(), String> {
+    rewrite(root, remove_paths, Some(add))
+}
+
+/// Drop the rows for `remove_paths` (retention). Same publication as
+/// `publish_replacement`: one fsynced rename, the previous file stays until then.
+pub fn publish_removal(root: &Path, remove_paths: &[String]) -> Result<(), String> {
+    rewrite(root, remove_paths, None)
+}
+
+fn rewrite(root: &Path, remove_paths: &[String], add: Option<&Entry>) -> Result<(), String> {
+    let remove: HashSet<&str> = remove_paths.iter().map(String::as_str).collect();
     let mut rows = load(root)?;
-    rows.retain(|row| !remove_paths.iter().any(|path| path == &row.path));
-    if rows.iter().all(|row| row.sha256 != add.sha256) {
-        rows.push(add.clone());
+    rows.retain(|row| !remove.contains(row.path.as_str()));
+    if let Some(add) = add {
+        if rows.iter().all(|row| row.sha256 != add.sha256) {
+            rows.push(add.clone());
+        }
     }
     let path = catalog_path(root);
     let tmp = path.with_extension("jsonl.next");
@@ -475,6 +500,70 @@ pub fn publish_replacement(root: &Path, remove_paths: &[String], add: &Entry) ->
             .map_err(|err| err.to_string())?;
     }
     Ok(())
+}
+
+/// The lowest ingest sequence any Parquet part on disk still holds (published,
+/// retired but still readable, or not yet catalogued), as retention last wrote it.
+/// The dedup index retires a generation only when all of its sequences are below
+/// this. `None` until retention has written one.
+pub fn kept_from(root: &Path) -> Option<i64> {
+    kept_from_holder(root).map(|(seq, _)| seq)
+}
+
+/// `retention.kept_from` is `<seq> <part>`: the part that holds that sequence.
+/// Removing any other part cannot raise the minimum, so retention measures the
+/// disk again only when that part is gone; a new part below it lowers it (the
+/// writer, after a seal).
+pub fn kept_from_holder(root: &Path) -> Option<(i64, String)> {
+    let text = fs::read_to_string(root.join("retention.kept_from")).ok()?;
+    let mut fields = text.split_whitespace();
+    let seq = fields.next()?.parse().ok()?;
+    Some((seq, fields.next().unwrap_or("").to_string()))
+}
+
+pub(crate) fn write_kept_from(root: &Path, seq: i64, holder: &str) -> Result<(), String> {
+    let path = root.join("retention.kept_from");
+    let tmp = root.join("retention.kept_from.next");
+    {
+        let mut file = File::create(&tmp).map_err(|err| err.to_string())?;
+        writeln!(file, "{seq} {holder}").map_err(|err| err.to_string())?;
+        file.sync_all().map_err(|err| err.to_string())?;
+    }
+    fs::rename(&tmp, &path).map_err(|err| err.to_string())?;
+    File::open(root)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|err| err.to_string())
+}
+
+fn floor_path(root: &Path) -> PathBuf {
+    root.join("retention.floor")
+}
+
+/// Highest ingest sequence retention has retired (-1 when nothing was). It is
+/// raised before the catalog drops the retired parts, so a reader that loads the
+/// new catalog also sees the floor.
+pub fn retention_floor(root: &Path) -> i64 {
+    fs::read_to_string(floor_path(root))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(-1)
+}
+
+pub(crate) fn raise_retention_floor(root: &Path, seq: i64) -> Result<(), String> {
+    if seq <= retention_floor(root) {
+        return Ok(());
+    }
+    let path = floor_path(root);
+    let tmp = path.with_extension("floor.next");
+    {
+        let mut file = File::create(&tmp).map_err(|err| err.to_string())?;
+        writeln!(file, "{seq}").map_err(|err| err.to_string())?;
+        file.sync_all().map_err(|err| err.to_string())?;
+    }
+    fs::rename(&tmp, &path).map_err(|err| err.to_string())?;
+    File::open(root)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|err| err.to_string())
 }
 
 pub fn load_verified(root: &Path) -> Result<HashMap<String, (String, u64)>, String> {

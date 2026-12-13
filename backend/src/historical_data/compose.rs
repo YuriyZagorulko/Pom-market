@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::capture_supervisor::{
     admin_recording_status, admin_recording_status_label, process_running, recording_phase,
-    RecordingPhase,
+    recording_state_label, RecordingPhase,
 };
 use crate::clob_capture::{
     desired_tokens, health, open_gap_count, settings, supervisor_state, watchlist, Health, Settings,
@@ -178,6 +178,7 @@ pub async fn status_overview(tx: &mut Tx<'_>) -> Result<Value, String> {
         "supervisor_last_error_stage": sup.supervisor_last_error_stage,
         "supervisor_last_reconcile_at": sup.supervisor_last_reconcile_at,
         "recording_phase": phase_str,
+        "recording_state": recording_state_label(&phase),
         "admin_recording_status": admin_status_str,
         "target_token_count": target_token_count,
         "capture_process_running": running,
@@ -225,6 +226,7 @@ fn recording_phase_label(phase: &RecordingPhase) -> &'static str {
         RecordingPhase::Connecting => "connecting",
         RecordingPhase::RecordingActive => "recording_active",
         RecordingPhase::Degraded => "degraded",
+        RecordingPhase::Stopping => "stopping",
         RecordingPhase::Error => "error",
     }
 }

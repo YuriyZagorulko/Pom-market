@@ -5,7 +5,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 
 import { errorText, formatCatalogLoadError } from "./catalog-load-error";
 import { IntegrityPanel } from "./integrity-panel";
-import { canStartRecording, startRecordingLabel } from "./recording-controls";
+import { canStartRecording, recordingStateLabel, startRecordingLabel } from "./recording-controls";
 
 import "./historical-data.css";
 import { MarketThumb } from "./market-thumb";
@@ -99,6 +99,7 @@ type Status = {
   supervisor_last_error_stage?: string | null;
   supervisor_last_reconcile_at?: string | null;
   recording_phase?: string;
+  recording_state?: string;
   recording_active?: boolean;
   target_token_count?: number;
   capture_process_running?: boolean;
@@ -667,6 +668,9 @@ export function HistoricalDataApp({ mode, client }: { mode: "admin" | "user"; cl
               {status.supervisor_operation && status.supervisor_operation !== "idle"
                 ? ` (${status.supervisor_operation})`
                 : ""}
+            </li>
+            <li>
+              <strong>Recording state:</strong> {recordingStateLabel(status)}
             </li>
             <li>
               <strong>Admin status:</strong>{" "}

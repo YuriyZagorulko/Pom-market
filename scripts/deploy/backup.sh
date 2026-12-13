@@ -10,7 +10,9 @@ ENV_FILE="${ENV_FILE:-.env}"
 OUT_DIR="${OUT_DIR:-backups}"
 
 [[ -f "$ENV_FILE" ]] || { echo "backup: missing $ENV_FILE" >&2; exit 1; }
-mkdir -p "$OUT_DIR"
+# A dump holds every row of the database: a new output directory is owner-only and the
+# dump file is 0600. An existing directory keeps its mode (no recursive chmod).
+[[ -d "$OUT_DIR" ]] || (umask 077 && mkdir -p "$OUT_DIR")
 
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 out="$OUT_DIR/pommarket-${stamp}.dump"
@@ -20,6 +22,7 @@ docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" exec -T postgres \
 
 docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" cp \
   "postgres:/tmp/pommarket-${stamp}.dump" "$out"
+chmod 600 "$out"
 
 docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" exec -T postgres \
   rm -f "/tmp/pommarket-${stamp}.dump"

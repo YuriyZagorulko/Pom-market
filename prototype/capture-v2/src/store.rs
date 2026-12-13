@@ -105,6 +105,22 @@ pub struct Config {
     pub dedup_max_ids: usize,
     /// Test hook. The seal thread takes this lock before each receive.
     pub sealer_gate: Option<Arc<Mutex<()>>>,
+    /// Background compaction window. `0` leaves background compaction off;
+    /// `compact_open` and `compact_directory` still work.
+    pub compact_window_secs: u64,
+    pub compact_grace_secs: u64,
+    /// How often the compaction thread plans a cycle.
+    pub compact_interval_ms: u64,
+    pub compact_target_bytes: u64,
+    pub compact_max_files: usize,
+    pub compact_max_rows: u64,
+    /// Replaced sources are deleted this long after the catalog stops naming them.
+    pub compact_retire_delay_secs: u64,
+    /// Operator variables that could not be applied (see `with_compaction_vars`).
+    pub compact_env_warnings: Vec<String>,
+    /// Storage budget for published parts. When set, the maintenance thread retires
+    /// the oldest catalogued parts while the store is above it (`compact::retain_within`).
+    pub retention_max_bytes: Option<u64>,
 }
 
 impl Config {
@@ -131,11 +147,21 @@ impl Config {
             unsealed_max_bytes: 64 * 1024 * 1024,
             wal_max_bytes: 64 * 1024 * 1024,
             dedup_max_ids: 32_000_000,
+            compact_window_secs: 0,
+            compact_grace_secs: 60,
+            compact_interval_ms: 60_000,
+            compact_target_bytes: 64 * 1024 * 1024,
+            compact_max_files: 4_096,
+            compact_max_rows: 25_000,
+            compact_retire_delay_secs: 0,
+            compact_env_warnings: Vec::new(),
+            retention_max_bytes: None,
         }
     }
 
-    /// Initial production target from the measured writer study.
-    /// Async seal is on. Part age is 6 hours. Target size is 128 MiB.
+    /// Production recorder settings. Async seal is on: a shard part closes after
+    /// 5 s, 2048 rows or 8 MiB, whichever comes first (`max_age_us` applies only to
+    /// the synchronous path). Background compaction is on.
     pub fn production(root: impl Into<PathBuf>) -> Self {
         let mut cfg = Self::new(root);
         cfg.shards = 4;
@@ -149,7 +175,85 @@ impl Config {
         cfg.seal_max_age_ms = 5_000;
         cfg.unsealed_max_bytes = 16 * 1024 * 1024;
         cfg.wal_max_bytes = 32 * 1024 * 1024;
+        // Live seals close every 5 s per shard, so a day is tens of thousands of
+        // small parts. The compaction thread merges each closed 15-minute window,
+        // then each closed day, off the ingest thread.
+        cfg.compact_window_secs = 900;
+        cfg.compact_grace_secs = 60;
+        cfg.compact_interval_ms = 60_000;
+        cfg.compact_target_bytes = 64 * 1024 * 1024;
+        cfg.compact_max_files = 4_096;
+        // ~170 MiB peak per batch at the measured ~7 KiB of decoded row; a part of
+        // 25k production rows is about 8 MB on disk.
+        cfg.compact_max_rows = 25_000;
+        // A replay that loaded the catalog before a merge reads the old parts; one
+        // hour is well past a full read of the compacted store.
+        cfg.compact_retire_delay_secs = 3_600;
         cfg
+    }
+
+    /// Operator overrides for background compaction, read once at open:
+    /// `CAPTURE_V2_COMPACT=off` turns it off; `CAPTURE_V2_COMPACT_WINDOW_SECS`,
+    /// `CAPTURE_V2_COMPACT_INTERVAL_SECS`, `CAPTURE_V2_COMPACT_TARGET_MIB` and
+    /// `CAPTURE_V2_COMPACT_MAX_ROWS` tune it.
+    pub fn with_compaction_env(self) -> Self {
+        self.with_compaction_vars(|name| std::env::var(name).ok())
+    }
+
+    /// `with_compaction_env` over any variable source. A value that cannot be
+    /// read keeps the default and is listed in `compact_env_warnings`, which the
+    /// recorder publishes in `status.json`: a typo never stops recording and is
+    /// never silent.
+    pub fn with_compaction_vars(mut self, var: impl Fn(&str) -> Option<String>) -> Self {
+        let mut warn = |text: String| self.compact_env_warnings.push(text);
+        let mut off = false;
+        if let Some(raw) = var("CAPTURE_V2_COMPACT") {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "off" | "0" | "false" | "no" | "disabled" => off = true,
+                "" | "on" | "1" | "true" | "yes" | "enabled" => {}
+                _ => warn(format!("CAPTURE_V2_COMPACT={raw:?} is not on/off; compaction keeps its default")),
+            }
+        }
+        let mut number = |name: &str, range: std::ops::RangeInclusive<u64>| -> Option<u64> {
+            let raw = var(name)?;
+            if raw.trim().is_empty() {
+                return None;
+            }
+            match raw.trim().parse::<u64>() {
+                Ok(v) if range.contains(&v) => Some(v),
+                _ => {
+                    warn(format!(
+                        "{name}={raw:?} is outside {}..={}; the default is kept",
+                        range.start(),
+                        range.end()
+                    ));
+                    None
+                }
+            }
+        };
+        let window = number("CAPTURE_V2_COMPACT_WINDOW_SECS", 60..=86_400);
+        let interval = number("CAPTURE_V2_COMPACT_INTERVAL_SECS", 1..=86_400);
+        let target = number("CAPTURE_V2_COMPACT_TARGET_MIB", 1..=1_024);
+        let rows = number("CAPTURE_V2_COMPACT_MAX_ROWS", 1_000..=1_000_000);
+        if off {
+            self.compact_window_secs = 0;
+            return self;
+        }
+        if self.compact_window_secs > 0 {
+            if let Some(secs) = window {
+                self.compact_window_secs = secs;
+            }
+            if let Some(secs) = interval {
+                self.compact_interval_ms = secs * 1000;
+            }
+            if let Some(mib) = target {
+                self.compact_target_bytes = mib * 1024 * 1024;
+            }
+            if let Some(rows) = rows {
+                self.compact_max_rows = rows;
+            }
+        }
+        self
     }
 }
 
@@ -185,6 +289,15 @@ pub struct StoreStats {
     pub dedup_fsyncs: u64,
     #[serde(default)]
     pub dedup_pending: u64,
+    /// Dedup generations rebuilt from parts at open (damaged or missing file).
+    #[serde(default)]
+    pub dedup_rebuilt_gens: u64,
+    /// Dedup generations retired after retention removed all their events.
+    #[serde(default)]
+    pub dedup_retired_gens: u64,
+    /// Ids read back from seals written before their dedup batch was durable.
+    #[serde(default)]
+    pub dedup_restored_ids: u64,
     #[serde(default)]
     pub unsealed_bytes: u64,
     #[serde(default)]
@@ -231,6 +344,11 @@ struct Shard {
     buffer: Vec<CaptureEvent>,
     open: Option<OpenPart>,
     next_part: u64,
+    /// Highest ingest sequence routed to this shard.
+    last_pushed: i64,
+    /// A lower bound of the sequences of this shard not yet in a published seal
+    /// (`None`: every row is sealed). The dedup index keeps their generations.
+    unsealed_low: Option<i64>,
 }
 
 pub struct Store {
@@ -263,6 +381,15 @@ pub struct Store {
     /// Compaction reserves from this cursor before it writes.
     parts: Arc<Mutex<PartCursor>>,
     catalog_failures: u32,
+    dedup_retire_checked_ms: i64,
+    /// Held for every catalog append and for a compaction catalog replacement.
+    catalog_lock: Arc<Mutex<()>>,
+    /// Held by one compaction batch at a time, and by retention, so a compaction
+    /// journal never races another compactor or a delete.
+    maintenance: Arc<Mutex<()>>,
+    compactor: Option<JoinHandle<()>>,
+    stop_compactor: Arc<AtomicBool>,
+    compact_stats: Arc<Mutex<crate::compact::Stats>>,
 }
 
 /// Monotonic part numbers for one capture directory.
@@ -426,6 +553,8 @@ impl Store {
                     buffer: Vec::new(),
                     open: None,
                     next_part: 1,
+                    last_pushed: -1,
+                    unsealed_low: None,
                 })
                 .collect(),
             books: BookRegistry::default(),
@@ -450,18 +579,34 @@ impl Store {
             published: HashSet::new(),
             parts: Arc::new(Mutex::new(PartCursor::new(part_root, shard_slots))),
             catalog_failures: 0,
+            dedup_retire_checked_ms: 0,
+            catalog_lock: Arc::new(Mutex::new(())),
+            maintenance: Arc::new(Mutex::new(())),
+            compactor: None,
+            stop_compactor: Arc::new(AtomicBool::new(false)),
+            compact_stats: Arc::new(Mutex::new(crate::compact::Stats::default())),
         };
-        store
-            .ids
-            .load_committed_ids(&store.cfg.root.join("committed.ids"))
-            .map_err(|err| Error::Io(err.to_string()))?;
+        // Settle an unfinished compaction first. WAL recovery below seals rows into
+        // new parts; it must not take the part number a `planned` journal reserved,
+        // and reconcile must not catalogue a half-done output next to its sources.
+        let retire_at = (store.cfg.compact_retire_delay_secs > 0).then(|| system_now_us() / 1000);
+        crate::compact::resume_at_open(&store.cfg.root, retire_at).map_err(Error::Io)?;
+        crate::compact::sweep_retired(
+            &store.cfg.root,
+            (store.cfg.compact_retire_delay_secs as i64).saturating_mul(1000),
+            system_now_us() / 1000,
+        )
+        .map_err(Error::Io)?;
         store.recover()?;
         store.bootstrap_parts()?;
         crate::catalog::reconcile(&store.cfg.root).map_err(Error::Io)?;
+        store.rebuild_dedup()?;
+        store.retire_dedup(true)?;
         if let Ok(entries) = crate::catalog::load(&store.cfg.root) {
             store.published = entries.into_iter().map(|entry| entry.sha256).collect();
         }
         store.start_sealer()?;
+        store.start_compactor()?;
         Ok(store)
     }
 
@@ -506,6 +651,30 @@ impl Store {
         crate::compact::run(root).map_err(map_compact_error)
     }
 
+    /// One scheduled compaction cycle on a directory no writer holds (operator tool
+    /// and benchmarks). The directory lock is held for the call.
+    pub fn compact_directory_scheduled(
+        root: &Path,
+        schedule: &crate::compact::Schedule,
+        now_us: i64,
+    ) -> Result<(crate::compact::Report, crate::compact::Stats)> {
+        let _lock = DirLock::acquire(root)?;
+        let lock = Mutex::new(());
+        let stop = AtomicBool::new(false);
+        let mut stats = crate::compact::Stats::default();
+        let report = crate::compact::run_scheduled(
+            root,
+            schedule,
+            now_us,
+            |shard, minimum| reserve_persisted(root, shard, minimum),
+            &lock,
+            &stop,
+            &mut stats,
+        )
+        .map_err(map_compact_error)?;
+        Ok((report, stats))
+    }
+
     /// Compact seals this open store has already published. Catalog appends
     /// happen on this thread, so the call does not take a second directory lock
     /// and does not race another writer. A seal the sealer has not handed back
@@ -513,11 +682,81 @@ impl Store {
     pub fn compact_open(&mut self) -> Result<crate::compact::Report> {
         self.poll_notes()?;
         let parts = Arc::clone(&self.parts);
-        crate::compact::run_allocating(&self.cfg.root, &crate::compact::Options::default(), move |shard, minimum| {
-            let mut cursor = lock_parts(&parts);
-            cursor.reserve(shard, minimum).map_err(|err| err.to_string())
-        })
+        let maintenance = Arc::clone(&self.maintenance);
+        let _busy = maintenance.lock().unwrap_or_else(|err| err.into_inner());
+        crate::compact::run_allocating_locked(
+            &self.cfg.root,
+            &crate::compact::Options::default(),
+            move |shard, minimum| {
+                let mut cursor = lock_parts(&parts);
+                cursor.reserve(shard, minimum).map_err(|err| err.to_string())
+            },
+            Some(&self.catalog_lock),
+        )
         .map_err(map_compact_error)
+    }
+
+    /// Background compaction counters (a copy).
+    pub fn compaction_stats(&self) -> crate::compact::Stats {
+        lock_any(&self.compact_stats).clone()
+    }
+
+    /// Run `work` while no compaction batch is in progress. Retention uses this,
+    /// so it never deletes a part a batch is reading.
+    pub fn with_maintenance<T>(&self, work: impl FnOnce() -> T) -> T {
+        let _busy = lock_any(&self.maintenance);
+        work()
+    }
+
+    fn start_compactor(&mut self) -> Result<()> {
+        let mut stats = lock_any(&self.compact_stats);
+        stats.enabled = self.cfg.compact_window_secs > 0;
+        stats.window_secs = self.cfg.compact_window_secs;
+        stats.target_bytes = self.cfg.compact_target_bytes;
+        stats.config_warnings = self.cfg.compact_env_warnings.clone();
+        stats.retention_max_bytes = self.cfg.retention_max_bytes.unwrap_or(0);
+        drop(stats);
+        let compaction = self.cfg.compact_window_secs > 0;
+        if (!compaction && self.cfg.retention_max_bytes.is_none()) || self.compactor.is_some() {
+            return Ok(());
+        }
+        let retention = self.cfg.retention_max_bytes;
+        let schedule = crate::compact::Schedule {
+            window_secs: self.cfg.compact_window_secs,
+            grace_secs: self.cfg.compact_grace_secs,
+            target_bytes: self.cfg.compact_target_bytes,
+            max_files: self.cfg.compact_max_files,
+            max_rows: self.cfg.compact_max_rows,
+            retire_delay_secs: self.cfg.compact_retire_delay_secs,
+        };
+        let root = self.cfg.root.clone();
+        let interval = Duration::from_millis(self.cfg.compact_interval_ms.max(100));
+        let parts = Arc::clone(&self.parts);
+        let catalog_lock = Arc::clone(&self.catalog_lock);
+        let maintenance = Arc::clone(&self.maintenance);
+        let stop = Arc::clone(&self.stop_compactor);
+        let stats = Arc::clone(&self.compact_stats);
+        let handle = thread::Builder::new()
+            .name("capture-v2-maintenance".into())
+            // Parquet encode and decode use deep frames; the default 2 MiB spawn
+            // stack overflowed in a nested test of the same path.
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                lower_thread_priority();
+                serve_compaction(
+                    root, compaction, schedule, retention, interval, parts, catalog_lock, maintenance, stop, stats,
+                );
+            })
+            .map_err(|err| Error::Io(format!("compaction thread: {err}")))?;
+        self.compactor = Some(handle);
+        Ok(())
+    }
+
+    fn stop_compactor(&mut self) {
+        self.stop_compactor.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.compactor.take() {
+            let _ = handle.join();
+        }
     }
 
     /// Fail the next `count` catalog appends. The parquet and seal are still
@@ -563,8 +802,9 @@ impl Store {
         self.stats.wal_bytes_written = self.wal.bytes_written;
         self.stats.wal_fsyncs = self.wal.fsyncs;
         self.ids
-            .insert_unsealed(&event.event_id)
+            .insert_unsealed(&event.event_id, seq, now)
             .map_err(|err| Error::Io(err.to_string()))?;
+        self.note_pushed(shard, seq);
         self.ids
             .flush_if_due()
             .map_err(|err| Error::Io(err.to_string()))?;
@@ -605,6 +845,7 @@ impl Store {
     }
 
     pub fn shutdown(mut self) -> Result<StoreStats> {
+        self.stop_compactor();
         if self.cfg.async_seal {
             let n = self.shards.len();
             for shard in 0..n {
@@ -747,18 +988,13 @@ impl Store {
 
     fn record_async_seal(&mut self, seal: Seal) -> Result<()> {
         let path = self.cfg.root.join(&seal.path);
-        let ids = read_event_ids(&path)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.cfg.root.join("committed.ids"))?;
-        for id in &ids {
-            writeln!(file, "{id}")?;
+        let rows = crate::replay::ids_and_seqs(&path).map_err(Error::Io)?;
+        for (id, _) in &rows {
             self.ids
                 .mark_sealed(id)
                 .map_err(|err| Error::Io(err.to_string()))?;
         }
-        file.sync_all()?;
+        self.lower_kept_from(rows.iter().map(|(_, seq)| *seq).min(), &seal.path)?;
         self.ids.flush().map_err(|err| Error::Io(err.to_string()))?;
         self.publish_catalog(&seal)?;
         self.note_sealed(seal.shard, seal.wal_seq_end);
@@ -779,6 +1015,21 @@ impl Store {
         Ok(())
     }
 
+    /// A new part can hold sequences below `retention.kept_from` (rows that were
+    /// still unsealed when retention last measured the disk, or WAL rows sealed by
+    /// recovery). Lowered under the catalog lock, which retention holds while it
+    /// writes the value, so neither write hides the other.
+    fn lower_kept_from(&self, low: Option<i64>, part: &str) -> Result<()> {
+        let Some(low) = low else { return Ok(()) };
+        let _catalog = lock_any(&self.catalog_lock);
+        match crate::catalog::kept_from(&self.cfg.root) {
+            Some(kept) if kept > low => {
+                crate::catalog::write_kept_from(&self.cfg.root, low, part).map_err(Error::Io)
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn publish_catalog(&mut self, seal: &Seal) -> Result<()> {
         if self.catalog_failures > 0 {
             self.catalog_failures -= 1;
@@ -790,6 +1041,7 @@ impl Store {
         if self.published.contains(&seal.sha256) {
             return Ok(());
         }
+        let _catalog = lock_any(&self.catalog_lock);
         crate::catalog::append_new(
             &self.cfg.root,
             &crate::catalog::Entry {
@@ -857,6 +1109,83 @@ impl Store {
         if seq > *slot {
             *slot = seq;
         }
+        if let Some(state) = self.shards.get_mut(shard as usize) {
+            if state.unsealed_low.is_some() {
+                state.unsealed_low = (state.last_pushed > seq).then(|| seq.saturating_add(1));
+            }
+        }
+    }
+
+    fn note_pushed(&mut self, shard: u32, seq: i64) {
+        if let Some(state) = self.shards.get_mut(shard as usize) {
+            state.last_pushed = state.last_pushed.max(seq);
+            state.unsealed_low.get_or_insert(seq);
+        }
+    }
+
+    /// Rebuild dedup generations whose file was missing or damaged, from the ids
+    /// of every part on disk (published, retired-but-readable or orphan) whose
+    /// sequences fall in the generation's range.
+    fn rebuild_dedup(&mut self) -> Result<()> {
+        let ranges = self.ids.rebuild_ranges();
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        let mut found: Vec<Vec<String>> = vec![Vec::new(); ranges.len()];
+        for path in walk_public(&self.cfg.root)? {
+            if !path.to_string_lossy().ends_with(".parquet") {
+                continue;
+            }
+            for (id, seq) in crate::replay::ids_and_seqs(&path).map_err(Error::Io)? {
+                if let Some(slot) = ranges.iter().position(|(_, first, end)| seq >= *first && seq < *end) {
+                    found[slot].push(id);
+                }
+            }
+        }
+        for ((day, _, _), ids) in ranges.iter().zip(found) {
+            self.ids
+                .rebuild(*day, &ids)
+                .map_err(|err| Error::Io(err.to_string()))?;
+        }
+        self.stats.dedup_rebuilt_gens += ranges.len() as u64;
+        Ok(())
+    }
+
+    /// Drop dedup generations no event can come back from: every sequence of the
+    /// generation is below `retention.kept_from` (the lowest sequence of any part
+    /// on disk, written by retention) and below every unsealed row. Runs at open
+    /// and then at most once a minute from the checkpoint.
+    fn retire_dedup(&mut self, force: bool) -> Result<()> {
+        let now_ms = system_now_us() / 1000;
+        if !force && now_ms - self.dedup_retire_checked_ms < 60_000 {
+            return Ok(());
+        }
+        self.dedup_retire_checked_ms = now_ms;
+        let Some(kept_from) = crate::catalog::kept_from(&self.cfg.root) else {
+            return Ok(());
+        };
+        let unsealed = self
+            .shards
+            .iter()
+            .filter_map(|shard| shard.unsealed_low)
+            .min()
+            .unwrap_or(i64::MAX);
+        let retired = self
+            .ids
+            .retire_below(kept_from.min(unsealed))
+            .map_err(|err| Error::Io(err.to_string()))?;
+        self.stats.dedup_retired_gens += retired as u64;
+        Ok(())
+    }
+
+    /// Dedup index counters (generations, memory, lookups).
+    pub fn dedup_stats(&self) -> crate::dedup::DedupStats {
+        self.ids.stats()
+    }
+
+    /// Dedup generations, oldest first: (day, first_seq, end_seq, frozen).
+    pub fn dedup_generations(&self) -> Vec<(u32, i64, i64, bool)> {
+        self.ids.generations()
     }
 
     fn clock(&mut self) -> i64 {
@@ -1054,12 +1383,13 @@ impl Store {
         crate::catalog::crash_point("before_seal_meta");
         write_seal(&self.cfg.root, &seal)?;
         crate::catalog::crash_point("after_seal_meta_sync");
-        let ids = self.append_ids_for_file(&seal)?;
-        for id in &ids {
+        let rows = crate::replay::ids_and_seqs(&self.cfg.root.join(&seal.path)).map_err(Error::Io)?;
+        for (id, _) in &rows {
             self.ids
                 .mark_sealed(id)
                 .map_err(|err| Error::Io(err.to_string()))?;
         }
+        self.lower_kept_from(rows.iter().map(|(_, seq)| *seq).min(), &seal.path)?;
         self.ids.flush().map_err(|err| Error::Io(err.to_string()))?;
         self.publish_catalog(&seal)?;
         crate::catalog::crash_point("before_watermark");
@@ -1087,31 +1417,16 @@ impl Store {
         Ok(())
     }
 
-    fn append_ids_for_file(&mut self, seal: &Seal) -> Result<Vec<String>> {
-        let path = self.cfg.root.join(&seal.path);
-        let ids = read_event_ids(&path)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.cfg.root.join("committed.ids"))?;
-        for id in &ids {
-            writeln!(file, "{id}")?;
-        }
-        file.sync_all()?;
-        if let Some(parent) = self.cfg.root.parent() {
-            let _ = fsync_dir(parent);
-        }
-        let _ = fsync_dir(&self.cfg.root);
-        Ok(ids)
-    }
-
     fn persist_checkpoint(&mut self) -> Result<()> {
         let book_path = self.cfg.root.join("book-checkpoint.json");
         let body = serde_json::to_vec(&self.books).map_err(|err| Error::Io(err.to_string()))?;
         atomic_write(&book_path, &body)?;
+        // Every id accepted so far is durable before `wal.ckpt` names a sequence:
+        // open re-reads only the ids of seals that end above it.
+        self.ids.flush().map_err(|err| Error::Io(err.to_string()))?;
         let ckpt = format!("{}\n", self.committed_seq);
         atomic_write(&self.cfg.root.join("wal.ckpt"), ckpt.as_bytes())?;
-        self.ids.flush().map_err(|err| Error::Io(err.to_string()))?;
+        self.retire_dedup(false)?;
         self.wal.compact(&self.sealed_through)?;
         self.stats.wal_bytes_written = self.wal.bytes_written;
         Ok(())
@@ -1144,11 +1459,12 @@ impl Store {
                 .map_err(|err| Error::Io(err.to_string()))?
             {
                 self.ids
-                    .insert_unsealed(&event.event_id)
+                    .insert_unsealed(&event.event_id, event.ingest_seq, event.timestamp_ingested_us)
                     .map_err(|err| Error::Io(err.to_string()))?;
             }
             let key = shard_key(event.token_id.as_deref(), &event.event_id);
             let shard = shard_of(&key, self.cfg.shards);
+            self.note_pushed(shard, event.ingest_seq);
             self.books.observe(&mut event.clone());
             self.shards[shard as usize].buffer.push(event);
             self.stats.recovered_events += 1;
@@ -1229,6 +1545,19 @@ impl Store {
         // reason to skip the hash: a same-length overwrite keeps `seal.bytes`
         // and would otherwise be accepted.
         let mut verified_out = crate::catalog::VerifiedWriter::open(&self.cfg.root).map_err(Error::Io)?;
+        // A seal can be written before the dedup batch holding its ids reached
+        // disk (the async sealer runs ahead of the writer's batch). Every id with
+        // a sequence at or below `wal.ckpt` was flushed first (`persist_checkpoint`);
+        // the ids of a seal ending above it are read back into the index. A store
+        // that has just moved `committed.ids` in already has every sealed id.
+        let dedup_durable = if self.ids.stats().legacy_ids_migrated > 0 {
+            i64::MAX
+        } else {
+            fs::read_to_string(self.cfg.root.join("wal.ckpt"))
+                .ok()
+                .and_then(|text| text.trim().parse::<i64>().ok())
+                .unwrap_or(-1)
+        };
         for entry in walk(&root)? {
             if entry.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
@@ -1256,6 +1585,17 @@ impl Store {
                 return Err(Error::Io(format!("seal mismatch {}", seal.path)));
             }
             verified_out.remember(&seal.path, &sha, bytes);
+            if seal.wal_seq_end > dedup_durable {
+                for (id, seq) in crate::replay::ids_and_seqs(&parquet).map_err(Error::Io)? {
+                    if self
+                        .ids
+                        .ensure_sealed(&id, seq, system_now_us())
+                        .map_err(|err| Error::Io(err.to_string()))?
+                    {
+                        self.stats.dedup_restored_ids += 1;
+                    }
+                }
+            }
             self.committed_seq = self.committed_seq.max(seal.wal_seq_end);
             self.note_sealed(seal.shard, seal.wal_seq_end);
             let shard = &mut self.shards[seal.shard as usize];
@@ -1278,6 +1618,8 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
+        // The compactor must be gone before the directory lock is released.
+        self.stop_compactor();
         if let Some(stop) = &self.stop_seal {
             stop.store(true, Ordering::Relaxed);
         }
@@ -1285,6 +1627,125 @@ impl Drop for Store {
         if let Some(handle) = self.seal_thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+fn lock_any<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// Nice 10 for the calling thread only. Linux applies `setpriority` to a thread id,
+/// and the default I/O scheduler class follows the nice value.
+fn lower_thread_priority() {
+    extern "C" {
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        fn gettid() -> i32;
+    }
+    unsafe {
+        let tid = gettid();
+        if tid > 0 {
+            let _ = setpriority(0, tid as u32, 10);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+fn serve_compaction(
+    root: PathBuf,
+    compaction: bool,
+    schedule: crate::compact::Schedule,
+    retention: Option<u64>,
+    interval: Duration,
+    parts: Arc<Mutex<PartCursor>>,
+    catalog_lock: Arc<Mutex<()>>,
+    maintenance: Arc<Mutex<()>>,
+    stop: Arc<AtomicBool>,
+    stats: Arc<Mutex<crate::compact::Stats>>,
+) {
+    let mut next = Instant::now() + interval.min(Duration::from_secs(5));
+    loop {
+        while Instant::now() < next {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100).min(next.saturating_duration_since(Instant::now())));
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let started = Instant::now();
+        let mut snapshot = lock_any(&stats).clone();
+        let result = if compaction {
+            let _busy = lock_any(&maintenance);
+            Some(crate::compact::run_scheduled(
+                &root,
+                &schedule,
+                system_now_us(),
+                |shard, minimum| lock_parts(&parts).reserve(shard, minimum).map_err(|err| err.to_string()),
+                &catalog_lock,
+                &stop,
+                &mut snapshot,
+            ))
+        } else {
+            None
+        };
+        let kept = retention.filter(|_| !stop.load(Ordering::Relaxed)).map(|max_bytes| {
+            let _busy = lock_any(&maintenance);
+            crate::compact::retain_within(
+                &root,
+                max_bytes,
+                crate::service::replay_in_progress(&root),
+                &catalog_lock,
+                (schedule.retire_delay_secs as i64).saturating_mul(1000),
+                system_now_us() / 1000,
+            )
+        });
+        let elapsed = started.elapsed().as_millis() as u64;
+        {
+            let mut shared = lock_any(&stats);
+            match &kept {
+                Some(Ok(pass)) => {
+                    shared.retention_runs += 1;
+                    shared.retention_used_bytes = pass.used_bytes;
+                    shared.retention_retired_parts += pass.retired_parts as u64;
+                    shared.retention_retired_bytes += pass.retired_bytes;
+                    shared.retention_blocked_by_replay = pass.blocked_by_replay;
+                }
+                Some(Err(err)) => {
+                    shared.retention_runs += 1;
+                    shared.retention_errors += 1;
+                    shared.retention_last_error = err.clone();
+                }
+                None => {}
+            }
+            shared.catalog_files = snapshot.catalog_files;
+            shared.small_files = snapshot.small_files;
+            shared.eligible_files = snapshot.eligible_files;
+            shared.retired_pending = snapshot.retired_pending;
+            shared.retired_deleted = snapshot.retired_deleted
+                + kept.as_ref().and_then(|pass| pass.as_ref().ok()).map_or(0, |pass| pass.swept as u64);
+            shared.cycles += 1;
+            shared.last_cycle_ms = elapsed;
+            shared.max_cycle_ms = shared.max_cycle_ms.max(elapsed);
+            shared.busy_ms_total = shared.busy_ms_total.saturating_add(elapsed);
+            shared.last_cycle_at_ms = Some(system_now_us() / 1000);
+            match result {
+                None => {}
+                Some(Ok(report)) => {
+                    shared.batches += report.batches as u64;
+                    shared.sources += report.sources as u64;
+                    shared.outputs += report.output_files as u64;
+                    shared.rows += report.rows;
+                    shared.abandoned += report.abandoned as u64;
+                }
+                Some(Err(err)) => {
+                    shared.errors += 1;
+                    shared.last_error = err.to_string();
+                }
+            }
+        }
+        next = Instant::now() + interval;
     }
 }
 
@@ -1979,7 +2440,7 @@ fn path_rel(root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn date_of(received_us: i64) -> String {
+pub(crate) fn date_of(received_us: i64) -> String {
     let (y, m, d) = ymd(received_us.div_euclid(1_000_000));
     format!("{y:04}-{m:02}-{d:02}")
 }
@@ -2052,6 +2513,7 @@ fn walk(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+#[cfg(test)]
 fn read_event_ids(path: &Path) -> Result<Vec<String>> {
     crate::replay::event_ids(path).map_err(|err| Error::Io(err))
 }
@@ -2651,6 +3113,9 @@ mod tests {
         let mut config = cfg(&dir);
         config.row_group_rows = 1;
         config.target_bytes = 1;
+        // The id stays in the dedup batch: only the seal path can make it durable.
+        config.dedup_batch_max = 1_000;
+        config.dedup_batch_age_us = 3_600_000_000;
         let mut store = Store::open(config).unwrap();
         store.set_now_us(1_700_000_000_000_000);
         store
@@ -2698,7 +3163,11 @@ mod tests {
                 "{point} did not crash: {}",
                 String::from_utf8_lossy(&status.stdout)
             );
-            let store = Store::open(cfg(&dir)).unwrap();
+            let mut store = Store::open(cfg(&dir)).unwrap();
+            // The event is stored; the same id delivered again is a duplicate.
+            store.set_now_us(1_700_000_100_000_000);
+            let again = store.push(sample("kept", "yes", "gap", 1_700_000_100_000_000));
+            assert!(matches!(again, Err(Error::Duplicate(_))), "{point}: the id was accepted again: {again:?}");
             let stats = store.shutdown().unwrap();
             assert_eq!(sealed_ids(&dir), vec!["kept".to_string()], "{point}");
             assert!(stats.sealed_rows >= 1, "{point}");
@@ -2894,6 +3363,99 @@ mod tests {
         )
         .unwrap();
         std::process::exit(0);
+    }
+
+    fn unsealed_days_config(dir: &Path) -> Config {
+        let mut config = cfg(dir);
+        config.target_bytes = 1 << 30;
+        config.max_age_us = i64::MAX / 4;
+        config.max_buffered_rows = 10_000;
+        config
+    }
+
+    const DAY_US: i64 = 86_400_000_000;
+
+    #[test]
+    fn a_missing_or_corrupt_generation_is_rebuilt_from_the_parts_at_open() {
+        let dir = std::env::temp_dir().join(format!("capv2-genrebuild-{}", uuid_ish()));
+        let _ = fs::remove_dir_all(&dir);
+        let start = 1_700_006_400_000_000;
+        {
+            let mut store = Store::open(cfg(&dir)).unwrap();
+            for day in 0..9i64 {
+                for n in 0..15i64 {
+                    let at = start + day * DAY_US + n;
+                    store.set_now_us(at);
+                    store.push(sample(&format!("r{day}-{n}"), &format!("t{}", n % 4), "gap", at)).unwrap();
+                }
+            }
+            assert_eq!(store.dedup_generations().iter().filter(|gen| gen.3).count(), 2);
+            store.shutdown().unwrap();
+        }
+        let dedup = dir.join("dedup");
+        let day0 = crate::dedup::day_name(crate::dedup::day_of(start));
+        let day5 = crate::dedup::day_name(crate::dedup::day_of(start + 5 * DAY_US));
+        fs::remove_file(dedup.join(format!("gen-{day0}.frozen"))).unwrap();
+        let log = dedup.join(format!("gen-{day5}.log"));
+        let text = fs::read_to_string(&log).unwrap();
+        fs::write(&log, text.replacen("r5-0", "rX-0", 1)).unwrap();
+        let mut store = Store::open(cfg(&dir)).unwrap();
+        assert_eq!(store.stats().dedup_rebuilt_gens, 2);
+        store.set_now_us(start + 9 * DAY_US);
+        for day in 0..9i64 {
+            for n in 0..15i64 {
+                let again = store.push(sample(&format!("r{day}-{n}"), "yes", "gap", start + 9 * DAY_US));
+                assert!(matches!(again, Err(Error::Duplicate(_))), "r{day}-{n} accepted again: {again:?}");
+            }
+        }
+        store.shutdown().unwrap();
+        let reopened = Store::open(cfg(&dir)).unwrap();
+        assert_eq!(reopened.stats().dedup_rebuilt_gens, 0, "the rebuild did not stick");
+        reopened.shutdown().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Child: 20 events that stay unsealed (WAL only), a `retention.kept_from`
+    /// measured while they were unsealed (above all of them), then an abrupt exit.
+    #[test]
+    fn unsealed_rows_child_exit() {
+        let Ok(root) = std::env::var("CAPTURE_V2_UNSEALED_ROOT") else {
+            return;
+        };
+        let dir = PathBuf::from(root);
+        let mut store = Store::open(unsealed_days_config(&dir)).unwrap();
+        for n in 0..20i64 {
+            let at = 1_700_006_400_000_000 + n;
+            store.set_now_us(at);
+            store.push(sample(&format!("u-{n}"), &format!("t{}", n % 4), "gap", at)).unwrap();
+        }
+        store.sync_durable().unwrap();
+        crate::catalog::write_kept_from(&dir, 1_000_000, "capture_v2/gone.parquet").unwrap();
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn rows_sealed_by_recovery_lower_a_stale_kept_from() {
+        let dir = std::env::temp_dir().join(format!("capv2-unsealed-{}", uuid_ish()));
+        let _ = fs::remove_dir_all(&dir);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "store::tests::unsealed_rows_child_exit", "--test-threads=1"])
+            .env("CAPTURE_V2_UNSEALED_ROOT", &dir)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+        let mut store = Store::open(unsealed_days_config(&dir)).unwrap();
+        // Recovery sealed the WAL rows and lowered kept_from to the oldest of them:
+        // a generation holding them can no longer look retirable.
+        assert_eq!(crate::catalog::kept_from(&dir), Some(0));
+        assert_eq!(store.stats().recovered_events, 20);
+        store.set_now_us(1_700_006_400_000_000 + 9 * DAY_US);
+        for n in 0..20i64 {
+            let again = store.push(sample(&format!("u-{n}"), "yes", "gap", 1_700_006_400_000_000 + 9 * DAY_US));
+            assert!(matches!(again, Err(Error::Duplicate(_))), "u-{n} accepted again: {again:?}");
+        }
+        store.shutdown().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

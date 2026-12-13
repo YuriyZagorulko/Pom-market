@@ -13,6 +13,7 @@ mod retention;
 mod segment_lock;
 mod store;
 mod v2_tokens;
+mod v2_health;
 
 pub use archive::{
     accept_archived_page, archive_rtds_frame, commit_confirmed_range, next_confirmed_range,
@@ -32,6 +33,7 @@ pub use recovery::{
     manifest_path, reconcile_capture, unrecoverable_outage, RecoveryGap, RecoveryReport,
     SegmentManifest,
 };
+pub use v2_health::{health_from_v2_status, session_start_health, v2_connection_status};
 pub use v2_tokens::{load_capture_v2_tokens, subscription_should_restart, TokenLoad};
 pub use store::{
     add_watch, close_open_gaps, close_session, desired_tokens, finish_supervisor_operation, gaps,

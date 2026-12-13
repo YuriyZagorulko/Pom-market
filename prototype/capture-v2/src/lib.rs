@@ -19,6 +19,7 @@ pub mod normalize;
 pub mod replay;
 pub mod retention;
 pub mod service;
+pub mod status;
 pub mod store;
 pub mod trades;
 

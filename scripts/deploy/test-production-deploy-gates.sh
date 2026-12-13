@@ -214,6 +214,15 @@ bash "$DEPLOY/check-production-env.sh" "$WORK/env-ok" "$WORK/sup-env" >"$WORK/en
 bash "$DEPLOY/check-production-env.sh" "$WORK/env-no-token" >>"$WORK/env-out" 2>&1 || true
 if grep -q "WARN MISMATCH CAPTURE_SUPERVISOR_TOKEN" "$WORK/env-out"; then pass "env: supervisor token mismatch reported"; else fail_test "env: supervisor token mismatch not reported"; fi
 if grep -qF "$SECRET_MARKER" "$WORK/env-out"; then fail_test "env: checker printed a value"; else pass "env: checker never prints values"; fi
+printf 'CAPTURE_SUPERVISOR_TOKEN=%s\nCAPTURE_SUPERVISOR_BIND=0.0.0.0:9471\n' "$SECRET_MARKER" >"$WORK/sup-env-wild"
+printf 'CAPTURE_SUPERVISOR_TOKEN=%s\nCAPTURE_SUPERVISOR_BIND=127.0.0.1:9471,172.17.0.1:9471\n' "$SECRET_MARKER" >"$WORK/sup-env-narrow"
+bash "$DEPLOY/check-production-env.sh" "$WORK/env-ok" "$WORK/sup-env-wild" >"$WORK/env-wild" 2>&1 || true
+bash "$DEPLOY/check-production-env.sh" "$WORK/env-ok" "$WORK/sup-env-narrow" >"$WORK/env-narrow" 2>&1 || true
+if grep -q "WARN CAPTURE_SUPERVISOR_BIND" "$WORK/env-wild" && ! grep -q "WARN CAPTURE_SUPERVISOR_BIND" "$WORK/env-narrow"; then
+  pass "env: wildcard supervisor bind warned, loopback + bridge list accepted"
+else
+  fail_test "env: supervisor bind warning wrong"
+fi
 
 # ---------------------------------------------------------------- D. compose has no backend build
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
@@ -438,6 +447,12 @@ if any("@sha256:" not in l for l in pulls):
     raise SystemExit("pulled by tag")
 PY
 grep -q "^POM_BACKEND_IMAGE=" "$d/root/.env" && pass "cutover: release merged into .env after preflight" || fail_test "cutover: .env not merged"
+snap_dir="$(compgen -G "$d/snap/*/pommarket.dump" | head -n1 | xargs -r dirname)"
+if [[ -n "$snap_dir" && "$(stat -c %a "$snap_dir")" == 700 && "$(stat -c %a "$snap_dir/pommarket.dump")" == 600 ]]; then
+  pass "cutover: snapshot directory 0700 and database dump 0600"
+else
+  fail_test "cutover: snapshot/dump modes wrong (${snap_dir:-no dump})"
+fi
 
 # F2: explicit capture release recreates capture and verifies its digest.
 run_cutover capture RECREATE_CAPTURE=1
@@ -647,6 +662,61 @@ if [[ "$rc" != 0 ]] && grep -q "not a published release" "$d/out" && ! grep -qE 
   pass "cutover: release without a registry manifest digest refused"
 else
   fail_test "cutover: unpublished release not refused"; show_out unpublished
+fi
+
+# ---------------------------------------------------------------- capture supervisor image check
+# verify-capture-supervisor-image.sh: token on stdin only; config or manifest digest accepted.
+CS="$WORK/capture-status"
+mkdir -p "$CS/bin"
+CS_TOKEN="TEST-ONLY-SUPERVISOR-TOKEN-91c2"
+cat >"$CS/bin/fake-curl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$CS_LOG.argv"
+cat >>"$CS_LOG.stdin"
+cat "$CS_BODY"
+EOF
+chmod +x "$CS/bin/fake-curl"
+capture_check() {
+  local running="$1" verify="$2" mismatch="${3:-false}"
+  printf '{"backend_image":{"running_container_image":%s,"digest_mismatch":%s}}\n' "$running" "$mismatch" >"$CS/body.json"
+  : >"$CS/log.argv"; : >"$CS/log.stdin"
+  env -i PATH="/usr/local/bin:/usr/bin:/bin" CS_LOG="$CS/log" CS_BODY="$CS/body.json" CURL_BIN="$CS/bin/fake-curl" \
+    CAPTURE_SUPERVISOR_URL="http://127.0.0.1:9471" CAPTURE_SUPERVISOR_TOKEN="$CS_TOKEN" \
+    EXPECTED_CAPTURE_DIGEST="$CONFIG" EXPECTED_CAPTURE_MANIFEST="$MANIFEST_DIGEST" VERIFY_CAPTURE_DIGEST="$verify" \
+    bash "$DEPLOY/verify-capture-supervisor-image.sh"
+}
+expect_ok "capture image: config digest accepted" capture_check "\"$CONFIG\"" 1
+if grep -qF "$CS_TOKEN" "$CS/log.argv"; then fail_test "capture image: supervisor token in curl argv"; else pass "capture image: supervisor token not in curl argv"; fi
+grep -qF "header = \"Authorization: Bearer $CS_TOKEN\"" "$CS/log.stdin" && grep -q -- "--config -" "$CS/log.argv" \
+  && pass "capture image: bearer header passed on curl stdin" || fail_test "capture image: bearer header not on stdin"
+expect_ok "capture image: registry manifest digest accepted (containerd image store)" capture_check "\"$MANIFEST_DIGEST\"" 1 true
+expect_fail "capture image: another release refused" capture_check "\"$OTHER_CONFIG\"" 1
+expect_ok "capture image: not demanded when capture was not recreated" capture_check "\"$OTHER_CONFIG\"" 0
+expect_ok "capture image: no container is not a mismatch" capture_check null 1
+expect_fail "capture image: supervisor mismatch without a container refused" capture_check null 1 true
+if grep -rqE --exclude='test-*.sh' 'Authorization: Bearer \$\{?[A-Z_]*TOKEN' "$DEPLOY" "$ROOT"/scripts/*.sh 2>/dev/null; then
+  fail_test "scripts: a bearer token is expanded into a command argument"
+else
+  pass "scripts: no bearer token expanded into command arguments"
+fi
+
+# ---------------------------------------------------------------- backup.sh modes
+BK="$WORK/backup-modes"
+mkdir -p "$BK/bin" "$BK/root/scripts/deploy"
+cp "$DEPLOY/backup.sh" "$BK/root/scripts/deploy/backup.sh"
+touch "$BK/root/.env"
+cat >"$BK/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+if [[ " $* " == *" cp "* ]]; then dest="${!#}"; echo dump >"$dest"; fi
+exit 0
+EOF
+chmod +x "$BK/bin/docker"
+(cd "$BK/root" && env -i PATH="$BK/bin:/usr/bin:/bin" OUT_DIR="$BK/root/backups" bash scripts/deploy/backup.sh) >"$BK/out" 2>&1 || true
+bk_file="$(compgen -G "$BK/root/backups/pommarket-*.dump" | head -n1 || true)"
+if [[ -n "$bk_file" && "$(stat -c %a "$BK/root/backups")" == 700 && "$(stat -c %a "$bk_file")" == 600 ]]; then
+  pass "backup.sh: new backup directory 0700 and dump 0600"
+else
+  fail_test "backup.sh: modes wrong"; sed 's/^/    /' "$BK/out" >&2
 fi
 
 if (( failures > 0 )); then

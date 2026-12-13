@@ -87,6 +87,12 @@ if sup_path:
             print("check-production-env: WARN MISMATCH CAPTURE_SUPERVISOR_TOKEN (api env vs this supervisor env file)")
         elif api:
             print("check-production-env: match CAPTURE_SUPERVISOR_TOKEN (api env vs supervisor env)")
+        # CAPTURE_SUPERVISOR_BIND is not a secret: its value may be inspected (never printed).
+        bind = parse(sup_path).get("CAPTURE_SUPERVISOR_BIND", "")
+        wild = [b.strip() for b in bind.split(",") if b.strip().startswith(("0.0.0.0:", "[::]:", ":"))]
+        if wild:
+            print("check-production-env: WARN CAPTURE_SUPERVISOR_BIND listens on every interface; "
+                  "prefer 127.0.0.1:9471 plus the docker bridge gateway address (comma-separated list)")
 
 if bad:
     print(f"check-production-env: FAIL {bad} problem(s) in {env_path}")

@@ -1,4 +1,6 @@
-//! Storage budget. A path listed as protected is never selected for deletion.
+//! Storage budget types and a path-ordered planner kept for its tests.
+//! The recorder's retention is `compact::retain_within`: it orders parts by ingest
+//! sequence and retires a part from the catalog before its seal and parquet go.
 
 use std::path::PathBuf;
 
@@ -48,33 +50,6 @@ pub fn plan(files: &[StoredFile], budget: &Budget, free_bytes: u64) -> Pressure 
         free_below_floor: free_bytes < budget.min_free_bytes,
         delete,
     }
-}
-
-/// Delete only sealed files selected by [`plan`]. A path must already be in
-/// `files` and must not be protected. WAL, catalog, and cursor files are not
-/// in that set, so this cannot remove them.
-pub fn apply(files: &[StoredFile], pressure: &Pressure) -> Result<usize, String> {
-    let mut removed = 0;
-    for path in &pressure.delete {
-        let allowed = files.iter().any(|file| {
-            file.path == *path && file.sealed && !file.protected
-        });
-        if !allowed {
-            return Err(format!(
-                "retention refused {}",
-                path.display()
-            ));
-        }
-        if path.is_file() {
-            fs_remove(path)?;
-            removed += 1;
-        }
-    }
-    Ok(removed)
-}
-
-fn fs_remove(path: &std::path::Path) -> Result<(), String> {
-    std::fs::remove_file(path).map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
@@ -136,10 +111,5 @@ mod tests {
         assert_eq!(pressure.delete.len(), 1);
         assert!(pressure.delete[0].ends_with("date=2026-01-02/shard=00/part-000001.parquet"));
         assert!(pressure.used_bytes == 170);
-        let forged = Pressure {
-            delete: vec![files[0].path.clone()],
-            ..pressure
-        };
-        assert!(apply(&files, &forged).is_err());
     }
 }

@@ -24,7 +24,13 @@ export CAPTURE_DEV_MODE=1
 export CAPTURE_REPO_ROOT="$ROOT"
 export CAPTURE_COMPOSE_FILE=docker-compose.capture.dev.yml
 export CAPTURE_HDD_CHECK_SCRIPT="$ROOT/scripts/clob-capture-hdd-check-dev.sh"
-export CAPTURE_SUPERVISOR_BIND="${CAPTURE_SUPERVISOR_BIND:-0.0.0.0:9471}"
+# Loopback for host tools plus the docker bridge gateway, which the API container reaches as
+# host.docker.internal. Not 0.0.0.0: that also exposes the supervisor on the LAN.
+if [[ -z "${CAPTURE_SUPERVISOR_BIND:-}" ]]; then
+  bridge_ip="$(ip -4 -o addr show docker0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)"
+  CAPTURE_SUPERVISOR_BIND="127.0.0.1:9471${bridge_ip:+,${bridge_ip}:9471}"
+fi
+export CAPTURE_SUPERVISOR_BIND
 
 # Supervisor runs on the host; replace Docker service hostname with localhost.
 port="${POSTGRES_PORT:-5440}"

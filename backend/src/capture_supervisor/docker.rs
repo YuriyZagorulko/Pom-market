@@ -176,8 +176,17 @@ pub fn resolve_pom_backend_image(cfg: &DockerConfig) -> Result<String, String> {
     })
 }
 
+/// Release identity of the capture image. The repo `.env` (`--env-file`) is read first on
+/// every call: the cutover rewrites it, while the supervisor's process environment is
+/// fixed when systemd started it and goes stale after a deploy. Before this order a
+/// long-running supervisor passed the previous release's `POM_BACKEND_IMAGE` to compose
+/// (the process variable overrides `--env-file` interpolation) and compared the running
+/// container with the previous release's digest.
 fn lookup_backend_image(cfg: &DockerConfig) -> Option<String> {
-    let from_process = match &cfg.backend_image_env {
+    if let Some(value) = env_assignment(&cfg.env_file, "POM_BACKEND_IMAGE") {
+        return Some(value);
+    }
+    match &cfg.backend_image_env {
         Some(value) => {
             let trimmed = value.trim();
             if trimmed.is_empty() {
@@ -190,11 +199,84 @@ fn lookup_backend_image(cfg: &DockerConfig) -> Option<String> {
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty()),
-    };
-    if from_process.is_some() {
-        return from_process;
     }
-    env_assignment(&cfg.env_file, "POM_BACKEND_IMAGE")
+}
+
+/// Where a value of the expected release identity came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpectedImage {
+    /// OCI image config digest (`docker image inspect --format '{{.Id}}'` on the classic
+    /// image store).
+    pub config_digest: Option<String>,
+    /// Registry manifest digest. With the containerd image store, `docker inspect` of a
+    /// container reports this one as `.Image`.
+    pub manifest_digest: Option<String>,
+    /// `env_file` or `process_env`.
+    pub source: &'static str,
+}
+
+fn process_var(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// The release the capture container should run, read fresh from the repo `.env` and only
+/// then from the process environment.
+pub fn expected_backend_identity(cfg: &DockerConfig) -> ExpectedImage {
+    let file_config = env_assignment(&cfg.env_file, "POM_BACKEND_IMAGE_CONFIG_DIGEST")
+        .or_else(|| env_assignment(&cfg.env_file, "POM_BACKEND_IMAGE_DIGEST"));
+    let file_manifest = env_assignment(&cfg.env_file, "POM_REGISTRY_MANIFEST_DIGEST");
+    if file_config.is_some() || file_manifest.is_some() {
+        return ExpectedImage {
+            config_digest: file_config,
+            manifest_digest: file_manifest,
+            source: "env_file",
+        };
+    }
+    ExpectedImage {
+        config_digest: process_var("POM_BACKEND_IMAGE_CONFIG_DIGEST")
+            .or_else(|| process_var("POM_BACKEND_IMAGE_DIGEST")),
+        manifest_digest: process_var("POM_REGISTRY_MANIFEST_DIGEST"),
+        source: "process_env",
+    }
+}
+
+/// Result of comparing the running capture image with the expected release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageMatch {
+    /// `config_digest` or `manifest_digest` when the running image is the release.
+    pub matched_by: Option<&'static str>,
+    /// True only when both sides are known and the running image is neither digest.
+    pub mismatch: bool,
+}
+
+/// A running image is the release when it equals either of its two digests. The two
+/// digests are never treated as each other: each is compared with its own value.
+pub fn match_running_image(expected: &ExpectedImage, running: Option<&str>) -> ImageMatch {
+    let Some(running) = running.map(str::trim).filter(|value| !value.is_empty()) else {
+        return ImageMatch {
+            matched_by: None,
+            mismatch: false,
+        };
+    };
+    if expected.config_digest.as_deref() == Some(running) {
+        return ImageMatch {
+            matched_by: Some("config_digest"),
+            mismatch: false,
+        };
+    }
+    if expected.manifest_digest.as_deref() == Some(running) {
+        return ImageMatch {
+            matched_by: Some("manifest_digest"),
+            mismatch: false,
+        };
+    }
+    ImageMatch {
+        matched_by: None,
+        mismatch: expected.config_digest.is_some() || expected.manifest_digest.is_some(),
+    }
 }
 
 fn env_assignment(path: &Path, key: &str) -> Option<String> {
@@ -403,6 +485,98 @@ exit 0
             "{calls}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn identity_cfg(dir: &Path, process_image: &str) -> DockerConfig {
+        DockerConfig {
+            bin: "docker".into(),
+            project: "pom-market-capture".into(),
+            compose_file: dir.join("docker-compose.capture.yml"),
+            stop_timeout: 25,
+            project_directory: dir.to_path_buf(),
+            env_file: dir.join(".env"),
+            backend_image_env: Some(process_image.into()),
+        }
+    }
+
+    #[test]
+    fn the_repo_env_file_wins_over_a_stale_process_image() {
+        let dir = std::env::temp_dir().join(format!("cap-dock-fresh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".env"), "POM_BACKEND_IMAGE=pom-market-backend:new\n").unwrap();
+        let cfg = identity_cfg(&dir, "pom-market-backend:old");
+        assert_eq!(
+            lookup_backend_image(&cfg).as_deref(),
+            Some("pom-market-backend:new")
+        );
+        fs::write(dir.join(".env"), "LOG_FORMAT=json\n").unwrap();
+        assert_eq!(
+            lookup_backend_image(&cfg).as_deref(),
+            Some("pom-market-backend:old"),
+            "without the key in the file the process value still applies"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expected_identity_is_read_from_the_env_file_on_every_call() {
+        let dir = std::env::temp_dir().join(format!("cap-dock-ident-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = identity_cfg(&dir, "");
+        let config = format!("sha256:{}", "a".repeat(64));
+        let manifest = format!("sha256:{}", "b".repeat(64));
+        fs::write(
+            dir.join(".env"),
+            format!("POM_BACKEND_IMAGE_CONFIG_DIGEST={config}\nPOM_REGISTRY_MANIFEST_DIGEST={manifest}\n"),
+        )
+        .unwrap();
+        let first = expected_backend_identity(&cfg);
+        assert_eq!(first.source, "env_file");
+        assert_eq!(first.config_digest.as_deref(), Some(config.as_str()));
+        assert_eq!(first.manifest_digest.as_deref(), Some(manifest.as_str()));
+        let next = format!("sha256:{}", "c".repeat(64));
+        fs::write(dir.join(".env"), format!("POM_BACKEND_IMAGE_DIGEST={next}\n")).unwrap();
+        let second = expected_backend_identity(&cfg);
+        assert_eq!(second.config_digest.as_deref(), Some(next.as_str()));
+        assert_eq!(second.manifest_digest, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn running_image_matches_config_or_manifest_digest_and_nothing_else() {
+        let config = format!("sha256:{}", "a".repeat(64));
+        let manifest = format!("sha256:{}", "b".repeat(64));
+        let other = format!("sha256:{}", "c".repeat(64));
+        let expected = ExpectedImage {
+            config_digest: Some(config.clone()),
+            manifest_digest: Some(manifest.clone()),
+            source: "env_file",
+        };
+        let classic = match_running_image(&expected, Some(&config));
+        assert_eq!(classic.matched_by, Some("config_digest"));
+        assert!(!classic.mismatch);
+        let containerd = match_running_image(&expected, Some(&manifest));
+        assert_eq!(containerd.matched_by, Some("manifest_digest"));
+        assert!(!containerd.mismatch);
+        let stale = match_running_image(&expected, Some(&other));
+        assert_eq!(stale.matched_by, None);
+        assert!(stale.mismatch, "a previous release must still be reported");
+        let no_container = match_running_image(&expected, None);
+        assert!(!no_container.mismatch);
+        let config_only = ExpectedImage {
+            config_digest: Some(config.clone()),
+            manifest_digest: None,
+            source: "process_env",
+        };
+        assert!(match_running_image(&config_only, Some(&manifest)).mismatch);
+        let unknown = ExpectedImage {
+            config_digest: None,
+            manifest_digest: None,
+            source: "process_env",
+        };
+        assert!(!match_running_image(&unknown, Some(&other)).mismatch);
     }
 
     #[test]

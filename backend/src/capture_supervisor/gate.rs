@@ -15,8 +15,13 @@ pub enum RecordingPhase {
     Connecting,
     RecordingActive,
     Degraded,
+    Stopping,
     Error,
 }
+
+/// A live recorder that has not seen a market frame for this long is degraded, not active:
+/// a socket can stay open while the venue sends nothing.
+pub const EVENT_STALE_SECS: i64 = 120;
 
 pub fn recording_phase(
     health: &Health,
@@ -28,8 +33,15 @@ pub fn recording_phase(
     if !process_running {
         return RecordingPhase::Stopped;
     }
-    if matches!(conn, "stopped" | "idle" | "offline") {
+    if matches!(conn, "stopped" | "idle" | "offline" | "starting") {
         return RecordingPhase::Starting;
+    }
+    // Written by the Capture V2 mirror (`status.json` → `clob_capture_health`).
+    if conn == "stopping" {
+        return RecordingPhase::Stopping;
+    }
+    if conn == "error" {
+        return RecordingPhase::Error;
     }
     let heartbeat_fresh = health
         .last_heartbeat_at
@@ -63,7 +75,27 @@ pub fn recording_phase(
     if target_token_count == 0 {
         return RecordingPhase::Starting;
     }
+    let events_stale = health
+        .last_event_at
+        .map(|at| Utc::now().signed_duration_since(at) > chrono::Duration::seconds(EVENT_STALE_SECS))
+        .unwrap_or(false);
+    if events_stale {
+        return RecordingPhase::Degraded;
+    }
     RecordingPhase::RecordingActive
+}
+
+/// The six operator states shown in the UI: Starting, Running, Stopping, Stopped, Error,
+/// Degraded. `Connecting` is still coming up, so it counts as starting.
+pub fn recording_state_label(phase: &RecordingPhase) -> &'static str {
+    match phase {
+        RecordingPhase::Stopped => "stopped",
+        RecordingPhase::Starting | RecordingPhase::Connecting => "starting",
+        RecordingPhase::RecordingActive => "running",
+        RecordingPhase::Degraded => "degraded",
+        RecordingPhase::Stopping => "stopping",
+        RecordingPhase::Error => "error",
+    }
 }
 
 /// Admin-facing status strings (API + UI).
@@ -80,6 +112,7 @@ pub enum AdminRecordingStatus {
     Stopped,
     Starting,
     Connecting,
+    Stopping,
 }
 
 pub fn admin_recording_status(
@@ -114,6 +147,7 @@ pub fn admin_recording_status(
         RecordingPhase::Degraded => AdminRecordingStatus::RecordingDegraded,
         RecordingPhase::Error => AdminRecordingStatus::RecordingFailed,
         RecordingPhase::Stopped => AdminRecordingStatus::Stopped,
+        RecordingPhase::Stopping => AdminRecordingStatus::Stopping,
         RecordingPhase::Starting => AdminRecordingStatus::Starting,
         RecordingPhase::Connecting => {
             if supervisor_last_error.is_some() {
@@ -137,6 +171,7 @@ pub fn admin_recording_status_label(status: &AdminRecordingStatus) -> &'static s
         AdminRecordingStatus::Stopped => "stopped",
         AdminRecordingStatus::Starting => "starting",
         AdminRecordingStatus::Connecting => "connecting",
+        AdminRecordingStatus::Stopping => "stopping",
     }
 }
 

@@ -152,8 +152,14 @@ if [[ "$got_head" != "$EXPECTED_GIT_SHA_FULL" ]]; then
 fi
 echo "production-remote-cutover: deploy root commit ${EXPECTED_GIT_SHA_FULL}"
 
-SNAP="${POM_DEPLOY_SNAPSHOT_DIR:-$HOME/pom-deploy-snapshots}/$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p "$SNAP"
+SNAP_ROOT="${POM_DEPLOY_SNAPSHOT_DIR:-$HOME/pom-deploy-snapshots}"
+SNAP="${SNAP_ROOT}/$(date -u +%Y%m%dT%H%M%SZ)"
+# A snapshot holds a full database dump and the release env: owner-only. Only the new
+# directory is restricted (a missing root is created 0700 as well); existing snapshot
+# directories and the rest of the disk are not touched. No process-wide umask: the deploy
+# root checkout keeps its normal modes.
+[[ -d "$SNAP_ROOT" ]] || mkdir -p -m 700 "$SNAP_ROOT"
+mkdir -m 700 "$SNAP"
 {
   echo "cutover_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "git_sha=${POM_GIT_SHA_FULL:-}"
@@ -442,6 +448,7 @@ fi
 backup_postgres() {
   docker exec "$PG_CONTAINER" pg_dump -U pommarket -d pommarket -Fc --no-owner -f /tmp/pommarket-cutover.dump
   docker cp "$PG_CONTAINER:/tmp/pommarket-cutover.dump" "$SNAP/pommarket.dump"
+  chmod 600 "$SNAP/pommarket.dump"
   docker exec "$PG_CONTAINER" rm -f /tmp/pommarket-cutover.dump
   docker run --rm -v "$SNAP:/backup:ro" postgres:16-alpine pg_restore -l /backup/pommarket.dump >/dev/null
   echo "production-remote-cutover: postgres backup $SNAP/pommarket.dump"

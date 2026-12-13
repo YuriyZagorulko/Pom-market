@@ -104,7 +104,7 @@ pub async fn start_recording(
                 )
             }
         }
-        RecordingPhase::Stopped | RecordingPhase::Error => {
+        RecordingPhase::Stopped | RecordingPhase::Stopping | RecordingPhase::Error => {
             if !desired_changed && process_up {
                 (
                     "recording_started",

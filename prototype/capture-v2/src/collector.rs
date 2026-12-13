@@ -173,14 +173,35 @@ impl CollectLimit {
     }
 }
 
+/// The blocking socket read wakes at least this often, so a stop request is seen within
+/// this interval even when the venue sends nothing. `CollectLimit::read_timeout` stays the
+/// idle limit after which the connection counts as dead.
+pub const STOP_POLL: Duration = Duration::from_millis(500);
+
 pub fn run<F>(
     url: &str,
     tokens: &[String],
     limit: &CollectLimit,
-    mut on_event: F,
+    on_event: F,
 ) -> Result<Health, String>
 where
     F: FnMut(CaptureEvent),
+{
+    run_with_tick(url, tokens, limit, on_event, |_| {})
+}
+
+/// Like [`run`], with `on_tick` called after every socket wake-up (a frame, a PONG, or an
+/// idle [`STOP_POLL`] interval). The recorder uses it for its heartbeat.
+pub fn run_with_tick<F, T>(
+    url: &str,
+    tokens: &[String],
+    limit: &CollectLimit,
+    mut on_event: F,
+    mut on_tick: T,
+) -> Result<Health, String>
+where
+    F: FnMut(CaptureEvent),
+    T: FnMut(&Health),
 {
     if tokens.is_empty() {
         return Err("no tokens to subscribe".into());
@@ -201,7 +222,7 @@ where
     };
     let mut attempt = 0u32;
     while !limit.stop.load(Ordering::Relaxed) && health.messages < limit.max_messages {
-        match connect_and_read(url, &mut session, limit, &mut health, &mut on_event) {
+        match connect_and_read(url, &mut session, limit, &mut health, &mut on_event, &mut on_tick) {
             Ok(done) if done => break,
             Ok(_) => {
                 attempt = 0;
@@ -228,9 +249,8 @@ where
                 let backoff = limit
                     .backoff_floor
                     .saturating_mul(1u32 << shift);
-                if !backoff.is_zero() {
-                    thread::sleep(backoff);
-                }
+                on_tick(&health);
+                sleep_unless_stopped(backoff, &limit.stop);
             }
             Err(err) => return Err(err),
         }
@@ -252,24 +272,44 @@ fn socket_failure(err: &str) -> bool {
         || err.contains("url error")
 }
 
-fn connect_and_read<F>(
+/// Sleep for `total`, waking every [`STOP_POLL`] to honour a stop request.
+fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) {
+    let deadline = Instant::now() + total;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        thread::sleep((deadline - now).min(STOP_POLL));
+    }
+}
+
+fn connect_and_read<F, T>(
     url: &str,
     session: &mut Session,
     limit: &CollectLimit,
     health: &mut Health,
     on_event: &mut F,
+    on_tick: &mut T,
 ) -> Result<bool, String>
 where
     F: FnMut(CaptureEvent),
+    T: FnMut(&Health),
 {
     let (mut socket, _) = connect(url).map_err(|err| err.to_string())?;
     health.connected = true;
-    set_timeout(&mut socket, limit.read_timeout)?;
+    // Wake up often enough to see a stop request; idleness is measured separately.
+    set_timeout(&mut socket, limit.read_timeout.min(STOP_POLL))?;
     socket
         .send(Message::Text(subscribe_message(&session.tokens).into()))
         .map_err(|err| err.to_string())?;
     let mut last_ping = Instant::now();
+    let mut last_frame = Instant::now();
     let had_books = !session.books_this_connection.is_empty();
+    on_tick(health);
     loop {
         if limit.stop.load(Ordering::Relaxed) || health.messages >= limit.max_messages {
             return Ok(true);
@@ -281,11 +321,20 @@ where
             last_ping = Instant::now();
         }
         let message = match socket.read() {
-            Ok(message) => message,
+            Ok(message) => {
+                last_frame = Instant::now();
+                message
+            }
             Err(tungstenite::Error::Io(err))
                 if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
             {
-                return Err("timed out".into());
+                // No complete frame yet. tungstenite keeps a partial frame buffered and the
+                // next read continues it. The connection is dead only after `read_timeout`.
+                if last_frame.elapsed() >= limit.read_timeout {
+                    return Err("timed out".into());
+                }
+                on_tick(health);
+                continue;
             }
             Err(err) => return Err(format!("connection closed: {err}")),
         };
@@ -314,6 +363,7 @@ where
         for row in rows {
             on_event(row);
         }
+        on_tick(health);
     }
 }
 

@@ -74,6 +74,72 @@ pub fn event_ids(path: &Path) -> Result<Vec<String>, String> {
     Ok(ids)
 }
 
+/// `(event_id, ingest_seq)` of every row, reading only those two columns.
+pub fn ids_and_seqs(path: &Path) -> Result<Vec<(String, i64)>, String> {
+    let file = File::open(path).map_err(|err| err.to_string())?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|err| err.to_string())?;
+    let leaves: Vec<usize> = builder
+        .parquet_schema()
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(|(_, col)| col.name() == "event_id" || col.name() == "ingest_seq")
+        .map(|(index, _)| index)
+        .collect();
+    let mask = parquet::arrow::ProjectionMask::leaves(builder.parquet_schema(), leaves);
+    let reader = builder.with_projection(mask).build().map_err(|err| err.to_string())?;
+    let mut out = Vec::new();
+    for batch in reader {
+        let batch = batch.map_err(|err| err.to_string())?;
+        let ids = batch
+            .column_by_name("event_id")
+            .ok_or_else(|| "event_id missing".to_string())?;
+        let seqs = batch
+            .column_by_name("ingest_seq")
+            .ok_or_else(|| "ingest_seq missing".to_string())?;
+        for row in 0..batch.num_rows() {
+            let seq = i64_at(seqs.as_ref(), row).ok_or_else(|| "ingest_seq null".to_string())?;
+            out.push((utf8(ids.as_ref(), row).unwrap_or_default(), seq));
+        }
+    }
+    Ok(out)
+}
+
+/// Lowest `ingest_seq` in a part: the column statistics of the footer when every
+/// row group has them, else the column itself.
+pub fn min_ingest_seq(path: &Path) -> Result<Option<i64>, String> {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    use parquet::file::statistics::Statistics;
+    let file = File::open(path).map_err(|err| err.to_string())?;
+    let reader = SerializedFileReader::new(file).map_err(|err| err.to_string())?;
+    let meta = reader.metadata();
+    let column = meta
+        .file_metadata()
+        .schema_descr()
+        .columns()
+        .iter()
+        .position(|col| col.name() == "ingest_seq")
+        .ok_or_else(|| "ingest_seq missing".to_string())?;
+    let mut low: Option<i64> = None;
+    let mut complete = true;
+    for group in meta.row_groups() {
+        if group.num_rows() == 0 {
+            continue;
+        }
+        match group.column(column).statistics() {
+            Some(Statistics::Int64(stats)) if stats.min_opt().is_some() => {
+                let min = *stats.min_opt().unwrap();
+                low = Some(low.map_or(min, |low| low.min(min)));
+            }
+            _ => complete = false,
+        }
+    }
+    if complete {
+        return Ok(low);
+    }
+    Ok(ids_and_seqs(path)?.into_iter().map(|(_, seq)| seq).min())
+}
+
 pub fn reconstruct(events: &[CaptureEvent], token_id: &str) -> crate::book::TokenBook {
     let mut books = BookRegistry::default();
     let mut ordered = events.to_vec();

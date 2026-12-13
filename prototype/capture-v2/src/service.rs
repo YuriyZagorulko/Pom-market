@@ -12,10 +12,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::collector::{self, CollectLimit};
-use crate::retention::{self, Budget, StoredFile};
+use crate::status::{Phase, RecorderStatus, HEARTBEAT_EVERY_MS};
 use crate::store::{Config, Store};
 
 pub const MARKER_NAME: &str = ".pommarket_hdd_mounted";
@@ -74,67 +74,114 @@ fn transient_socket(err: &str) -> bool {
         || err == "eof"
 }
 
-struct StatusNote<'a> {
-    phase: &'a str,
-    detail: &'a str,
-    subscriptions: usize,
-    reconnects: u64,
-    last_event_id: &'a str,
-    last_message_ms: Option<i64>,
-    durable_seq: i64,
-    wal_outstanding_bytes: u64,
-    dedup_pending: u64,
-    retention_removed: u64,
+/// Owns `status.json` for one recorder process. Every write is a full atomic replace.
+///
+/// The storage size needs a directory walk (tens of thousands of sealed parts on the HDD),
+/// so it is refreshed at most every [`STORAGE_REFRESH`] and never on the stop path.
+struct StatusWriter {
+    root: PathBuf,
+    status: RecorderStatus,
+    last_write: Option<Instant>,
+    storage_checked: Option<Instant>,
 }
 
-fn status_note<'a>(
-    phase: &'a str,
-    detail: &'a str,
-    stats: &'a crate::store::StoreStats,
-    last_event_id: &'a str,
-    durable_seq: i64,
-    reconnects: u64,
-    retention_removed: u64,
-    subscriptions: usize,
-    last_message_ms: Option<i64>,
-) -> StatusNote<'a> {
-    StatusNote {
-        phase,
-        detail,
-        subscriptions,
-        reconnects,
-        last_event_id,
-        last_message_ms,
-        durable_seq,
-        wal_outstanding_bytes: stats.wal_outstanding_bytes,
-        dedup_pending: stats.dedup_pending,
-        retention_removed,
+const STORAGE_REFRESH: Duration = Duration::from_secs(60);
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn utc_day(ms: i64) -> String {
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm), no clock crate.
+    let days = ms.div_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+impl StatusWriter {
+    fn new(root: &Path, subscriptions: usize, batch: u32) -> Self {
+        let started = now_ms();
+        Self {
+            root: root.to_path_buf(),
+            status: RecorderStatus::new(std::process::id(), started, subscriptions, batch),
+            last_write: None,
+            storage_checked: None,
+        }
     }
-}
 
-fn write_status(root: &Path, note: &StatusNote<'_>) {
-    let free = crate::compact::live_free_bytes(root).unwrap_or(0);
-    let used = directory_bytes(root);
-    let replay = replay_in_progress(root);
-    let body = format!(
-        "{{\"phase\":{phase:?},\"detail\":{detail:?},\"batch\":{batch},\"backoff_shift_cap\":5,\"subscriptions\":{subs},\"reconnects\":{reconnects},\"last_event_id\":{last:?},\"last_message_ms\":{last_ms},\"last_durable_seq\":{seq},\"wal_outstanding_bytes\":{wal},\"dedup_pending\":{dedup},\"free_bytes\":{free},\"storage_bytes\":{used},\"retention_removed\":{removed},\"replay_active\":{replay}}}\n",
-        phase = note.phase,
-        detail = note.detail,
-        batch = RECONNECT_BATCH,
-        subs = note.subscriptions,
-        reconnects = note.reconnects,
-        last = note.last_event_id,
-        last_ms = note
-            .last_message_ms
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| "null".into()),
-        seq = note.durable_seq,
-        wal = note.wal_outstanding_bytes,
-        dedup = note.dedup_pending,
-        removed = note.retention_removed,
-        replay = replay,
-    );
-    let _ = crate::store::write_status(&root.join("status.json"), body.as_bytes());
+    fn sync_store(&mut self, stats: &crate::store::StoreStats) {
+        self.status.wal_outstanding_bytes = stats.wal_outstanding_bytes;
+        self.status.dedup_pending = stats.dedup_pending;
+    }
+
+    /// Compaction and retention counters from the store's maintenance thread.
+    fn sync_maintenance(&mut self, stats: crate::compact::Stats, dedup: crate::dedup::DedupStats) {
+        self.status.retention_removed = stats.retention_retired_parts;
+        self.status.compaction = stats;
+        self.status.dedup = dedup;
+    }
+
+    fn record_event(&mut self, received_ms: i64, event_id: String) {
+        let day = utc_day(received_ms);
+        if self.status.events_day != day {
+            self.status.events_day = day;
+            self.status.events_today = 0;
+        }
+        self.status.events_today = self.status.events_today.saturating_add(1);
+        self.status.events_total = self.status.events_total.saturating_add(1);
+        self.status.last_event_id = event_id;
+    }
+
+    /// Write now, with the given phase.
+    fn set(&mut self, phase: Phase, detail: impl Into<String>) {
+        self.status.phase = phase;
+        self.status.detail = detail.into();
+        self.write(false);
+    }
+
+    fn heartbeat_due(&self) -> bool {
+        self.last_write
+            .map(|at| at.elapsed() >= Duration::from_millis(HEARTBEAT_EVERY_MS as u64))
+            .unwrap_or(true)
+    }
+
+    /// Write if the heartbeat interval has passed.
+    fn heartbeat(&mut self) {
+        if self.heartbeat_due() {
+            self.write(false);
+        }
+    }
+
+    fn write(&mut self, measure_storage: bool) {
+        let refresh = measure_storage
+            || self
+                .storage_checked
+                .map(|at| at.elapsed() >= STORAGE_REFRESH)
+                .unwrap_or(true);
+        if refresh && !matches!(self.status.phase, Phase::Stopping) {
+            self.status.storage_bytes = directory_bytes(&self.root);
+            self.status.free_bytes = crate::compact::live_free_bytes(&self.root).unwrap_or(0);
+            self.storage_checked = Some(Instant::now());
+        }
+        self.status.replay_active = replay_in_progress(&self.root);
+        self.status.updated_ms = Some(now_ms());
+        let _ = crate::store::write_status(
+            &self.root.join("status.json"),
+            self.status.to_json().as_bytes(),
+        );
+        self.last_write = Some(Instant::now());
+    }
 }
 
 fn directory_bytes(root: &Path) -> u64 {
@@ -166,195 +213,163 @@ fn run_socket_with(
     require_marker(capture_dir)?;
     let root = v2_dir(capture_dir);
     std::fs::create_dir_all(&root).map_err(|err| err.to_string())?;
-    let mut store = Store::open(Config::production(&root)).map_err(|err| err.to_string())?;
-    let mut last_event = String::new();
-    let mut last_message_ms: Option<i64> = None;
+    let mut status = StatusWriter::new(&root, tokens.len(), batch);
+    // `starting` is written before the store opens: opening verifies every seal and can
+    // take a while on a large store. A stale `running` from an earlier process is replaced.
+    status.set(Phase::Starting, "opening store");
+    let mut config = Config::production(&root).with_compaction_env();
+    // Retention runs on the store's maintenance thread, connected or not: a part
+    // leaves the catalog before its files are deleted (`compact::retain_within`).
+    config.retention_max_bytes = retention_budget();
+    let mut store = match Store::open(config) {
+        Ok(store) => store,
+        Err(err) => {
+            let err = err.to_string();
+            status.set(Phase::Failed, format!("store open failed: {err}"));
+            return Err(err);
+        }
+    };
+    status.sync_store(store.stats());
+    status.sync_maintenance(store.compaction_stats(), store.dedup_stats());
+    status.set(Phase::Starting, "connecting");
     let mut last_seq = -1i64;
     let mut durable_seq = -1i64;
     let mut reconnects = 0u64;
-    let mut retention_removed = 0u64;
-    let subscriptions = tokens.len();
-    write_status(
-        &root,
-        &status_note(
-            "starting",
-            "",
-            store.stats(),
-            &last_event,
-            durable_seq,
-            0,
-            0,
-            subscriptions,
-            last_message_ms,
-        ),
-    );
     let result = loop {
         if stop.load(Ordering::Relaxed) {
-            write_status(
-                &root,
-                &status_note(
-                    "stopped",
-                    "stop requested",
-                    store.stats(),
-                    &last_event,
-                    durable_seq,
-                    reconnects,
-                    retention_removed,
-                    subscriptions,
-                    last_message_ms,
-                ),
-            );
             break Ok(());
         }
         let mut limit = continuous_limit(Arc::clone(&stop));
         limit.max_reconnects = batch;
         limit.backoff_floor = backoff_floor;
         let stop_flag = Arc::clone(&limit.stop);
-        match collector::run(url, tokens, &limit, |event| {
-            let id = event.event_id.clone();
-            last_message_ms = Some(event.timestamp_received_us / 1000);
-            match store.push(event) {
-                Ok(outcome) => {
-                    last_event = id;
-                    last_seq = outcome.ingest_seq;
-                    if outcome.durable {
-                        durable_seq = outcome.ingest_seq;
+        // Both callbacks need the store and the status writer; they never run at the same
+        // time (the collector is single-threaded), so a RefCell is enough.
+        let state = std::cell::RefCell::new((&mut store, &mut status));
+        let collected = collector::run_with_tick(
+            url,
+            tokens,
+            &limit,
+            |event| {
+                let mut guard = state.borrow_mut();
+                let (store, status) = &mut *guard;
+                let id = event.event_id.clone();
+                let received_ms = event.timestamp_received_us / 1000;
+                status.status.last_message_ms = Some(received_ms);
+                match store.push(event) {
+                    Ok(outcome) => {
+                        status.record_event(received_ms, id);
+                        last_seq = outcome.ingest_seq;
+                        if outcome.durable {
+                            durable_seq = outcome.ingest_seq;
+                            status.status.last_durable_seq = durable_seq;
+                        }
+                        if matches!(status.status.phase, Phase::IngestError) {
+                            status.status.phase = Phase::Running;
+                            status.status.detail.clear();
+                        }
+                    }
+                    Err(crate::store::Error::Duplicate(_)) => {}
+                    Err(err @ crate::store::Error::DiskFull(_))
+                    | Err(err @ crate::store::Error::InsufficientSpace(_)) => {
+                        status.sync_store(store.stats());
+                        status.set(Phase::DiskFull, err.to_string());
+                        stop_flag.store(true, Ordering::Relaxed);
+                    }
+                    Err(err) => {
+                        status.sync_store(store.stats());
+                        status.set(Phase::IngestError, err.to_string());
                     }
                 }
-                Err(crate::store::Error::Duplicate(_)) => {}
-                Err(err @ crate::store::Error::DiskFull(_))
-                | Err(err @ crate::store::Error::InsufficientSpace(_)) => {
-                    write_status(
-                        store.root(),
-                        &status_note(
-                            "disk_full",
-                            &err.to_string(),
-                            store.stats(),
-                            &last_event,
-                            durable_seq,
-                            reconnects,
-                            retention_removed,
-                            subscriptions,
-                            last_message_ms,
-                        ),
-                    );
-                    stop_flag.store(true, Ordering::Relaxed);
+            },
+            |health| {
+                let mut guard = state.borrow_mut();
+                let (store, status) = &mut *guard;
+                status.sync_store(store.stats());
+                if status.heartbeat_due() {
+                    status.sync_maintenance(store.compaction_stats(), store.dedup_stats());
                 }
-                Err(err) => write_status(
-                    store.root(),
-                    &status_note(
-                        "ingest_error",
-                        &err.to_string(),
-                        store.stats(),
-                        &last_event,
-                        durable_seq,
-                        reconnects,
-                        retention_removed,
-                        subscriptions,
-                        last_message_ms,
-                    ),
-                ),
-            }
-        }) {
+                status.status.reconnects = reconnects.saturating_add(health.reconnects);
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let receiving = health.connected && health.messages > 0;
+                match status.status.phase {
+                    Phase::Starting | Phase::Reconnecting if receiving => {
+                        // Ready: store open, socket subscribed, market frames arriving.
+                        status.status.ready_ms = Some(now_ms());
+                        status.set(Phase::Running, "");
+                    }
+                    Phase::Running if !health.connected => {
+                        status.set(Phase::Reconnecting, "socket dropped");
+                    }
+                    _ => status.heartbeat(),
+                }
+            },
+        );
+        drop(state);
+        match collected {
             Ok(health) => {
                 reconnects = reconnects.saturating_add(health.reconnects);
                 if stop.load(Ordering::Relaxed) {
-                    write_status(
-                        &root,
-                        &status_note(
-                            "stopped",
-                            "stop requested",
-                            store.stats(),
-                            &last_event,
-                            durable_seq,
-                            reconnects,
-                            retention_removed,
-                            subscriptions,
-                            last_message_ms,
-                        ),
-                    );
                     break Ok(());
                 }
-                write_status(
-                    &root,
-                    &status_note(
-                        "reconnecting",
-                        "collector returned before stop",
-                        store.stats(),
-                        &last_event,
-                        durable_seq,
-                        reconnects,
-                        retention_removed,
-                        subscriptions,
-                        last_message_ms,
-                    ),
-                );
+                status.status.reconnects = reconnects;
+                status.set(Phase::Reconnecting, "collector returned before stop");
             }
             Err(err) if transient_socket(&err) && !stop.load(Ordering::Relaxed) => {
                 reconnects = reconnects.saturating_add(reconnects_recorded(&err));
-                let (removed, retention) = match run_retention(&root, &retention_budget(), u64::MAX) {
-                    Ok(removed) => {
-                        retention_removed = retention_removed.saturating_add(removed as u64);
-                        (retention_removed, format!("retention_removed={removed}"))
-                    }
-                    Err(failure) => (retention_removed, format!("retention_failed={failure}")),
-                };
-                write_status(
-                    &root,
-                    &status_note(
-                        "reconnecting",
-                        &format!("{err}; {retention}"),
-                        store.stats(),
-                        &last_event,
-                        durable_seq,
-                        reconnects,
-                        removed,
-                        subscriptions,
-                        last_message_ms,
-                    ),
-                );
+                status.status.reconnects = reconnects;
+                status.sync_store(store.stats());
+                status.sync_maintenance(store.compaction_stats(), store.dedup_stats());
+                status.set(Phase::Reconnecting, err.to_string());
             }
-            Err(err) => {
-                write_status(
-                    &root,
-                    &status_note(
-                        "failed",
-                        &err,
-                        store.stats(),
-                        &last_event,
-                        durable_seq,
-                        reconnects,
-                        retention_removed,
-                        subscriptions,
-                        last_message_ms,
-                    ),
-                );
-                break Err(err);
-            }
+            Err(err) => break Err(err),
         }
     };
-    if store.sync_durable().is_ok() && last_seq >= 0 {
+    // Stop path. No new frame is read after this point; everything already accepted is
+    // sealed, fsynced and checkpointed before the final state is written.
+    let stop_started = Instant::now();
+    status.status.stop_requested_ms = Some(now_ms());
+    status.status.reconnects = reconnects;
+    status.sync_store(store.stats());
+    status.set(
+        Phase::Stopping,
+        match &result {
+            Ok(()) => "stop requested: sealing accepted events".to_string(),
+            Err(err) => format!("{err}; sealing accepted events"),
+        },
+    );
+    let synced = store.sync_durable();
+    if synced.is_ok() && last_seq >= 0 {
         durable_seq = last_seq;
     }
-    let (phase, detail) = match &result {
-        Ok(()) => ("stopped", "stop requested".to_string()),
-        Err(err) => ("failed", err.clone()),
+    status.sync_maintenance(store.compaction_stats(), store.dedup_stats());
+    let shutdown = store.shutdown();
+    let flush_ms = stop_started.elapsed().as_millis() as i64;
+    status.status.shutdown_flush_ms = Some(flush_ms);
+    status.status.last_durable_seq = durable_seq;
+    status.status.stopped_ms = Some(now_ms());
+    let result = match (result, synced, shutdown) {
+        (Ok(()), Ok(()), Ok(stats)) => {
+            status.sync_store(&stats);
+            status.status.phase = Phase::Stopped;
+            status.status.detail = format!("stopped cleanly; flush {flush_ms} ms");
+            Ok(())
+        }
+        (Err(err), _, _) => {
+            status.status.phase = Phase::Failed;
+            status.status.detail = err.clone();
+            Err(err)
+        }
+        (Ok(()), Err(err), _) | (Ok(()), Ok(()), Err(err)) => {
+            let err = format!("shutdown flush failed: {err}");
+            status.status.phase = Phase::Failed;
+            status.status.detail = err.clone();
+            Err(err)
+        }
     };
-    write_status(
-        &root,
-        &status_note(
-            phase,
-            &detail,
-            store.stats(),
-            &last_event,
-            durable_seq,
-            reconnects,
-            retention_removed,
-            subscriptions,
-            last_message_ms,
-        ),
-    );
-    let _ = store.shutdown();
+    status.write(true);
     result
 }
 
@@ -369,15 +384,13 @@ fn reconnects_recorded(err: &str) -> u64 {
     rest[..end].parse().unwrap_or(1)
 }
 
-fn retention_budget() -> Budget {
-    let max_bytes = std::env::var("CAPTURE_V2_MAX_BYTES")
+/// `CAPTURE_V2_MAX_BYTES`, when it is a positive byte count. The production HDD
+/// refuses to record without one (`mount_guard::capture_v2_budget` in the backend).
+fn retention_budget() -> Option<u64> {
+    std::env::var("CAPTURE_V2_MAX_BYTES")
         .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(u64::MAX);
-    Budget {
-        max_bytes,
-        min_free_bytes: 0,
-    }
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|bytes| *bytes > 0)
 }
 
 /// Holds one file under `<root>/replay.active` for the duration of a replay.
@@ -426,31 +439,6 @@ pub fn replay_in_progress(root: &Path) -> bool {
 
 fn process_alive(pid: u32) -> bool {
     pid > 0 && Path::new(&format!("/proc/{pid}")).is_dir()
-}
-
-/// Apply the retention plan to sealed V2 parts. Protected files and anything
-/// that is not a sealed parquet part are refused. An active replay protects
-/// every sealed part.
-pub fn run_retention(root: &Path, budget: &Budget, free_bytes: u64) -> Result<usize, String> {
-    let protected = replay_in_progress(root);
-    let mut files = Vec::new();
-    if let Ok(entries) = crate::store::walk_public(root) {
-        for path in entries {
-            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
-            if !name.ends_with(".parquet") || name.ends_with(".tmp") {
-                continue;
-            }
-            let bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-            files.push(StoredFile {
-                path,
-                bytes,
-                protected,
-                sealed: true,
-            });
-        }
-    }
-    let pressure = retention::plan(&files, budget, free_bytes);
-    retention::apply(&files, &pressure)
 }
 
 #[cfg(test)]
@@ -599,10 +587,17 @@ mod tests {
             progress.load(std::sync::atomic::Ordering::SeqCst) >= 2,
             "the recorder did not subscribe again after the drop"
         );
+        // Both drops must be processed before the stop: the collector counts a drop,
+        // hands its gap markers to the store and only then writes the status, so
+        // `reconnects >= 2` in the file means the second outage marker was accepted.
+        // (The status already reads `reconnecting` after the first drop.)
         let mut status = String::new();
-        for _ in 0..100 {
+        for _ in 0..250 {
             status = fs::read_to_string(v2_dir(&dir).join("status.json")).unwrap_or_default();
-            if status.contains("\"phase\":\"reconnecting\"") {
+            let parsed: Option<crate::status::RecorderStatus> = serde_json::from_str(&status).ok();
+            if parsed.is_some_and(|s| {
+                s.phase == crate::status::Phase::Reconnecting && s.reconnects >= 2
+            }) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -610,11 +605,8 @@ mod tests {
         assert!(status.contains("\"phase\":\"reconnecting\""), "{status}");
         assert!(status.contains("\"subscriptions\":1"), "{status}");
         assert!(status.contains("\"backoff_shift_cap\":5"), "{status}");
-        assert!(
-            status.contains("reconnect batch exhausted"),
-            "{status}"
-        );
-        assert!(!status.contains("\"reconnects\":0"), "{status}");
+        assert!(!status.contains("\"reconnects\":0,"), "{status}");
+        assert!(!status.contains("\"reconnects\":1,"), "{status}");
         stop.store(true, Ordering::Relaxed);
         let result = handle.join().unwrap();
         assert!(result.is_ok(), "{result:?}");
@@ -670,6 +662,154 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// One connection: answers the subscription with `frames`, then stays open and quiet
+    /// (only answering PING) until the client goes away.
+    fn quiet_server(frames: Vec<String>) -> u16 {
+        use std::net::TcpListener;
+        use tungstenite::{accept, Message};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else { return };
+            let Ok(mut socket) = accept(stream) else { return };
+            let _ = socket.read();
+            for frame in frames {
+                if socket.send(Message::Text(frame.into())).is_err() {
+                    return;
+                }
+            }
+            loop {
+                match socket.read() {
+                    Ok(Message::Text(text)) if text.as_str() == "PING" => {
+                        let _ = socket.send(Message::Text("PONG".into()));
+                    }
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
+            }
+        });
+        port
+    }
+
+    fn read_status(dir: &Path) -> Option<crate::status::RecorderStatus> {
+        crate::status::read(&v2_dir(dir).join("status.json")).ok()
+    }
+
+    fn wait_for(dir: &Path, what: impl Fn(&crate::status::RecorderStatus) -> bool) -> crate::status::RecorderStatus {
+        for _ in 0..500 {
+            if let Some(status) = read_status(dir) {
+                if what(&status) {
+                    return status;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("status never reached the expected state: {:?}", read_status(dir));
+    }
+
+    #[test]
+    fn lifecycle_starting_running_heartbeat_stopping_stopped_without_losing_unsealed_events() {
+        use crate::status::{assess, Phase, RecordingState};
+        let book = r#"{"event_type":"book","asset_id":"tok-a","market":"0xabc","hash":"h1","bids":[{"price":"0.41","size":"5"}],"asks":[{"price":"0.45","size":"3"}]}"#;
+        let change = r#"{"event_type":"price_change","asset_id":"tok-a","market":"0xabc","price":"0.42","size":"7","side":"BUY"}"#;
+        let port = quiet_server(vec![book.into(), change.into()]);
+        let dir = scratch("lifecycle");
+        fs::create_dir_all(&dir).unwrap();
+        // A previous recorder that died while running left this behind.
+        let mut stale = crate::status::RecorderStatus::new(1, 1, 1, 32);
+        stale.phase = Phase::Running;
+        fs::create_dir_all(v2_dir(&dir)).unwrap();
+        fs::write(v2_dir(&dir).join("status.json"), stale.to_json()).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let capture = dir.clone();
+        let handle = std::thread::spawn(move || {
+            run_socket_with(
+                &capture,
+                &format!("ws://127.0.0.1:{port}"),
+                &["tok-a".into()],
+                stop_flag,
+                4,
+                Duration::ZERO,
+            )
+        });
+        let first = wait_for(&dir, |s| s.pid == std::process::id());
+        assert_ne!(first.phase, Phase::Running, "a new process must not inherit running");
+        let running = wait_for(&dir, |s| s.phase == Phase::Running);
+        assert!(running.ready_ms.is_some());
+        assert_eq!(running.schema, crate::status::STATUS_SCHEMA);
+        let ready = wait_for(&dir, |s| s.events_total >= 2);
+        assert_eq!(ready.events_today, ready.events_total);
+        assert_eq!(
+            assess(Some(&ready), now_ms(), Some(true), None).state,
+            RecordingState::Running
+        );
+        // The socket is now quiet; the heartbeat must keep moving.
+        let beat = ready.updated_ms.unwrap();
+        let later = wait_for(&dir, |s| s.updated_ms.unwrap_or(0) > beat);
+        assert_eq!(later.phase, Phase::Running);
+        // Stop while the last rows are still unsealed (async seal, 5 s age).
+        let asked = Instant::now();
+        stop.store(true, Ordering::Relaxed);
+        let result = handle.join().unwrap();
+        let took = asked.elapsed();
+        assert!(result.is_ok(), "{result:?}");
+        assert!(took < Duration::from_secs(5), "stop took {took:?} on a quiet socket");
+        let done = read_status(&dir).unwrap();
+        assert_eq!(done.phase, Phase::Stopped, "{done:?}");
+        assert!(done.stop_requested_ms.is_some() && done.stopped_ms.is_some());
+        assert!(done.shutdown_flush_ms.is_some());
+        assert!(done.last_durable_seq >= 1, "{done:?}");
+        assert_eq!(assess(Some(&done), now_ms(), Some(false), None).state, RecordingState::Stopped);
+        let events = crate::catalog::load_events(&v2_dir(&dir)).unwrap();
+        let kinds: Vec<_> = events.iter().map(|e| e.event_type.as_str()).collect();
+        assert!(kinds.contains(&"book") && kinds.contains(&"price_change"), "{kinds:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_store_that_cannot_open_reports_failed_not_starting() {
+        use crate::status::Phase;
+        let dir = scratch("openfail");
+        let root = v2_dir(&dir);
+        fs::create_dir_all(&root).unwrap();
+        {
+            let mut config = Config::new(&root);
+            config.wal_sync_every = 1;
+            config.target_bytes = 1;
+            config.manual_clock = true;
+            let mut store = Store::open(config).unwrap();
+            store.set_now_us(1_700_000_000_000_000);
+            let mut event = CaptureEvent::skeleton("test", "gap", r#"{"id":"x"}"#, 1_700_000_000_000_000);
+            event.event_id = "x".into();
+            store.push(event).unwrap();
+            store.shutdown().unwrap();
+        }
+        // Damage the only sealed part: same length, different bytes.
+        let part = crate::store::walk_public(&root)
+            .unwrap()
+            .into_iter()
+            .find(|path| path.extension().and_then(|e| e.to_str()) == Some("parquet"))
+            .expect("a sealed part");
+        let mut bytes = fs::read(&part).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xff;
+        fs::write(&part, bytes).unwrap();
+        let result = run_socket(&dir, "ws://127.0.0.1:1", &["t".into()], Arc::new(AtomicBool::new(false)));
+        assert!(result.is_err(), "a corrupt seal was accepted");
+        let status = read_status(&dir).unwrap();
+        assert_eq!(status.phase, Phase::Failed, "{status:?}");
+        assert!(status.detail.contains("store open failed"), "{status:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utc_day_is_the_civil_date() {
+        assert_eq!(utc_day(0), "1970-01-01");
+        assert_eq!(utc_day(1_797_121_260_369), "2026-12-13");
+        assert_eq!(utc_day(951_782_400_000), "2000-02-29");
+    }
+
     #[test]
     fn replay_guard_releases_after_success_and_after_an_error() {
         let dir = scratch("guard-drop");
@@ -689,16 +829,15 @@ mod tests {
 
     #[test]
     fn a_dead_replay_pid_does_not_keep_retention_blocked() {
+        // Retention itself is tested in `compact::background_tests` (it runs on the
+        // store's maintenance thread and retires parts through the catalog).
         let dir = scratch("dead-replay");
         fs::create_dir_all(dir.join("replay.active")).unwrap();
         fs::write(dir.join("replay.active").join("stale"), "999999\n").unwrap();
-        fs::write(dir.join("part-000009.parquet"), vec![7u8; 32]).unwrap();
-        let budget = Budget {
-            max_bytes: 1,
-            min_free_bytes: 0,
-        };
-        let removed = run_retention(&dir, &budget, u64::MAX).unwrap();
-        assert_eq!(removed, 1);
+        assert!(!replay_in_progress(&dir));
+        let guard = ReplayGuard::acquire(&dir).unwrap();
+        assert!(replay_in_progress(&dir));
+        drop(guard);
         assert!(!replay_in_progress(&dir));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -728,26 +867,6 @@ mod tests {
         fs::set_permissions(&dir, perms).unwrap();
         assert!(opened.is_err(), "a read-only directory was accepted");
         let _ = fs::remove_dir_all(&missing);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn retention_keeps_sealed_parts_while_a_replay_is_active() {
-        let dir = scratch("retain");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("part-000001.parquet"), vec![1u8; 64]).unwrap();
-        let budget = Budget {
-            max_bytes: 1,
-            min_free_bytes: 0,
-        };
-        let guard = ReplayGuard::acquire(&dir).unwrap();
-        let kept = run_retention(&dir, &budget, u64::MAX).unwrap();
-        assert_eq!(kept, 0);
-        assert!(dir.join("part-000001.parquet").is_file());
-        drop(guard);
-        let removed = run_retention(&dir, &budget, u64::MAX).unwrap();
-        assert_eq!(removed, 1);
-        assert!(!dir.join("part-000001.parquet").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

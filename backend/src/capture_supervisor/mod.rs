@@ -15,6 +15,7 @@ pub use config::SupervisorConfig;
 pub use db::load_capture_health;
 pub use gate::{
     admin_recording_status, admin_recording_status_label, process_running, recording_phase,
+    recording_state_label,
     AdminRecordingStatus, RecordingPhase,
 };
 pub use reconcile::reconcile_once;

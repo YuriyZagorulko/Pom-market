@@ -183,26 +183,10 @@ retry_until "user HTTP (${USER_HEALTH_URL})" "$POST_DEPLOY_VERIFY_ATTEMPTS" "$PO
 
 if [[ -n "${CAPTURE_SUPERVISOR_URL:-}" && -n "${CAPTURE_SUPERVISOR_TOKEN:-}" ]]; then
   if command -v python3 >/dev/null; then
-    status="$(curl -fsS --max-time 15 \
-      -H "Authorization: Bearer ${CAPTURE_SUPERVISOR_TOKEN}" \
-      "${CAPTURE_SUPERVISOR_URL%/}/status")" || fail "capture supervisor /status failed"
-    EXPECTED_CAPTURE_DIGEST="$POM_BACKEND_IMAGE_CONFIG_DIGEST" VERIFY_CAPTURE_DIGEST="$VERIFY_CAPTURE_DIGEST" \
-      python3 -c '
-import json, os, sys
-expected = os.environ["EXPECTED_CAPTURE_DIGEST"]
-doc = json.load(sys.stdin)
-bi = doc.get("backend_image") or {}
-if os.environ.get("VERIFY_CAPTURE_DIGEST") != "1":
-    running = bi.get("running_container_image") or bi.get("config_digest") or "none"
-    print(f"post-deploy-verify: capture not recreated by this release; running image {running}")
-    raise SystemExit(0)
-if bi.get("digest_mismatch") is True:
-    raise SystemExit("post-deploy-verify: capture supervisor digest_mismatch=true")
-running = bi.get("running_container_image") or bi.get("config_digest") or ""
-if running and running != expected:
-    raise SystemExit(f"post-deploy-verify: capture image {running} != expected {expected}")
-print("post-deploy-verify: capture supervisor backend_image OK")
-' <<<"$status"
+    EXPECTED_CAPTURE_DIGEST="$POM_BACKEND_IMAGE_CONFIG_DIGEST" \
+      EXPECTED_CAPTURE_MANIFEST="${POM_REGISTRY_MANIFEST_DIGEST:-}" \
+      VERIFY_CAPTURE_DIGEST="$VERIFY_CAPTURE_DIGEST" \
+      "$(dirname "$0")/verify-capture-supervisor-image.sh" || fail "capture supervisor image check failed"
   fi
 fi
 
