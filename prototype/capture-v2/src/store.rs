@@ -2851,13 +2851,14 @@ mod tests {
                 .unwrap();
             store.sync_durable().unwrap();
         }
+        // The generation log, not `generations.json`: directory order is arbitrary.
         let bucket = dir.join("dedup");
         let extra = std::fs::read_dir(&bucket)
             .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().map(|ext| ext == "log").unwrap_or(false))
+            .expect("a generation log");
         let mut file = OpenOptions::new().append(true).open(extra).unwrap();
         writeln!(file, "V1 1 00000000").unwrap();
         writeln!(file, "A\tnot-in-wal").unwrap();
