@@ -5,7 +5,6 @@
 #   mode              automatic | manual
 #   run_id            backend-image.yml run id whose published release is deployed
 #   git_sha           full commit SHA of that release
-#   recreate_capture  0 | 1 (always 0 for automatic)
 #   order_at          automatic: creation time of the Backend image run (the push);
 #                     manual: now. UTC YYYY-MM-DDTHH:MM:SSZ, for the host order rule
 #                     (production-deploy-order-gate.sh)
@@ -14,7 +13,7 @@
 # Input (environment):
 #   EVENT_NAME        workflow_run | workflow_dispatch
 #   AUTO_RUN_ID, AUTO_SHA, AUTO_CREATED_AT       workflow_run: the finished Backend image run
-#   MANUAL_RUN_ID, MANUAL_SHA, MANUAL_RECREATE, MANUAL_REASON   workflow_dispatch inputs
+#   MANUAL_RUN_ID, MANUAL_SHA, MANUAL_REASON   workflow_dispatch inputs
 #   RELEASE_MAIN_REF  ref holding the tip of main (default origin/main, fetched; tests pass a
 #                     local ref)
 #
@@ -64,7 +63,6 @@ case "$EVENT_NAME" in
     emit mode automatic
     emit run_id "$run_id"
     emit git_sha "$sha"
-    emit recreate_capture 0
     emit order_at "$created"
     if [[ "$sha" != "$tip" ]]; then
       emit deploy false
@@ -74,25 +72,22 @@ case "$EVENT_NAME" in
     fi
     emit deploy true
     emit reason "automatic: Backend image run ${run_id} for push ${sha}"
-    echo "resolve-deploy-request: automatic deploy of ${sha} (run ${run_id}), capture not recreated"
+    echo "resolve-deploy-request: automatic deploy of ${sha} (run ${run_id}); every component is updated"
     ;;
   workflow_dispatch)
     run_id="${MANUAL_RUN_ID:-}"
     sha="${MANUAL_SHA:-}"
-    recreate="${MANUAL_RECREATE:-0}"
     reason="${MANUAL_REASON:-}"
     [[ "$run_id" =~ ^[0-9]+$ ]] || fail "release_run_id must be a numeric workflow run id"
     [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "confirm_git_sha must be the full 40-character lowercase commit SHA"
-    [[ "$recreate" == "0" || "$recreate" == "1" ]] || fail "recreate_capture must resolve to 0 or 1"
     [[ -n "${reason//[[:space:]]/}" ]] || fail "reason is required"
     emit mode manual
     emit run_id "$run_id"
     emit git_sha "$sha"
-    emit recreate_capture "$recreate"
     emit order_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     emit deploy true
     emit reason "manual: ${reason}"
-    echo "resolve-deploy-request: manual deploy of ${sha} (run ${run_id}), recreate_capture=${recreate}"
+    echo "resolve-deploy-request: manual deploy of ${sha} (run ${run_id}); every component is updated"
     ;;
   *)
     fail "unsupported event '${EVENT_NAME}' (workflow_run or workflow_dispatch only)"

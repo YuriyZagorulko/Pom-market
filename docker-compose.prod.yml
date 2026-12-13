@@ -192,12 +192,12 @@ services:
       - internal
 
   admin:
-    build:
-      context: .
-      dockerfile: docker/admin.Dockerfile
-      args:
-        API_INTERNAL_URL: http://api:4321
-    image: pom-market-admin:prod
+    # Built by GitHub Actions from the release commit (backend-image.yml, job "Frontend
+    # images"), published as ghcr.io/.../pom-market-admin:<sha12> and pulled by registry
+    # manifest digest during the deploy. No build: and no mutable tag: Coolify must not
+    # build a frontend of another commit.
+    image: ${POM_ADMIN_IMAGE:?Set POM_ADMIN_IMAGE to the release admin image — see docs/deployment/RELEASE_AND_DEPLOY.md}
+    pull_policy: never
     restart: unless-stopped
     stop_grace_period: 20s
     expose:
@@ -222,12 +222,12 @@ services:
       - internal
 
   user:
-    build:
-      context: .
-      dockerfile: docker/user.Dockerfile
-      args:
-        API_INTERNAL_URL: http://api:4321
-    image: pom-market-user:prod
+    # Built by GitHub Actions from the release commit (backend-image.yml, job "Frontend
+    # images"), published as ghcr.io/.../pom-market-user:<sha12> and pulled by registry
+    # manifest digest during the deploy. No build: and no mutable tag: Coolify must not
+    # build a frontend of another commit.
+    image: ${POM_USER_IMAGE:?Set POM_USER_IMAGE to the release user image — see docs/deployment/RELEASE_AND_DEPLOY.md}
+    pull_policy: never
     restart: unless-stopped
     stop_grace_period: 20s
     expose:

@@ -39,6 +39,20 @@ for line in open(env_path):
         env[k] = v
 
 bin_manifest = json.loads(in_image)
+
+def frontend(app):
+    up = app.upper()
+    ref = env.get(f"POM_{up}_IMAGE", "")
+    if not ref:
+        return None
+    return {
+        "reference": ref,
+        "registry_repository": env.get(f"POM_{up}_REGISTRY_IMAGE", ""),
+        "config_digest": env.get(f"POM_{up}_IMAGE_CONFIG_DIGEST", ""),
+        "platform_manifest_digest": env.get(f"POM_{up}_REGISTRY_MANIFEST_DIGEST", ""),
+    }
+
+frontends = {app: frontend(app) for app in ("admin", "user") if frontend(app)}
 git_block = {
         "sha_full": env.get("POM_GIT_SHA_FULL", ""),
         "sha_short": env.get("POM_GIT_SHA", ""),
@@ -47,7 +61,7 @@ tooling = env.get("POM_TOOLING_GIT_SHA_FULL", "")
 if tooling and tooling != git_block["sha_full"]:
     git_block["tooling_sha_full"] = tooling
 doc = {
-    "schema": "pom-market-release-manifest/v1",
+    "schema": "pom-market-release-manifest/v2",
     "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "git": git_block,
     "image": {
@@ -72,10 +86,16 @@ doc = {
         "POM_BUILD_TIME": env.get("POM_BUILD_TIME", ""),
         "POM_REQUIRE_GIT_SHA": env.get("POM_REQUIRE_GIT_SHA", "1"),
         "POM_PULL_PLATFORM": env.get("POM_PULL_PLATFORM", "linux/amd64"),
+        **{
+            f"POM_{app.upper()}_{suffix}": env.get(f"POM_{app.upper()}_{suffix}", "")
+            for app in frontends
+            for suffix in ("IMAGE", "REGISTRY_IMAGE", "IMAGE_CONFIG_DIGEST", "REGISTRY_MANIFEST_DIGEST")
+        },
     },
-    # Which production component runs which artifact. Only the four backend roles below
-    # share this release's image; every other component is versioned on its own and a
-    # backend deploy does not change it (capture only when explicitly approved).
+    # One release: every production component runs an artifact of this commit, and every
+    # deploy updates all of them. Backend roles and capture share the backend image; the
+    # host capture supervisor is that image's pom-capture-supervisor executable; admin and
+    # user are images built in the same workflow run from the same commit.
     "components": {
         "migrate": {"artifact": "backend_image", "executable": "pom-api", "recreated_by_deploy": True},
         "api": {"artifact": "backend_image", "executable": "pom-api", "recreated_by_deploy": True},
@@ -85,16 +105,16 @@ doc = {
             "executable": "pom-historical-replay-worker",
             "recreated_by_deploy": True,
         },
-        "clob-capture": {
-            "artifact": "backend_image",
-            "executable": "pom-clob-capture",
-            "recreated_by_deploy": "only_when_RECREATE_CAPTURE=1",
-            "note": "keeps its own running image otherwise; post-deploy verify reports the difference",
+        "clob-capture": {"artifact": "backend_image", "executable": "pom-clob-capture", "recreated_by_deploy": True},
+        "capture-supervisor": {
+            "artifact": "backend_image_host_binary",
+            "executable": "pom-capture-supervisor",
+            "recreated_by_deploy": True,
         },
-        "capture-supervisor": {"artifact": "host_binary", "recreated_by_deploy": False},
-        "admin": {"artifact": "separate_frontend_image", "recreated_by_deploy": False},
-        "user": {"artifact": "separate_frontend_image", "recreated_by_deploy": False},
+        "admin": {"artifact": "admin_image", "recreated_by_deploy": True},
+        "user": {"artifact": "user_image", "recreated_by_deploy": True},
     },
+    "frontends": frontends,
     "ci": {
         "workflow_run_id": os.environ.get("GITHUB_RUN_ID", ""),
         "workflow_run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),

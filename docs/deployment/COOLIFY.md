@@ -47,7 +47,7 @@ Browser traffic: HTTPS → Coolify proxy → **user** / **admin**. Next.js proxi
    | A | `pommarket-api` | VPS IP |
 
 8. **Volume:** ensure `postgres-data` is persistent (do not delete on redeploy).
-9. **Auto deploy (frontend vs backend):** keep Coolify “deploy on push” **off** for this application: admin/user share its compose project with the backend, so any Coolify Deploy also recreates migrate/api/worker/historical-replay-worker from Coolify's stored `POM_BACKEND_IMAGE`. A manual Coolify Deploy for admin/user is safe only while that stored value equals the running release (the GitHub Actions cutover keeps it so through `scripts/deploy/coolify-env-sync.sh`; verify with its `check` mode first). For **migrate / api / worker / clob-capture**, production cutover must use the **GitHub Actions SSH pipeline** with a single GHCR digest — do **not** enable Coolify auto-rebuild of the unified backend image on the same compose project in parallel with CI. See [DEPLOYMENT_RELIABILITY.md](DEPLOYMENT_RELIABILITY.md).
+9. **Auto deploy (frontend vs backend):** keep Coolify “deploy on push” **off** for this application: admin/user share its compose project with the backend, so any Coolify Deploy also recreates migrate/api/worker/historical-replay-worker from Coolify's stored `POM_BACKEND_IMAGE`. Admin and user are deployed by the GitHub Actions cutover like the backend (CI images, no `build:`). A Coolify Deploy is safe only while the stored values equal the running release (the GitHub Actions cutover keeps it so through `scripts/deploy/coolify-env-sync.sh`; verify with its `check` mode first). For **migrate / api / worker / clob-capture**, production cutover must use the **GitHub Actions SSH pipeline** with a single GHCR digest — do **not** enable Coolify auto-rebuild of the unified backend image on the same compose project in parallel with CI. See [DEPLOYMENT_RELIABILITY.md](DEPLOYMENT_RELIABILITY.md).
 10. First deploy → verify health (below) → change bootstrap admin password.
 
 Pre-deploy on server or CI:
@@ -65,7 +65,7 @@ Optional host overrides (Coolify env UI): `CLOB_CAPTURE_HOST_DATA`, `CLOB_CAPTUR
 
 **Primary runbook:** [BACKEND_IMAGE.md](BACKEND_IMAGE.md) — build once, push by **Git SHA tag**, verify registry via **config digest match after pull**, pin pulls with **`POM_REGISTRY_MANIFEST_DIGEST`**.
 
-**Coolify gate (read before deploy):** backend services in `docker-compose.prod.yml` (migrate, api, worker, historical-replay-worker) have **no `build:`** and `pull_policy: never`, so Coolify cannot build or pull a backend image; only the frontends (admin, user) still build. Production backend services are recreated only by the GitHub Actions cutover ([RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md)); do not use Coolify Deploy/Redeploy or Git auto-deploy for them.
+**Coolify gate (read before deploy):** backend services in `docker-compose.prod.yml` (migrate, api, worker, historical-replay-worker) have **no `build:`** and `pull_policy: never`, so Coolify cannot build or pull a backend image; admin and user are CI images with no `build:` either. Production services are recreated only by the GitHub Actions cutover ([RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md)); do not use Coolify Deploy/Redeploy or Git auto-deploy for them.
 
 | Setting | Action |
 |---------|--------|

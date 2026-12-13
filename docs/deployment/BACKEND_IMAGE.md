@@ -173,7 +173,7 @@ Exact labels vary by Coolify version; configure the **Docker Compose** resource 
    - **Application → Advanced → Custom Start Command** replacing default compose up with `up -d --no-build --pull never` (Coolify still injects `-f` / env-files when configured), **or**
    - Pre-deploy on server: `docker pull "${POM_REGISTRY_IMAGE}@${POM_REGISTRY_MANIFEST_DIGEST}"` then deploy with custom start using `--no-build`.
 4. **Do not** rely on Coolify “rebuild on git push” alone to refresh capture — capture is outside this compose file ([CLOB capture](#capture-host)).
-5. **Admin / user** images still build from `docker/admin.Dockerfile` and `docker/user.Dockerfile` unless you adopt the same registry pattern for frontends later.
+5. **Admin / user** images are built by CI from the release commit (`frontend-images` job) and pulled by digest like the backend (`POM_ADMIN_*`, `POM_USER_*`); compose has no `build:` for them either. See [RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md).
 
 ### What Coolify must not do
 
@@ -214,7 +214,7 @@ docker compose -f docker-compose.prod.yml up -d --no-deps --no-build --pull neve
 | Can Coolify deploy a **prebuilt** backend without rebuilding it? | **Only with operator configuration** — default behavior is **not** guaranteed to skip backend build. |
 | Does Coolify always run `docker compose build` before up? | **Effectively yes** on default pipeline when `build:` is present (unless overridden). |
 | How to skip backend rebuild? | **Custom Start Command**: e.g. `up -d --no-build --pull never` (verify in deployment logs). Pre-pull `POM_REGISTRY_IMAGE@POM_REGISTRY_MANIFEST_DIGEST` on the server. |
-| Can frontends still auto-build? | **Yes** — `admin` and `user` keep `build:`; `--no-build` skips **all** builds, so either pre-push frontends too or use a future compose split. **Practical today:** first unified-backend release: pre-pull backend only + `--no-build`; allow Coolify to build admin/user from Git on the same deploy (they do not affect capture digest). |
+| Can frontends still auto-build? | **No** (since the unified release) — admin and user have no `build:`; CI builds them from the release commit and the cutover pulls them by digest. |
 | One backend digest for migrate/api/worker? | Guaranteed when all three use the same `POM_BACKEND_IMAGE` **and** the same pulled image is used (`--no-build` + image present). Compose anchor `x-pom-backend` already enforces one `image:` reference. |
 
 **Safe Coolify integration (recommended):**
@@ -256,7 +256,7 @@ Add (minimum for digest visibility):
 POM_BACKEND_IMAGE_DIGEST=sha256:…   # image **config** digest — same as VPS (not manifest)
 ```
 
-Optional: copy other `POM_*` for documentation; supervisor reconcile does **not** read `POM_BACKEND_IMAGE` — compose reads it from repo **`.env`**.
+The cutover merges the release `POM_*` here and removes old capture pin keys. The supervisor reads `POM_BACKEND_IMAGE` from the repo **`.env`** first, then from this environment.
 
 ### Reconcile behavior (important)
 
@@ -269,7 +269,8 @@ docker compose --project-directory "$CAPTURE_REPO_ROOT" --env-file "$CAPTURE_REP
 ```
 
 - `--no-build --pull never` is fixed in supervisor code for production compose files. Reconcile does **not** build or pull.
-- `POM_BACKEND_IMAGE` is taken from the supervisor process environment, otherwise from repo `.env`, and forwarded into the compose process. If it is missing, compose is not invoked.
+- `POM_BACKEND_IMAGE` is taken from the repo `.env`, otherwise from the supervisor process environment, and forwarded into the compose process as both `POM_BACKEND_IMAGE` and `POM_CAPTURE_IMAGE`. A leftover capture pin is ignored. If it is missing, compose is not invoked.
+- The supervisor binary ships in the release backend image; every deploy installs it on the host (sha256 checked against the release manifest) and restarts the unit.
 - The image must already be on the capture host (`docker pull` / `docker load` during the deploy window). HDD preflight still runs before `up`.
 - **`digest_mismatch`** on `GET /status` compares `POM_BACKEND_IMAGE_DIGEST` to the **running container’s** image ID — informational; reconcile does **not** auto-upgrade to an unknown image. Operator must pull + recreate during a maintenance window.
 

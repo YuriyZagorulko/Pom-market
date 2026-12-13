@@ -10,20 +10,20 @@ env_image() {
   grep -E "^[[:space:]]*$1=" "$root/.env" | tail -n 1 | cut -d= -f2- | tr -d '"' | tr -d "'" |
     sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
 }
-# The capture pin (POM_CAPTURE_IMAGE) wins; without one capture follows POM_BACKEND_IMAGE.
-image=$(env_image POM_CAPTURE_IMAGE)
-[ -n "$image" ] || image=${POM_CAPTURE_IMAGE:-}
-[ -n "$image" ] || image=$(env_image POM_BACKEND_IMAGE)
+# Capture runs the release POM_BACKEND_IMAGE from the repo .env (the deploy writes it there);
+# there is no capture pin.
+image=$(env_image POM_BACKEND_IMAGE)
 [ -n "$image" ] || image=${POM_BACKEND_IMAGE:-}
 if [ -z "$image" ]; then
-  echo "POM_CAPTURE_IMAGE or POM_BACKEND_IMAGE is required in $root/.env or the environment" >&2
+  echo "POM_BACKEND_IMAGE is required in $root/.env or the environment" >&2
   echo "capture is started with --no-build --pull never and will not build or pull an image" >&2
   exit 1
 fi
+# Both names set: a compose file from before the unified release still reads POM_CAPTURE_IMAGE.
+POM_BACKEND_IMAGE=$image
 POM_CAPTURE_IMAGE=$image
-POM_BACKEND_IMAGE=${POM_BACKEND_IMAGE:-$image}
 export POM_CAPTURE_IMAGE POM_BACKEND_IMAGE
-echo "== starting clob-capture container ($POM_CAPTURE_IMAGE) =="
+echo "== starting clob-capture container ($POM_BACKEND_IMAGE) =="
 docker compose --project-directory "$root" --env-file "$root/.env" \
   -f "$root/docker-compose.capture.yml" \
   up -d --no-deps --no-build --pull never clob-capture

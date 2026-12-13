@@ -16,3 +16,10 @@ WORKDIR /app/apps/user
 USER node
 EXPOSE 4323
 CMD ["pnpm", "start"]
+# Release identity, set by CI from the release commit (after the build so it does not bust
+# the build cache). The deploy compares this label with the release manifest.
+ARG GIT_SHA_FULL=unknown
+LABEL org.opencontainers.image.title="pom-market-user" \
+      org.opencontainers.image.revision="${GIT_SHA_FULL}" \
+      org.opencontainers.image.source="https://github.com/YuriyZagorulko/Pom-market" \
+      io.pommarket.git.sha.full="${GIT_SHA_FULL}"

@@ -29,9 +29,7 @@ A production database at 0068 receives 0069, 0070 and 0072, all additive. It nev
 
 ## Activating production recording (operator, after deploy)
 
-A backend deploy does **not** recreate `clob-capture`: `RECREATE_CAPTURE` defaults to `0`, and the cutover fails if the capture container changed anyway.
-
-The capture container keeps running its current image until its next supervised start. From then on it can only run Capture V2, and only when these prerequisites hold:
+Every deploy recreates `clob-capture` on the release image: the cutover stops the supervisor, recreates capture with a graceful stop, starts the supervisor and verifies capture runs the release (see [RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md)). There is no capture switch and no capture pin. Capture runs Capture V2 only, and only when these prerequisites hold:
 
 1. The HDD is mounted at `/mnt/pommarket-clob` with the expected UUID and the `.pommarket_hdd_mounted` marker (`scripts/clob-capture-hdd-check.sh`).
 2. The capture user (`65534:65534`) can create `/mnt/pommarket-clob/market_capture/v2`.
@@ -80,12 +78,12 @@ It runs the HDD check and verifies four things:
 - the `v2` directory is owned or creatable by uid 65534;
 - which image the running `clob-capture` uses.
 
-It reads only `CAPTURE_V2_MAX_BYTES`, `POM_CAPTURE_IMAGE` (the capture pin) and `POM_BACKEND_IMAGE` from the env file. It never starts, stops or writes anything. Any `FAIL` line means: do not activate.
+It reads only `CAPTURE_V2_MAX_BYTES` and `POM_BACKEND_IMAGE` (the process environment first, then the env file). The cutover runs it in its preflight. It never starts, stops or writes anything. Any `FAIL` line means: do not activate.
 
 ### To activate
 
 1. Confirm the four prerequisites and a clean preflight.
-2. Recreate capture through the existing pipeline. Dispatch `production-deploy.yml` for the published release with `recreate_capture=true` (see [RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md)). That run waits for the `production-capture` approval and moves the capture pin (`POM_CAPTURE_IMAGE`) to the release. An automatic deploy never does either. The host cutover env file cannot turn capture recreation on. That run also recreates migrate, api and worker on the same image, so the production paper worker restarts once. It resumes from PostgreSQL through the worker lease and startup reconciliation. A supervised start alone does not move capture to a new release. It starts the pinned image.
+2. Push to `main` (or, for an existing release, dispatch `production-deploy.yml` and approve it in `production-capture`). Every deploy recreates migrate, api, worker, historical-replay-worker and capture on the same image, so the production paper worker restarts once per deploy. It resumes from PostgreSQL through the worker lease and startup reconciliation. A supervised start (reconcile, crash, reboot) always starts the release in the repo `.env`.
 3. Check the supervisor `/status` (Bearer token): `capture.recorder.state` must be `running` and `backend_image.digest_mismatch` false (`matched_by` is `config_digest` or `manifest_digest`). Then check `<capture dir>/v2/status.json`. Its `phase` must be `running` (not `failed`, `disk_full` or `ingest_error`), `updated_ms` must advance about every 5 s, and `last_durable_seq` must keep rising over several minutes. On a clean stop the file goes `stopping` → `stopped` and records `stop_requested_ms`, `stopped_ms` and `shutdown_flush_ms`.
 4. Run the preflight again. The image line must now read "runs the release image".
 

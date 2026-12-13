@@ -16,6 +16,8 @@ on:
       - "prototype/capture-v2/**"
       - "docker/backend.Dockerfile"
       - "docker/backend-prebuilt.Dockerfile"
+      - "docker/admin.Dockerfile"
+      - "docker/user.Dockerfile"
       - "scripts/deploy/**"
       - "scripts/ci/**"
       - "docker-compose.prod.yml"
@@ -223,6 +225,75 @@ jobs:
             .deploy/pom-market-backend-image.tar
           retention-days: 90
 
+  # Admin and user images of the same commit. Every production component comes from this one
+  # workflow run: the deploy refuses a release without them (release manifest v2).
+  frontend-images:
+    name: Frontend images
+    needs: resolve-release-source
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.publish_only != 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-release-source.outputs.sha_full }}
+
+      - name: Check the build commit
+        env:
+          EXPECTED_SHA_FULL: ${{ needs.resolve-release-source.outputs.sha_full }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_SHA_FULL" ]] || { echo "frontend build commit mismatch" >&2; exit 1; }
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build admin image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/admin.Dockerfile
+          load: true
+          tags: pom-market-admin:${{ needs.resolve-release-source.outputs.sha_short }}
+          platforms: linux/amd64
+          build-args: |
+            API_INTERNAL_URL=http://api:4321
+            GIT_SHA_FULL=${{ needs.resolve-release-source.outputs.sha_full }}
+          cache-from: type=gha,scope=admin
+          cache-to: type=gha,mode=max,scope=admin
+
+      - name: Build user image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/user.Dockerfile
+          load: true
+          tags: pom-market-user:${{ needs.resolve-release-source.outputs.sha_short }}
+          platforms: linux/amd64
+          build-args: |
+            API_INTERNAL_URL=http://api:4321
+            GIT_SHA_FULL=${{ needs.resolve-release-source.outputs.sha_full }}
+          cache-from: type=gha,scope=user
+          cache-to: type=gha,mode=max,scope=user
+
+      - name: Package frontend images
+        env:
+          GIT_SHA_FULL: ${{ needs.resolve-release-source.outputs.sha_full }}
+          ADMIN_IMAGE: pom-market-admin:${{ needs.resolve-release-source.outputs.sha_short }}
+          USER_IMAGE: pom-market-user:${{ needs.resolve-release-source.outputs.sha_short }}
+        run: bash scripts/deploy/ci-package-frontend-images.sh
+
+      - name: Upload frontend images
+        uses: actions/upload-artifact@v4
+        with:
+          name: pom-frontend-release-${{ github.run_id }}
+          path: |
+            .deploy/frontend-images.env
+            .deploy/pom-market-frontend-images.tar
+          retention-days: 90
+
   backend-unit-tests:
     name: Backend unit tests (lib)
     needs: resolve-release-source
@@ -273,6 +344,7 @@ jobs:
     needs:
       - resolve-release-source
       - qualified-build
+      - frontend-images
       - backend-unit-tests
       - detect-gdsm-db-validation
       - gdsm-db-validation
@@ -288,6 +360,7 @@ jobs:
           github.event_name == 'push'
           && github.ref == 'refs/heads/main'
           && needs.qualified-build.result == 'success'
+          && needs.frontend-images.result == 'success'
           && needs.backend-unit-tests.result == 'success'
         )
         || (
@@ -296,6 +369,7 @@ jobs:
           && (
             (
               needs.qualified-build.result == 'success'
+              && needs.frontend-images.result == 'success'
               && needs.backend-unit-tests.result == 'success'
             )
             || github.event.inputs.publish_only == 'true'
@@ -343,6 +417,14 @@ jobs:
       # Publish (and therefore deploy-production, which needs this job) only for a source
       # commit already on origin/main. Covers workflow_dispatch from a feature branch, a
       # git_ref override, and publish_only of a prior run's artifact.
+      - name: Download frontend images artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pom-frontend-release-${{ steps.artifact_run.outputs.run_id }}
+          path: .deploy
+          run-id: ${{ steps.artifact_run.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Refuse a release source that is not on origin/main
         run: |
           set -euo pipefail
@@ -371,8 +453,21 @@ jobs:
           source .deploy/backend-image.env
           docker image inspect "${POM_BACKEND_IMAGE}" >/dev/null
           bash scripts/deploy/push-backend-image.sh
+          # Frontend images of the same commit, appended to backend-image.env.
+          docker load -i .deploy/pom-market-frontend-images.tar
+          bash scripts/deploy/push-frontend-image.sh admin
+          bash scripts/deploy/push-frontend-image.sh user
           bash scripts/deploy/generate-release-manifest.sh
           REQUIRE_PUBLISHED=1 bash scripts/deploy/verify-release-manifest.sh
+
+      - name: Check the production host can pull every image
+        run: |
+          set -euo pipefail
+          val() { grep -E "^$1=" .deploy/backend-image.env | tail -n 1 | cut -d= -f2-; }
+          bash scripts/deploy/check-anonymous-pull.sh \
+            "$(val POM_REGISTRY_IMAGE)@$(val POM_REGISTRY_MANIFEST_DIGEST)" \
+            "$(val POM_ADMIN_REGISTRY_IMAGE)@$(val POM_ADMIN_REGISTRY_MANIFEST_DIGEST)" \
+            "$(val POM_USER_REGISTRY_IMAGE)@$(val POM_USER_REGISTRY_MANIFEST_DIGEST)"
 
       - name: Published release summary
         run: |
@@ -387,6 +482,8 @@ jobs:
             echo "| image tag | \`${POM_BACKEND_IMAGE}\` |"
             echo "| registry manifest digest (pull) | \`${POM_REGISTRY_MANIFEST_DIGEST}\` |"
             echo "| image config digest (fleet) | \`${POM_BACKEND_IMAGE_CONFIG_DIGEST}\` |"
+            echo "| admin image | \`${POM_ADMIN_IMAGE}\` (\`${POM_ADMIN_REGISTRY_MANIFEST_DIGEST}\`) |"
+            echo "| user image | \`${POM_USER_IMAGE}\` (\`${POM_USER_REGISTRY_MANIFEST_DIGEST}\`) |"
             echo "| build time | \`${POM_BUILD_TIME:-}\` |"
             echo "| release run id | \`${GITHUB_RUN_ID}\` |"
             echo ""

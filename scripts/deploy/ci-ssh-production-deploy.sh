@@ -31,8 +31,8 @@ DEPLOY_ORDER_AT="${DEPLOY_ORDER_AT:-}"
 [[ -z "$DEPLOY_ORDER_AT" || "$DEPLOY_ORDER_AT" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \
   || fail "DEPLOY_ORDER_AT must be UTC YYYY-MM-DDTHH:MM:SSZ"
 [[ "$DEPLOY_MODE" == manual || -n "$DEPLOY_ORDER_AT" ]] || fail "automatic deploy needs DEPLOY_ORDER_AT"
-[[ "${RECREATE_CAPTURE:-0}" == 0 || "${RECREATE_CAPTURE:-0}" == 1 ]] || fail "RECREATE_CAPTURE must be 0 or 1"
-[[ "$DEPLOY_MODE" == manual || "${RECREATE_CAPTURE:-0}" == 0 ]] || fail "an automatic deploy never recreates capture"
+# There is no capture switch: every deploy updates every component (RECREATE_CAPTURE from an
+# older workflow definition is not passed on).
 EXPECTED_GIT_SHA_FULL="${POM_GIT_SHA_FULL:-}"
 [[ -n "$EXPECTED_GIT_SHA_FULL" ]] || fail "POM_GIT_SHA_FULL missing in $ENV_FILE"
 
@@ -83,6 +83,9 @@ DEPLOY_BIN_FILES=(
   compose-backend-recovery.sh
   post-deploy-verify.sh
   verify-capture-supervisor-image.sh
+  capture-release-lib.sh
+  supervisor-status.py
+  verify-release-components.py
   resolve-image-config-digest.sh
   verify-backend-fleet-digest.sh
   check-production-env.sh
@@ -125,7 +128,6 @@ ssh "${ssh_opts[@]}" "${SSH_USER}@${SSH_HOST}" \
    BACKEND_IMAGE_ENV='${REMOTE_STAGE}/backend-image.env' \
    RELEASE_MANIFEST='${REMOTE_STAGE}/release-manifest.json' \
    POM_DEPLOY_STAGING_DIR='${REMOTE_STAGE}' \
-   RECREATE_CAPTURE='${RECREATE_CAPTURE:-0}' \
    DEPLOY_RUN_ID='${DEPLOY_RUN_ID}' \
    DEPLOY_MODE='${DEPLOY_MODE}' \
    DEPLOY_ORDER_AT='${DEPLOY_ORDER_AT}' \
@@ -143,9 +145,10 @@ result_out() {
   if [[ -n "${GITHUB_OUTPUT:-}" ]]; then printf '%s=%s\n' "$1" "$2" >>"$GITHUB_OUTPUT"; fi
 }
 if [[ "$ssh_rc" == "75" ]]; then
-  # The host order rule skipped an automatic release older than the last manual deploy.
+  # The host order rule skipped an automatic release: older than the last manual or automatic
+  # deploy, or no longer the tip of main.
   result_out result skipped
-  result_out reason "skipped on host: a manual deploy started after this release was pushed; production keeps it until the next push to main"
+  result_out reason "skipped on host: a newer release (later push or manual deploy) is already current, or this commit is no longer the tip of main"
   echo "ci-ssh-production-deploy: skipped by the host deploy order rule; production unchanged"
   exit 0
 fi

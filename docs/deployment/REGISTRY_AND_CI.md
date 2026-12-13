@@ -127,15 +127,15 @@ scripts/deploy/verify-backend-binaries.sh
 2. **Qualified build** workflow runs on push (`Backend image` → job **Qualified build**).  
 3. **Publish to GHCR** runs on the same push (environment `registry-publish` if protected).  
 4. **Deploy production** is a separate workflow, `.github/workflows/production-deploy.yml`.
-   - **Automatic path** (permanent; `PRODUCTION_AUTO_DEPLOY_ENABLED=true`). It starts after a successful **Backend image** push run on `main` (workflow id 440216163) and deploys that release when its commit is still the tip of `main` and no manual deploy started after the push. It never recreates capture.
-   - **Manual path.** For rollback and special operations, an operator dispatches it from `main` with the publishing run id and the confirmed full commit SHA. This needs `PRODUCTION_MANUAL_DEPLOY_ENABLED=true`. `recreate_capture=true` runs in the `production-capture` environment, which requires approval.
+   - **Automatic path** (permanent; `PRODUCTION_AUTO_DEPLOY_ENABLED=true`). It starts after a successful **Backend image** push run on `main` (workflow id 440216163) and deploys that release when its commit is still the tip of `main` and no manual deploy started after the push. It updates every component (backend services, capture, capture supervisor, admin, user).
+   - **Manual path.** For rollback and special operations, an operator dispatches it from `main` with the publishing run id and the confirmed full commit SHA. This needs `PRODUCTION_MANUAL_DEPLOY_ENABLED=true`. Every manual run first waits for the `manual-approval` job in the `production-capture` environment (required reviewer, no secrets); the deploy itself runs in `production-deploy`.
    - Keep the old `PRODUCTION_DEPLOY_ENABLED` unset or false, so re-runs of pre-split runs cannot deploy.
-   - SSH secrets live in the `production-deploy` and `production-capture` environments (see below).
+   - SSH secrets live only in the `production-deploy` environment (see below). `production-capture` holds the approval, not secrets.
 
    Rules, preflight and rollback: [RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md).  
 5. Manual fallback: download `pom-backend-release-published-*` artifact → unique `/tmp/pom-backend-release-<run_id>/` staging → `with-production-deploy-lock.sh` exec `production-deploy-entry.sh` on VPS (see [DEPLOYMENT_RELIABILITY.md](DEPLOYMENT_RELIABILITY.md)).
 
-**Deploy secrets (Environments `production-deploy` and `production-capture`, same values):**
+**Deploy secrets (Environment `production-deploy` only):**
 
 | Secret | Purpose |
 |--------|---------|

@@ -154,8 +154,9 @@ fn compose(cfg: &DockerConfig, args: &[&str]) -> Result<Output, String> {
         cmd.arg(arg);
     }
     if let Some(image) = lookup_backend_image(cfg) {
-        // The capture compose reads `${POM_CAPTURE_IMAGE:-${POM_BACKEND_IMAGE}}`; both name
-        // the image capture must run, so a stale process value cannot pick another one.
+        // Both variables are set to the release image: a compose file from before
+        // 2026-12-13 reads `${POM_CAPTURE_IMAGE:-${POM_BACKEND_IMAGE}}`, and a process value
+        // overrides `--env-file`, so a stale pin left in the `.env` cannot pick another image.
         cmd.env("POM_CAPTURE_IMAGE", &image);
         cmd.env("POM_BACKEND_IMAGE", image);
     }
@@ -166,7 +167,8 @@ fn compose(cfg: &DockerConfig, args: &[&str]) -> Result<Output, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Production capture compose interpolates `${POM_CAPTURE_IMAGE:-${POM_BACKEND_IMAGE:?...}}`.
+/// Production capture compose interpolates `${POM_BACKEND_IMAGE:?...}` (older files:
+/// `${POM_CAPTURE_IMAGE:-${POM_BACKEND_IMAGE:?...}}`).
 /// The dev compose file does not.
 pub fn compose_requires_backend_image(compose_file: &Path) -> bool {
     std::fs::read_to_string(compose_file)
@@ -180,19 +182,14 @@ pub fn resolve_pom_backend_image(cfg: &DockerConfig) -> Result<String, String> {
     })
 }
 
-/// Release identity of the capture image. `POM_CAPTURE_IMAGE` in the repo `.env` is the
-/// capture pin: a backend deploy leaves it on the image capture already runs, and only a
-/// deploy that recreates capture moves it. Without a pin, capture follows
-/// `POM_BACKEND_IMAGE` (the behaviour before the pin existed). The repo `.env`
-/// (`--env-file`) is read first on every call: the cutover rewrites it, while the supervisor's process environment is
-/// fixed when systemd started it and goes stale after a deploy. Before this order a
-/// long-running supervisor passed the previous release's `POM_BACKEND_IMAGE` to compose
-/// (the process variable overrides `--env-file` interpolation) and compared the running
-/// container with the previous release's digest.
+/// Release identity of the capture image: the release `POM_BACKEND_IMAGE` that the deploy
+/// wrote into the repo `.env`. Capture always runs the same release as the rest of
+/// production. A `POM_CAPTURE_IMAGE` pin (written by deploys before 2026-12-13) is ignored and
+/// reported as `stale_capture_pin_ignored`, so a supervisor restart can never bring an old
+/// pinned image back. The repo `.env` (`--env-file`) is read first on every call: the
+/// cutover rewrites it, while the supervisor's process environment is fixed when systemd
+/// started it and goes stale after a deploy.
 fn lookup_backend_image(cfg: &DockerConfig) -> Option<String> {
-    if let Some(value) = env_assignment(&cfg.env_file, "POM_CAPTURE_IMAGE") {
-        return Some(value);
-    }
     if let Some(value) = env_assignment(&cfg.env_file, "POM_BACKEND_IMAGE") {
         return Some(value);
     }
@@ -221,7 +218,7 @@ pub struct ExpectedImage {
     /// Registry manifest digest. With the containerd image store, `docker inspect` of a
     /// container reports this one as `.Image`.
     pub manifest_digest: Option<String>,
-    /// `capture_pin`, `env_file` or `process_env`.
+    /// `env_file` or `process_env`.
     pub source: &'static str,
 }
 
@@ -235,18 +232,6 @@ fn process_var(key: &str) -> Option<String> {
 /// The release the capture container should run, read fresh from the repo `.env` and only
 /// then from the process environment.
 pub fn expected_backend_identity(cfg: &DockerConfig) -> ExpectedImage {
-    // The capture pin, when the cutover wrote one, is what capture is expected to run.
-    if env_assignment(&cfg.env_file, "POM_CAPTURE_IMAGE").is_some() {
-        let config = env_assignment(&cfg.env_file, "POM_CAPTURE_IMAGE_CONFIG_DIGEST");
-        let manifest = env_assignment(&cfg.env_file, "POM_CAPTURE_REGISTRY_MANIFEST_DIGEST");
-        // A pin without digests is an unknown identity, never the backend's: capture runs
-        // the pinned image, so comparing it with the backend release would be a false alarm.
-        return ExpectedImage {
-            config_digest: config,
-            manifest_digest: manifest,
-            source: "capture_pin",
-        };
-    }
     let file_config = env_assignment(&cfg.env_file, "POM_BACKEND_IMAGE_CONFIG_DIGEST")
         .or_else(|| env_assignment(&cfg.env_file, "POM_BACKEND_IMAGE_DIGEST"));
     let file_manifest = env_assignment(&cfg.env_file, "POM_REGISTRY_MANIFEST_DIGEST");
@@ -263,6 +248,17 @@ pub fn expected_backend_identity(cfg: &DockerConfig) -> ExpectedImage {
         manifest_digest: process_var("POM_REGISTRY_MANIFEST_DIGEST"),
         source: "process_env",
     }
+}
+
+/// The image of a `POM_CAPTURE_IMAGE` pin still present in the repo `.env`. It is never used;
+/// `/status` reports it so an operator sees the leftover.
+pub fn stale_capture_pin(cfg: &DockerConfig) -> Option<String> {
+    env_assignment(&cfg.env_file, "POM_CAPTURE_IMAGE")
+}
+
+/// The release image capture is expected to run (`POM_BACKEND_IMAGE`), for `/status`.
+pub fn expected_image_ref(cfg: &DockerConfig) -> Option<String> {
+    lookup_backend_image(cfg)
 }
 
 /// Result of comparing the running capture image with the expected release.
@@ -567,54 +563,40 @@ exit 0
     }
 
     #[test]
-    fn the_capture_pin_wins_over_the_backend_release() {
+    fn a_stale_capture_pin_is_ignored() {
         let dir = std::env::temp_dir().join(format!("cap-dock-pin-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let cfg = identity_cfg(&dir, "pom-market-backend:process");
         let backend = format!("sha256:{}", "a".repeat(64));
+        let backend_manifest = format!("sha256:{}", "b".repeat(64));
         let pinned = format!("sha256:{}", "d".repeat(64));
-        let pinned_manifest = format!("sha256:{}", "e".repeat(64));
         fs::write(
             dir.join(".env"),
             format!(
                 "POM_BACKEND_IMAGE=pom-market-backend:new\nPOM_BACKEND_IMAGE_CONFIG_DIGEST={backend}\n\
-                 POM_CAPTURE_IMAGE=pom-market-backend:old\nPOM_CAPTURE_IMAGE_CONFIG_DIGEST={pinned}\n\
-                 POM_CAPTURE_REGISTRY_MANIFEST_DIGEST={pinned_manifest}\n"
+                 POM_REGISTRY_MANIFEST_DIGEST={backend_manifest}\n\
+                 POM_CAPTURE_IMAGE=pom-market-backend:old\nPOM_CAPTURE_IMAGE_CONFIG_DIGEST={pinned}\n"
             ),
         )
         .unwrap();
         assert_eq!(
             lookup_backend_image(&cfg).as_deref(),
-            Some("pom-market-backend:old")
+            Some("pom-market-backend:new"),
+            "capture runs the release, never the pin"
         );
+        assert_eq!(stale_capture_pin(&cfg).as_deref(), Some("pom-market-backend:old"));
         let expected = expected_backend_identity(&cfg);
-        assert_eq!(expected.source, "capture_pin");
-        assert_eq!(expected.config_digest.as_deref(), Some(pinned.as_str()));
-        assert_eq!(
-            expected.manifest_digest.as_deref(),
-            Some(pinned_manifest.as_str())
-        );
-        assert!(!match_running_image(&expected, Some(&pinned_manifest)).mismatch);
-        assert!(match_running_image(&expected, Some(&backend)).mismatch);
-
-        // A pin without digests: unknown identity, not the backend's.
-        fs::write(
-            dir.join(".env"),
-            format!(
-                "POM_BACKEND_IMAGE_CONFIG_DIGEST={backend}\nPOM_CAPTURE_IMAGE=pom-market-backend:old\n"
-            ),
-        )
-        .unwrap();
-        let expected = expected_backend_identity(&cfg);
-        assert_eq!(expected.source, "capture_pin");
-        assert_eq!(expected.config_digest, None);
-        assert!(!match_running_image(&expected, Some(&pinned)).mismatch);
+        assert_eq!(expected.source, "env_file");
+        assert_eq!(expected.config_digest.as_deref(), Some(backend.as_str()));
+        // The old pinned image running is a mismatch; the release is not.
+        assert!(match_running_image(&expected, Some(&pinned)).mismatch);
+        assert!(!match_running_image(&expected, Some(&backend_manifest)).mismatch);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn compose_up_passes_the_capture_pin_to_both_image_variables() {
+    fn compose_up_passes_the_release_to_both_image_variables_despite_a_pin() {
         let dir = std::env::temp_dir().join(format!("cap-dock-pinup-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -634,7 +616,7 @@ exit 0
         }
         fs::write(
             dir.join("docker-compose.capture.yml"),
-            "services:\n  clob-capture:\n    image: ${POM_CAPTURE_IMAGE:-${POM_BACKEND_IMAGE:?x}}\n",
+            "services:\n  clob-capture:\n    image: ${POM_BACKEND_IMAGE:?x}\n",
         )
         .unwrap();
         fs::write(
@@ -642,12 +624,12 @@ exit 0
             "POM_BACKEND_IMAGE=pom-market-backend:new\nPOM_CAPTURE_IMAGE=pom-market-backend:old\n",
         )
         .unwrap();
-        let mut cfg = identity_cfg(&dir, "pom-market-backend:new");
+        let mut cfg = identity_cfg(&dir, "pom-market-backend:stale-process");
         cfg.bin = script.to_string_lossy().into();
         compose_up(&cfg).unwrap();
         let calls = fs::read_to_string(&log).unwrap();
         assert!(
-            calls.contains("CAPTURE=pom-market-backend:old BACKEND=pom-market-backend:old"),
+            calls.contains("CAPTURE=pom-market-backend:new BACKEND=pom-market-backend:new"),
             "{calls}"
         );
         let _ = fs::remove_dir_all(&dir);

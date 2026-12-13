@@ -5,16 +5,14 @@
 # /data/market_capture/v2 after the mount guard confirms the HDD marker. The V1 recorder
 # and the V1 archive collectors (rtds, data-api, polygon) are retired.
 #
-# Built from the same backend image as api/worker; which release capture runs is pinned by
-# POM_CAPTURE_IMAGE in the repo .env (see docs/deployment/CAPTURE_V2_RELEASE.md).
+# Runs the same backend image as api/worker: POM_BACKEND_IMAGE of the current release, written
+# into the repo .env by every deploy. Every deploy recreates capture on the release (through
+# the capture supervisor; see docs/deployment/RELEASE_AND_DEPLOY.md). There is no capture pin.
 
 name: pom-market-capture
 
 x-pom-backend: &pom_backend
-  # POM_CAPTURE_IMAGE pins the image capture runs. A backend deploy leaves it on the
-  # current capture image; only a deploy that recreates capture (separate approval) moves it.
-  # Without a pin, capture follows POM_BACKEND_IMAGE.
-  image: ${POM_CAPTURE_IMAGE:-${POM_BACKEND_IMAGE:?Set POM_BACKEND_IMAGE to pom-market-backend:<git-sha> — see docs/deployment/BACKEND_IMAGE.md}}
+  image: ${POM_BACKEND_IMAGE:?Set POM_BACKEND_IMAGE to pom-market-backend:<git-sha> — see docs/deployment/BACKEND_IMAGE.md}
   # No build: here on purpose. The backend image is built and published only by GitHub
   # Actions (backend-image.yml) and pulled by registry manifest digest during the deploy;
   # neither Coolify nor `docker compose up/build` may produce a different backend image.

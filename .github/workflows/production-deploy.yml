@@ -1,4 +1,13 @@
-# Production deploy of an already published backend release.
+# Production deploy of an already published release: ALL production components.
+#
+# One release = one commit of main. backend-image.yml builds, from that commit, the backend
+# image (api, worker, historical-replay-worker, migrate, Capture V2 clob-capture and the host
+# pom-capture-supervisor executable) and the admin and user images, publishes them to GHCR
+# with immutable <sha12> tags, and records their digests in one release manifest (v2). Every
+# deploy, automatic or manual, moves every component to that release: there is no switch to
+# leave capture, the supervisor or the frontends behind. The host refuses a release without
+# all of them, and the deploy succeeds only when verify-release-components.py has checked the
+# real running state of each component (commit and digest) against the manifest.
 #
 # Two ways in, one job, the same checks:
 #
@@ -8,30 +17,33 @@
 #      - vars.PRODUCTION_AUTO_DEPLOY_ENABLED is 'true' (the switch: 'false' = manual only);
 #      - the run was a push to main of this repository, by backend-image.yml, concluded
 #        success, and its "Publish to GHCR" job succeeded;
-#      - its commit is still the tip of origin/main. A release overtaken by a newer push
-#        (or a re-run of an old run) is skipped, never deployed over a newer one;
-#      - no manual deploy was started after that push (checked on the host, under the
-#        deploy lock): a rollback holds until the next push to main.
-#    Capture is never recreated by an automatic deploy (RECREATE_CAPTURE=0, fixed).
+#      - its commit is still the tip of origin/main (checked here, and again on the host
+#        under the deploy lock right before anything changes). A release overtaken by a
+#        newer push (or a re-run of an old run) is skipped, never deployed over a newer one;
+#      - on the host, no manual deploy was started after that push and no newer push was
+#        already deployed (production-deploy-order-gate.sh). Several pushes converge on the
+#        latest commit.
 #    Automatic deploy is the permanent mode (PRODUCTION_AUTO_DEPLOY_ENABLED=true); only the
 #    owner may switch it off.
 #
-# 2. Manual (workflow_dispatch) for rollback and special operations. The operator gives:
+# 2. Manual (workflow_dispatch) for an explicit rollback or a re-deploy. The operator gives:
 #      release_run_id   the backend-image.yml run whose "Publish to GHCR" job succeeded
 #      confirm_git_sha  the full commit SHA of that release, typed again as confirmation
-#      recreate_capture true only for an approved capture release (default false)
-#    Rollback = dispatch with an older release_run_id (its published artifact is kept 90
-#    days, the public-repository maximum); the host pulls that release by its registry
-#    manifest digest. A manual deploy holds production: automatic releases pushed before it
-#    started are skipped on the host; the next push deploys normally. A manual run with
-#    recreate_capture=true runs in the production-capture environment, which requires a
-#    reviewer's approval; every other run uses production-deploy.
+#      reason           recorded in the job summary and the host snapshot
+#    A manual run first waits for the manual-approval job in the production-capture
+#    environment (required reviewer, branch main). That job holds no secrets and runs no code:
+#    it is only the approval. A rollback replaces every component, capture included, so it is
+#    reviewed; automatic deploys of new pushes are not held. Rollback = dispatch with an older
+#    release_run_id (only releases published with manifest v2, i.e. after the unified deploy,
+#    can be deployed). A manual deploy holds production: automatic releases pushed before it
+#    started are skipped on the host; the next push deploys normally.
 #
 # Both paths then run the same gate: the release run is a successful backend-image.yml
 # publish, its published artifact is downloaded, verify-deploy-authorization.sh proves the
-# artifact names exactly this commit and run and is a complete published release, and
-# assert-release-sha-on-main.sh proves the commit is on origin/main. The host pulls by
-# registry manifest digest and refuses an image whose config digest differs.
+# artifact names exactly this commit and run and is a complete published release (all
+# components), and assert-release-sha-on-main.sh proves the commit is on origin/main. The host
+# pulls every image by registry manifest digest and refuses any whose config digest or
+# revision label differs.
 #
 # Queue (see docs/deployment/RELEASE_AND_DEPLOY.md, "Deploy queue"):
 #   - automatic runs: group pom-market-production-deploy-auto. One runs, one waits; a newer
@@ -40,8 +52,7 @@
 #     replace a waiting manual run (rollback);
 #   - no run is ever cancelled while running (cancel-in-progress: false);
 #   - cutovers never overlap: the host flock (with-production-deploy-lock.sh) serializes
-#     both groups, and the host refuses an automatic release pushed before the last manual
-#     deploy started.
+#     both groups.
 #
 # Trust: the job runs only scripts from this repository's main (checkout of the default
 # branch, never the triggering run's code). It reads an artifact only from a run that the
@@ -49,6 +60,10 @@
 # repository on main, with "Publish to GHCR" successful, and for the automatic path a push
 # of exactly the resolved SHA. verify-deploy-authorization.sh then binds the artifact to
 # that run and SHA. Permissions: contents read, actions read; checkout keeps no token.
+#
+# Environments: SSH secrets live only in production-deploy (no reviewer, branch main); every
+# deploy job runs there. production-capture (required reviewer, branch main, no secrets) only
+# approves manual runs.
 #
 # Flags:
 #   PRODUCTION_AUTO_DEPLOY_ENABLED   automatic path (this workflow)
@@ -73,10 +88,6 @@ on:
         description: Full 40-character commit SHA of that release (must match exactly)
         required: true
         type: string
-      recreate_capture:
-        description: Also recreate clob-capture (approved capture releases only; needs production-capture approval)
-        type: boolean
-        default: false
       reason:
         description: Why this deploy is run (recorded in the job summary)
         required: true
@@ -87,13 +98,39 @@ permissions:
   actions: read
 
 jobs:
+  # Approval of a manual deploy (rollback or re-deploy of every component, capture included).
+  # production-capture has a required reviewer and the branch policy main; it needs no secrets
+  # because nothing here reaches the host. Automatic deploys never wait for it.
+  manual-approval:
+    name: Approve manual deploy
+    if: >
+      github.event_name == 'workflow_dispatch'
+      && github.ref == 'refs/heads/main'
+      && vars.PRODUCTION_MANUAL_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    permissions: {}
+    environment: production-capture
+    steps:
+      - name: Manual deploy approved
+        env:
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+          CONFIRM_GIT_SHA: ${{ inputs.confirm_git_sha }}
+        run: echo "manual deploy of every component approved for release run ${RELEASE_RUN_ID} (${CONFIRM_GIT_SHA})"
+
   deploy-production:
     name: Deploy production
+    needs: manual-approval
+    # !cancelled(): manual-approval is skipped on every automatic run, and a skipped need
+    # would otherwise skip this job. A manual run deploys only after the approval succeeded; a
+    # rejected or failed approval stops it.
     if: >
+      !cancelled()
+      && (
       (
         github.event_name == 'workflow_dispatch'
         && github.ref == 'refs/heads/main'
         && vars.PRODUCTION_MANUAL_DEPLOY_ENABLED == 'true'
+        && needs.manual-approval.result == 'success'
       )
       || (
         github.event_name == 'workflow_run'
@@ -104,6 +141,8 @@ jobs:
         && github.event.workflow_run.workflow_id == 440216163
         && github.event.workflow_run.path == '.github/workflows/backend-image.yml'
         && github.event.workflow_run.head_repository.full_name == github.repository
+        && needs.manual-approval.result == 'skipped'
+      )
       )
     runs-on: ubuntu-latest
     # Job level, not workflow level: a run whose job is skipped (switch off, failed CI, a pull
@@ -114,10 +153,10 @@ jobs:
     concurrency:
       group: pom-market-production-deploy-${{ github.event_name == 'workflow_dispatch' && 'manual' || 'auto' }}
       cancel-in-progress: false
-    # SSH secrets must be Environment secrets on production-deploy (and production-capture).
-    # Empty environment secrets override repository secrets and fail diagnose-ci-ssh-inputs.
-    # production-capture requires a reviewer: capture is recreated only after an approval.
-    environment: ${{ (github.event_name == 'workflow_dispatch' && inputs.recreate_capture) && 'production-capture' || 'production-deploy' }}
+    # SSH secrets are Environment secrets on production-deploy only. Empty environment
+    # secrets override repository secrets and fail diagnose-ci-ssh-inputs. A manual run is
+    # approved in production-capture by the manual-approval job above.
+    environment: production-deploy
     steps:
       - name: Checkout deploy scripts
         uses: actions/checkout@v4
@@ -130,6 +169,18 @@ jobs:
             scripts/deploy
             scripts/ci
 
+      - name: Check the manual approval
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          APPROVAL_RESULT: ${{ needs.manual-approval.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$APPROVAL_RESULT" != "success" ]]; then
+            echo "a manual deploy needs the production-capture approval (manual-approval: ${APPROVAL_RESULT})" >&2
+            exit 1
+          fi
+          echo "event=${EVENT_NAME} approval=${APPROVAL_RESULT}"
+
       - name: Resolve the release request
         id: release
         env:
@@ -139,7 +190,6 @@ jobs:
           AUTO_CREATED_AT: ${{ github.event.workflow_run.created_at }}
           MANUAL_RUN_ID: ${{ inputs.release_run_id }}
           MANUAL_SHA: ${{ inputs.confirm_git_sha }}
-          MANUAL_RECREATE: ${{ inputs.recreate_capture && '1' || '0' }}
           MANUAL_REASON: ${{ inputs.reason }}
         run: bash scripts/deploy/resolve-deploy-request.sh
 
@@ -176,7 +226,6 @@ jobs:
         env:
           RELEASE_RUN_ID: ${{ steps.release.outputs.run_id }}
           CONFIRM_GIT_SHA: ${{ steps.release.outputs.git_sha }}
-          RECREATE_CAPTURE: ${{ steps.release.outputs.recreate_capture }}
           DEPLOY_MODE: ${{ steps.release.outputs.mode }}
         run: |
           set -euo pipefail
@@ -203,12 +252,9 @@ jobs:
           PRODUCTION_SSH_PORT: ${{ secrets.PRODUCTION_SSH_PORT || vars.PRODUCTION_SSH_PORT }}
           PRODUCTION_DEPLOY_ROOT: ${{ secrets.PRODUCTION_DEPLOY_ROOT || vars.PRODUCTION_DEPLOY_ROOT }}
           COOLIFY_DEPLOY_WEBHOOK_URL: ${{ secrets.COOLIFY_DEPLOY_WEBHOOK_URL }}
-          # Capture is recreated only by a manual run with recreate_capture (production-capture
-          # approval). The automatic path resolves it to 0, and the host cutover env file
-          # cannot turn it on (see cutover).
-          RECREATE_CAPTURE: ${{ steps.release.outputs.recreate_capture }}
-          # Host order rule: an automatic release pushed before the last manual deploy
-          # started is skipped (rollback holds until the next push).
+          # Every component is updated (no capture switch). Host order rule: an automatic
+          # release pushed before the last manual deploy, older than the last automatic
+          # deploy, or no longer the tip of main is skipped.
           DEPLOY_MODE: ${{ steps.release.outputs.mode }}
           DEPLOY_ORDER_AT: ${{ steps.release.outputs.order_at }}
         id: ssh
@@ -221,7 +267,6 @@ jobs:
           DEPLOY_MODE: ${{ steps.release.outputs.mode }}
           DEPLOY_REASON: ${{ steps.release.outputs.reason }}
           DEPLOY_REQUESTED: ${{ steps.release.outputs.deploy }}
-          RECREATE_CAPTURE: ${{ steps.release.outputs.recreate_capture }}
           DEPLOY_OUTCOME: ${{ job.status }}
           HOST_RESULT: ${{ steps.ssh.outputs.result }}
           HOST_REASON: ${{ steps.ssh.outputs.reason }}
@@ -242,6 +287,10 @@ jobs:
           POM_BACKEND_IMAGE="$(val POM_BACKEND_IMAGE)"
           POM_REGISTRY_MANIFEST_DIGEST="$(val POM_REGISTRY_MANIFEST_DIGEST)"
           POM_BACKEND_IMAGE_CONFIG_DIGEST="$(val POM_BACKEND_IMAGE_CONFIG_DIGEST)"
+          POM_ADMIN_IMAGE="$(val POM_ADMIN_IMAGE)"
+          POM_ADMIN_REGISTRY_MANIFEST_DIGEST="$(val POM_ADMIN_REGISTRY_MANIFEST_DIGEST)"
+          POM_USER_IMAGE="$(val POM_USER_IMAGE)"
+          POM_USER_REGISTRY_MANIFEST_DIGEST="$(val POM_USER_REGISTRY_MANIFEST_DIGEST)"
           outcome="$DEPLOY_OUTCOME"
           [[ "$HOST_RESULT" != "skipped" ]] || outcome="skipped on host"
           {
@@ -257,6 +306,8 @@ jobs:
             echo "| image tag | \`${POM_BACKEND_IMAGE}\` |"
             echo "| registry manifest digest (pull) | \`${POM_REGISTRY_MANIFEST_DIGEST}\` |"
             echo "| image config digest (fleet) | \`${POM_BACKEND_IMAGE_CONFIG_DIGEST}\` |"
-            echo "| recreate capture | \`${RECREATE_CAPTURE}\` |"
+            echo "| admin image | \`${POM_ADMIN_IMAGE}\` (\`${POM_ADMIN_REGISTRY_MANIFEST_DIGEST}\`) |"
+            echo "| user image | \`${POM_USER_IMAGE}\` (\`${POM_USER_REGISTRY_MANIFEST_DIGEST}\`) |"
+            echo "| components | api, worker, historical-replay-worker, migrate, clob-capture, capture-supervisor, admin, user (all updated; per-component table in the host snapshot components.md) |"
             echo "| triggered by | \`${GITHUB_ACTOR}\` |"
           } >>"$GITHUB_STEP_SUMMARY"

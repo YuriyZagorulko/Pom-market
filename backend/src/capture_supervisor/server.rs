@@ -329,6 +329,9 @@ async fn status(State(state): State<AppState>) -> Json<StatusBody> {
             "expected_config_digest": expected.config_digest,
             "expected_manifest_digest": expected.manifest_digest,
             "expected_source": expected.source,
+            "expected_image": docker::expected_image_ref(&docker_cfg),
+            // A POM_CAPTURE_IMAGE pin left by an older deploy; never used.
+            "stale_capture_pin_ignored": docker::stale_capture_pin(&docker_cfg),
             "running_container_image": running_image,
             "matched_by": matched.matched_by,
             "digest_mismatch": matched.mismatch,

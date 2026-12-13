@@ -620,8 +620,8 @@ The account state (`trading_accounts.trading_control_state`, plus the global kil
 - Migration 0071 (`capture_v2_*` tables) is unused: Capture V2 keeps its catalog on disk. It lives
   outside the release chain in `backend/migrations-capture-v2/` and no startup path applies it
   (`db::release_migrator`); a database that already recorded it is checksum-checked only. Capture V2
-  is the only recorder and the only replay source (V1 is retired, no fallback). Deploys do not
-  recreate `clob-capture` by default (`RECREATE_CAPTURE=0`). See `docs/deployment/CAPTURE_V2_RELEASE.md`.
+  is the only recorder and the only replay source (V1 is retired, no fallback). Every deploy
+  recreates `clob-capture` on the release image (no capture pin or switch). See `docs/deployment/CAPTURE_V2_RELEASE.md`.
 - HARD CLOSE (`hard_close::start_hard_close` → `liquidation_ops::create_items`): requires a fresh
   stored Liquidation Preview (`liquidation_previews`, 120 s, `preview_id`; stale → 409) and the phrase
   `CLOSE ALL`. Per item: cancel and verify, merge when `merge_then_sell` is recommended, then aggressive

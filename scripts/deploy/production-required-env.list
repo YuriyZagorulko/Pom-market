@@ -30,3 +30,12 @@ POM_REGISTRY_IMAGE release
 POM_REGISTRY_MANIFEST_DIGEST release
 POM_GIT_SHA release
 POM_GIT_SHA_FULL release
+# Frontend images of the same release (scripts/deploy/push-frontend-image.sh)
+POM_ADMIN_IMAGE release
+POM_ADMIN_IMAGE_CONFIG_DIGEST release
+POM_ADMIN_REGISTRY_IMAGE release
+POM_ADMIN_REGISTRY_MANIFEST_DIGEST release
+POM_USER_IMAGE release
+POM_USER_IMAGE_CONFIG_DIGEST release
+POM_USER_REGISTRY_IMAGE release
+POM_USER_REGISTRY_MANIFEST_DIGEST release

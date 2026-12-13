@@ -4,7 +4,7 @@
 # Run it on the capture host from the deploy root BEFORE capture is recreated on a V2 image
 # (docs/deployment/CAPTURE_V2_RELEASE.md, "Activating production recording"). It never
 # starts, stops or recreates a container, never creates a directory or marker, and never
-# writes a file. From the env file it reads only CAPTURE_V2_MAX_BYTES, POM_CAPTURE_IMAGE and POM_BACKEND_IMAGE;
+# writes a file. From the env file it reads only CAPTURE_V2_MAX_BYTES and POM_BACKEND_IMAGE;
 # no other key is read and no value other than those two is printed.
 #
 # Usage: scripts/deploy/capture-v2-preflight.sh [ENV_FILE]   (default: ./.env)
@@ -18,7 +18,8 @@
 #   space    the current V2 store plus free space can hold the budget (WARN otherwise)
 #   v2dir    <mount>/market_capture/v2 exists and is owned by the capture user (65534), or
 #            does not exist yet and its parent is writable by that user
-#   image    POM_CAPTURE_IMAGE or POM_BACKEND_IMAGE is set; reports the image the running clob-capture container
+#   image    POM_BACKEND_IMAGE is set (the caller's value wins: the deploy passes the release);
+#            reports the image the running clob-capture container
 #            uses and whether it differs (a recreate is then needed to record with V2)
 set -uo pipefail
 
@@ -114,16 +115,16 @@ else
 fi
 
 # image
-# The capture pin (POM_CAPTURE_IMAGE) names the image capture runs; without one capture
-# follows POM_BACKEND_IMAGE.
-want="$(env_value POM_CAPTURE_IMAGE)"
-want_source="POM_CAPTURE_IMAGE"
+# Capture runs POM_BACKEND_IMAGE, the same release as api/worker (there is no capture pin).
+# The deploy passes the release in the environment before it is merged into the env file.
+want="${POM_BACKEND_IMAGE:-}"
+want_source="release (environment)"
 if [[ -z "$want" ]]; then
   want="$(env_value POM_BACKEND_IMAGE)"
-  want_source="POM_BACKEND_IMAGE"
+  want_source="POM_BACKEND_IMAGE in ${ENV_FILE}"
 fi
 if [[ -z "$want" ]]; then
-  fail "image: neither POM_CAPTURE_IMAGE nor POM_BACKEND_IMAGE is set in ${ENV_FILE}"
+  fail "image: POM_BACKEND_IMAGE is not set in ${ENV_FILE}"
 else
   pass "image: capture image ${want} (${want_source})"
 fi

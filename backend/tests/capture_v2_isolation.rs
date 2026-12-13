@@ -6,7 +6,7 @@
 //! * migration `0071` (a Capture V2 catalog schema that no code reads; V2 keeps its catalog
 //!   on disk) stays out of the release chain and is embedded only so databases that already
 //!   applied it still pass the checksum check;
-//! * a backend deploy does not recreate capture by default.
+//! * every deploy updates capture to the release; there is no capture pin or switch.
 //!
 //! The DB-level proof (a fresh and a production-shaped database never get the unused
 //! catalog) is in `capture_v2_release_db.rs`; the migrator rules are lib tests in `db.rs`.
@@ -56,7 +56,7 @@ fn the_unused_capture_v2_catalog_schema_is_only_embedded_for_checksums() {
 }
 
 #[test]
-fn production_capture_runs_only_capture_v2_and_is_not_recreated_by_default() {
+fn production_capture_runs_only_capture_v2_and_follows_every_release() {
     let capture = std::fs::read_to_string(repo().join("docker-compose.capture.yml")).unwrap();
     assert!(
         !capture.contains("CAPTURE_RECORDER"),
@@ -78,8 +78,10 @@ fn production_capture_runs_only_capture_v2_and_is_not_recreated_by_default() {
     }
     let workflow =
         std::fs::read_to_string(repo().join(".github/workflows/production-deploy.yml")).unwrap();
-    assert!(workflow.contains("RECREATE_CAPTURE: ${{ inputs.recreate_capture && '1' || '0' }}"));
-    assert!(!workflow.contains("PRODUCTION_RECREATE_CAPTURE"));
+    // Every deploy updates capture: no switch, no capture pin.
+    assert!(!workflow.contains("recreate_capture"));
+    assert!(!workflow.contains("RECREATE_CAPTURE"));
+    assert!(!capture.contains("POM_CAPTURE_IMAGE"));
     let release =
         std::fs::read_to_string(repo().join(".github/workflows/backend-image.yml")).unwrap();
     assert!(
@@ -89,7 +91,7 @@ fn production_capture_runs_only_capture_v2_and_is_not_recreated_by_default() {
 }
 
 #[test]
-fn deploy_scripts_leave_capture_alone_and_verify_it() {
+fn deploy_scripts_update_capture_and_verify_it() {
     let status = Command::new("bash")
         .arg(repo().join("scripts/ci/test-capture-isolation.sh"))
         .current_dir(repo())

@@ -116,13 +116,9 @@ docker image inspect "$POM_BACKEND_IMAGE" --format '{{.Id}}'
 **Critical — `docker-compose.prod.yml` facts:**
 
 - `migrate`, `api`, `worker` share one `POM_BACKEND_IMAGE` (anchor `x-pom-backend`).
-- `admin` and `user` have **separate** `build:` Dockerfiles.
+- `admin` and `user` run `POM_ADMIN_IMAGE` / `POM_USER_IMAGE`: images CI builds from the same commit, pulled by digest. No service has `build:`.
 
-**Effect of `--no-build`:** Docker Compose **does not build any service** that declares `build:`, including **admin** and **user**. This runbook **does not** promise automatic frontend rebuild in that mode. Options:
-
-- Pre-build and push admin/user images separately, or
-- Use a deploy window that runs backend with `--no-build` and frontends via a follow-up `compose build admin user` (only if product approves split deploy), or
-- Staging dry-run validates **backend only** with `--no-build` and known prebuilt admin/user tags already on the host.
+**Effect of `--no-build`:** nothing is built on the host. Every production component, the frontends and the capture supervisor included, comes from the release CI published ([RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md)).
 
 **Deploy and read logs.**
 

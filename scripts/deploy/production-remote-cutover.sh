@@ -2,25 +2,37 @@
 # Production cutover on the VPS/capture host. Run as a user in the docker group.
 # Requires: BACKEND_IMAGE_ENV (from CI), POM_DEPLOY_ROOT (git checkout with compose files).
 #
-# Coolify: never recreate postgres/admin/user. Only migrate/api/worker/historical-replay-worker
-# --no-deps --no-build --pull never against the existing compose project. Optional host file:
+# One release, every component. A deploy moves ALL production components to the release
+# commit: migrate, api, worker, historical-replay-worker, clob-capture (Capture V2), the host
+# capture supervisor (binary from the release image) and the admin/user frontends (images
+# built by CI from the same commit). postgres is never recreated. Every compose step runs
+# --no-deps --no-build --pull never. Optional host file:
 #   $HOME/.config/pommarket/production-cutover.env
 #
 # Order (nothing running is changed before PREFLIGHT has passed):
 #   1. caller controls are fixed; the host file cannot change them
-#   2. release identity check (git HEAD, image ref, manifest digest, config digest)
+#   2. release identity check (git HEAD, backend + admin + user refs, manifest and config
+#      digests, release manifest v2)
 #   3. PREFLIGHT, read-only for running services:
-#        Coolify compose copy, required env (names only), compose model of the four backend
-#        services, capture compose (only when RECREATE_CAPTURE=1), postgres ready and backup
-#        space, image pull by registry manifest digest + config digest check
-#   4. APPLY: merge POM_* into env files, backup, migrate, recreate backend services,
-#      capture (only when RECREATE_CAPTURE=1), post-deploy verify
-#   5. COOLIFY ENV SYNC (Coolify mode only): write the release POM_* keys into Coolify's
-#      stored application env through its API and read them back, so a later Coolify
-#      Deploy/Redeploy recreates the backend on this release, not on the previous image.
-#      Preflight already proved the API answers (coolify-env-sync.sh check).
-# A failure in steps 1-3 leaves the running release exactly as it was. Every run that gets
-# past step 2 writes $SNAP/deployment-result.json with the phase it reached.
+#        Coolify compose copy, required env (names only), compose model of the backend
+#        services and of admin/user, postgres ready and backup space, pull of the backend,
+#        admin and user images by registry manifest digest + config digest + revision label,
+#        capture compose + capture V2 preflight, release supervisor binary (sha256 against
+#        the manifest, loads on this host), supervisor up with capture desired running
+#   4. APPLY: merge POM_* into env files (stale POM_CAPTURE_IMAGE pins removed), backup,
+#      migrate, api, worker, historical-replay-worker, then capture: install the release
+#      supervisor, stop it, recreate clob-capture (graceful SIGTERM), start it and wait until
+#      it reports capture on the release; then admin and user
+#   5. VERIFY: post-deploy-verify.sh (HTTP, health, fleet digest incl. capture) and
+#      verify-release-components.py: the table of every component's running commit and
+#      digest against the release. Any mismatch fails the deploy.
+#   6. COOLIFY ENV SYNC (Coolify mode only): write the release POM_* keys (backend and
+#      frontend images) into Coolify's stored application env and read them back, so a later
+#      Coolify Deploy/Redeploy starts this release, not the previous images.
+# A failure in steps 1-3 leaves the running release exactly as it was (status failed). A
+# failure after a running service changed is status degraded: never reported as success, no
+# automatic rollback (PAPER state and capture data stay as they are). Every run that gets
+# past step 2 writes $SNAP/deployment-result.json (with the component table when verified).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,8 +44,8 @@ fail() {
 
 # Controls that only the caller (CI or an operator's own shell) may set. The host cutover
 # env file may provide defaults for anything else, but a value it sets for one of these is
-# ignored with a warning (a host file turned capture recreation on for every deploy).
-POM_CUTOVER_CALLER_ONLY=(RECREATE_CAPTURE SKIP_BACKUP SKIP_MIGRATE DEPLOY_MODE DEPLOY_ORDER_AT)
+# ignored with a warning.
+POM_CUTOVER_CALLER_ONLY=(SKIP_BACKUP SKIP_MIGRATE DEPLOY_MODE DEPLOY_ORDER_AT)
 # Paths the caller normally passes; the host file may fill them only when the caller did not.
 POM_CUTOVER_CALLER_FIRST=(BACKEND_IMAGE_ENV POM_DEPLOY_ROOT EXPECTED_GIT_SHA_FULL RELEASE_MANIFEST)
 
@@ -95,6 +107,20 @@ pom_cutover_check_release_identity() {
   case "${POM_BACKEND_IMAGE##*:}" in
     latest|prod|production|main|stable) fail "release env: mutable tag ${POM_BACKEND_IMAGE##*:} refused" ;;
   esac
+  [[ "${POM_BACKEND_IMAGE##*:}" == "${POM_GIT_SHA_FULL:0:12}" ]] \
+    || fail "release env: POM_BACKEND_IMAGE tag is not the release commit"
+  local app up image repo manifest config
+  for app in admin user; do
+    up="${app^^}"
+    image="POM_${up}_IMAGE"; repo="POM_${up}_REGISTRY_IMAGE"
+    manifest="POM_${up}_REGISTRY_MANIFEST_DIGEST"; config="POM_${up}_IMAGE_CONFIG_DIGEST"
+    [[ -n "${!image:-}" && -n "${!repo:-}" ]] \
+      || fail "release env: ${image} missing (a release published before the unified deploy has no ${app} image)"
+    [[ "${!image}" == "${!repo}:${POM_GIT_SHA_FULL:0:12}" ]] || fail "release env: ${image} is not <registry>:<release sha>"
+    [[ "${!manifest:-}" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "release env: ${manifest} missing or invalid"
+    [[ "${!config:-}" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "release env: ${config} missing or invalid"
+    [[ "${!config}" != "${!manifest}" ]] || fail "release env: ${app} config digest equals manifest digest"
+  done
 }
 
 production_remote_cutover_main() {
@@ -106,6 +132,12 @@ HOST_CUTOVER_ENV="${HOST_CUTOVER_ENV:-$HOME/.config/pommarket/production-cutover
 if [[ -f "$HOST_CUTOVER_ENV" ]]; then
   pom_cutover_load_host_env "$HOST_CUTOVER_ENV"
 fi
+# RECREATE_CAPTURE no longer exists: every deploy updates capture. A leftover value (old
+# caller, host file) is ignored so it can neither skip nor force anything.
+if [[ -n "${RECREATE_CAPTURE+x}" ]]; then
+  echo "production-remote-cutover: WARN RECREATE_CAPTURE is obsolete and ignored; every deploy updates capture" >&2
+  unset RECREATE_CAPTURE
+fi
 
 BACKEND_IMAGE_ENV="${BACKEND_IMAGE_ENV:?set BACKEND_IMAGE_ENV to backend-image.env from CI}"
 POM_DEPLOY_ROOT="${POM_DEPLOY_ROOT:?set POM_DEPLOY_ROOT to repo path on this host}"
@@ -115,10 +147,6 @@ CAPTURE_COMPOSE="${CAPTURE_COMPOSE:-docker-compose.capture.yml}"
 CAPTURE_PROJECT="${CAPTURE_PROJECT:-pom-market-capture}"
 SKIP_BACKUP="${SKIP_BACKUP:-0}"
 SKIP_MIGRATE="${SKIP_MIGRATE:-0}"
-# Capture is not part of a backend release by default. Set RECREATE_CAPTURE=1 only for an
-# approved capture release; otherwise the running clob-capture container must stay untouched.
-RECREATE_CAPTURE="${RECREATE_CAPTURE:-0}"
-[[ "$RECREATE_CAPTURE" == "0" || "$RECREATE_CAPTURE" == "1" ]] || fail "RECREATE_CAPTURE must be 0 or 1"
 COOLIFY_APP_UUID="${COOLIFY_APP_UUID:-}"
 COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-${POM_COMPOSE_PROJECT:-}}"
 API_HEALTH_URL="${API_HEALTH_URL:-https://pommarket-api.pomvix.com/health}"
@@ -138,10 +166,10 @@ cd "$POM_DEPLOY_ROOT"
 # shellcheck disable=SC1090
 source "$BACKEND_IMAGE_ENV"
 pom_cutover_check_release_identity
-if [[ -n "${RELEASE_MANIFEST:-}" && -f "${RELEASE_MANIFEST}" ]]; then
-  REQUIRE_PUBLISHED=1 bash "${SCRIPT_DIR}/verify-release-manifest.sh" "$RELEASE_MANIFEST" "$BACKEND_IMAGE_ENV" \
-    || fail "release manifest does not match backend-image.env"
-fi
+# The release manifest names every component's artifact; without it nothing is deployed.
+[[ -n "${RELEASE_MANIFEST:-}" && -f "${RELEASE_MANIFEST}" ]] || fail "RELEASE_MANIFEST (release-manifest.json) is required"
+REQUIRE_PUBLISHED=1 bash "${SCRIPT_DIR}/verify-release-manifest.sh" "$RELEASE_MANIFEST" "$BACKEND_IMAGE_ENV" \
+  || fail "release manifest does not match backend-image.env"
 
 EXPECTED_GIT_SHA_FULL="${EXPECTED_GIT_SHA_FULL:-${POM_GIT_SHA_FULL:-}}"
 [[ "$EXPECTED_GIT_SHA_FULL" == "$POM_GIT_SHA_FULL" ]] \
@@ -188,23 +216,32 @@ pom_cutover_write_result() {
   fi
   if [[ "$rc" == "0" && "$POM_CUTOVER_PHASE" == "done" ]]; then
     status="success"
+  elif [[ "$POM_CUTOVER_MUTATED" == "1" ]]; then
+    # Some components may run the release and others not: never a success.
+    status="degraded"
   fi
   python3 - "$SNAP/deployment-result.json" "$status" "$POM_CUTOVER_PHASE" "$POM_CUTOVER_MUTATED" \
     "${POM_GIT_SHA_FULL:-}" "${POM_BACKEND_IMAGE:-}" "${POM_REGISTRY_IMAGE:-}" \
     "${POM_REGISTRY_MANIFEST_DIGEST:-}" "${POM_BACKEND_IMAGE_CONFIG_DIGEST:-}" \
-    "$RECREATE_CAPTURE" "${DEPLOY_RUN_ID:-}" "$SNAP" "${POM_COOLIFY_ENV_SYNCED:-not_applicable}" <<'PY' || true
+    "${POM_ADMIN_IMAGE:-}" "${POM_USER_IMAGE:-}" "${DEPLOY_RUN_ID:-}" "$SNAP" \
+    "${POM_COOLIFY_ENV_SYNCED:-not_applicable}" <<'PY' || true
 import json, os, sys
 from datetime import datetime, timezone
 (out, status, phase, mutated, sha, image, repo, manifest, config,
- recreate_capture, run_id, snap, coolify_synced) = sys.argv[1:14]
+ admin_image, user_image, run_id, snap, coolify_synced) = sys.argv[1:15]
 before = []
 try:
     before = [l.strip() for l in open(os.path.join(snap, "containers-before.txt")) if l.strip()]
 except OSError:
     pass
 dump = os.path.join(snap, "pommarket.dump")
+components = None
+try:
+    components = json.load(open(os.path.join(snap, "components.json")))
+except (OSError, ValueError):
+    pass
 doc = {
-    "schema": "pom-market-deployment-result/v1",
+    "schema": "pom-market-deployment-result/v2",
     "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "status": status,
     "phase": phase,
@@ -216,7 +253,10 @@ doc = {
         "registry_manifest_digest": manifest,
         "config_digest": config,
     },
-    "recreate_capture": recreate_capture == "1",
+    "frontend_images": {"admin": admin_image, "user": user_image},
+    # Every deploy updates every component; this is the verified table (null when the
+    # deploy stopped before verification).
+    "components": components,
     "coolify_env_synced": coolify_synced,
     "deploy_run_id": run_id,
     "containers_before": before,
@@ -231,7 +271,7 @@ PY
   elif [[ "$POM_CUTOVER_PHASE" == "coolify-env-sync" ]]; then
     echo "production-remote-cutover: FAILED in phase coolify-env-sync: api/worker/historical-replay-worker run the release and passed post-deploy verification, but Coolify's stored env still names the previous image. Do NOT roll back and do NOT press Deploy/Redeploy in Coolify; set the release POM_* values in Coolify (see $SNAP/backend-image.env) or rerun coolify-env-sync.sh apply, then check it" >&2
   elif [[ "$POM_CUTOVER_MUTATED" == "1" ]]; then
-    echo "production-remote-cutover: FAILED in phase ${POM_CUTOVER_PHASE} after services were changed; see $SNAP/deployment-result.json and roll back by the previous release (docs/deployment/BACKEND_IMAGE.md, Rollback)" >&2
+    echo "production-remote-cutover: DEGRADED: failed in phase ${POM_CUTOVER_PHASE} after services were changed; some components may run the release and others not. See $SNAP/deployment-result.json (and components.json when verified). No automatic rollback: fix forward with the next push, or roll back explicitly with a manual deploy of an earlier release (docs/deployment/RELEASE_AND_DEPLOY.md)" >&2
   else
     echo "production-remote-cutover: FAILED in phase ${POM_CUTOVER_PHASE}; no running service was changed, the current release keeps running" >&2
   fi
@@ -240,11 +280,11 @@ trap 'pom_cutover_write_result $?' EXIT
 
 command -v docker >/dev/null || fail "docker not found"
 
-for c in $(docker ps -a --format '{{.Names}}' | grep -E 'api|worker|migrate|clob-capture' || true); do
+for c in $(docker ps -a --format '{{.Names}}' | grep -E 'api|worker|migrate|clob-capture|admin|user' || true); do
   docker inspect "$c" --format '{{.Name}} image={{.Image}}' >>"$SNAP/containers-before.txt"
 done
 
-# Container id + image of clob-capture ("" when absent), to prove a deploy left it alone.
+# Container id + image of clob-capture ("" when absent), recorded before and after.
 capture_identity() {
   local name
   name="$(docker ps -a --filter "label=com.docker.compose.project=${CAPTURE_PROJECT}" \
@@ -253,7 +293,7 @@ capture_identity() {
   docker inspect "$name" --format '{{.Id}} {{.Image}}'
 }
 CAPTURE_BEFORE="$(capture_identity)"
-echo "capture_before=${CAPTURE_BEFORE:-absent} recreate_capture=${RECREATE_CAPTURE}" >>"$SNAP/release.txt"
+echo "capture_before=${CAPTURE_BEFORE:-absent}" >>"$SNAP/release.txt"
 
 merge_pom_env() {
   local src="$1" dst="$2"
@@ -321,45 +361,35 @@ dst.write_text("\n".join(out).rstrip() + "\n")
 PY
 }
 
+# Remove KEYs from one env file, keeping every other line.
+unset_env_keys() {
+  local dst="$1"
+  shift
+  [[ -f "$dst" ]] || return 0
+  python3 - "$dst" "$@" <<'PY'
+import pathlib, sys
+dst = pathlib.Path(sys.argv[1])
+drop = set(sys.argv[2:])
+lines = dst.read_text().splitlines()
+out = [l for l in lines if not ("=" in l and not l.strip().startswith("#") and l.split("=", 1)[0].strip() in drop)]
+if out != lines:
+    dst.write_text("\n".join(out).rstrip() + "\n")
+PY
+}
+CAPTURE_PIN_KEYS=(POM_CAPTURE_IMAGE POM_CAPTURE_IMAGE_CONFIG_DIGEST POM_CAPTURE_REGISTRY_MANIFEST_DIGEST)
+
 # ===================== PREFLIGHT (no running service is changed) =====================
 echo "production-remote-cutover: preflight start"
 
 REPO_ENV_FILE="$ENV_FILE"
 [[ -f "$REPO_ENV_FILE" ]] || fail "preflight: missing repo env file ${REPO_ENV_FILE}"
 
-# Capture pin. docker-compose.capture.yml runs ${POM_CAPTURE_IMAGE:-${POM_BACKEND_IMAGE}}, and
-# the capture supervisor reads the repo .env on every start. Without a pin, merging the release
-# into the repo .env would move capture to the new backend image at its next (re)start, outside
-# any capture approval. So a deploy that does not recreate capture pins capture to the image
-# the repo .env named before this deploy (once; an existing pin is kept), and only a deploy
-# with RECREATE_CAPTURE=1 moves the pin to the release. The pin lives only in the repo .env:
-# the supervisor env and the Coolify env never carry it.
-CAPTURE_PIN_ACTION="keep"
-CAPTURE_PIN_IMAGE="$(env_file_value "$REPO_ENV_FILE" POM_CAPTURE_IMAGE)"
-CAPTURE_PIN_CONFIG="$(env_file_value "$REPO_ENV_FILE" POM_CAPTURE_IMAGE_CONFIG_DIGEST)"
-CAPTURE_PIN_MANIFEST="$(env_file_value "$REPO_ENV_FILE" POM_CAPTURE_REGISTRY_MANIFEST_DIGEST)"
-if [[ "$RECREATE_CAPTURE" == "1" ]]; then
-  CAPTURE_PIN_ACTION="release"
-  CAPTURE_PIN_IMAGE="$POM_BACKEND_IMAGE"
-  CAPTURE_PIN_CONFIG="${POM_BACKEND_IMAGE_CONFIG_DIGEST:-}"
-  CAPTURE_PIN_MANIFEST="${POM_REGISTRY_MANIFEST_DIGEST:-}"
-elif [[ -z "$CAPTURE_PIN_IMAGE" ]]; then
-  CAPTURE_PIN_IMAGE="$(env_file_value "$REPO_ENV_FILE" POM_BACKEND_IMAGE)"
-  CAPTURE_PIN_CONFIG="$(env_file_value "$REPO_ENV_FILE" POM_BACKEND_IMAGE_CONFIG_DIGEST)"
-  CAPTURE_PIN_MANIFEST="$(env_file_value "$REPO_ENV_FILE" POM_REGISTRY_MANIFEST_DIGEST)"
-  if [[ -n "$CAPTURE_PIN_IMAGE" ]]; then
-    CAPTURE_PIN_ACTION="pin-previous"
-  else
-    CAPTURE_PIN_ACTION="none"
-  fi
-fi
-if [[ "$CAPTURE_PIN_ACTION" == "keep" || "$CAPTURE_PIN_ACTION" == "pin-previous" ]]; then
-  # pull_policy never: capture can only start on an image already on this host.
-  docker image inspect "$CAPTURE_PIN_IMAGE" >/dev/null 2>&1 \
-    || fail "preflight: capture image ${CAPTURE_PIN_IMAGE} (pinned in ${REPO_ENV_FILE}) is not on this host; capture could not restart on it. Recreate capture on the release with a deploy that sets recreate_capture=true (production-capture approval)"
-fi
-echo "capture_pin=${CAPTURE_PIN_ACTION} image=${CAPTURE_PIN_IMAGE:-none}" >>"$SNAP/release.txt"
-echo "production-remote-cutover: capture pin ${CAPTURE_PIN_ACTION} (${CAPTURE_PIN_IMAGE:-capture follows POM_BACKEND_IMAGE})"
+# Capture pins (POM_CAPTURE_IMAGE*) written by deploys before the unified release are
+# obsolete: capture runs POM_BACKEND_IMAGE. They are removed from the repo .env and the
+# supervisor env when the release is applied.
+STALE_CAPTURE_PIN="$(env_file_value "$REPO_ENV_FILE" POM_CAPTURE_IMAGE)"
+echo "stale_capture_pin=${STALE_CAPTURE_PIN:-none}" >>"$SNAP/release.txt"
+[[ -z "$STALE_CAPTURE_PIN" ]] || echo "production-remote-cutover: stale capture pin ${STALE_CAPTURE_PIN} will be removed; capture moves to the release"
 
 if [[ -n "$COOLIFY_APP_UUID" ]]; then
   COOLIFY_COMPOSE_DIR="${COOLIFY_COMPOSE_DIR:-$SNAP/coolify-compose}"
@@ -455,22 +485,27 @@ sys.exit(1 if bad else 0)
 ' "$POM_BACKEND_IMAGE" || fail "preflight: backend compose model does not match the release"
 echo "production-remote-cutover: preflight compose OK (migrate api worker historical-replay-worker -> ${POM_BACKEND_IMAGE})"
 
-if [[ "$RECREATE_CAPTURE" == "1" ]]; then
-  [[ -f "$CAPTURE_COMPOSE" ]] || fail "preflight: RECREATE_CAPTURE=1 but ${CAPTURE_COMPOSE} is missing"
-  # The repo .env may still hold the previous pin; validate against the release pin.
-  capture_image="$(POM_CAPTURE_IMAGE="$CAPTURE_PIN_IMAGE" with_release_env compose_capture config --format json \
-    | python3 -c 'import json,sys; print((json.load(sys.stdin).get("services") or {}).get("clob-capture",{}).get("image",""))')" \
-    || fail "preflight: capture compose config failed"
-  [[ "$capture_image" == "$POM_BACKEND_IMAGE" ]] \
-    || fail "preflight: capture compose resolves to ${capture_image:-nothing}, not the release ${POM_BACKEND_IMAGE}"
-  if [[ -f scripts/deploy/capture-v2-preflight.sh ]]; then
-    POM_CAPTURE_IMAGE="$CAPTURE_PIN_IMAGE" bash scripts/deploy/capture-v2-preflight.sh "$REPO_ENV_FILE" \
-      || fail "preflight: capture preflight failed"
+# admin/user: the compose file of this release names ${POM_ADMIN_IMAGE}/${POM_USER_IMAGE}.
+# Coolify's stored compose may still be the older one (build: + image pom-market-<app>:prod)
+# until Coolify reloads the repository compose; then the release image is tagged with that
+# local name before the recreate. Any other name is refused.
+declare -A FRONTEND_COMPOSE_REF=()
+for app in admin user; do
+  up="${app^^}"
+  want_var="POM_${up}_IMAGE"
+  ref="$(printf '%s' "$backend_config_json" | python3 -c '
+import json, sys
+print(((json.load(sys.stdin).get("services") or {}).get(sys.argv[1]) or {}).get("image", ""))
+' "$app")"
+  if [[ "$ref" == "${!want_var}" ]]; then
+    FRONTEND_COMPOSE_REF[$app]="$ref"
+  elif [[ "$ref" == "pom-market-${app}:prod" ]]; then
+    FRONTEND_COMPOSE_REF[$app]="$ref"
+    echo "production-remote-cutover: WARN ${app}: stored compose still names ${ref}; the release image will be tagged as ${ref} (verification is by digest)" >&2
+  else
+    fail "preflight: compose service ${app} uses ${ref:-no image}, neither the release ${!want_var} nor pom-market-${app}:prod"
   fi
-  echo "production-remote-cutover: preflight capture OK (capture will be recreated)"
-else
-  echo "production-remote-cutover: preflight capture: not part of this deploy (left untouched)"
-fi
+done
 
 find_postgres() {
   local pg
@@ -505,25 +540,43 @@ if [[ "$got" != "${POM_BACKEND_IMAGE_CONFIG_DIGEST}" ]]; then
   fail "preflight: pulled image config $got != expected ${POM_BACKEND_IMAGE_CONFIG_DIGEST}"
 fi
 echo "production-remote-cutover: image pull OK ${POM_BACKEND_IMAGE} config=${got}"
+
+image_revision() {
+  docker image inspect "$1" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}'
+}
+[[ "$(image_revision "$POM_BACKEND_IMAGE")" == "$POM_GIT_SHA_FULL" ]] \
+  || fail "preflight: ${POM_BACKEND_IMAGE} revision label is not the release commit"
+for app in admin user; do
+  up="${app^^}"
+  img_var="POM_${up}_IMAGE"; repo_var="POM_${up}_REGISTRY_IMAGE"
+  man_var="POM_${up}_REGISTRY_MANIFEST_DIGEST"; cfg_var="POM_${up}_IMAGE_CONFIG_DIGEST"
+  docker pull --platform "${POM_PULL_PLATFORM:-linux/amd64}" "${!repo_var}@${!man_var}" \
+    || fail "preflight: ${app} image pull failed (is the GHCR package public?)"
+  docker tag "${!repo_var}@${!man_var}" "${!img_var}"
+  got="$(bash scripts/deploy/resolve-image-config-digest.sh "${!img_var}")"
+  [[ "$got" == "${!cfg_var}" ]] || fail "preflight: ${app} image config $got != expected ${!cfg_var}"
+  [[ "$(image_revision "${!img_var}")" == "$POM_GIT_SHA_FULL" ]] \
+    || fail "preflight: ${!img_var} revision label is not the release commit"
+  echo "production-remote-cutover: image pull OK ${!img_var} config=${got}"
+done
+
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/capture-release-lib.sh"
+pom_capture_preflight
 echo "production-remote-cutover: preflight passed"
 
 # ===================== APPLY (running services change from here on) =====================
 POM_CUTOVER_PHASE="apply-env"
 merge_pom_env "$BACKEND_IMAGE_ENV" "$REPO_ENV_FILE"
 echo "production-remote-cutover: merged POM_* into $REPO_ENV_FILE"
-if [[ "$CAPTURE_PIN_ACTION" == "release" || "$CAPTURE_PIN_ACTION" == "pin-previous" ]]; then
-  pin=("POM_CAPTURE_IMAGE=${CAPTURE_PIN_IMAGE}")
-  [[ -z "$CAPTURE_PIN_CONFIG" ]] || pin+=("POM_CAPTURE_IMAGE_CONFIG_DIGEST=${CAPTURE_PIN_CONFIG}")
-  [[ -z "$CAPTURE_PIN_MANIFEST" ]] || pin+=("POM_CAPTURE_REGISTRY_MANIFEST_DIGEST=${CAPTURE_PIN_MANIFEST}")
-  set_env_keys "$REPO_ENV_FILE" "${pin[@]}"
-  echo "production-remote-cutover: capture pinned to ${CAPTURE_PIN_IMAGE} in $REPO_ENV_FILE"
-fi
+unset_env_keys "$REPO_ENV_FILE" "${CAPTURE_PIN_KEYS[@]}"
 if [[ "$ENV_FILE" != "$REPO_ENV_FILE" ]]; then
   merge_pom_env "$BACKEND_IMAGE_ENV" "$ENV_FILE"
   echo "production-remote-cutover: merged POM_* into the Coolify compose env copy"
 fi
 if [[ -f "$SUPERVISOR_ENV" ]]; then
   merge_pom_env "$BACKEND_IMAGE_ENV" "$SUPERVISOR_ENV"
+  unset_env_keys "$SUPERVISOR_ENV" "${CAPTURE_PIN_KEYS[@]}"
   echo "production-remote-cutover: merged POM_* into supervisor env"
 fi
 
@@ -558,17 +611,19 @@ recreate_backend_service worker
 recreate_backend_service historical-replay-worker
 
 POM_CUTOVER_PHASE="capture"
-if [[ "$RECREATE_CAPTURE" == "1" ]]; then
-  recreate_compose_service compose_capture clob-capture || fail "clob-capture recreate failed"
-else
-  CAPTURE_AFTER="$(capture_identity)"
-  if [[ "$CAPTURE_AFTER" != "$CAPTURE_BEFORE" ]]; then
-    fail "clob-capture changed during a deploy that does not recreate it (before=${CAPTURE_BEFORE:-absent} after=${CAPTURE_AFTER:-absent})"
-  fi
-  echo "production-remote-cutover: clob-capture left untouched (${CAPTURE_BEFORE:-absent})"
-fi
+pom_capture_apply
+echo "capture_after=$(capture_identity)" >>"$SNAP/release.txt"
 
-for c in $(docker ps -a --format '{{.Names}}' | grep -E 'api|worker|migrate|clob-capture' || true); do
+POM_CUTOVER_PHASE="frontends"
+for app in admin user; do
+  img_var="POM_${app^^}_IMAGE"
+  if [[ "${FRONTEND_COMPOSE_REF[$app]}" != "${!img_var}" ]]; then
+    docker tag "${!img_var}" "${FRONTEND_COMPOSE_REF[$app]}"
+  fi
+  recreate_backend_service "$app"
+done
+
+for c in $(docker ps -a --format '{{.Names}}' | grep -E 'api|worker|migrate|clob-capture|admin|user' || true); do
   docker inspect "$c" --format '{{.Name}} image={{.Image}}' >>"$SNAP/containers-after.txt"
 done
 
@@ -580,9 +635,19 @@ export ADMIN_HEALTH_URL="${ADMIN_HEALTH_URL:-https://pommarket-admin.pomvix.com/
 export USER_HEALTH_URL="${USER_HEALTH_URL:-https://pommarket.pomvix.com/health}"
 [[ -n "${POM_COMPOSE_PROJECT:-${COMPOSE_PROJECT_NAME:-}}" ]] \
   || fail "COMPOSE_PROJECT_NAME / POM_COMPOSE_PROJECT required for post-deploy verification"
-# Capture is only expected on the release digest when this deploy recreated it.
-BACKEND_IMAGE_ENV="$BACKEND_IMAGE_ENV" VERIFY_CAPTURE_DIGEST="$RECREATE_CAPTURE" \
+BACKEND_IMAGE_ENV="$BACKEND_IMAGE_ENV" VERIFY_CAPTURE_DIGEST=1 \
   bash scripts/deploy/post-deploy-verify.sh "$BACKEND_IMAGE_ENV"
+# The component table: every component's running commit and digest against the release.
+set +e
+BACKEND_IMAGE_ENV="$BACKEND_IMAGE_ENV" RELEASE_MANIFEST="$RELEASE_MANIFEST" \
+  CAPTURE_SUPERVISOR_ENV="$SUPERVISOR_ENV" CAPTURE_SUPERVISOR_UNIT="$CAPTURE_SUPERVISOR_UNIT" \
+  CAPTURE_SUPERVISOR_BIN="$CAPTURE_SUPERVISOR_BIN" SKIP_MIGRATE="$SKIP_MIGRATE" \
+  VERIFY_OUT_JSON="$SNAP/components.json" \
+  python3 "${SCRIPT_DIR}/verify-release-components.py" >"$SNAP/components.md"
+verify_rc=$?
+set -e
+cat "$SNAP/components.md"
+[[ "$verify_rc" == 0 ]] || fail "component verification failed (see $SNAP/components.md)"
 
 POM_CUTOVER_PHASE="coolify-env-sync"
 if [[ -n "$COOLIFY_APP_UUID" ]]; then
@@ -590,7 +655,7 @@ if [[ -n "$COOLIFY_APP_UUID" ]]; then
   COOLIFY_APP_UUID="$COOLIFY_APP_UUID" bash "$COOLIFY_SYNC" apply "$BACKEND_IMAGE_ENV" \
     || fail "Coolify env sync failed"
   POM_COOLIFY_ENV_SYNCED="yes"
-  echo "production-remote-cutover: Coolify stored env now names ${POM_BACKEND_IMAGE}"
+  echo "production-remote-cutover: Coolify stored env now names ${POM_BACKEND_IMAGE}, ${POM_ADMIN_IMAGE}, ${POM_USER_IMAGE}"
 fi
 
 POM_CUTOVER_PHASE="done"

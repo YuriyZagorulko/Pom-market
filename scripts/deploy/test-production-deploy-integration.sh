@@ -40,7 +40,7 @@ POM_REGISTRY_MANIFEST_DIGEST=${plat}
 EOF
   cat >"${dir}/release-manifest.json" <<EOF
 {
-  "schema": "pom-market-release-manifest/v1",
+  "schema": "pom-market-release-manifest/v2",
   "git": {"sha_short": "${short}", "sha_full": "${sha}"},
   "image": {"config_digest": "${digest}", "platform_manifest_digest": "${plat}"},
   "deploy_env": {
@@ -53,7 +53,18 @@ EOF
     "pom-api": {"sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
     "pom-worker": {"sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
     "pom-historical-replay-worker": {"sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},
-    "pom-clob-capture": {"sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+    "pom-clob-capture": {"sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+    "pom-capture-supervisor": {"sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}
+  },
+  "components": {
+    "migrate": {"artifact": "backend_image", "recreated_by_deploy": true},
+    "api": {"artifact": "backend_image", "recreated_by_deploy": true},
+    "worker": {"artifact": "backend_image", "recreated_by_deploy": true},
+    "historical-replay-worker": {"artifact": "backend_image", "recreated_by_deploy": true},
+    "clob-capture": {"artifact": "backend_image", "recreated_by_deploy": true},
+    "capture-supervisor": {"artifact": "backend_image_host_binary", "recreated_by_deploy": true},
+    "admin": {"artifact": "admin_image", "recreated_by_deploy": true},
+    "user": {"artifact": "user_image", "recreated_by_deploy": true}
   }
 }
 EOF

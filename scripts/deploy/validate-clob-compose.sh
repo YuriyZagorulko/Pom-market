@@ -21,6 +21,8 @@ command -v python3 >/dev/null || fail "python3 not found (parse compose config)"
 # Compose substitution needs POSTGRES_PASSWORD even though clob checks only touch api/worker.
 POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-validate-compose-check}"
 export POM_BACKEND_IMAGE="${POM_BACKEND_IMAGE:-pom-market-backend:validate-placeholder}"
+export POM_ADMIN_IMAGE="${POM_ADMIN_IMAGE:-pom-market-admin:validate-placeholder}"
+export POM_USER_IMAGE="${POM_USER_IMAGE:-pom-market-user:validate-placeholder}"
 
 cfg="$(
   docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" config --format json 2>&1

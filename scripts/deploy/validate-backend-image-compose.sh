@@ -30,6 +30,9 @@ POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-validate-compose-check}"
 export POSTGRES_PASSWORD
 POM_BACKEND_IMAGE="${POM_BACKEND_IMAGE:-pom-market-backend:validate-placeholder}"
 export POM_BACKEND_IMAGE
+POM_ADMIN_IMAGE="${POM_ADMIN_IMAGE:-pom-market-admin:validate-placeholder}"
+POM_USER_IMAGE="${POM_USER_IMAGE:-pom-market-user:validate-placeholder}"
+export POM_ADMIN_IMAGE POM_USER_IMAGE
 
 cfg_main="$(docker compose -f "$COMPOSE_MAIN" --env-file "$ENV_FILE" config --format json)"
 cfg_cap="$(docker compose -f "$COMPOSE_CAPTURE" --env-file "$ENV_FILE" config --format json)"
@@ -96,6 +99,19 @@ for img in refs.values():
         raise SystemExit(
             f"validate-backend-image-compose: expected unified pom-market-backend:<sha> ref, got {img!r}"
         )
+
+# Frontends: release images from CI (POM_ADMIN_IMAGE / POM_USER_IMAGE), never built here.
+import os
+for svc, var in (("admin", "POM_ADMIN_IMAGE"), ("user", "POM_USER_IMAGE")):
+    svc_doc = (main.get("services") or {}).get(svc) or {}
+    if "build" in svc_doc:
+        raise SystemExit(f"validate-backend-image-compose: {svc} declares build:; frontend images come only from CI")
+    if svc_doc.get("pull_policy") != "never":
+        raise SystemExit(f"validate-backend-image-compose: {svc} pull_policy must be never")
+    if svc_doc.get("image") != os.environ[var]:
+        raise SystemExit(f"validate-backend-image-compose: {svc} image must be ${{{var}}}, got {svc_doc.get('image')!r}")
+    if svc_doc["image"].endswith(":prod"):
+        raise SystemExit(f"validate-backend-image-compose: floating prod tag on {svc}")
 
 print(f"validate-backend-image-compose: OK unified image {refs['prod_api']}")
 PY

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Regression test: a backend release must not recreate or re-image clob-capture by default,
-# and post-deploy verification must not demand the release digest from a capture container
-# the deploy deliberately left alone. Uses a fake `docker` on PATH; touches nothing real.
+# Regression test: Capture V2 is part of every release. The fleet check fails a capture
+# container on another digest, and the static guards prove that no deploy path can skip or
+# pin capture (no RECREATE_CAPTURE switch, no POM_CAPTURE_IMAGE pin). Capture V2 only: no V1
+# recorder or collector. Uses a fake `docker` on PATH; touches nothing real.
 #
 #   bash scripts/ci/test-capture-isolation.sh
 set -euo pipefail
@@ -95,32 +96,41 @@ grep -qE '"(rtds|data-api|polygon)"' docker-compose.capture.yml \
   && fail "docker-compose.capture.yml defines a retired V1 archive collector"
 grep -q "run_drive" backend/src/bin/clob_capture.rs \
   && fail "pom-clob-capture contains the retired V1 recorder loop"
-grep -q "RECREATE_CAPTURE=\"\${RECREATE_CAPTURE:-0}\"" scripts/deploy/production-remote-cutover.sh \
-  || fail "production-remote-cutover.sh must default RECREATE_CAPTURE to 0"
-grep -q "RECREATE_CAPTURE='\${RECREATE_CAPTURE:-0}'" scripts/deploy/ci-ssh-production-deploy.sh \
-  || fail "ci-ssh-production-deploy.sh must default RECREATE_CAPTURE to 0"
-grep -q 'export RECREATE_CAPTURE="${RECREATE_CAPTURE:-0}"' scripts/deploy/ci-remote-locked-cutover.sh \
-  || fail "ci-remote-locked-cutover.sh must default RECREATE_CAPTURE to 0"
-grep -q "MANUAL_RECREATE: \${{ inputs.recreate_capture && '1' || '0' }}" .github/workflows/production-deploy.yml \
-  || fail "production-deploy.yml must take a manual RECREATE_CAPTURE from the recreate_capture input (default 0)"
-grep -q "RECREATE_CAPTURE: \${{ steps.release.outputs.recreate_capture }}" .github/workflows/production-deploy.yml \
-  || fail "production-deploy.yml must pass the resolved recreate_capture to the deploy"
-grep -q "emit recreate_capture 0" scripts/deploy/resolve-deploy-request.sh \
-  || fail "an automatic deploy must never recreate capture"
-grep -q "'production-capture' || 'production-deploy'" .github/workflows/production-deploy.yml \
-  || fail "a capture release must run in the production-capture environment (approval)"
-grep -q 'image: ${POM_CAPTURE_IMAGE:-${POM_BACKEND_IMAGE:?' docker-compose.capture.yml \
-  || fail "docker-compose.capture.yml must run the capture pin (POM_CAPTURE_IMAGE) when set"
-grep -q 'CAPTURE_PIN_ACTION="pin-previous"' scripts/deploy/production-remote-cutover.sh \
-  || fail "cutover must pin capture to its previous image on a backend deploy"
-if grep -q "PRODUCTION_RECREATE_CAPTURE" .github/workflows/*.yml; then
-  fail "a repository variable must not turn capture recreation on for every deploy"
+# Every deploy updates capture: there is no switch anywhere in the deploy path.
+if grep -rqE 'RECREATE_CAPTURE|recreate_capture|MANUAL_RECREATE' .github/workflows/production-deploy.yml \
+  scripts/deploy/resolve-deploy-request.sh scripts/deploy/verify-deploy-authorization.sh \
+  scripts/deploy/ci-remote-locked-cutover.sh; then
+  fail "a capture switch is back in the deploy path"
 fi
-grep -q 'POM_CUTOVER_CALLER_ONLY=(RECREATE_CAPTURE SKIP_BACKUP SKIP_MIGRATE DEPLOY_MODE DEPLOY_ORDER_AT)' scripts/deploy/production-remote-cutover.sh \
-  || fail "the host cutover env file must not be able to set RECREATE_CAPTURE"
-grep -q 'VERIFY_CAPTURE_DIGEST="$RECREATE_CAPTURE"' scripts/deploy/production-remote-cutover.sh \
-  || fail "cutover must scope the capture digest check to recreated capture"
-grep -q 'clob-capture changed during a deploy that does not recreate it' scripts/deploy/production-remote-cutover.sh \
-  || fail "cutover must prove capture was left untouched"
+grep -q "RECREATE_CAPTURE=" scripts/deploy/ci-ssh-production-deploy.sh \
+  && fail "ci-ssh-production-deploy.sh passes RECREATE_CAPTURE to the host"
+grep -q 'unset RECREATE_CAPTURE' scripts/deploy/production-remote-cutover.sh \
+  || fail "cutover must ignore a leftover RECREATE_CAPTURE"
+grep -q '^pom_capture_apply$' scripts/deploy/production-remote-cutover.sh \
+  || fail "cutover must always run the capture phase"
+grep -q 'VERIFY_CAPTURE_DIGEST=1' scripts/deploy/production-remote-cutover.sh \
+  || fail "cutover must always verify the capture digest"
+grep -q 'verify-release-components.py' scripts/deploy/production-remote-cutover.sh \
+  || fail "cutover must verify every component against the release"
+# No capture pin: compose, supervisor, start script and preflight follow POM_BACKEND_IMAGE.
+grep -q 'image: ${POM_BACKEND_IMAGE:?' docker-compose.capture.yml \
+  || fail "docker-compose.capture.yml must run POM_BACKEND_IMAGE"
+grep -q 'POM_CAPTURE_IMAGE' docker-compose.capture.yml \
+  && fail "docker-compose.capture.yml still reads a capture pin"
+grep -q 'CAPTURE_PIN_ACTION' scripts/deploy/production-remote-cutover.sh \
+  && fail "cutover still pins capture"
+grep -q 'unset_env_keys "$REPO_ENV_FILE" "${CAPTURE_PIN_KEYS\[@\]}"' scripts/deploy/production-remote-cutover.sh \
+  || fail "cutover must remove stale capture pins from the repo .env"
+grep -q 'env_assignment(&cfg.env_file, "POM_CAPTURE_IMAGE") {' backend/src/capture_supervisor/docker.rs \
+  && fail "the supervisor still follows a capture pin"
+grep -q 'env_image POM_CAPTURE_IMAGE' scripts/clob-capture-up.sh \
+  && fail "clob-capture-up.sh still follows a capture pin"
+if grep -q "PRODUCTION_RECREATE_CAPTURE" .github/workflows/*.yml; then
+  fail "a repository variable must not control capture recreation"
+fi
+# The supervisor executable ships in the release image.
+grep -q 'pom-capture-supervisor' docker/backend.Dockerfile \
+  && grep -q 'pom-capture-supervisor' docker/backend-image-verify.sh \
+  || fail "the backend image must contain pom-capture-supervisor"
 
 echo "test-capture-isolation: OK"

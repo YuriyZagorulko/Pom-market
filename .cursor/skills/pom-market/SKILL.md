@@ -123,8 +123,8 @@ Never report SUCCESS for a backend change that needs production until `productio
 4. `gdsm-db-validation` — reusable GDSM tests at **`inputs.source_sha`** when `required=true` on **`main` push** or **`workflow_dispatch` publish** only (not on PR — PR uses `gdsm-selection-db.yml` once).
 5. `publish-registry` — GHCR (`environment: registry-publish`); **blocked** when required GDSM validation failed, detector failed, or required validation was skipped unexpectedly.
 6. Deploy is **not** in this workflow. `.github/workflows/production-deploy.yml` has two triggers.
-   - **Automatic** (`workflow_run` after a successful **Backend image** push run on `main`, workflow id 440216163): needs `vars.PRODUCTION_AUTO_DEPLOY_ENABLED == 'true'`. It deploys only when the commit is still the tip of `main` (`resolve-deploy-request.sh`) and no manual deploy started after that push (host order rule, `production-deploy-order-gate.sh`). It never recreates capture.
-   - **Manual** (`workflow_dispatch`, for rollback and special operations): needs `vars.PRODUCTION_MANUAL_DEPLOY_ENABLED == 'true'`, takes `release_run_id` + `confirm_git_sha` (+ `recreate_capture`, default false). `recreate_capture=true` runs in the `production-capture` environment, which requires approval.
+   - **Automatic** (`workflow_run` after a successful **Backend image** push run on `main`, workflow id 440216163): needs `vars.PRODUCTION_AUTO_DEPLOY_ENABLED == 'true'`. It deploys only when the commit is still the tip of `main` (`resolve-deploy-request.sh`) its push is not older than the last automatic deploy and no manual deploy started after it (host order rule, `production-deploy-order-gate.sh`). Every deploy updates **every** component: migrate, api, worker, historical-replay-worker, clob-capture, the capture supervisor and admin/user.
+   - **Manual** (`workflow_dispatch`, for rollback and special operations): needs `vars.PRODUCTION_MANUAL_DEPLOY_ENABLED == 'true'`, takes `release_run_id` + `confirm_git_sha`. Every manual run first waits for the `manual-approval` job in the `production-capture` environment (required reviewer, no secrets); the deploy job always runs in `production-deploy`, which alone holds the SSH secrets. There is no `recreate_capture` input.
    - Separate queues: `pom-market-production-deploy-auto` / `-manual`. A running deploy is never cancelled, an automatic run never replaces a waiting manual one, and the host flock serializes cutovers.
    - Both paths check the publish run's provenance (`check-release-run.py`), `verify-deploy-authorization.sh` and ancestry on `main`, then run the SSH cutover. The legacy `PRODUCTION_DEPLOY_ENABLED` must stay unset or false, so re-runs of pre-split runs cannot deploy. Preflight, identity, rollback: [docs/deployment/RELEASE_AND_DEPLOY.md](../../../docs/deployment/RELEASE_AND_DEPLOY.md).
 
@@ -135,7 +135,7 @@ Never report SUCCESS for a backend change that needs production until `productio
 - A separate workflow (e.g. feature-branch GDSM) is **not** a substitute gate for backend publish.
 - Do **not** add a second backend image build to GDSM workflows — only `postgres:16-alpine` for tests.
 - One immutable **`POM_BACKEND_IMAGE_CONFIG_DIGEST`** still applies to migrate / api / worker on a given release.
-- Successful GHCR publish does **not** prove production deploy succeeded; deploy is a separate, manually dispatched workflow.
+- Successful GHCR publish does **not** prove production deploy succeeded; deploy is the separate `production-deploy.yml` workflow.
 - Do not bypass a failed required GDSM validation by manual image publish or Coolify rebuild from Git.
 
 **Trigger policy**
@@ -148,16 +148,16 @@ Never report SUCCESS for a backend change that needs production until `productio
   - Agents must not cancel, re-run against an older commit, or otherwise block an automatic deploy run, and must not add an approval to `production-deploy`, without the owner's **explicit** permission for that specific action.
   - A rollback does not need it switched off: a manual deploy holds production until the next push (host order rule).
   - Problems with a release are fixed by a new commit on `main` or a manual rollback dispatch, not by disabling the pipeline.
-- **Automatic deploy only of the tip of `main`.** Only `production-deploy.yml` deploys: automatically for the current tip of `main` after its own successful publish (switch `PRODUCTION_AUTO_DEPLOY_ENABLED`), or by a dispatch with the confirmed full SHA. A backend deploy pins capture (`POM_CAPTURE_IMAGE` in the repo `.env`) to its current image; only an approved capture release moves it. The host cutover env file cannot set `RECREATE_CAPTURE`, `SKIP_BACKUP` or `SKIP_MIGRATE`.
-- Backend services in `docker-compose.prod.yml` / `docker-compose.capture.yml` have no `build:` and `pull_policy: never` (enforced by `validate-backend-image-compose.sh`). Image tags are immutable (`push-backend-image.sh` refuses a different image under an existing tag).
+- **Automatic deploy only of the tip of `main`.** Only `production-deploy.yml` deploys: automatically for the current tip of `main` after its own successful publish (switch `PRODUCTION_AUTO_DEPLOY_ENABLED`), or by a dispatch with the confirmed full SHA. There is no capture pin and no capture switch: capture, its supervisor and the frontends always move with the release; the cutover removes a leftover `POM_CAPTURE_IMAGE`. A partial deploy ends `degraded` (never success); the post-deploy component table (`verify-release-components.py`) checks the running containers and the supervisor process against the release. The host cutover env file cannot set `SKIP_BACKUP`, `SKIP_MIGRATE`, `DEPLOY_MODE` or `DEPLOY_ORDER_AT`.
+- Every service in `docker-compose.prod.yml` / `docker-compose.capture.yml` (backend, capture, admin, user) has no `build:` and `pull_policy: never` (enforced by `validate-backend-image-compose.sh`). Image tags are immutable (`push-backend-image.sh` refuses a different image under an existing tag).
 
 **Rebuild policy**
 
 | Artifact | Source | Notes |
 |----------|--------|--------|
-| Unified backend image | `docker/backend.Dockerfile` | **One image** for migrate, api, worker, `pom-clob-capture` |
-| Capture supervisor | Host binary or future image pin | Today often **host** `pom-capture-supervisor`; must match fleet digest policy on cutover |
-| Admin / User UI | `docker/admin.Dockerfile`, `docker/user.Dockerfile` | Compose still has `build:` + floating `pom-market-*:prod` tags — **must not** be the backend digest source; extend pipeline or Coolify gate so frontends rebuild from the **same commit** when their paths change |
+| Unified backend image | `docker/backend.Dockerfile` | **One image** for migrate, api, worker, historical-replay-worker, `pom-clob-capture` and `pom-capture-supervisor` |
+| Capture supervisor | `/usr/local/bin/pom-capture-supervisor` in the release backend image | Every deploy copies it to the unit's host path (sha256 checked against the manifest) and restarts the unit |
+| Admin / User UI | `docker/admin.Dockerfile`, `docker/user.Dockerfile` | Built by the `frontend-images` CI job from the release commit, pushed as `pom-market-admin:<sha12>` / `pom-market-user:<sha12>` (GHCR packages must be public), pinned by digest in `POM_ADMIN_*` / `POM_USER_*` |
 
 Backend roles on a given release share **`POM_BACKEND_IMAGE_CONFIG_DIGEST`**.
 
@@ -276,6 +276,7 @@ Minimum checks (automated + spot):
 
 - `scripts/deploy/post-deploy-verify.sh`
 - `scripts/deploy/verify-backend-fleet-digest.sh`
+- `scripts/deploy/verify-release-components.py` — component table (expected vs actual commit and digest, health) for every running component, the supervisor process included
 - API health body `"status":"ok"`
 - Migration head matches binary (`verify_migration_ledger` / logs)
 - Capture supervisor `/status` — no `digest_mismatch`
@@ -409,8 +410,9 @@ List **exact commands** executed. Never mark PASS for a check that was not run.
 
 | Date | Change |
 |------|--------|
+| 2026-12-13 | Unified release: every deploy updates every component (backend, capture, supervisor from the image, admin/user from CI images). Capture pin and `recreate_capture` removed; manifest v2; component table; `degraded` status; automatic monotonic order (no older release over a newer one). |
 | 2026-12-13 | Automatic deploy from `main` is a permanent rule; agents never disable or cancel it without explicit owner permission. Separate auto/manual queues; host deploy order rule (a manual deploy holds until the next push); release-run provenance check (workflow id 440216163). |
-| 2026-12-13 | Automatic deploy after a successful `main` publish (`workflow_run`, `PRODUCTION_AUTO_DEPLOY_ENABLED`, tip-of-main only); `production-capture` environment for capture releases; capture pin `POM_CAPTURE_IMAGE`. |
+| 2026-12-13 | Automatic deploy after a successful `main` publish (`workflow_run`, `PRODUCTION_AUTO_DEPLOY_ENABLED`, tip-of-main only); `production-capture` environment for capture releases; capture pin `POM_CAPTURE_IMAGE` (both superseded by the unified release). |
 | 2026-12-13 | Coolify stored env kept on the running release (`coolify-env-sync.sh`); Coolify-managed project without API refused in preflight. |
 | 2026-12-12 | Deploy split into manual `production-deploy.yml`; preflight before mutation; immutable tags; no backend `build:` in prod compose. |
 | 2026-12-05 | §13 mandatory frontend lint/build/tests for local coding agents. |
