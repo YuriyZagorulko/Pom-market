@@ -665,11 +665,22 @@ mod tests {
     /// One connection: answers the subscription with `frames`, then stays open and quiet
     /// (only answering PING) until the client goes away.
     fn quiet_server(frames: Vec<String>) -> u16 {
+        let (open, gate) = std::sync::mpsc::channel();
+        open.send(()).unwrap();
+        gated_server(frames, gate)
+    }
+
+    /// As `quiet_server`, but the handshake is answered only after `gate` fires, so
+    /// a test can observe the recorder before it can possibly be running.
+    fn gated_server(frames: Vec<String>, gate: std::sync::mpsc::Receiver<()>) -> u16 {
         use std::net::TcpListener;
         use tungstenite::{accept, Message};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
+            if gate.recv().is_err() {
+                return;
+            }
             let Ok((stream, _)) = listener.accept() else { return };
             let Ok(mut socket) = accept(stream) else { return };
             let _ = socket.read();
@@ -712,7 +723,8 @@ mod tests {
         use crate::status::{assess, Phase, RecordingState};
         let book = r#"{"event_type":"book","asset_id":"tok-a","market":"0xabc","hash":"h1","bids":[{"price":"0.41","size":"5"}],"asks":[{"price":"0.45","size":"3"}]}"#;
         let change = r#"{"event_type":"price_change","asset_id":"tok-a","market":"0xabc","price":"0.42","size":"7","side":"BUY"}"#;
-        let port = quiet_server(vec![book.into(), change.into()]);
+        let (open, gate) = std::sync::mpsc::channel();
+        let port = gated_server(vec![book.into(), change.into()], gate);
         let dir = scratch("lifecycle");
         fs::create_dir_all(&dir).unwrap();
         // A previous recorder that died while running left this behind.
@@ -735,6 +747,8 @@ mod tests {
         });
         let first = wait_for(&dir, |s| s.pid == std::process::id());
         assert_ne!(first.phase, Phase::Running, "a new process must not inherit running");
+        // Only now can the socket deliver anything.
+        open.send(()).unwrap();
         let running = wait_for(&dir, |s| s.phase == Phase::Running);
         assert!(running.ready_ms.is_some());
         assert_eq!(running.schema, crate::status::STATUS_SCHEMA);
