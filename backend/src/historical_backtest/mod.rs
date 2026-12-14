@@ -37,8 +37,8 @@ pub use merge_fanin::{
 };
 pub use merge_stats::{reset_merge_stats, snapshot_merge_stats};
 pub use v2_source::{
-    classify, run_gdsm_v2, v2_dataset_id, v2_root, write_synthetic_v2_tape, ReplaySource,
-    V1_RETIRED,
+    classify, run_gdsm_v2, v2_dataset_id, v2_root, write_multi_market_v2_tape,
+    write_synthetic_v2_tape, ReplaySource, V1_RETIRED,
 };
 pub use replay::{
     load_events, load_segment_events, sort_events, visible_book, EventFilter, ReplayEvent,

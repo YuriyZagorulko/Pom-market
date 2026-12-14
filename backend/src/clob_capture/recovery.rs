@@ -82,6 +82,31 @@ pub fn manifest_path(parquet: &Path) -> PathBuf {
     parquet.with_file_name(format!("{stem}.manifest.json"))
 }
 
+/// Seal file of a sealed part. Capture V2 writes `<part>.parquet.seal.json`; the V1
+/// manifest name is different, so both are checked where a seal may be either.
+pub fn v2_seal_path(parquet: &Path) -> PathBuf {
+    let mut name = parquet
+        .file_name()
+        .map(|value| value.to_os_string())
+        .unwrap_or_default();
+    name.push(".seal.json");
+    parquet.with_file_name(name)
+}
+
+/// The seal hash a part was closed with: the V2 seal first, then the V1 manifest.
+pub fn seal_sha256(parquet: &Path) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Seal {
+        sha256: String,
+    }
+    let bytes = std::fs::read(v2_seal_path(parquet))
+        .or_else(|_| std::fs::read(manifest_path(parquet)))
+        .ok()?;
+    let seal: Seal = serde_json::from_slice(&bytes).ok()?;
+    let sha = seal.sha256.to_ascii_lowercase();
+    (sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(sha)
+}
+
 pub fn seal_segment(parquet: &Path, manifest: &SegmentManifest) -> Result<(), String> {
     if load_part(parquet).is_err() {
         return Err("segment parquet is unreadable".into());

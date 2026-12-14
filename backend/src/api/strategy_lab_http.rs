@@ -283,7 +283,7 @@ async fn lock(
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
     let dir = capture_dir()?;
-    if !dir.join("catalog/index.json").is_file() {
+    if !dir.join("v2").join("catalog.jsonl").is_file() {
         refresh_catalog(&dir).map_err(bad)?;
     }
     let fp = lock_experiment(&state.pool.get(), user.id, id, &dir)

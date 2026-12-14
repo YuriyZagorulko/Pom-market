@@ -205,16 +205,46 @@ fn keep(event: &ReplayEvent, filter: &EventFilter) -> bool {
 }
 
 fn read_parquet(path: &Path, sha: &str) -> Result<Vec<ReplayEvent>, String> {
-    if let Ok(rows) = load_part(path) {
-        return Ok(rows
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, row)| {
-                clob_event(sha, index as u32, row.ordinal, row.received_at_us, row.row)
-            })
-            .collect());
+    // Dispatch on the part's own schema. The V1 reader indexes columns with `unwrap()`, so
+    // handing it a Capture V2 part panics instead of returning an error; V2 is the only
+    // tape new data arrives on, so it is decoded natively.
+    match parquet_format_of(path)? {
+        ParquetSegmentFormat::Clob => {
+            let rows = load_part(path)?;
+            Ok(rows
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, row)| {
+                    clob_event(sha, index as u32, row.ordinal, row.received_at_us, row.row)
+                })
+                .collect())
+        }
+        ParquetSegmentFormat::CaptureV2 => read_capture_v2(path, sha),
+        ParquetSegmentFormat::Archive => read_archive(path, sha),
     }
-    read_archive(path, sha)
+}
+
+fn parquet_format_of(path: &Path) -> Result<ParquetSegmentFormat, String> {
+    let file = File::open(path).map_err(|err| err.to_string())?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|err| err.to_string())?;
+    Ok(parquet_segment_format(builder.schema()))
+}
+
+/// Decode a whole Capture V2 part, a batch at a time, into replay events.
+fn read_capture_v2(path: &Path, sha: &str) -> Result<Vec<ReplayEvent>, String> {
+    let file = File::open(path).map_err(|err| err.to_string())?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(|err| err.to_string())?
+        .build()
+        .map_err(|err| err.to_string())?;
+    let mut events = Vec::new();
+    let mut row = 0u32;
+    for batch in reader {
+        let batch = batch.map_err(|err| err.to_string())?;
+        events.extend(events_from_v2_batch(&batch, sha, row)?);
+        row += batch.num_rows() as u32;
+    }
+    Ok(events)
 }
 
 pub(crate) fn clob_event(
@@ -274,18 +304,43 @@ pub(crate) fn clob_event(
 pub(crate) enum ParquetSegmentFormat {
     Clob,
     Archive,
+    /// A sealed Capture V2 part (schema `capture-v2.*`). V2 is the only capture
+    /// architecture; this format is the one replay reads for new data.
+    CaptureV2,
 }
 
 pub(crate) fn parquet_segment_format(schema: &arrow_schema::Schema) -> ParquetSegmentFormat {
-    if schema
-        .fields()
-        .iter()
-        .any(|field| field.name() == "connection_session_id")
-    {
-        ParquetSegmentFormat::Clob
-    } else {
-        ParquetSegmentFormat::Archive
+    let has = |name: &str| schema.field_with_name(name).is_ok();
+    if has("connection_session_id") {
+        return ParquetSegmentFormat::Clob;
     }
+    // A Capture V2 part: the ingest sequence and the receive clock are V2-only columns
+    // (V1 wrote `received_at_us`), so no V1 or archive schema can be mistaken for it.
+    if has("event_id") && has("ingest_seq") && has("timestamp_received_us") && has("raw_payload") {
+        return ParquetSegmentFormat::CaptureV2;
+    }
+    ParquetSegmentFormat::Archive
+}
+
+/// Decode one Capture V2 batch into replay events.
+///
+/// Row identity is `(segment sha, absolute row index)` and the tie-break ordinal is the
+/// V2 `ingest_seq`, so a replay is deterministic across merges and restarts.
+pub(crate) fn events_from_v2_batch(
+    batch: &arrow_array::RecordBatch,
+    sha: &str,
+    start_row_index: u32,
+) -> Result<Vec<ReplayEvent>, String> {
+    let events = capture_v2::replay::events_from_batch(batch)?;
+    let mut out = Vec::with_capacity(events.len());
+    for (offset, event) in events.into_iter().enumerate() {
+        if let Some(mut replay) = super::v2_source::to_replay(&event)? {
+            replay.segment_sha = sha.into();
+            replay.row_index = start_row_index + offset as u32;
+            out.push(replay);
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn events_from_clob_batch(

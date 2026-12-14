@@ -7,8 +7,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pommarket::historical_backtest::{
-    refresh_catalog, scan_tape_metrics_with_progress, write_stress_tape, EventFilter,
-    MergedReplayEvents, StreamBudget,
+    refresh_catalog, scan_tape_metrics_with_progress, EventFilter, MergedReplayEvents, StreamBudget,
 };
 use pommarket::historical_replay::ReplayLimits;
 use uuid::Uuid;
@@ -157,11 +156,38 @@ fn count_fanin_dirs() -> usize {
         .unwrap_or(0)
 }
 
-/// Deterministic stress segments: `parts` directories with `rows` book rows each.
+/// Deterministic stress tape: one Capture V2 store whose writer seals a part on every push,
+/// so `parts * rows` sealed parts are written. This is the only tape a replay catalog can
+/// discover — the V1 writer is retired.
 fn stress_parts(root: &std::path::Path, parts: usize, rows: usize) {
-    for index in 0..parts {
-        let part_dir = root.join(format!("part-{index:03}"));
-        std::fs::create_dir_all(&part_dir).unwrap();
-        write_stress_tape(&part_dir, rows).unwrap();
+    use capture_v2::event::CaptureEvent;
+    std::fs::create_dir_all(root).unwrap();
+    // The catalog a replay reads is `<capture>/v2/catalog.jsonl`.
+    let v2_root = capture_v2::service::v2_dir(root);
+    std::fs::create_dir_all(&v2_root).unwrap();
+    let mut config = capture_v2::Config::new(&v2_root);
+    config.wal_sync_every = 1;
+    config.row_group_rows = rows.max(1);
+    // A single byte target seals on every push: plenty of separate leaves for the scan and
+    // the fan-in preparation to poll.
+    config.target_bytes = 1;
+    let mut store = capture_v2::Store::open(config).unwrap();
+    let base = 1_700_000_000_000_000i64;
+    for part in 0..parts {
+        let part_start = base + part as i64 * 2_000_000;
+        store.set_now_us(part_start);
+        for row in 0..rows {
+            let ts = part_start + row as i64 * 1_000;
+            let raw = format!(r#"{{"fixture":"book","part":{part},"row":{row}}}"#);
+            let mut event = CaptureEvent::skeleton("polymarket_clob_ws", "book", &raw, ts);
+            event.condition_id = Some("cond-stress".into());
+            event.token_id = Some("yes-tok".into());
+            event.timestamp_exchange_ms = Some(ts / 1_000);
+            event.bids_json = Some(r#"[["0.40","100"]]"#.into());
+            event.asks_json = Some(r#"[["0.42","100"]]"#.into());
+            event.tick_size = Some("0.01".into());
+            store.push(event).unwrap();
+        }
     }
+    store.shutdown().unwrap();
 }

@@ -13,7 +13,7 @@ use pommarket::capture_supervisor::resilience::{
 use pommarket::capture_supervisor::{
     reconcile_once, recording_phase, RecordingPhase, SupervisorConfig,
 };
-use pommarket::clob_capture::{reconcile_capture, Health};
+use pommarket::clob_capture::{reconcile_capture, supervisor_state, Health};
 use pommarket::db::{begin_as, connect, migrate};
 use test_support::assert_test_database_url;
 use tokio::sync::Mutex;
@@ -315,4 +315,83 @@ fn mount_guard_refuses_unmarked_dir_when_enabled() {
     std::env::remove_var("CLOB_CAPTURE_MOUNT_GUARD");
     assert!(err.is_err(), "must not treat temp dir as production HDD");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A recorder that stays up while status.json says `failed` is restarted once; a second
+/// reconcile inside the 5-minute backoff must not restart it again.
+#[tokio::test]
+#[ignore = "requires PostgreSQL pommarket_test"]
+async fn a_stuck_recorder_is_restarted_then_backed_off() {
+    let url = std::env::var("WORKER_DATABASE_URL").unwrap();
+    assert_test_database_url(&url);
+    migrate(&std::env::var("MIGRATION_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let pool = connect(&url).await.unwrap();
+    reset_supervisor(&pool).await;
+    let mut tx = begin_as(&pool, None, "admin").await.unwrap();
+    sqlx::query(
+        "UPDATE clob_capture_settings SET supervisor_desired = 'running', enabled = true, supervisor_version = 13 WHERE id = 1",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let mock = MockDocker::new("restart-recorder");
+    mock.set_running(true);
+    let cfg = supervisor_cfg(&mock, url, true);
+    let v2 = cfg.host_data_dir.join("v2");
+    std::fs::create_dir_all(&v2).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let status = serde_json::json!({
+        "schema": 2,
+        "phase": "failed",
+        "detail": "recorder failed",
+        "pid": 1,
+        "started_ms": now - 1_000,
+        "updated_ms": now,
+        "subscriptions": 60,
+        "events_total": 0,
+        "events_today": 0,
+        "events_day": "2026-12-14",
+        "last_durable_seq": -1,
+        "free_bytes": 0,
+        "storage_bytes": 0,
+        "compaction": {}
+    });
+    std::fs::write(v2.join("status.json"), status.to_string()).unwrap();
+
+    let guard = Arc::new(Mutex::new(()));
+    let first = reconcile_once(&cfg, &pool, &guard).await;
+    assert_eq!(
+        first.stage.as_deref(),
+        Some("recorder_restarted"),
+        "{first:?}"
+    );
+    assert_eq!(mock.count_compose_up(), 1, "{}", mock.calls());
+    assert!(
+        mock.calls().matches(" stop ").count() >= 1,
+        "restart must stop the old container: {}",
+        mock.calls()
+    );
+
+    let mut tx = begin_as(&pool, None, "worker").await.unwrap();
+    let state = supervisor_state(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(state.supervisor_last_restart_at.is_some());
+
+    let second = reconcile_once(&cfg, &pool, &guard).await;
+    assert_eq!(
+        second.stage.as_deref(),
+        Some("recorder_backoff"),
+        "{second:?}"
+    );
+    assert_eq!(
+        mock.count_compose_up(),
+        1,
+        "the 5-minute backoff must not restart again"
+    );
+
+    reset_supervisor(&pool).await;
 }

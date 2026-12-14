@@ -1,4 +1,9 @@
 //! Streaming memory behavior (deterministic synthetic Parquet stress).
+//!
+//! These harnesses measure the merge/scan machinery over a directory of parts, so they opt
+//! into `GDSM_REPLAY_ALLOW_FULL_CAPTURE_WALK=1`: the V1 writer that produces the stress parts
+//! no longer feeds a replay catalog (Capture V2 is the only tape). Catalog-first behaviour is
+//! covered by `gdsm_replay_catalog_first` and the `historical_backtest::catalog` tests.
 
 use std::time::Instant;
 
@@ -39,7 +44,13 @@ struct MemSample {
     events_per_sec: f64,
 }
 
+fn allow_full_capture_walk() {
+    // Documented production escape hatch for a directory that is not a catalog store.
+    std::env::set_var("GDSM_REPLAY_ALLOW_FULL_CAPTURE_WALK", "1");
+}
+
 fn scan_stress(rows: usize, segments: usize, fan_in: usize) -> MemSample {
+    allow_full_capture_walk();
     reset_merge_stats();
     let dir = std::env::temp_dir().join(format!("replay-mem-{rows}-s{segments}-{}", uuid::Uuid::new_v4()));
     if segments <= 1 {
@@ -214,6 +225,7 @@ fn memory_stress_20k_many_segments_bounded_readers() {
 
 #[test]
 fn streaming_events_grow_without_segment_vec_materialization() {
+    allow_full_capture_walk();
     let limits = ReplayLimits {
         memory_budget_bytes: 2 * 1024 * 1024 * 1024,
         max_parquet_batch_rows: 512,

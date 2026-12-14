@@ -253,7 +253,8 @@ pub async fn reset_supervisor(pool: &sqlx::PgPool) {
             supervisor_version = 0,
             supervisor_operation = 'idle',
             supervisor_last_error = NULL,
-            supervisor_last_error_stage = NULL
+            supervisor_last_error_stage = NULL,
+            supervisor_last_restart_at = NULL
          WHERE id = 1",
     )
     .execute(&mut *tx)

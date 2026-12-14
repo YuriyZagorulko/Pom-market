@@ -129,7 +129,8 @@ fn production_scale_replay_measurement() {
     let budget = Duration::from_secs(env_usize("POM_REPLAY_PERF_BUDGET_SECS", 600) as u64);
 
     // ---- dataset discovery + catalog build -----------------------------------------
-    let catalog_present = dir.join("catalog/index.json").is_file();
+    // Capture V2 is the only tape: the published catalog is `<capture>/v2/catalog.jsonl`.
+    let catalog_present = dir.join("v2").join("catalog.jsonl").is_file();
     let started = Instant::now();
     if !catalog_present {
         refresh_catalog(&dir).expect("refresh catalog over the real archive");

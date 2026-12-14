@@ -156,6 +156,17 @@ fn required_columns(format: ParquetSegmentFormat) -> &'static [&'static str] {
             "normalized_json",
             "schema_version",
         ],
+        // A Capture V2 part must carry the ingest sequence, the market and the payload the
+        // replay decoder converts; anything less is not replayable.
+        ParquetSegmentFormat::CaptureV2 => &[
+            "event_id",
+            "event_type",
+            "condition_id",
+            "token_id",
+            "timestamp_received_us",
+            "ingest_seq",
+            "raw_payload",
+        ],
     }
 }
 
@@ -450,9 +461,8 @@ pub fn validate_for_replay_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clob_capture::parquet::{reset_thread_hash_probe, thread_hash_probe, PartWriter};
-    use crate::clob_capture::CapturedRow;
-    use crate::historical_backtest::{refresh_catalog, write_synthetic_tape};
+    use crate::clob_capture::parquet::{reset_thread_hash_probe, thread_hash_probe};
+    use crate::historical_backtest::{refresh_catalog, write_synthetic_v2_tape};
 
     fn market() -> MarketSpec {
         MarketSpec {
@@ -472,31 +482,11 @@ mod tests {
         filter
     }
 
-    fn book(token: &str) -> CapturedRow {
-        CapturedRow {
-            event_kind: "book".into(),
-            exchange_ts_ms: Some(1_700_000_000_000),
-            condition_id: Some("cond-hist".into()),
-            token_id: Some(token.into()),
-            price_raw: None,
-            size_raw: None,
-            side: None,
-            source_hash: None,
-            best_bid_raw: None,
-            best_ask_raw: None,
-            bids_json: Some("[{\"price\":\"0.40\",\"size\":\"1000\"}]".into()),
-            asks_json: Some("[{\"price\":\"0.42\",\"size\":\"1000\"}]".into()),
-            tick_size_raw: Some("0.01".into()),
-            detail_raw: None,
-            raw_payload: "{}".into(),
-        }
-    }
-
     #[test]
     fn validation_passes_on_a_scoped_catalog_and_never_hashes() {
         let dir = std::env::temp_dir().join(format!("catval-ok-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        write_synthetic_tape(&dir).unwrap();
+        write_synthetic_v2_tape(&dir).unwrap();
         let catalog = refresh_catalog(&dir).unwrap();
         reset_thread_hash_probe();
         let report = validate_for_replay(&dir, &catalog, &filter(), &[market()]);
@@ -518,21 +508,32 @@ mod tests {
     fn validation_ignores_segments_outside_the_requested_market() {
         let dir = std::env::temp_dir().join(format!("catval-scope-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        write_synthetic_tape(&dir).unwrap();
-        let mut other =
-            PartWriter::create(&dir, "cond-other", "other-tok", "2023-11-14", "seg-other").unwrap();
-        other.push(
-            1,
-            1,
-            "seg-other",
-            CapturedRow {
-                condition_id: Some("cond-other".into()),
-                token_id: Some("other-tok".into()),
-                ..book("other-tok")
-            },
+        crate::historical_backtest::write_synthetic_v2_tape(&dir).unwrap();
+        // A second market in the same store: its parts must never be opened for a
+        // replay scoped to `cond-hist`.
+        let root = capture_v2::service::v2_dir(&dir);
+        let mut store = capture_v2::Store::open(capture_v2::Config::new(&root)).unwrap();
+        store.set_now_us(1_700_000_001_000_000);
+        let mut other = capture_v2::event::CaptureEvent::skeleton(
+            "test",
+            "book",
+            r#"{"i":"other"}"#,
+            1_700_000_001_000_000,
         );
-        other.close("complete").unwrap();
+        other.event_id = "other-1".into();
+        other.condition_id = Some("cond-other".into());
+        other.token_id = Some("other-tok".into());
+        other.bids_json = Some(r#"[{"price":"0.40","size":"1000"}]"#.into());
+        other.asks_json = Some(r#"[{"price":"0.42","size":"1000"}]"#.into());
+        other.tick_size = Some("0.01".into());
+        store.push(other).unwrap();
+        store.shutdown().unwrap();
+
         let catalog = refresh_catalog(&dir).unwrap();
+        assert!(
+            catalog.markets.contains_key("cond-other"),
+            "fixture must hold the unrelated market"
+        );
         reset_catalog_validation_probe();
         let report = validate_for_replay(&dir, &catalog, &filter(), &[market()]);
         let (opens, _) = catalog_validation_probe();
@@ -541,13 +542,12 @@ mod tests {
             "only scoped segments may be opened"
         );
         assert!(report.ready, "issues: {:?}", report.issues);
-        for path in &report.paths {
-            assert!(
-                !path.to_string_lossy().contains("cond-other"),
-                "unrelated segment must not be validated: {}",
-                path.display()
-            );
-        }
+        assert!(
+            report.scoped_files < catalog.segments.len() as u64,
+            "the unrelated market's parts must stay out of scope ({} of {})",
+            report.scoped_files,
+            catalog.segments.len()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -555,7 +555,7 @@ mod tests {
     fn missing_segment_is_fatal_with_market_and_window() {
         let dir = std::env::temp_dir().join(format!("catval-missing-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        write_synthetic_tape(&dir).unwrap();
+        write_synthetic_v2_tape(&dir).unwrap();
         let catalog = refresh_catalog(&dir).unwrap();
         let victim = catalog.segments.keys().next().cloned().unwrap();
         std::fs::remove_file(dir.join(&victim)).unwrap();
@@ -577,7 +577,7 @@ mod tests {
     fn corrupt_segment_is_reported_as_fatal() {
         let dir = std::env::temp_dir().join(format!("catval-corrupt-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        write_synthetic_tape(&dir).unwrap();
+        write_synthetic_v2_tape(&dir).unwrap();
         let catalog = refresh_catalog(&dir).unwrap();
         let victim = catalog.segments.keys().next().cloned().unwrap();
         std::fs::write(dir.join(&victim), b"not a parquet file").unwrap();
@@ -607,7 +607,7 @@ mod tests {
     fn missing_market_is_reported() {
         let dir = std::env::temp_dir().join(format!("catval-nomarket-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        write_synthetic_tape(&dir).unwrap();
+        write_synthetic_v2_tape(&dir).unwrap();
         let catalog = refresh_catalog(&dir).unwrap();
         let mut market = market();
         market.condition_id = "cond-absent".into();

@@ -51,6 +51,10 @@ pub enum Error {
     InsufficientSpace(String),
     #[error("backpressure on shard {0}: {1} buffered rows")]
     Backpressure(u32, usize),
+    /// A store written before the dedup generations (`committed.ids` / `dedup/log`).
+    /// The recorder no longer migrates that format: a full reset starts a fresh store.
+    #[error("incompatible legacy capture store: {0}")]
+    LegacyStore(String),
 }
 
 impl From<std::io::Error> for Error {
@@ -541,6 +545,20 @@ impl Store {
     pub fn open(cfg: Config) -> Result<Self> {
         fs::create_dir_all(&cfg.root)?;
         fs::create_dir_all(cfg.root.join("capture_v2"))?;
+        // Fail before the WAL/dedup rebuild on a pre-generation store. `rebuild_dedup` reads
+        // every part in the id ranges; on a 23k-part 2026-12-13 store that looked like a hang
+        // at `opening store` (2026-12-14). Compatibility was retired with the full capture
+        // reset: refuse it, leave every file untouched, and let the operator use a fresh dir.
+        let legacy_committed = cfg.root.join("committed.ids");
+        let legacy_dedup_log = cfg.root.join("dedup").join("log");
+        if legacy_committed.exists() || legacy_dedup_log.exists() {
+            return Err(Error::LegacyStore(format!(
+                "{} contains committed.ids or dedup/log (pre-generation dedup). This recorder \
+                 neither migrates nor rebuilds that format; start with an empty capture store. \
+                 Existing files were not modified.",
+                cfg.root.display()
+            )));
+        }
         let part_root = cfg.root.clone();
         let shard_slots = cfg.shards.max(1) as usize;
         let dir_lock = DirLock::acquire(&cfg.root)?;
@@ -4334,17 +4352,46 @@ mod tests {
         }
         fs::write(dir.join("committed.ids"), "tail-1\ntrunca").unwrap();
         drop(store);
-        let mut store = Store::open(tiny(&dir)).unwrap();
-        store.set_now_us(1_700_000_000_000_000);
-        assert!(matches!(
-            store.push(sample("tail-1", "yes", "gap", 1_700_000_000_000_001)),
-            Err(Error::Duplicate(_))
-        ));
-        let outcome = store
-            .push(sample("trunca", "yes", "gap", 1_700_000_000_000_099))
-            .unwrap();
-        assert!(outcome.durable, "a truncated tail id must not be treated as sealed");
-        store.shutdown().unwrap();
+        let error = match Store::open(tiny(&dir)) {
+            Ok(_) => panic!("a pre-generation store must not open"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, Error::LegacyStore(_)), "{error:?}");
+        assert!(
+            dir.join("committed.ids").is_file(),
+            "a refused legacy store must be left untouched"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_legacy_dedup_log_and_committed_ids_store_fails_fast_without_writes() {
+        let dir = std::env::temp_dir().join(format!("capv2-legacy-{}", uuid_ish()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("dedup")).unwrap();
+        fs::write(dir.join("committed.ids"), "legacy-a\nlegacy-b\n").unwrap();
+        fs::write(dir.join("dedup").join("log"), "S legacy-c\n").unwrap();
+        let error = match Store::open(tiny(&dir)) {
+            Ok(_) => panic!("a pre-generation store must not open"),
+            Err(error) => error,
+        };
+        let Error::LegacyStore(message) = error else {
+            panic!("expected LegacyStore, got {error:?}");
+        };
+        assert!(message.contains("committed.ids"));
+        assert!(message.contains("dedup/log"));
+        assert_eq!(
+            fs::read_to_string(dir.join("committed.ids")).unwrap(),
+            "legacy-a\nlegacy-b\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("dedup").join("log")).unwrap(),
+            "S legacy-c\n"
+        );
+        assert!(
+            !dir.join("dedup").join("generations.json").exists(),
+            "refusal must not migrate the legacy dedup"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

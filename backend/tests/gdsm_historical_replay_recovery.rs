@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use pommarket::gdsm::{paper_10k, QuoteMode, SimMode};
 use pommarket::historical_backtest::{
     list_sorted_parquet_paths_for_filter, load_events, refresh_catalog, run_gdsm,
-    run_gdsm_streaming, scan_tape_metrics, tape_fingerprint, write_synthetic_tape, EventFilter,
+    run_gdsm_streaming, scan_tape_metrics, tape_fingerprint, write_synthetic_v2_tape, EventFilter,
     FallibleMerge, HistoricalReport, MarketSpec, MergedReplayEvents, ReplayEvent,
     ReplayIntegrityMode, ReplayKind, Resume, RunSpec, StreamBudget, TapeCursor,
 };
@@ -258,7 +258,7 @@ fn run_batched_vector(events: &[ReplayEvent], spec: &RunSpec, batch: usize) -> H
 #[test]
 fn synthetic_tape_batched_resume_matches_continuous() {
     let dir = temp_dir("stream");
-    write_synthetic_tape(&dir).unwrap();
+    write_synthetic_v2_tape(&dir).unwrap();
     refresh_catalog(&dir).unwrap();
     let filter = EventFilter::default();
     let budget = StreamBudget::from_limits(&ReplayLimits::default());
@@ -303,7 +303,7 @@ fn scripted_partial_fills_inventory_and_merges_resume_matches_continuous() {
 #[test]
 fn checkpoint_rewinds_the_prefetched_boundary_event() {
     let dir = temp_dir("boundary");
-    write_synthetic_tape(&dir).unwrap();
+    write_synthetic_v2_tape(&dir).unwrap();
     refresh_catalog(&dir).unwrap();
     let filter = EventFilter::default();
     let budget = StreamBudget::from_limits(&ReplayLimits::default());
@@ -399,7 +399,7 @@ fn checkpoint_rewinds_the_prefetched_boundary_event() {
 #[test]
 fn rejects_mismatched_tape_fingerprint_on_cursor() {
     let dir = temp_dir("bad-cursor");
-    write_synthetic_tape(&dir).unwrap();
+    write_synthetic_v2_tape(&dir).unwrap();
     refresh_catalog(&dir).unwrap();
     let filter = EventFilter::default();
     let budget = StreamBudget::from_limits(&ReplayLimits::default());
@@ -446,7 +446,7 @@ fn multi_market_spec(markets: Vec<MarketSpec>, capital: Decimal) -> RunSpec {
 #[test]
 fn fan_in_batched_resume_matches_continuous() {
     let dir = temp_dir("fanin");
-    let markets = pommarket::historical_backtest::write_multi_market_tape(&dir, 2).unwrap();
+    let markets = pommarket::historical_backtest::write_multi_market_v2_tape(&dir, 2).unwrap();
     refresh_catalog(&dir).unwrap();
     let mut filter = EventFilter::default();
     filter.conditions = markets

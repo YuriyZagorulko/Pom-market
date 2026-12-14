@@ -2015,7 +2015,12 @@ pub fn screen_market_checks(
             limit: Some(dec_str(cfg.min_depth_usd)),
         });
     }
-    let stale = !snap.data_ok || now - snap.book_ts > cfg.book_stale_secs;
+    // The venue book clock (`book_ts`) is the last time the venue changed the book, not when
+    // this observation was fetched: a quiet market can have an old clock and a perfectly fresh,
+    // unchanged book. `book_unusable` is the engine's own freshness rule: a book that is not
+    // active is still usable while the quiet-book confirmation holds. Using the raw clock here
+    // rejected most quiet GDSM candidates as "stale_book" (2026-12-14: 1,135 of 1,636).
+    let stale = !snap.data_ok || book_unusable(snap, cfg, now);
     checks.push(AuditCheck {
         name: "book_freshness".into(),
         passed: !stale,

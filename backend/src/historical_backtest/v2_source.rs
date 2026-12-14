@@ -117,6 +117,71 @@ pub fn write_synthetic_v2_tape(capture_dir: &Path) -> Result<std::path::PathBuf,
     Ok(root)
 }
 
+/// Writes a Capture V2 store holding `markets` binaries (`cond-00`, `cond-01`, …) with
+/// `yes-XX` / `no-XX` tokens: four book snapshots and one print per token. The same shape as
+/// [`write_multi_market_tape`], for the V2-only replay tests (fan-in, catalog, perf). A
+/// fixture for tests and QA; no production path calls it.
+pub fn write_multi_market_v2_tape(
+    capture_dir: &Path,
+    markets: usize,
+) -> Result<Vec<super::execute::MarketSpec>, String> {
+    let root = capture_v2::service::v2_dir(capture_dir);
+    std::fs::create_dir_all(&root).map_err(|err| err.to_string())?;
+    let mut config = capture_v2::Config::new(&root);
+    config.wal_sync_every = 1;
+    config.row_group_rows = 1;
+    config.target_bytes = 1;
+    let mut store = capture_v2::Store::open(config).map_err(|err| err.to_string())?;
+    let base = 1_700_000_000_000i64;
+    let mut specs = Vec::with_capacity(markets);
+    for index in 0..markets {
+        let condition_id = format!("cond-{index:02}");
+        let yes_token = format!("yes-{index:02}");
+        let no_token = format!("no-{index:02}");
+        for (token, bid, ask, print) in [
+            (yes_token.as_str(), "0.40", "0.42", "0.39"),
+            (no_token.as_str(), "0.50", "0.52", "0.49"),
+        ] {
+            for second in 0..4i64 {
+                let ts = base + second * 1_000;
+                let raw = format!(r#"{{"fixture":"book","token":"{token}","ts":{ts}}}"#);
+                let mut event =
+                    CaptureEvent::skeleton("polymarket_clob_ws", "book", &raw, ts * 1000);
+                event.condition_id = Some(condition_id.clone());
+                event.token_id = Some(token.into());
+                event.timestamp_exchange_ms = Some(ts);
+                event.bids_json = Some(format!(r#"[["{bid}","1000"]]"#));
+                event.asks_json = Some(format!(r#"[["{ask}","1000"]]"#));
+                event.tick_size = Some("0.01".into());
+                store.push(event).map_err(|err| err.to_string())?;
+            }
+            let print_ts = base + 2_000;
+            let raw = format!(r#"{{"fixture":"print","token":"{token}","ts":{print_ts}}}"#);
+            let mut trade =
+                CaptureEvent::skeleton("polymarket_clob_ws", "trade", &raw, print_ts * 1000);
+            trade.condition_id = Some(condition_id.clone());
+            trade.token_id = Some(token.into());
+            trade.timestamp_exchange_ms = Some(print_ts);
+            trade.trade_id = Some(format!("print-{condition_id}-{token}-{print_ts}"));
+            trade.price = Some(print.into());
+            trade.size = Some("100".into());
+            trade.side = Some("sell".into());
+            store.push(trade).map_err(|err| err.to_string())?;
+        }
+        specs.push(super::execute::MarketSpec {
+            condition_id,
+            yes_token,
+            no_token,
+            title: format!("Market {index:02}"),
+            event_group: format!("group-{index:02}"),
+            end_ts: 1_700_000_000 + 30 * 86_400,
+            tags: vec![],
+        });
+    }
+    store.shutdown().map_err(|err| err.to_string())?;
+    Ok(specs)
+}
+
 #[cfg(test)]
 fn load_v2(root: &Path) -> Result<Vec<CaptureEvent>, String> {
     capture_v2::catalog::load_events(root)

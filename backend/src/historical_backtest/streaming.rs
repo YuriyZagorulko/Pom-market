@@ -318,52 +318,129 @@ mod tests {
     use super::super::merge_fanin::DirectMergedReplay;
     use super::*;
     use crate::historical_backtest::merge_stats::{reset_merge_stats, snapshot_merge_stats};
-    use crate::historical_backtest::{load_events, sort_events, write_synthetic_tape};
     use crate::historical_replay::ReplayLimits;
+    use super::super::replay::ReplayEvent;
 
     #[test]
-    fn merge_order_matches_load_events() {
-        let dir = std::env::temp_dir().join(format!("replay-merge-{}", uuid::Uuid::new_v4()));
+    fn capture_v2_store_streams_through_the_merge() {
+        let dir = std::env::temp_dir().join(format!("replay-v2-merge-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        write_synthetic_tape(&dir).unwrap();
-        super::super::catalog::refresh_catalog(&dir).unwrap();
+        crate::historical_backtest::write_synthetic_v2_tape(&dir).unwrap();
+        let catalog = super::super::catalog::load_catalog(&dir);
+        assert!(catalog.indexed, "the V2 catalog must be discovered");
+        assert!(!catalog.segments.is_empty(), "V2 parts must be listed");
+        assert!(catalog.markets.contains_key("cond-hist"));
         let filter = EventFilter::default();
-        let loaded = load_events(&dir, &filter).unwrap();
         let budget = StreamBudget::from_limits(&ReplayLimits::default());
-        let mut merged: Vec<_> = MergedReplayEvents::open(&dir, &filter, None, budget)
+        let merged: Vec<_> = MergedReplayEvents::open(&dir, &filter, None, budget)
             .unwrap()
             .filter_map(|row| row.ok())
             .collect();
-        sort_events(&mut merged);
-        assert_eq!(merged, loaded);
+        assert_eq!(merged.len(), 10, "every V2 row must stream through");
+        assert!(
+            merged.iter().all(|event| event.dataset == "capture_v2"),
+            "events must be attributed to Capture V2"
+        );
+        assert!(merged.iter().all(|event| event.condition_id == "cond-hist"));
+        assert!(
+            merged
+                .iter()
+                .any(|event| matches!(event.kind, super::super::ReplayKind::Book { .. })),
+            "book state must be replayable"
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|event| matches!(event.kind, super::super::ReplayKind::Trade { .. })),
+            "prints must be replayable"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A Capture V2 store with one sealed part per event, so a merge over it exercises
+    /// many readers. Every event is a `book` for `cond-fan`, which is replay input.
+    fn v2_many_parts(capture_dir: &std::path::Path, count: usize) {
+        let root = capture_v2::service::v2_dir(capture_dir);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = capture_v2::Config::new(&root);
+        cfg.shards = 1;
+        cfg.target_bytes = 1;
+        cfg.row_group_rows = 1;
+        cfg.max_age_us = 1;
+        cfg.wal_sync_every = 1;
+        let mut store = capture_v2::Store::open(cfg).unwrap();
+        store.set_now_us(1_700_000_000_000_000);
+        for index in 0..count {
+            let ts = 1_700_000_000_000_000 + index as i64 * 1_000;
+            let raw = format!(r#"{{"i":{index}}}"#);
+            let mut event = capture_v2::event::CaptureEvent::skeleton("test", "book", &raw, ts);
+            event.event_id = format!("s{index:06}");
+            event.condition_id = Some("cond-fan".into());
+            event.token_id = Some(format!("tok{}", index % 8));
+            event.timestamp_exchange_ms = Some(ts / 1_000);
+            event.bids_json = Some(r#"[{"price":"0.40","size":"1000"}]"#.into());
+            event.asks_json = Some(r#"[{"price":"0.42","size":"1000"}]"#.into());
+            event.tick_size = Some("0.01".into());
+            store.push(event).unwrap();
+        }
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn merge_order_matches_the_ingest_sequence() {
+        let dir = std::env::temp_dir().join(format!("replay-merge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::historical_backtest::write_synthetic_v2_tape(&dir).unwrap();
+        super::super::catalog::refresh_catalog(&dir).unwrap();
+        let filter = EventFilter::default();
+        let budget = StreamBudget::from_limits(&ReplayLimits::default());
+        let merged: Vec<ReplayEvent> = MergedReplayEvents::open(&dir, &filter, None, budget)
+            .unwrap()
+            .collect::<Result<Vec<_>, String>>()
+            .unwrap();
+        assert_eq!(merged.len(), 10, "every sealed V2 row must reach the merge");
+        // Deterministic order: by timestamp, then by the V2 ingest sequence.
+        for pair in merged.windows(2) {
+            assert!(
+                (pair[0].ts_ms, pair[0].ordinal) <= (pair[1].ts_ms, pair[1].ordinal),
+                "merge order broke at {} -> {}",
+                pair[0].ordinal,
+                pair[1].ordinal
+            );
+        }
+        let mut ordinals: Vec<i64> = merged.iter().map(|event| event.ordinal).collect();
+        ordinals.sort_unstable();
+        assert_eq!(ordinals, (0..10).collect::<Vec<i64>>());
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn fan_in_merge_bounded_readers_and_matches_load_events() {
+    fn fan_in_merge_bounded_readers_and_matches_the_store() {
         reset_merge_stats();
         let dir = std::env::temp_dir().join(format!("replay-fanin-{}", uuid::Uuid::new_v4()));
-        let segment_dir = dir.join("many");
-        std::fs::create_dir_all(&segment_dir).unwrap();
-        for index in 0..120 {
-            let part_dir = segment_dir.join(format!("part-{index:03}"));
-            std::fs::create_dir_all(&part_dir).unwrap();
-            crate::historical_backtest::write_stress_tape(&part_dir, 1).unwrap();
-        }
-        super::super::catalog::refresh_catalog(&segment_dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        v2_many_parts(&dir, 120);
+        super::super::catalog::refresh_catalog(&dir).unwrap();
+        let catalog = super::super::catalog::load_catalog(&dir);
+        assert!(
+            catalog.segments.len() >= 120,
+            "fixture must produce many parts, got {}",
+            catalog.segments.len()
+        );
         let filter = EventFilter::default();
         let limits = ReplayLimits {
             max_merge_fan_in: 8,
             ..ReplayLimits::default()
         };
         let budget = StreamBudget::from_limits(&limits);
-        let expect = load_events(&segment_dir, &filter).unwrap();
-        let mut merged: Vec<_> = MergedReplayEvents::open(&segment_dir, &filter, None, budget)
+        let merged: Vec<ReplayEvent> = MergedReplayEvents::open(&dir, &filter, None, budget)
             .unwrap()
-            .filter_map(|row| row.ok())
-            .collect();
-        sort_events(&mut merged);
-        assert_eq!(merged, expect);
+            .collect::<Result<Vec<_>, String>>()
+            .unwrap();
+        assert_eq!(merged.len(), 120, "no event may be lost across the fan-in");
+        let mut ordinals: Vec<i64> = merged.iter().map(|event| event.ordinal).collect();
+        ordinals.sort_unstable();
+        assert_eq!(ordinals, (0..120).collect::<Vec<i64>>());
         let (peak_readers, _, peak_heap) = snapshot_merge_stats();
         assert!(
             peak_readers <= limits.max_merge_fan_in,
@@ -378,28 +455,29 @@ mod tests {
     fn fan_in_200_segments_regression() {
         reset_merge_stats();
         let dir = std::env::temp_dir().join(format!("replay-fanin-200-{}", uuid::Uuid::new_v4()));
-        let segment_dir = dir.join("many");
-        std::fs::create_dir_all(&segment_dir).unwrap();
-        for index in 0..200 {
-            let part_dir = segment_dir.join(format!("part-{index:03}"));
-            std::fs::create_dir_all(&part_dir).unwrap();
-            crate::historical_backtest::write_stress_tape(&part_dir, 1).unwrap();
-        }
-        super::super::catalog::refresh_catalog(&segment_dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        v2_many_parts(&dir, 200);
+        super::super::catalog::refresh_catalog(&dir).unwrap();
+        let catalog = super::super::catalog::load_catalog(&dir);
+        assert!(
+            catalog.segments.len() >= 200,
+            "fixture must produce 200+ parts, got {}",
+            catalog.segments.len()
+        );
         let filter = EventFilter::default();
         let limits = ReplayLimits {
             max_merge_fan_in: 8,
             ..ReplayLimits::default()
         };
         let budget = StreamBudget::from_limits(&limits);
-        let expect = load_events(&segment_dir, &filter).unwrap();
-        let mut merged: Vec<_> = MergedReplayEvents::open(&segment_dir, &filter, None, budget)
+        let merged: Vec<ReplayEvent> = MergedReplayEvents::open(&dir, &filter, None, budget)
             .unwrap()
-            .filter_map(|row| row.ok())
-            .collect();
-        sort_events(&mut merged);
-        assert_eq!(merged.len(), expect.len());
-        assert_eq!(merged, expect);
+            .collect::<Result<Vec<_>, String>>()
+            .unwrap();
+        assert_eq!(merged.len(), 200);
+        let mut ordinals: Vec<i64> = merged.iter().map(|event| event.ordinal).collect();
+        ordinals.sort_unstable();
+        assert_eq!(ordinals, (0..200).collect::<Vec<i64>>());
         let _ = std::fs::remove_dir_all(dir);
     }
 

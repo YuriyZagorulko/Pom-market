@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use super::super::engine::{screen_market_checks, GdsmConfig, MarketSnap};
+use super::super::engine::{book_unusable, screen_market_checks, GdsmConfig, MarketSnap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreEntry {
@@ -66,7 +66,11 @@ pub fn snap_pre_entry(snap: &MarketSnap, cfg: &GdsmConfig, now: i64) -> PreEntry
     if !snap.data_ok || snap.book_ts <= 0 {
         return PreEntry::MissingTimestamp;
     }
-    if now.saturating_sub(snap.book_ts) > cfg.book_stale_secs {
+    // `snap.book_ts` is the venue's last book change, not the observation age. A quiet book
+    // whose clock is old is still fresh data; the engine's `book_unusable` (active book, or a
+    // confirmed quiet book) is the freshness rule. The raw-clock comparison rejected quiet
+    // markets (2026-12-14: 1,135 of 1,636 candidates) even though `book_fresh=true`.
+    if book_unusable(snap, cfg, now) {
         return PreEntry::Stale;
     }
     let checks = screen_market_checks(snap, cfg, now);
@@ -471,5 +475,96 @@ mod tests {
                     )
             })
             .count()
+    }
+
+    // --- GDSM qualification regressions (2026-12-14: venue book clock vs data freshness) ---
+
+    use crate::gdsm::engine::{book_unusable, screen_market_checks};
+
+    fn book_freshness(snap: &crate::gdsm::MarketSnap, cfg: &crate::gdsm::GdsmConfig, now: i64) -> bool {
+        screen_market_checks(snap, cfg, now)
+            .iter()
+            .find(|check| check.name == "book_freshness")
+            .map(|check| check.passed)
+            .expect("book_freshness check")
+    }
+
+    #[test]
+    fn a_fresh_but_long_unchanged_book_is_not_rejected() {
+        let now = 1_700_000_000i64;
+        let cfg = paper_10k();
+        let mut snap = rich_snap(now);
+        // The venue last changed the book 5 minutes ago, but served this exact book
+        // uncached just now: quiet, not stale.
+        snap.book_ts = now - 300;
+        snap.venue_confirmed_ts = now;
+        assert_eq!(snap_pre_entry(&snap, &cfg, now), PreEntry::Ready);
+        assert!(book_freshness(&snap, &cfg, now));
+        assert!(!book_unusable(&snap, &cfg, now));
+    }
+
+    #[test]
+    fn a_truly_stale_book_is_rejected() {
+        let now = 1_700_000_000i64;
+        let cfg = paper_10k();
+        let mut snap = rich_snap(now);
+        snap.book_ts = now - 300;
+        snap.venue_confirmed_ts = 0; // no venue evidence: the unchanged book is stale
+        assert_eq!(snap_pre_entry(&snap, &cfg, now), PreEntry::Stale);
+        assert!(!book_freshness(&snap, &cfg, now));
+        assert!(book_unusable(&snap, &cfg, now));
+    }
+
+    #[test]
+    fn an_unknown_book_state_is_handled_safely() {
+        let now = 1_700_000_000i64;
+        let cfg = paper_10k();
+        let mut snap = rich_snap(now);
+        snap.data_ok = false;
+        snap.book_ts = 0;
+        snap.venue_confirmed_ts = 0;
+        assert_eq!(snap_pre_entry(&snap, &cfg, now), PreEntry::MissingTimestamp);
+        assert!(!book_freshness(&snap, &cfg, now));
+        assert!(book_unusable(&snap, &cfg, now));
+    }
+
+    #[test]
+    fn a_confirmed_quiet_book_passes_the_existing_screen() {
+        let now = 1_700_000_000i64;
+        let cfg = paper_10k();
+        let mut snap = rich_snap(now);
+        snap.book_ts = now - 98; // the production stale_book detail
+        snap.venue_confirmed_ts = now;
+        assert_eq!(snap_pre_entry(&snap, &cfg, now), PreEntry::Ready);
+        assert!(book_freshness(&snap, &cfg, now));
+        assert!(book_unusable(&snap, &cfg, now) == false);
+    }
+
+    #[test]
+    fn a_qualified_market_enters_without_waiting_for_the_rest_of_discovery() {
+        let items = vec![
+            DiscoveryItem {
+                condition_id: "stale".into(),
+                gate: PreEntry::Stale,
+            },
+            ready("newly-qualified"),
+            ready("later-1"),
+            ready("later-2"),
+        ];
+        let walk = walk_discovery(&items, limits(3));
+        assert_eq!(walk.entered[0], "newly-qualified");
+        assert_eq!(walk.seen_at_first_entry, Some(2));
+        assert!(walk.entered.len() <= 3);
+    }
+
+    #[test]
+    fn the_same_market_is_never_admitted_twice_in_one_scan() {
+        let items = vec![ready("m1"), ready("m1"), ready("m2")];
+        let walk = walk_discovery(&items, limits(3));
+        assert_eq!(walk.entered, vec!["m1", "m2"]);
+        assert!(walk
+            .skipped
+            .iter()
+            .any(|(id, reason)| id == "m1" && *reason == "duplicate"));
     }
 }

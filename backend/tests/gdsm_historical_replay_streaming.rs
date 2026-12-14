@@ -2,8 +2,8 @@
 
 use pommarket::historical_backtest::{
     group_seconds, load_events, refresh_catalog, run_gdsm, run_gdsm_streaming, scan_tape_metrics,
-    sort_events, write_synthetic_tape, write_synthetic_v2_tape, EventFilter, FallibleMerge, MergedReplayEvents, StreamBudget,
-    synthetic_spec,
+    sort_events, write_synthetic_v2_tape, EventFilter, FallibleMerge, MergedReplayEvents,
+    StreamBudget, synthetic_spec,
 };
 use pommarket::historical_replay::ReplayLimits;
 use rust_decimal::Decimal;
@@ -13,7 +13,9 @@ use std::str::FromStr;
 fn streaming_merge_matches_full_load_on_synthetic_tape() {
     let dir = std::env::temp_dir().join(format!("replay-stream-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    write_synthetic_tape(&dir).unwrap();
+    // Capture V2 is the only tape a catalog can discover; the fixture is the same market
+    // (`cond-hist`, `yes-tok` / `no-tok`) the synthetic run spec expects.
+    write_synthetic_v2_tape(&dir).unwrap();
     refresh_catalog(&dir).unwrap();
     let filter = EventFilter::default();
     let loaded = load_events(&dir, &filter).unwrap();

@@ -335,17 +335,8 @@ fn catalog_paths(root: &Path, catalog: &Catalog) -> BTreeSet<String> {
     out
 }
 
-#[derive(serde::Deserialize)]
-struct SegmentSeal {
-    sha256: String,
-}
-
 fn seal_of(path: &Path) -> Option<String> {
-    let manifest = crate::clob_capture::manifest_path(path);
-    let bytes = std::fs::read(manifest).ok()?;
-    let seal: SegmentSeal = serde_json::from_slice(&bytes).ok()?;
-    let sha = seal.sha256.to_ascii_lowercase();
-    (sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(sha)
+    crate::clob_capture::seal_sha256(path)
 }
 
 /// Check one segment: streamed SHA-256, Parquet header/schema, seal comparison.

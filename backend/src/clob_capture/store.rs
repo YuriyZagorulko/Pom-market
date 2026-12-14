@@ -27,6 +27,7 @@ pub struct SupervisorState {
     pub supervisor_last_error: Option<String>,
     pub supervisor_last_error_stage: Option<String>,
     pub supervisor_last_reconcile_at: Option<DateTime<Utc>>,
+    pub supervisor_last_restart_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
@@ -43,6 +44,28 @@ pub struct Health {
     pub disk_warning: bool,
     pub token_sync: Value,
     pub detail: Option<String>,
+}
+
+impl Health {
+    /// The row a reader sees when the capture reset deleted it and the recorder has not
+    /// written its next mirror yet. It must look like a stopped recorder, never like an
+    /// API/DB failure.
+    pub fn stopped() -> Self {
+        Self {
+            connection_status: "stopped".into(),
+            last_heartbeat_at: None,
+            last_event_at: None,
+            subscribed_markets: 0,
+            subscribed_tokens: 0,
+            events_today: 0,
+            parquet_bytes: 0,
+            gap_count: 0,
+            degraded: false,
+            disk_warning: false,
+            token_sync: serde_json::json!([]),
+            detail: Some("capture health row is absent".into()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
@@ -107,7 +130,8 @@ pub async fn settings(tx: &mut Tx<'_>) -> Result<Settings, String> {
 pub async fn supervisor_state(tx: &mut Tx<'_>) -> Result<SupervisorState, String> {
     sqlx::query_as(
         "SELECT enabled, supervisor_desired, supervisor_version, supervisor_operation,
-                supervisor_last_error, supervisor_last_error_stage, supervisor_last_reconcile_at
+                supervisor_last_error, supervisor_last_error_stage, supervisor_last_reconcile_at,
+                supervisor_last_restart_at
          FROM clob_capture_settings WHERE id = 1",
     )
     .fetch_one(&mut **tx)
@@ -244,6 +268,18 @@ pub async fn record_supervisor_reconcile(
     supervisor_state(tx).await
 }
 
+/// Records a supervisor restart of a stuck recorder (0075). Returns the new timestamp.
+pub async fn record_supervisor_restart(
+    tx: &mut Tx<'_>,
+) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+        "SELECT capture_supervisor_note_restart()",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())
+}
+
 pub async fn set_settings(
     tx: &mut Tx<'_>,
     enabled: bool,
@@ -265,17 +301,38 @@ pub async fn set_settings(
 }
 
 pub async fn health(tx: &mut Tx<'_>) -> Result<Health, String> {
-    sqlx::query_as(
+    let row: Option<Health> = sqlx::query_as(
         "SELECT connection_status, last_heartbeat_at, last_event_at, subscribed_markets, subscribed_tokens, events_today, parquet_bytes, gap_count, degraded, disk_warning, token_sync, detail FROM clob_capture_health WHERE id = 1",
     )
-    .fetch_one(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await
-    .map_err(|err| err.to_string())
+    .map_err(|err| err.to_string())?;
+    // A reset may delete the row before the recorder's next session writes it. That is not
+    // a transport/API failure: report a stopped recorder until the UPSERT recreates it.
+    Ok(row.unwrap_or_else(Health::stopped))
 }
 
 pub async fn write_health(tx: &mut Tx<'_>, row: &Health) -> Result<(), String> {
+    // UPSERT: the recorder must be able to create id=1 after a full capture reset (the row
+    // was deleted) and still update the single row on every subsequent mirror. Migration
+    // 0074 adds the worker INSERT grant/policy; the PK keeps the row unique.
     sqlx::query(
-        "UPDATE clob_capture_health SET connection_status = $1, last_heartbeat_at = $2, last_event_at = $3, subscribed_markets = $4, subscribed_tokens = $5, events_today = $6, parquet_bytes = $7, gap_count = $8, degraded = $9, disk_warning = $10, token_sync = $11, detail = $12, updated_at = now() WHERE id = 1",
+        "INSERT INTO clob_capture_health (id, connection_status, last_heartbeat_at, last_event_at, subscribed_markets, subscribed_tokens, events_today, parquet_bytes, gap_count, degraded, disk_warning, token_sync, detail, updated_at)
+         VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
+         ON CONFLICT (id) DO UPDATE SET
+            connection_status = EXCLUDED.connection_status,
+            last_heartbeat_at = EXCLUDED.last_heartbeat_at,
+            last_event_at = EXCLUDED.last_event_at,
+            subscribed_markets = EXCLUDED.subscribed_markets,
+            subscribed_tokens = EXCLUDED.subscribed_tokens,
+            events_today = EXCLUDED.events_today,
+            parquet_bytes = EXCLUDED.parquet_bytes,
+            gap_count = EXCLUDED.gap_count,
+            degraded = EXCLUDED.degraded,
+            disk_warning = EXCLUDED.disk_warning,
+            token_sync = EXCLUDED.token_sync,
+            detail = EXCLUDED.detail,
+            updated_at = now()",
     )
     .bind(&row.connection_status)
     .bind(row.last_heartbeat_at)

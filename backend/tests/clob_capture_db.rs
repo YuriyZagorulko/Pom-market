@@ -6,9 +6,9 @@ use std::collections::BTreeSet;
 
 use chrono::Utc;
 use pommarket::clob_capture::{
-    add_watch, desired_tokens, insert_segment, interrupt_capturing, remove_watch,
+    add_watch, desired_tokens, health, insert_segment, interrupt_capturing, remove_watch,
     replace_watch_outcomes, set_gamma_event_recording, set_settings, settings, sync_subscriptions,
-    upsert_watch, DesiredToken, SegmentWrite, WatchOutcome, SCHEMA_VERSION,
+    upsert_watch, write_health, DesiredToken, Health, SegmentWrite, WatchOutcome, SCHEMA_VERSION,
 };
 use pommarket::db::{begin_as, connect, migrate, verify_migration_ledger};
 use pommarket::historical_backtest::Catalog;
@@ -1446,5 +1446,90 @@ async fn gamma_event_recording_bulk() {
     .await
     .unwrap();
     assert_eq!(enabled, 0);
+}
+
+
+fn health_row() -> Health {
+    Health {
+        connection_status: "live".into(),
+        last_heartbeat_at: Some(Utc::now()),
+        last_event_at: Some(Utc::now()),
+        subscribed_markets: 30,
+        subscribed_tokens: 60,
+        events_today: 10,
+        parquet_bytes: 1_234,
+        gap_count: 0,
+        degraded: false,
+        disk_warning: false,
+        token_sync: serde_json::json!([]),
+        detail: Some("capture v2 running".into()),
+    }
+}
+
+/// 0074: after a full capture reset deleted `clob_capture_health`, the recorder's
+/// `write_health` recreates the single row (worker INSERT policy/grant) and updates it;
+/// a reader sees `stopped` instead of an error while the row is absent.
+#[tokio::test]
+#[ignore = "requires local PostgreSQL pommarket_test on port 5440"]
+async fn health_writer_upserts_after_reset_without_duplicates() {
+    let url = std::env::var("MIGRATION_DATABASE_URL").expect("MIGRATION_DATABASE_URL");
+    assert_local(&url);
+    migrate(&url).await.unwrap();
+    let admin = connect(&url).await.unwrap();
+    test_support::ensure_local_test_login_roles(&admin).await;
+    let worker_url = std::env::var("WORKER_DATABASE_URL").expect("WORKER_DATABASE_URL");
+    assert_test_database_url(&worker_url);
+    let worker = connect(&worker_url).await.unwrap();
+
+    sqlx::query("DELETE FROM clob_capture_health")
+        .execute(&admin)
+        .await
+        .unwrap();
+
+    let mut tx = begin_as(&worker, None, "worker").await.unwrap();
+    write_health(&mut tx, &health_row()).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = begin_as(&worker, None, "worker").await.unwrap();
+    let got = health(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(got.connection_status, "live");
+    assert_eq!(got.events_today, 10);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clob_capture_health")
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+    assert_eq!(count, 1, "the primary key keeps one health row");
+
+    let mut tx = begin_as(&worker, None, "worker").await.unwrap();
+    let mut updated = health_row();
+    updated.connection_status = "degraded".into();
+    updated.events_today = 42;
+    write_health(&mut tx, &updated).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = begin_as(&worker, None, "worker").await.unwrap();
+    let got = health(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(got.connection_status, "degraded");
+    assert_eq!(got.events_today, 42);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clob_capture_health")
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+
+    sqlx::query("DELETE FROM clob_capture_health")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut tx = begin_as(&worker, None, "worker").await.unwrap();
+    let missing = health(&mut tx).await.unwrap();
+    tx.rollback().await.ok();
+    assert_eq!(missing.connection_status, "stopped");
+    assert_eq!(missing.subscribed_tokens, 0);
+
+    let mut tx = begin_as(&worker, None, "worker").await.unwrap();
+    write_health(&mut tx, &Health::stopped()).await.unwrap();
+    tx.commit().await.unwrap();
 }
 

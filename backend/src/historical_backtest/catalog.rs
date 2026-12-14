@@ -1,14 +1,20 @@
-//! Incremental catalog of sealed archive segments.
+//! Catalog of committed Capture V2 parts, expressed as replay segments.
 //!
-//! Opening the catalog reads `catalog/index.json`. Refreshing it reads only the
-//! segment **manifest** plus file metadata: no Parquet payload is decoded and no file
-//! is hashed. The `sha256` recorded in the index is the seal hash the capture wrote
-//! when it closed the segment; proving that the bytes on disk still match that seal is
-//! the job of the explicit integrity check, never of a replay.
+//! The catalog is derived from `<capture>/v2/catalog.jsonl` — the only source of new
+//! historical data. Each row names a committed part; the adapter additionally requires
+//! the part's `<part>.parquet.seal.json` and the parquet file itself to exist, so a
+//! deleted or half-published part is never offered to a replay. Compaction rewrites the
+//! catalog (source rows are replaced by their merged output), so a part is listed once.
+//!
+//! No V1 `catalog/index.json` is read or written: the retired V1 store cannot act as a
+//! fallback. Refresh is a rebuild from the published catalog, which makes it idempotent.
+//!
+//! Market/time attribution of each part comes from a column projection of that part
+//! (`condition_id`, `token_id`, `timestamp_received_us`, `event_type`), never from a
+//! store-wide scan and never from Parquet payload decoding.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -97,11 +103,25 @@ pub fn segment_entry_matches_filter(segment: &SegmentEntry, filter: &EventFilter
     if !segment.manifest_ok {
         return false;
     }
-    if !filter.providers.is_empty() && !filter.providers.contains(&segment.provider) {
+    // In Capture V2 the source list has already been validated by `v2_source::classify`
+    // (V2_ONLY / capture_v2 only) and every V2 row comes from the CLOB socket, so a
+    // provider filter would only ever drop V2 parts by name mismatch. Provider filtering
+    // stays a V1 concept and is not applied to V2 segments.
+    if segment.dataset != "capture_v2"
+        && !filter.providers.is_empty()
+        && !filter.providers.contains(&segment.provider)
+    {
         return false;
     }
     let conditions: BTreeSet<String> = filter.conditions.iter().cloned().collect();
     let all_conditions = conditions.is_empty();
+    if segment.contributions.is_empty() {
+        // A part the projection could not attribute to any market holds either only
+        // condition-less rows (V2 gap rows) or rows this build cannot read. Silently
+        // dropping it would hide data from the replay (or hide a damaged file), so it
+        // stays in scope under every market filter; the row-level filter still applies.
+        return true;
+    }
     for contrib in &segment.contributions {
         if !all_conditions && !conditions.contains(&contrib.condition_id) {
             continue;
@@ -187,149 +207,147 @@ fn segment_time_overlaps_filter(
     true
 }
 
-pub fn load_catalog(root: &Path) -> Catalog {
-    let path = index_path(root);
-    let Ok(bytes) = fs::read(&path) else {
-        return Catalog::default();
+/// Summaries of a part's markets, cached per process.
+///
+/// `load_catalog` runs from many read paths (replay listing, worker, integrity views), so
+/// the per-part projection is memoised by `(path, bytes, mtime, sha256)`. A rewritten or
+/// compacted part has a new identity and is therefore re-read; a deleted part's entry is
+/// dropped so the cache cannot resurrect it.
+fn part_summaries(
+    parquet: &Path,
+    bytes: u64,
+    modified_ms: i64,
+    sha256: &str,
+) -> Vec<capture_v2::replay::PartSummary> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Key = (PathBuf, u64, i64, String);
+    type Cache = Mutex<HashMap<Key, Vec<capture_v2::replay::PartSummary>>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let key: Key = (parquet.to_path_buf(), bytes, modified_ms, sha256.to_string());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(cache) = cache.lock() {
+        if let Some(hit) = cache.get(&key) {
+            return hit.clone();
+        }
+    }
+    let summaries = match capture_v2::replay::part_summary(parquet) {
+        Ok(summaries) => summaries,
+        // A part that cannot be projected is not replayable metadata; it contributes no
+        // markets rather than failing the whole catalog refresh.
+        Err(_) => Vec::new(),
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    if let Ok(mut cache) = cache.lock() {
+        cache.retain(|(path, _, _, _), _| path.exists());
+        if cache.len() >= 20_000 {
+            // Bound the memo: a long-lived worker sees a growing archive, and a dropped
+            // entry only costs one projection read on the next catalog build.
+            cache.clear();
+        }
+        cache.insert(key, summaries.clone());
+    }
+    summaries
 }
 
-pub fn refresh_catalog(root: &Path) -> Result<Catalog, String> {
-    let mut catalog = load_catalog(root);
-    let mut live = BTreeSet::new();
-    let mut manifests = Vec::new();
-    walk(root, &mut manifests);
-    for path in manifests {
-        if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_none_or(|name| !name.ends_with(".manifest.json"))
-        {
+pub fn load_catalog(root: &Path) -> Catalog {
+    // Capture V2 is the only source of new historical data: `<capture>/v2/catalog.jsonl`
+    // names committed/sealed parts. The retired V1 `catalog/index.json` is never read.
+    let v2 = root.join("v2");
+    let entries = match capture_v2::catalog::load(&v2) {
+        Ok(entries) => entries,
+        Err(_) => return Catalog::default(),
+    };
+    if entries.is_empty() {
+        return Catalog::default();
+    }
+    let mut segments = BTreeMap::new();
+    for entry in entries {
+        let parquet = v2.join(&entry.path);
+        if !parquet.is_file() {
+            // Deleted (reset) or retired source: never offered to a replay.
             continue;
         }
-        let parquet = parquet_for(&path);
-        let relative = parquet
-            .strip_prefix(root)
-            .unwrap_or(&parquet)
-            .to_string_lossy()
-            .replace('\\', "/");
-        live.insert(relative.clone());
+        if !seal_path_for(&parquet).is_file() {
+            // A published catalog row without its seal is not replayable.
+            continue;
+        }
         let meta = fs::metadata(&parquet).ok();
-        let bytes = meta.as_ref().map(|meta| meta.len()).unwrap_or(0);
+        let bytes = meta.as_ref().map(|meta| meta.len()).unwrap_or(entry.bytes);
         let modified_ms = meta
+            .as_ref()
             .and_then(|meta| meta.modified().ok())
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map(|time| time.as_millis() as i64)
             .unwrap_or(0);
-        let manifest_sha = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<ManifestFile>(&bytes).ok())
-            .map(|item| item.sha256);
-        if let Some(existing) = catalog.segments.get(&relative) {
-            let parquet_unchanged = existing.bytes == bytes && existing.modified_ms == modified_ms;
-            let seal_unchanged =
-                existing.manifest_ok && manifest_sha.as_deref() == Some(existing.sha256.as_str());
-            if parquet_unchanged && seal_unchanged {
-                continue;
-            }
-        }
-        catalog.segments.insert(
-            relative.clone(),
-            inspect(&path, &parquet, &relative, bytes, modified_ms),
-        );
-    }
-    catalog.segments.retain(|path, _| live.contains(path));
-    catalog.markets = fold(&catalog.segments);
-    catalog.indexed = true;
-    catalog.generated_at_ms = now_ms();
-    write_index(root, &catalog)?;
-    Ok(catalog)
-}
-
-/// Describe one sealed segment from its manifest and its path.
-///
-/// This never opens the Parquet: row counts, gap counts and the time span come from
-/// the manifest the capture wrote at seal time, and the market/token come from the
-/// directory layout (`condition=…/token=…`). A replay therefore cannot be slowed down
-/// by cataloguing the archive, and a plain refresh cannot be mistaken for an integrity
-/// check.
-fn inspect(
-    manifest_path: &Path,
-    _parquet: &Path,
-    relative: &str,
-    bytes: u64,
-    modified_ms: i64,
-) -> SegmentEntry {
-    let manifest = fs::read(manifest_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<ManifestFile>(&bytes).ok());
-    let sha = manifest
-        .as_ref()
-        .map(|item| item.sha256.to_ascii_lowercase())
-        .unwrap_or_default();
-    let sealed = manifest
-        .as_ref()
-        .is_some_and(|item| item.confirmed && item.status != "capturing");
-    let manifest_ok = sealed && is_sha256(&sha);
-    let (provider, dataset) = provider_of(relative);
-    let rows = manifest.as_ref().map(|item| item.rows).unwrap_or(0);
-    let gaps = manifest.as_ref().map(|item| item.gaps).unwrap_or(0);
-    let trades = manifest.as_ref().map(|item| item.trades).unwrap_or(0);
-    // Snapshot counts are recorded by current captures. Older manifests predate them;
-    // for the CLOB dataset every captured row is assumed to be book-backed, which is
-    // what the L2 readiness gate needs to stay truthful for legacy segments.
-    let books = match manifest.as_ref().map(|item| item.books).unwrap_or(0) {
-        0 if dataset == "l2_capture" => rows.saturating_sub(gaps),
-        books => books,
-    };
-    let (condition_id, token_id) = condition_token_of(relative);
-    let contributions = if manifest_ok && !condition_id.is_empty() {
-        vec![Contribution {
-            condition_id,
-            token_id,
-            events: rows,
-            books,
-            trades,
-            // Manifest gap rows are not attributed to a token, so they never inflate a
-            // market's gap gate; `MarketEntry.manifest_gaps` reports them instead.
+        // Markets come from this part's own rows (projection read, memoised), never from a
+        // store-wide scan, so a filter cannot select a part that does not hold the market.
+        let summaries = part_summaries(&parquet, bytes, modified_ms, &entry.sha256);
+        let contributions: Vec<Contribution> = summaries
+            .into_iter()
+            .map(|summary| Contribution {
+                condition_id: summary.condition_id,
+                token_id: summary.token_id,
+                events: summary.events,
+                books: summary.books,
+                trades: summary.trades,
+                // `gap` rows carry no condition id in V2 and are excluded above, so a
+                // part cannot inflate a market's gap gate here.
+                gaps: 0,
+                min_ts_ms: summary.min_recv_us.map(|us| us / 1_000),
+                max_ts_ms: summary.max_recv_us.map(|us| us / 1_000),
+            })
+            .collect();
+        let data_start_ms = contributions.iter().filter_map(|c| c.min_ts_ms).min();
+        let data_end_ms = contributions.iter().filter_map(|c| c.max_ts_ms).max();
+        let relative = format!("v2/{}", entry.path);
+        let segment = SegmentEntry {
+            path: relative.clone(),
+            provider: "clob".into(),
+            dataset: "capture_v2".into(),
+            sha256: entry.sha256,
+            rows: entry.rows,
             gaps: 0,
-            min_ts_ms: manifest.as_ref().and_then(|item| item.data_start_ms),
-            max_ts_ms: manifest.as_ref().and_then(|item| item.data_end_ms),
-        }]
-    } else {
-        Vec::new()
-    };
-    SegmentEntry {
-        path: relative.into(),
-        provider,
-        dataset,
-        sha256: sha,
-        rows,
-        gaps,
-        status: manifest
-            .as_ref()
-            .map(|item| item.status.clone())
-            .unwrap_or_else(|| "missing".into()),
-        confirmed: sealed,
-        manifest_ok,
-        schema: if relative.contains("dataset=l2_capture") {
-            "clob-capture-1".into()
-        } else {
-            "capture-archive-1".into()
-        },
-        bytes,
-        modified_ms,
-        data_start_ms: manifest.as_ref().and_then(|item| item.data_start_ms),
-        data_end_ms: manifest.as_ref().and_then(|item| item.data_end_ms),
-        contributions,
-        content_verified: false,
-        verified_at_ms: None,
+            status: "complete".into(),
+            confirmed: true,
+            manifest_ok: true,
+            schema: "capture-v2".into(),
+            bytes,
+            modified_ms,
+            data_start_ms,
+            data_end_ms,
+            contributions,
+            content_verified: false,
+            verified_at_ms: None,
+        };
+        // One segment per published sha/path; compaction replaces the catalog, so a source
+        // is never listed next to its merged output.
+        segments.insert(relative, segment);
+    }
+    if segments.is_empty() {
+        return Catalog::default();
+    }
+    let markets = fold(&segments);
+    Catalog {
+        generated_at_ms: now_ms(),
+        indexed: true,
+        segments,
+        markets,
     }
 }
 
-fn is_sha256(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+pub fn refresh_catalog(root: &Path) -> Result<Catalog, String> {
+    // The V2 catalog is authoritative and idempotent: build from `v2/catalog.jsonl` on every
+    // refresh. No V1 index is read or written, so a deleted V1 store cannot be a fallback.
+    Ok(load_catalog(root))
+}
+
+fn seal_path_for(parquet: &Path) -> PathBuf {
+    let mut name = parquet
+        .file_name()
+        .map(|value| value.to_os_string())
+        .unwrap_or_default();
+    name.push(".seal.json");
+    parquet.with_file_name(name)
 }
 
 fn fold(segments: &BTreeMap<String, SegmentEntry>) -> BTreeMap<String, MarketEntry> {
@@ -397,86 +415,6 @@ fn max_opt(left: Option<i64>, right: Option<i64>) -> Option<i64> {
     }
 }
 
-fn provider_of(path: &str) -> (String, String) {
-    let mut provider = String::new();
-    let mut dataset = String::new();
-    for part in path.split('/') {
-        if let Some(value) = part.strip_prefix("provider=") {
-            provider = value.into();
-        }
-        if let Some(value) = part.strip_prefix("dataset=") {
-            dataset = value.into();
-        }
-    }
-    (provider, dataset)
-}
-
-/// Market and token a segment belongs to, read from the capture directory layout
-/// (`…/condition=…/token=…/date=…/part-*.parquet`). No Parquet access.
-fn condition_token_of(path: &str) -> (String, String) {
-    let mut condition = String::new();
-    let mut token = String::new();
-    for part in path.split('/') {
-        if let Some(value) = part.strip_prefix("condition=") {
-            condition = value.into();
-        }
-        if let Some(value) = part.strip_prefix("token=") {
-            token = value.into();
-        }
-    }
-    (condition, token)
-}
-
-fn parquet_for(manifest: &Path) -> PathBuf {
-    let name = manifest
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("");
-    let stem = name.trim_end_matches(".manifest.json");
-    manifest.with_file_name(format!("{stem}.parquet"))
-}
-
-fn index_path(root: &Path) -> PathBuf {
-    root.join("catalog").join("index.json")
-}
-
-fn write_index(root: &Path, catalog: &Catalog) -> Result<(), String> {
-    let path = index_path(root);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-    }
-    let bytes = serde_json::to_vec_pretty(catalog).map_err(|err| err.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut file = File::create(&tmp).map_err(|err| err.to_string())?;
-        file.write_all(&bytes).map_err(|err| err.to_string())?;
-        file.sync_all().map_err(|err| err.to_string())?;
-    }
-    fs::rename(&tmp, &path).map_err(|err| err.to_string())?;
-    Ok(())
-}
-
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        // `v2` is the Capture V2 store; it is never catalogued as V1 segments.
-        if matches!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some("catalog") | Some("v2")
-        ) {
-            continue;
-        }
-        if path.is_dir() {
-            walk(&path, out);
-        } else {
-            out.push(path);
-        }
-    }
-}
-
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -484,208 +422,292 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-#[derive(Deserialize)]
-struct ManifestFile {
-    sha256: String,
-    rows: u64,
-    gaps: u64,
-    status: String,
-    confirmed: bool,
-    data_start_ms: Option<i64>,
-    data_end_ms: Option<i64>,
-    #[serde(default)]
-    books: u64,
-    #[serde(default)]
-    trades: u64,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clob_capture::parquet::PartWriter;
-    use crate::clob_capture::CapturedRow;
+    use capture_v2::event::CaptureEvent;
+    use capture_v2::store::{Config, Store};
 
-    fn book(token: &str, ts: i64) -> CapturedRow {
-        CapturedRow {
-            event_kind: "book".into(),
-            exchange_ts_ms: Some(ts),
-            condition_id: Some("cond-hist".into()),
-            token_id: Some(token.into()),
-            price_raw: None,
-            size_raw: None,
-            side: None,
-            source_hash: None,
-            best_bid_raw: None,
-            best_ask_raw: None,
-            bids_json: Some("[{\"price\":\"0.40\",\"size\":\"1000\"}]".into()),
-            asks_json: Some("[{\"price\":\"0.42\",\"size\":\"1000\"}]".into()),
-            tick_size_raw: Some("0.01".into()),
-            detail_raw: None,
-            raw_payload: "{}".into(),
+    fn store_cfg(dir: &Path) -> Config {
+        let mut cfg = Config::new(dir.join("v2"));
+        cfg.shards = 1;
+        cfg.target_bytes = 1;
+        cfg.row_group_rows = 1;
+        cfg.max_age_us = 1;
+        cfg
+    }
+
+    fn event(id: &str, condition: &str, token: &str, ts_us: i64) -> CaptureEvent {
+        let raw = format!(r#"{{"id":"{id}"}}"#);
+        let mut event = CaptureEvent::skeleton("test", "book", &raw, ts_us);
+        event.event_id = id.into();
+        event.condition_id = Some(condition.into());
+        event.token_id = Some(token.into());
+        event
+    }
+
+    fn write_store(root: &Path, events: &[CaptureEvent]) {
+        let mut store = Store::open(store_cfg(root)).unwrap();
+        store.set_now_us(1_700_000_000_000_000);
+        for event in events {
+            store.push(event.clone()).unwrap();
         }
+        store.shutdown().unwrap();
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hist-v2-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]
-    fn parquet_paths_for_filter_exclude_unrelated_markets() {
-        let dir = std::env::temp_dir().join(format!("hist-scope-{}", uuid::Uuid::new_v4()));
-        let mut yes =
-            PartWriter::create(&dir, "cond-hist", "yes-tok", "2023-11-14", "seg-yes").unwrap();
-        yes.push(1, 1, "seg-yes", book("yes-tok", 1_700_000_000_000));
-        yes.close("complete").unwrap();
-        let mut other = PartWriter::create(&dir, "cond-other", "yes-o", "2023-11-14", "seg-o")
-            .unwrap();
-        other.push(1, 1, "seg-o", CapturedRow {
-            condition_id: Some("cond-other".into()),
-            token_id: Some("yes-o".into()),
-            ..book("yes-o", 1_700_000_000_000)
-        });
-        other.close("complete").unwrap();
-        refresh_catalog(&dir).unwrap();
-        let all = crate::historical_backtest::segment_stream::list_sorted_parquet_paths(&dir);
-        assert!(all.len() >= 2, "fixture should have multiple parquet files");
-        let mut filter = EventFilter::default();
-        filter.conditions = vec!["cond-hist".into()];
-        let scoped = list_sorted_parquet_paths_for_filter(&dir, &filter).expect("scoped");
-        assert!(
-            scoped.len() < all.len(),
-            "filter should exclude unrelated capture segments"
+    fn a_v2_session_is_discovered_by_replay() {
+        let dir = temp_dir("discover");
+        write_store(
+            &dir,
+            &[
+                event("e1", "cond-a", "yes", 1_700_000_000_000_000),
+                event("e2", "cond-a", "no", 1_700_000_000_000_001),
+            ],
         );
-        assert!(!scoped.is_empty());
-        for path in &scoped {
-            let text = path.to_string_lossy();
-            assert!(
-                text.contains("cond-hist"),
-                "scoped path should belong to cond-hist: {text}"
-            );
-        }
-        let _ = fs::remove_dir_all(dir);
+        let catalog = load_catalog(&dir);
+        assert!(catalog.indexed);
+        assert!(!catalog.segments.is_empty());
+        assert!(catalog.markets.contains_key("cond-a"));
+        let paths = list_sorted_parquet_paths_for_filter(&dir, &EventFilter::default()).unwrap();
+        assert!(!paths.is_empty());
+        assert!(paths.iter().all(|path| path.is_file()));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn scoped_paths_err_when_catalog_not_indexed() {
-        let dir = std::env::temp_dir().join(format!("hist-empty-cat-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut yes =
-            PartWriter::create(&dir, "cond-hist", "yes-tok", "2023-11-14", "orphan-seg").unwrap();
-        yes.push(1, 1, "orphan-seg", book("yes-tok", 1_700_000_000_000));
-        yes.close("complete").unwrap();
-        let filter = EventFilter::default();
-        let err = list_sorted_parquet_paths_for_filter(&dir, &filter).unwrap_err();
-        assert!(
-            err.contains("catalog is empty") || err.contains("not indexed"),
-            "{err}"
-        );
-        std::env::set_var("GDSM_REPLAY_ALLOW_FULL_CAPTURE_WALK", "1");
-        let walked = list_sorted_parquet_paths_for_filter(&dir, &filter).expect("opt-in walk");
-        assert!(!walked.is_empty());
-        std::env::remove_var("GDSM_REPLAY_ALLOW_FULL_CAPTURE_WALK");
-        refresh_catalog(&dir).unwrap();
-        let scoped = list_sorted_parquet_paths_for_filter(&dir, &filter).expect("indexed");
-        assert!(!scoped.is_empty());
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn scoped_paths_err_when_filter_matches_nothing() {
-        let dir = std::env::temp_dir().join(format!("hist-no-match-{}", uuid::Uuid::new_v4()));
-        let mut yes =
-            PartWriter::create(&dir, "cond-hist", "yes-tok", "2023-11-14", "seg-yes").unwrap();
-        yes.push(1, 1, "seg-yes", book("yes-tok", 1_700_000_000_000));
-        yes.close("complete").unwrap();
-        refresh_catalog(&dir).unwrap();
-        let mut filter = EventFilter::default();
-        filter.conditions = vec!["missing-condition".into()];
-        let err = list_sorted_parquet_paths_for_filter(&dir, &filter).unwrap_err();
-        assert!(err.contains("no sealed parquet"), "{err}");
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn the_second_open_does_not_need_a_new_parquet_parse_to_keep_the_market() {
-        let dir = std::env::temp_dir().join(format!("hist-cat-{}", uuid::Uuid::new_v4()));
-        let mut yes =
-            PartWriter::create(&dir, "cond-hist", "yes-tok", "2023-11-14", "seg-yes").unwrap();
-        yes.push(1, 1, "seg-yes", book("yes-tok", 1_700_000_000_000));
-        yes.close("complete").unwrap();
-        let mut no =
-            PartWriter::create(&dir, "cond-hist", "no-tok", "2023-11-14", "seg-no").unwrap();
-        no.push(1, 1, "seg-no", book("no-tok", 1_700_000_000_000));
-        no.close("complete").unwrap();
+    fn a_new_parquet_appears_after_refresh() {
+        let dir = temp_dir("new-part");
+        write_store(&dir, &[event("e1", "cond-a", "yes", 1_700_000_000_000_000)]);
         let first = refresh_catalog(&dir).unwrap();
-        assert!(first.markets["cond-hist"].l2_ready);
-        assert_eq!(first.markets["cond-hist"].tokens.len(), 2);
-        let loaded = load_catalog(&dir);
-        assert!(loaded.indexed);
-        assert_eq!(
-            loaded.markets["cond-hist"].segments,
-            first.markets["cond-hist"].segments
-        );
+        let before = first.segments.len();
+        write_store(&dir, &[event("e2", "cond-a", "yes", 1_700_000_000_000_100)]);
+        let second = refresh_catalog(&dir).unwrap();
+        assert!(second.segments.len() > before, "a new sealed part must be discovered");
+        assert!(second.segments.values().any(|segment| segment.rows > 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unsealed_part_is_not_available() {
+        let dir = temp_dir("unsealed");
+        let mut cfg = store_cfg(&dir);
+        cfg.target_bytes = u64::MAX;
+        cfg.max_age_us = i64::MAX;
+        let mut store = Store::open(cfg).unwrap();
+        store.set_now_us(1_700_000_000_000_000);
+        store.push(event("e1", "cond-a", "yes", 1_700_000_000_000_000)).unwrap();
+        // No shutdown: the row is buffered/WAL only and not in catalog.jsonl.
+        let catalog = load_catalog(&dir);
+        assert!(catalog.segments.is_empty());
+        assert!(catalog.markets.is_empty());
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compacted_parts_are_not_duplicated() {
+        let dir = temp_dir("compact");
+        let mut store = Store::open(store_cfg(&dir)).unwrap();
+        store.set_now_us(1_700_000_000_000_000);
+        for n in 0..8 {
+            store
+                .push(event(&format!("e{n}"), "cond-a", "yes", 1_700_000_000_000_000 + n))
+                .unwrap();
+        }
+        store.shutdown().unwrap();
+        let first = refresh_catalog(&dir).unwrap();
+        let shas: BTreeSet<String> = first.segments.values().map(|s| s.sha256.clone()).collect();
+        assert_eq!(shas.len(), first.segments.len(), "segments must be unique by sha");
         let again = refresh_catalog(&dir).unwrap();
-        assert_eq!(
-            again.markets["cond-hist"].events,
-            first.markets["cond-hist"].events
-        );
-        let manifests = manifest_paths(&dir);
-        let raw = fs::read_to_string(&manifests[0]).unwrap();
-        let mut body: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let tampered = "b".repeat(64);
-        body["sha256"] = serde_json::Value::String(tampered.clone());
-        fs::write(&manifests[0], body.to_string()).unwrap();
-        // The catalog records the seal the manifest declares and never re-hashes the
-        // segment, so a rewritten seal changes the recorded identity but not the parsed
-        // metadata. Proving the bytes still match is the integrity check's job.
-        let resealed = refresh_catalog(&dir).unwrap();
-        assert_eq!(resealed.markets["cond-hist"].tokens.len(), 2);
-        assert_eq!(
-            resealed
-                .segments
-                .values()
-                .filter(|segment| segment.sha256 == tampered)
-                .count(),
-            1
-        );
-        fs::write(&manifests[0], raw).unwrap();
-        let restored = refresh_catalog(&dir).unwrap();
-        assert!(restored.markets["cond-hist"].l2_ready);
-        fs::remove_file(&manifests[0]).unwrap();
-        let missing = refresh_catalog(&dir).unwrap();
-        assert!(missing
-            .markets
-            .get("cond-hist")
-            .is_none_or(|market| market.tokens.len() < 2));
-        let _ = fs::remove_dir_all(dir);
+        assert_eq!(again.segments.len(), first.segments.len(), "refresh must not duplicate");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn refresh_never_hashes_or_decodes_segments() {
-        let dir = std::env::temp_dir().join(format!("hist-nohash-{}", uuid::Uuid::new_v4()));
-        let mut yes =
-            PartWriter::create(&dir, "cond-hist", "yes-tok", "2023-11-14", "seg-yes").unwrap();
-        yes.push(1, 1, "seg-yes", book("yes-tok", 1_700_000_000_000));
-        yes.close("complete").unwrap();
-        let mut no =
-            PartWriter::create(&dir, "cond-hist", "no-tok", "2023-11-14", "seg-no").unwrap();
-        no.push(1, 1, "seg-no", book("no-tok", 1_700_000_000_000));
-        no.close("complete").unwrap();
-        crate::clob_capture::parquet::reset_thread_hash_probe();
-        let first = refresh_catalog(&dir).unwrap();
-        let (hash_calls, hash_bytes) = crate::clob_capture::parquet::thread_hash_probe();
-        assert_eq!(hash_calls, 0, "catalog refresh must not hash segments");
-        assert_eq!(hash_bytes, 0, "catalog refresh must not read whole files");
-        assert!(first.markets["cond-hist"].l2_ready);
-        assert_eq!(first.markets["cond-hist"].events, 2);
-        // A second refresh is incremental and equally silent.
-        refresh_catalog(&dir).unwrap();
-        let (hash_calls, _) = crate::clob_capture::parquet::thread_hash_probe();
-        assert_eq!(hash_calls, 0);
-        let _ = fs::remove_dir_all(dir);
+    fn a_published_row_without_its_seal_is_not_available() {
+        let dir = temp_dir("seal-gone");
+        write_store(&dir, &[event("e1", "cond-a", "yes", 1_700_000_000_000_000)]);
+        let before = load_catalog(&dir);
+        assert!(!before.segments.is_empty());
+        for segment in before.segments.values() {
+            let parquet = dir.join(&segment.path);
+            fs::remove_file(seal_path_for(&parquet)).unwrap();
+        }
+        let catalog = load_catalog(&dir);
+        assert!(
+            catalog.segments.is_empty(),
+            "a part whose seal is missing must not be replayable"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
-    fn manifest_paths(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-        let mut out = Vec::new();
-        walk(dir, &mut out);
-        out.into_iter()
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
-            .collect()
+    #[test]
+    fn a_market_filter_selects_only_parts_that_hold_the_market() {
+        let dir = temp_dir("filter");
+        write_store(&dir, &[event("e1", "cond-a", "yes", 1_700_000_000_000_000)]);
+        write_store(&dir, &[event("e2", "cond-b", "no", 1_700_000_000_000_100)]);
+        let catalog = refresh_catalog(&dir).unwrap();
+        // A V2 run may carry a source list; `classify` already refused anything but V2, so
+        // the provider filter must not drop V2 parts.
+        let paths = list_sorted_parquet_paths_for_filter(
+            &dir,
+            &EventFilter {
+                conditions: vec!["cond-b".into()],
+                providers: vec!["V2_ONLY".into()],
+                ..EventFilter::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(paths.len(), 1, "only the cond-b part may be selected");
+        let selected = paths[0]
+            .strip_prefix(&dir)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let segment = catalog.segments.get(&selected).expect("selected segment");
+        assert_eq!(segment.contributions.len(), 1);
+        assert_eq!(segment.contributions[0].condition_id, "cond-b");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_rewrites_the_catalog_without_duplicating_segments() {
+        let dir = temp_dir("compact-real");
+        let mut cfg = store_cfg(&dir);
+        cfg.target_bytes = 1;
+        cfg.row_group_rows = 1;
+        cfg.max_age_us = 1;
+        let base = 1_700_000_000_000_000i64; // a closed window: not near "now"
+        let mut store = Store::open(cfg).unwrap();
+        store.set_now_us(base);
+        for n in 0..6 {
+            store
+                .push(event(&format!("e{n}"), "cond-a", "yes", base + n))
+                .unwrap();
+        }
+        store.shutdown().unwrap();
+        let before = load_catalog(&dir);
+        assert!(before.segments.len() >= 4, "need parts to merge");
+        let mut store = Store::open(store_cfg(&dir)).unwrap();
+        store.set_now_us(base + 10_000_000);
+        let report = store.compact_open().unwrap();
+        assert!(report.output_files >= 1, "compaction produced no part: {report:?}");
+        store.shutdown().unwrap();
+
+        let after = load_catalog(&dir);
+        assert!(!after.segments.is_empty());
+        let shas: BTreeSet<String> = after.segments.values().map(|s| s.sha256.clone()).collect();
+        assert_eq!(shas.len(), after.segments.len(), "no duplicate segments by sha");
+        let mut paths = BTreeSet::new();
+        for segment in after.segments.values() {
+            assert!(
+                dir.join(&segment.path).is_file(),
+                "catalog names a missing part: {}",
+                segment.path
+            );
+            assert!(paths.insert(segment.path.clone()), "duplicate path in catalog");
+        }
+        // The merged output replaced its sources: none of the pre-compaction rows survive.
+        let survived = before
+            .segments
+            .keys()
+            .filter(|path| after.segments.contains_key(*path))
+            .count();
+        assert_eq!(survived, 0, "compaction sources must be replaced, not listed twice");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_part_without_market_attribution_stays_in_scope() {
+        let dir = temp_dir("unattributed");
+        let cfg = store_cfg(&dir);
+        let base = 1_700_000_000_000_000i64;
+        let mut store = Store::open(cfg).unwrap();
+        store.set_now_us(base);
+        // A V2 `gap` row carries no condition id, so its part has no market attribution.
+        // It must still be selected: dropping the file would hide the gap from replay.
+        let mut gap = event("g1", "", "", base);
+        gap.event_type = "gap".into();
+        gap.condition_id = None;
+        gap.token_id = None;
+        store.push(gap).unwrap();
+        store
+            .push(event("e1", "cond-a", "yes", base + 1_000))
+            .unwrap();
+        store.shutdown().unwrap();
+
+        let paths = list_sorted_parquet_paths_for_filter(
+            &dir,
+            &EventFilter {
+                conditions: vec!["cond-a".into()],
+                ..EventFilter::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(paths.len(), 2, "both parts must stay in scope");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_is_idempotent() {
+        let dir = temp_dir("idempotent");
+        write_store(&dir, &[event("e1", "cond-a", "yes", 1_700_000_000_000_000)]);
+        let a = refresh_catalog(&dir).unwrap();
+        let b = refresh_catalog(&dir).unwrap();
+        assert_eq!(a.segments.len(), b.segments.len());
+        assert_eq!(a.markets.len(), b.markets.len());
+        let keys_a: BTreeSet<&String> = a.segments.keys().collect();
+        let keys_b: BTreeSet<&String> = b.segments.keys().collect();
+        assert_eq!(keys_a, keys_b);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleted_parts_are_not_offered() {
+        let dir = temp_dir("deleted");
+        write_store(&dir, &[event("e1", "cond-a", "yes", 1_700_000_000_000_000)]);
+        let catalog = refresh_catalog(&dir).unwrap();
+        let segment = catalog.segments.values().next().unwrap();
+        let parquet = dir.join(&segment.path);
+        fs::remove_file(&parquet).unwrap();
+        let after = load_catalog(&dir);
+        assert!(after.segments.is_empty(), "a deleted part must not be offered");
+        assert!(after.markets.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_corrupt_catalog_line_does_not_break_discovery() {
+        let dir = temp_dir("corrupt");
+        write_store(&dir, &[event("e1", "cond-a", "yes", 1_700_000_000_000_000)]);
+        let path = dir.join("v2").join("catalog.jsonl");
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str("{\"broken\":\n");
+        fs::write(&path, text).unwrap();
+        let catalog = load_catalog(&dir);
+        assert!(catalog.indexed);
+        assert!(!catalog.segments.is_empty());
+        assert!(catalog.markets.contains_key("cond-a"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiple_v2_sessions_merge() {
+        let dir = temp_dir("sessions");
+        write_store(&dir, &[event("e1", "cond-a", "yes", 1_700_000_000_000_000)]);
+        write_store(&dir, &[event("e2", "cond-b", "no", 1_700_000_000_000_100)]);
+        let catalog = refresh_catalog(&dir).unwrap();
+        assert!(catalog.markets.contains_key("cond-a"));
+        assert!(catalog.markets.contains_key("cond-b"));
+        assert!(catalog.segments.len() >= 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -77,7 +77,7 @@ async fn datasets(
     };
     let limit = query.limit.unwrap_or(200);
     let refresh = query.refresh.unwrap_or(false);
-    let needs_index = !dir.join("catalog/index.json").is_file();
+    let needs_index = !dir.join("v2").join("catalog.jsonl").is_file();
     let mut refresh_scheduled = false;
     if refresh || needs_index {
         let dir_bg = dir.clone();

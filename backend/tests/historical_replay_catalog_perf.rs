@@ -3,9 +3,15 @@
 //! This measures a **synthetic** archive built in a temp directory: no production HDD
 //! archive is required, and the numbers must be labelled as synthetic when reported.
 //!
+//! The comparison is **retired with the V1 archive**: it needs a V1 tape with
+//! `<part>.manifest.json` seals, because the integrity walk skips `v2/` and the V1 writer
+//! no longer feeds a replay catalog (Capture V2 is the only tape). The test still compiles
+//! and documents the measurement; run it only against a legacy V1 copy if one is ever
+//! needed for forensic comparison.
+//!
 //! ```text
-//! cargo test --test historical_replay_catalog_perf -- --nocapture
-//! POM_PERF_MARKETS=200 cargo test --test historical_replay_catalog_perf -- --nocapture
+//! cargo test --test historical_replay_catalog_perf -- --nocapture --ignored
+//! POM_PERF_MARKETS=200 cargo test --test historical_replay_catalog_perf -- --nocapture --ignored
 //! ```
 
 use std::collections::{BTreeSet, HashMap};
@@ -47,6 +53,7 @@ fn rss_high_water_bytes() -> u64 {
 }
 
 #[test]
+#[ignore = "V1 archive comparison retired: the integrity walk skips v2/ and the V1 catalog is gone"]
 fn replay_fast_path_is_cheaper_than_a_full_integrity_check() {
     let dir = std::env::temp_dir().join(format!("replay-perf-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();

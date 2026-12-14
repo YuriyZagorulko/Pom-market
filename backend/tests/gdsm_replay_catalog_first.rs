@@ -11,7 +11,7 @@ mod test_support;
 
 use pommarket::db::{begin_as, connect, migrate};
 use pommarket::historical_backtest::{
-    refresh_catalog, reset_tape_scan_probe, tape_scan_probe, write_synthetic_tape, EventFilter,
+    refresh_catalog, reset_tape_scan_probe, tape_scan_probe, write_synthetic_v2_tape, EventFilter,
     StreamBudget,
 };
 use pommarket::historical_replay::{
@@ -40,7 +40,9 @@ async fn cleanup_test_runs(pool: &PgPool) {
 async fn default_path_uses_catalog_metrics_and_skips_the_full_scan() {
     let dir = std::env::temp_dir().join(format!("replay-catalog-first-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    write_synthetic_tape(&dir).unwrap();
+    // A Capture V2 store (`<dir>/v2/catalog.jsonl` + sealed parts) is the only tape a
+    // replay discovers; the V1 writer is retired and cannot feed a catalog.
+    write_synthetic_v2_tape(&dir).unwrap();
     refresh_catalog(&dir).unwrap();
 
     let urls = local_pommarket_test_urls();

@@ -3,7 +3,9 @@
 use serde_json::Value;
 use sqlx::PgPool;
 
-use crate::clob_capture::{record_supervisor_reconcile, supervisor_state, SupervisorState};
+use crate::clob_capture::{
+    record_supervisor_reconcile, record_supervisor_restart, supervisor_state, SupervisorState,
+};
 
 pub async fn load_state(pool: &PgPool) -> Result<SupervisorState, String> {
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
@@ -29,6 +31,18 @@ pub async fn note_reconcile(
     let state = record_supervisor_reconcile(&mut tx, error, stage).await?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(state)
+}
+
+/// Records a supervisor restart of a stuck recorder (0075). Worker role + app.role=worker.
+pub async fn note_restart(pool: &PgPool) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    sqlx::query("SELECT set_config('app.role', 'worker', true)")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    let touched = record_supervisor_restart(&mut tx).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(touched)
 }
 
 /// Logs and continues — reconcile metadata must not stop capture/supervisor loops.

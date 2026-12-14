@@ -30,8 +30,8 @@ pub use mount_guard::{
     PRODUCTION_DISK_UUID, PRODUCTION_HOST_DATA_DIR, PRODUCTION_HOST_MOUNT,
 };
 pub use recovery::{
-    manifest_path, reconcile_capture, unrecoverable_outage, RecoveryGap, RecoveryReport,
-    SegmentManifest,
+    manifest_path, reconcile_capture, seal_sha256, unrecoverable_outage, v2_seal_path,
+    RecoveryGap, RecoveryReport, SegmentManifest,
 };
 pub use v2_health::{health_from_v2_status, session_start_health, v2_connection_status};
 pub use v2_tokens::{load_capture_v2_tokens, subscription_should_restart, TokenLoad};
@@ -43,5 +43,6 @@ pub use store::{
     set_settings, set_watch_recording, set_watch_retention, settings, strategy_market_tokens,
     supervisor_state, sync_subscriptions, update_segment, update_watch, upsert_watch, watchlist,
     write_health, GapRow, Health, SegmentRow, SegmentWrite, Settings, SupervisorState,
+    record_supervisor_restart,
     WatchOutcome, WatchRow,
 };

@@ -45,14 +45,109 @@ pub fn read_filtered(path: &Path, scan: &Scan) -> Result<Vec<CaptureEvent>, Stri
     let mut out = Vec::new();
     for batch in reader {
         let batch = batch.map_err(|err| err.to_string())?;
-        for row in 0..batch.num_rows() {
-            let event = event_from_row(&batch, row)?;
+        for event in events_from_batch(&batch)? {
             if keep(&event, scan) {
                 out.push(event);
             }
         }
     }
     Ok(out)
+}
+
+/// Decode one Parquet record batch of a sealed V2 part into events, in row order.
+///
+/// Streaming replay reads a part batch by batch; this is the batch form of
+/// [`read_events`] and never buffers a whole part.
+pub fn events_from_batch(batch: &arrow_array::RecordBatch) -> Result<Vec<CaptureEvent>, String> {
+    let mut out = Vec::with_capacity(batch.num_rows());
+    for row in 0..batch.num_rows() {
+        out.push(event_from_row(batch, row)?);
+    }
+    Ok(out)
+}
+
+/// Aggregated content of one sealed part, read from a column projection only.
+///
+/// The historical catalog needs to know which markets a part holds and over what time
+/// span so replay can select files without decoding the payload. This reads just
+/// `condition_id`, `token_id`, `timestamp_received_us` and `event_type`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartSummary {
+    pub condition_id: String,
+    pub token_id: String,
+    pub events: u64,
+    pub books: u64,
+    pub trades: u64,
+    pub min_recv_us: Option<i64>,
+    pub max_recv_us: Option<i64>,
+}
+
+/// Per-market aggregation of one part: one row per `(condition_id, token_id)` that has a
+/// condition id, sorted for stable catalogs. Rows without a condition id are ignored.
+pub fn part_summary(path: &Path) -> Result<Vec<PartSummary>, String> {
+    use std::collections::BTreeMap;
+    let file = File::open(path).map_err(|err| err.to_string())?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|err| err.to_string())?;
+    let wanted = ["condition_id", "token_id", "timestamp_received_us", "event_type"];
+    let leaves: Vec<usize> = builder
+        .parquet_schema()
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(|(_, col)| wanted.contains(&col.name()))
+        .map(|(index, _)| index)
+        .collect();
+    if leaves.len() != wanted.len() {
+        return Err(format!(
+            "part {} is missing catalog columns",
+            path.display()
+        ));
+    }
+    let mask = parquet::arrow::ProjectionMask::leaves(builder.parquet_schema(), leaves);
+    let reader = builder.with_projection(mask).build().map_err(|err| err.to_string())?;
+    let mut out: BTreeMap<(String, String), PartSummary> = BTreeMap::new();
+    for batch in reader {
+        let batch = batch.map_err(|err| err.to_string())?;
+        let condition = batch
+            .column_by_name("condition_id")
+            .ok_or_else(|| "condition_id missing".to_string())?;
+        let token = batch
+            .column_by_name("token_id")
+            .ok_or_else(|| "token_id missing".to_string())?;
+        let received = batch
+            .column_by_name("timestamp_received_us")
+            .ok_or_else(|| "timestamp_received_us missing".to_string())?;
+        let kind = batch
+            .column_by_name("event_type")
+            .ok_or_else(|| "event_type missing".to_string())?;
+        for row in 0..batch.num_rows() {
+            let condition_id = utf8(condition.as_ref(), row).unwrap_or_default();
+            if condition_id.is_empty() {
+                continue;
+            }
+            let token_id = utf8(token.as_ref(), row).unwrap_or_default();
+            let event_type = utf8(kind.as_ref(), row).unwrap_or_default();
+            let ts = i64_at(received.as_ref(), row);
+            let item = out
+                .entry((condition_id.clone(), token_id.clone()))
+                .or_insert_with(|| PartSummary {
+                    condition_id,
+                    token_id,
+                    ..PartSummary::default()
+                });
+            item.events = item.events.saturating_add(1);
+            match event_type.as_str() {
+                "book" => item.books = item.books.saturating_add(1),
+                "trade" | "last_trade_price" => item.trades = item.trades.saturating_add(1),
+                _ => {}
+            }
+            if let Some(ts) = ts {
+                item.min_recv_us = Some(item.min_recv_us.map_or(ts, |low| low.min(ts)));
+                item.max_recv_us = Some(item.max_recv_us.map_or(ts, |high| high.max(ts)));
+            }
+        }
+    }
+    Ok(out.into_values().collect())
 }
 
 pub fn event_ids(path: &Path) -> Result<Vec<String>, String> {
@@ -284,4 +379,107 @@ fn i64_at(array: &dyn Array, row: usize) -> Option<i64> {
 #[allow(dead_code)]
 fn _schema_touch(schema: Arc<arrow_schema::Schema>) -> usize {
     schema.fields().len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::CaptureEvent;
+    use crate::store::{Config, Store};
+
+    fn event(id: &str, kind: &str, condition: Option<&str>, token: Option<&str>, us: i64) -> CaptureEvent {
+        let raw = format!(r#"{{"id":"{id}"}}"#);
+        let mut event = CaptureEvent::skeleton("test", kind, &raw, us);
+        event.event_id = id.into();
+        event.condition_id = condition.map(str::to_string);
+        event.token_id = token.map(str::to_string);
+        event
+    }
+
+    #[test]
+    fn part_summary_aggregates_markets_books_trades_and_span() {
+        let root = std::env::temp_dir().join(format!("capv2-part-summary-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cfg = Config::new(&root);
+        cfg.shards = 1;
+        cfg.row_group_rows = 1;
+        cfg.target_bytes = u64::MAX;
+        cfg.max_age_us = i64::MAX;
+        let mut store = Store::open(cfg).unwrap();
+        store.set_now_us(1_700_000_000_000_000);
+        let base = 1_700_000_000_000_000i64;
+        store
+            .push(event("b1", "book", Some("cond-a"), Some("yes"), base))
+            .unwrap();
+        store
+            .push(event("b2", "book", Some("cond-a"), Some("yes"), base + 500))
+            .unwrap();
+        store
+            .push(event(
+                "t1",
+                "last_trade_price",
+                Some("cond-a"),
+                Some("yes"),
+                base + 1_000,
+            ))
+            .unwrap();
+        store
+            .push(event("b3", "book", Some("cond-a"), Some("no"), base + 2_000))
+            .unwrap();
+        // A `gap` row carries no condition id in V2; it must not create a market entry.
+        store
+            .push(event("g1", "gap", None, None, base + 3_000))
+            .unwrap();
+        store.shutdown().unwrap();
+
+        let parquet = crate::store::walk_public(&root.join("capture_v2"))
+            .unwrap()
+            .into_iter()
+            .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("parquet"))
+            .expect("sealed part");
+        let summary = part_summary(&parquet).unwrap();
+        assert_eq!(summary.len(), 2, "{summary:?}");
+        let yes = summary
+            .iter()
+            .find(|row| row.token_id == "yes")
+            .expect("yes token");
+        assert_eq!(yes.condition_id, "cond-a");
+        assert_eq!(yes.events, 3);
+        assert_eq!(yes.books, 2);
+        assert_eq!(yes.trades, 1);
+        assert_eq!(yes.min_recv_us, Some(base));
+        assert_eq!(yes.max_recv_us, Some(base + 1_000));
+        let no = summary
+            .iter()
+            .find(|row| row.token_id == "no")
+            .expect("no token");
+        assert_eq!(no.events, 1);
+        assert_eq!(no.books, 1);
+        assert_eq!(no.trades, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn part_summary_is_empty_for_a_part_without_condition_ids() {
+        let root = std::env::temp_dir().join(format!("capv2-part-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cfg = Config::new(&root);
+        cfg.shards = 1;
+        cfg.row_group_rows = 1;
+        cfg.target_bytes = u64::MAX;
+        cfg.max_age_us = i64::MAX;
+        let mut store = Store::open(cfg).unwrap();
+        store.set_now_us(1_700_000_000_000_000);
+        store
+            .push(event("g1", "gap", None, None, 1_700_000_000_000_000))
+            .unwrap();
+        store.shutdown().unwrap();
+        let parquet = crate::store::walk_public(&root.join("capture_v2"))
+            .unwrap()
+            .into_iter()
+            .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("parquet"))
+            .expect("sealed part");
+        assert!(part_summary(&parquet).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

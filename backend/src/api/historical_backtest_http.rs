@@ -45,7 +45,9 @@ async fn catalog(
             ))
         }
     };
-    let catalog = if query.refresh.unwrap_or(false) || !dir.join("catalog/index.json").is_file() {
+    let catalog = if query.refresh.unwrap_or(false)
+        || !dir.join("v2").join("catalog.jsonl").is_file()
+    {
         refresh_catalog(&dir).map_err(bad)?
     } else {
         crate::historical_backtest::load_catalog(&dir)

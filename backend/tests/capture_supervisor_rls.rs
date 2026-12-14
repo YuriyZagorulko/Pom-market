@@ -3,7 +3,7 @@
 mod test_support;
 
 use chrono::{Duration, Utc};
-use pommarket::clob_capture::record_supervisor_reconcile;
+use pommarket::clob_capture::{record_supervisor_reconcile, write_health, Health};
 use pommarket::db::{begin_as, connect, migrate};
 use test_support::assert_test_database_url;
 
@@ -57,4 +57,48 @@ async fn worker_direct_settings_update_still_blocked_when_enabled() {
     .unwrap();
     read.commit().await.ok();
     assert!(after > before);
+}
+
+/// 0074: the recorder (worker) may recreate the single health row after a reset; the app
+/// role keeps its read-only access and cannot insert.
+#[tokio::test]
+#[ignore = "requires local PostgreSQL pommarket_test on port 5440"]
+async fn worker_can_recreate_health_row_but_app_cannot() {
+    let url = std::env::var("MIGRATION_DATABASE_URL").expect("MIGRATION_DATABASE_URL");
+    assert_local(&url);
+    migrate(&url).await.unwrap();
+    let admin = connect(&url).await.unwrap();
+    test_support::ensure_local_test_login_roles(&admin).await;
+    let worker_url = std::env::var("WORKER_DATABASE_URL").expect("WORKER_DATABASE_URL");
+    assert_test_database_url(&worker_url);
+    let worker = connect(&worker_url).await.unwrap();
+    let app_url = std::env::var("APP_DATABASE_URL").expect("APP_DATABASE_URL");
+    assert_test_database_url(&app_url);
+    let app = connect(&app_url).await.unwrap();
+
+    sqlx::query("DELETE FROM clob_capture_health")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut tx = begin_as(&worker, None, "worker").await.unwrap();
+    write_health(&mut tx, &Health::stopped()).await.unwrap();
+    tx.commit().await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clob_capture_health")
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+
+    sqlx::query("DELETE FROM clob_capture_health")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut tx = begin_as(&app, None, "worker").await.unwrap();
+    let denied = write_health(&mut tx, &Health::stopped()).await;
+    assert!(denied.is_err(), "pommarket_app must not create health rows");
+    tx.rollback().await.ok();
+
+    let mut tx = begin_as(&worker, None, "worker").await.unwrap();
+    write_health(&mut tx, &Health::stopped()).await.unwrap();
+    tx.commit().await.unwrap();
 }

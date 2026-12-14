@@ -8,8 +8,8 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::{Deserialize, Serialize};
 
 use super::replay::{
-    cmp_events, events_from_archive_batch, events_from_clob_batch, keep_event, parquet_segment_format,
-    ParquetSegmentFormat, EventFilter, ReplayEvent,
+    cmp_events, events_from_archive_batch, events_from_clob_batch, events_from_v2_batch,
+    keep_event, parquet_segment_format, ParquetSegmentFormat, EventFilter, ReplayEvent,
 };
 use crate::historical_replay::process_rss_bytes;
 
@@ -136,15 +136,7 @@ pub fn segment_identity(path: &Path) -> String {
 }
 
 fn sealed_manifest_sha(path: &Path) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Seal {
-        sha256: String,
-    }
-    let manifest = crate::clob_capture::manifest_path(path);
-    let bytes = std::fs::read(manifest).ok()?;
-    let seal: Seal = serde_json::from_slice(&bytes).ok()?;
-    let sha = seal.sha256.to_ascii_lowercase();
-    (sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(sha)
+    crate::clob_capture::seal_sha256(path)
 }
 
 pub struct StreamingSegmentReader {
@@ -288,9 +280,12 @@ impl StreamingSegmentReader {
             ParquetSegmentFormat::Archive => {
                 events_from_archive_batch(&batch, &self.sha, &mut self.row_in_file)
             }
+            ParquetSegmentFormat::CaptureV2 => {
+                events_from_v2_batch(&batch, &self.sha, row_start)
+            }
         }
         .map_err(|err| format!("unreadable parquet rows in {context}: {err}"))?;
-        if matches!(self.format, ParquetSegmentFormat::Clob) {
+        if !matches!(self.format, ParquetSegmentFormat::Archive) {
             self.row_in_file += batch.num_rows() as u32;
         }
         decoded.sort_by(cmp_events);

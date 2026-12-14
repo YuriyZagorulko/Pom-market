@@ -58,18 +58,14 @@ pub async fn execute_archive_purge(
     if paths.is_empty() {
         return Ok(json!({ "deleted": 0, "note": "nothing matched" }));
     }
-    let index = root.join("catalog/index.json");
-    let backup = root.join("catalog/index.json.purge-bak");
-    if index.is_file() {
-        fs::copy(&index, &backup).map_err(|err| err.to_string())?;
-    }
+    let v2_root = root.join("v2");
     let mut deleted = 0_u64;
     let mut bytes = 0_u64;
     let mut removed: Vec<String> = Vec::new();
+    let mut removed_in_v2: Vec<String> = Vec::new();
     for relative in &paths {
         let parquet = root.join(relative);
-        let manifest = manifest_for(&parquet);
-        for path in [parquet.clone(), manifest] {
+        for path in [parquet.clone(), manifest_for(&parquet), seal_for(&parquet)] {
             if !path.is_file() {
                 continue;
             }
@@ -78,6 +74,9 @@ pub async fn execute_archive_purge(
                 .map_err(|err| format!("failed to remove {}: {err}", path.display()))?;
             bytes = bytes.saturating_add(size);
             deleted += 1;
+        }
+        if let Some(inside) = relative.strip_prefix("v2/") {
+            removed_in_v2.push(inside.to_string());
         }
         removed.push(relative.clone());
     }
@@ -96,17 +95,17 @@ pub async fn execute_archive_purge(
         .await
         .map_err(|err| err.to_string())?;
     match refresh_catalog(root) {
-        Ok(_) => {
-            if backup.is_file() {
-                let _ = fs::remove_file(backup);
-            }
-        }
+        Ok(_) => {}
         Err(err) => {
-            if backup.is_file() {
-                let _ = fs::rename(&backup, &index);
-            }
             return Err(format!("catalog refresh failed after delete: {err}"));
         }
+    }
+    // Drop the deleted parts from the published V2 catalog as well: a catalog row whose
+    // part is gone would make every V2 read retry and fail. Removing the row is the
+    // V2-native operation; no V1 index is restored.
+    if !removed_in_v2.is_empty() {
+        capture_v2::catalog::publish_removal(&v2_root, &removed_in_v2)
+            .map_err(|err| format!("V2 catalog removal failed after delete: {err}"))?;
     }
     plan["applied"] = json!(true);
     plan["deleted_files"] = json!(deleted);
@@ -181,6 +180,12 @@ fn manifest_for(parquet: &Path) -> PathBuf {
         .unwrap_or("part.parquet");
     let stem = name.trim_end_matches(".parquet");
     parquet.with_file_name(format!("{stem}.manifest.json"))
+}
+
+/// Capture V2 seals a part as `<part>.parquet.seal.json`; V1 never used this name, so the
+/// helper is harmless for a legacy part.
+fn seal_for(parquet: &Path) -> PathBuf {
+    crate::clob_capture::v2_seal_path(parquet)
 }
 
 fn sanitize_condition(value: &str) -> String {

@@ -2462,6 +2462,12 @@ mod background_tests {
 
     /// Settled: at least two whole cycles finished (after `after_cycles`) without a
     /// new batch. A long cycle in progress never counts as idle.
+    ///
+    /// The budget follows the slowest cycle this store has run (measured 9.5 s for a
+    /// single cycle on a builder host running parallel cargo builds), because settling
+    /// needs two more finished cycles; a fixed 30 s budget is a healthy-host floor, not
+    /// a guarantee. The wait itself is still condition-driven: the test returns as soon
+    /// as the batch counter is stable across two cycles.
     fn wait_idle(store: &mut Store, after_cycles: u64, timeout: Duration) -> Stats {
         let started = Instant::now();
         let mut mark: Option<(u64, u64)> = None;
@@ -2470,6 +2476,7 @@ mod background_tests {
             // does this on every push, an idle test has to ask.
             store.checkpoint().unwrap();
             let stats = store.compaction_stats();
+            let budget = timeout.max(Duration::from_millis(stats.max_cycle_ms.max(1)) * 4);
             if stats.cycles > after_cycles {
                 match mark {
                     Some((cycles, batches)) if stats.batches == batches => {
@@ -2480,7 +2487,7 @@ mod background_tests {
                     _ => mark = Some((stats.cycles, stats.batches)),
                 }
             }
-            assert!(started.elapsed() < timeout, "compaction did not settle: {stats:?}");
+            assert!(started.elapsed() < budget, "compaction did not settle: {stats:?}");
             std::thread::sleep(Duration::from_millis(40));
         }
     }
@@ -2586,7 +2593,8 @@ mod background_tests {
         reopened.shutdown().unwrap();
         assert_exactly(&root, total + 1);
         eprintln!(
-            "live: wrote {total} in {writing:?}, slowest push {slowest:?}, reads {reads}, {stats:?}, catalogued {files}, on disk {on_disk}"
+            "live: wrote {total} in {writing:?}, slowest push {slowest:?}, reads {reads}, {stats:?}, catalogued {files} in {} windows, on disk {on_disk}",
+            buckets.len()
         );
         let _ = fs::remove_dir_all(&root);
     }
