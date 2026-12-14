@@ -203,6 +203,12 @@ const ROLLBACK_0072: &str =
 /// The documented rollback of migration 0073 (run before the 0072 rollback).
 const ROLLBACK_0073: &str =
     include_str!("../../docs/deployment/0073_gdsm_selection_decisions_retention_rollback.sql");
+/// The documented rollback of migration 0074 (run before the 0073 rollback).
+const ROLLBACK_0074: &str =
+    include_str!("../../docs/deployment/0074_clob_capture_health_insert_rollback.sql");
+/// The documented rollback of migration 0075 (run first).
+const ROLLBACK_0075: &str =
+    include_str!("../../docs/deployment/0075_capture_supervisor_restart_rollback.sql");
 
 const CAPTURE_V2_TABLES: [&str; 6] = [
     "capture_v2_sessions",
@@ -308,7 +314,7 @@ async fn the_release_migration_never_creates_the_capture_v2_catalog() {
         .expect("second migrate is idempotent");
     assert_no_capture_v2_catalog(&fresh_pool).await;
     assert_eq!(ledger(&fresh_pool).await, release_versions());
-    assert_eq!(*release_versions().last().unwrap(), 73);
+    assert_eq!(*release_versions().last().unwrap(), 75);
     assert!(relation_exists(&fresh_pool, "clob_capture_segments").await);
     assert!(relation_exists(&fresh_pool, "worker_leases").await);
     pommarket::db::verify_migration_ledger(&fresh_pool)
@@ -342,7 +348,7 @@ async fn the_release_migration_never_creates_the_capture_v2_catalog() {
     assert_eq!(
         applied,
         release_versions(),
-        "0069, 0070, 0072 and 0073 applied; 0071 not"
+        "0069, 0070, 0072, 0073, 0074 and 0075 applied; 0071 not"
     );
     assert_no_capture_v2_catalog(&upgrade_pool).await;
     let kept: (i64, String) = sqlx::query_as(
@@ -367,13 +373,34 @@ async fn the_release_migration_never_creates_the_capture_v2_catalog() {
         .await
         .expect_err("pre-0072 migrator");
     assert!(
-        refused.to_string().contains("72") || refused.to_string().contains("73"),
+        refused.to_string().contains("72")
+            || refused.to_string().contains("73")
+            || refused.to_string().contains("74")
+            || refused.to_string().contains("75"),
         "{refused}"
     );
     // SQLx returns before pg_advisory_unlock when the ledger check fails.
     upgrade_pool.close().await;
     let upgrade_pool = connect(&db_url(upgrade)).await.unwrap();
-    // Newest first: 0073 (indexes and grant only), then 0072.
+    // Newest first: 0075, 0074, then 0073 (indexes and grant only), then 0072.
+    sqlx::raw_sql(ROLLBACK_0075)
+        .execute(&upgrade_pool)
+        .await
+        .expect("0075 rollback script");
+    assert!(
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT to_regprocedure('public.capture_supervisor_note_restart()')::text"
+        )
+        .fetch_one(&upgrade_pool)
+        .await
+        .unwrap()
+        .is_none(),
+        "0075 rollback drops its function"
+    );
+    sqlx::raw_sql(ROLLBACK_0074)
+        .execute(&upgrade_pool)
+        .await
+        .expect("0074 rollback script");
     sqlx::raw_sql(ROLLBACK_0073)
         .execute(&upgrade_pool)
         .await
