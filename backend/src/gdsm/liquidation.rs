@@ -867,6 +867,7 @@ pub fn execute_sell(
         status,
         placed_ts: now,
         cancel_effective_ts: None,
+        cancel_requested_ts: None,
         queue_ahead: None,
         queue_estimated: false,
         order_type: OrderType::Limit,
@@ -897,6 +898,9 @@ pub fn execute_sell(
             quality: FillQuality::BookWalk,
             ts: now,
             print_price: None,
+            observed_ts: Some(now),
+            cancel_effective_ts: None,
+            cancel_requested_ts: None,
         });
     }
     if est.fillable > eps() {

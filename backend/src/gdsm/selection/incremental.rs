@@ -3,13 +3,15 @@
 
 use std::collections::BTreeSet;
 
-use super::super::engine::{book_unusable, screen_market_checks, GdsmConfig, MarketSnap};
+use super::super::engine::{book_state, screen_market_checks, BookState, GdsmConfig, MarketSnap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreEntry {
     Ready,
     Stale,
     MissingTimestamp,
+    IncompleteBook,
+    InvalidBook,
     ThinDepth,
     NoEdge,
     Halted,
@@ -63,15 +65,14 @@ impl AdmissionState {
 }
 
 pub fn snap_pre_entry(snap: &MarketSnap, cfg: &GdsmConfig, now: i64) -> PreEntry {
-    if !snap.data_ok || snap.book_ts <= 0 {
-        return PreEntry::MissingTimestamp;
-    }
-    // `snap.book_ts` is the venue's last book change, not the observation age. A quiet book
-    // whose clock is old is still fresh data; the engine's `book_unusable` (active book, or a
-    // confirmed quiet book) is the freshness rule. The raw-clock comparison rejected quiet
-    // markets (2026-12-14: 1,135 of 1,636 candidates) even though `book_fresh=true`.
-    if book_unusable(snap, cfg, now) {
-        return PreEntry::Stale;
+    match book_state(snap, cfg, now) {
+        BookState::Active | BookState::QuietConfirmed => {}
+        BookState::MissingTimestamp => return PreEntry::MissingTimestamp,
+        BookState::Incomplete => return PreEntry::IncompleteBook,
+        BookState::InvalidTick | BookState::InvalidBook => return PreEntry::InvalidBook,
+        BookState::StaleUnconfirmed | BookState::VenueEvidenceExpired => {
+            return PreEntry::Stale;
+        }
     }
     let checks = screen_market_checks(snap, cfg, now);
     if checks
@@ -86,28 +87,44 @@ pub fn snap_pre_entry(snap: &MarketSnap, cfg: &GdsmConfig, now: i64) -> PreEntry
     PreEntry::Ready
 }
 
+/// Stable machine-readable reason for a pre-entry book rejection (metrics and journals).
+pub fn pre_entry_reason(gate: PreEntry) -> Option<&'static str> {
+    match gate {
+        PreEntry::Stale => Some("stale_book"),
+        PreEntry::MissingTimestamp => Some("missing_timestamp"),
+        PreEntry::IncompleteBook => Some("book_incomplete"),
+        PreEntry::InvalidBook => Some("book_invalid"),
+        PreEntry::ThinDepth => Some("insufficient_depth"),
+        PreEntry::NoEdge => Some("insufficient_edge"),
+        PreEntry::Halted => Some("strategy_halted"),
+        PreEntry::Screen => Some("screen_failed"),
+        PreEntry::Ready | PreEntry::InUniverse | PreEntry::LiveOrder => None,
+    }
+}
+
 pub fn admission_action(id: &str, gate: PreEntry, state: &AdmissionState) -> AdmissionAction {
     if state.claimed.contains(id) || matches!(gate, PreEntry::InUniverse | PreEntry::LiveOrder) {
         return AdmissionAction::Skip("duplicate");
     }
-    match gate {
-        PreEntry::Stale => AdmissionAction::Reject("stale_book"),
-        PreEntry::MissingTimestamp => AdmissionAction::Reject("missing_timestamp"),
-        PreEntry::ThinDepth => AdmissionAction::Reject("insufficient_depth"),
-        PreEntry::NoEdge => AdmissionAction::Reject("insufficient_edge"),
-        PreEntry::Halted => AdmissionAction::Reject("strategy_halted"),
-        PreEntry::Screen => AdmissionAction::Reject("screen_failed"),
-        PreEntry::InUniverse | PreEntry::LiveOrder => AdmissionAction::Skip("duplicate"),
-        PreEntry::Ready => {
-            if state.adds_done >= state.max_adds {
-                AdmissionAction::Skip("max_adds_per_scan")
-            } else if state.max_concurrent > 0 && state.slots_used >= state.max_concurrent as usize
-            {
-                AdmissionAction::Skip("max_concurrent_markets")
-            } else {
-                AdmissionAction::Enter
-            }
-        }
+    if matches!(
+        gate,
+        PreEntry::Stale
+            | PreEntry::MissingTimestamp
+            | PreEntry::IncompleteBook
+            | PreEntry::InvalidBook
+            | PreEntry::ThinDepth
+            | PreEntry::NoEdge
+            | PreEntry::Halted
+            | PreEntry::Screen
+    ) {
+        return AdmissionAction::Reject(pre_entry_reason(gate).unwrap_or("screen_failed"));
+    }
+    if state.adds_done >= state.max_adds {
+        AdmissionAction::Skip("max_adds_per_scan")
+    } else if state.max_concurrent > 0 && state.slots_used >= state.max_concurrent as usize {
+        AdmissionAction::Skip("max_concurrent_markets")
+    } else {
+        AdmissionAction::Enter
     }
 }
 
@@ -566,5 +583,74 @@ mod tests {
             .skipped
             .iter()
             .any(|(id, reason)| id == "m1" && *reason == "duplicate"));
+    }
+
+    #[test]
+    fn book_state_classification_separates_stale_incomplete_and_invalid_books() {
+        use crate::gdsm::engine::{book_state, BookState};
+        let now = 1_700_000_000i64;
+        let cfg = paper_10k();
+        let fresh = rich_snap(now);
+        assert_eq!(book_state(&fresh, &cfg, now), BookState::Active);
+
+        let mut quiet = fresh.clone();
+        quiet.book_ts = now - 300;
+        quiet.venue_confirmed_ts = now - 5;
+        assert_eq!(book_state(&quiet, &cfg, now), BookState::QuietConfirmed);
+
+        let mut stale = fresh.clone();
+        stale.book_ts = now - 300;
+        assert_eq!(
+            book_state(&stale, &cfg, now),
+            BookState::StaleUnconfirmed
+        );
+        assert_eq!(snap_pre_entry(&stale, &cfg, now), PreEntry::Stale);
+        assert_eq!(
+            admission_action("m", PreEntry::Stale, &limits(1)),
+            AdmissionAction::Reject("stale_book")
+        );
+
+        let mut expired = fresh.clone();
+        expired.book_ts = now - 300;
+        expired.venue_confirmed_ts = now - 100;
+        assert_eq!(
+            book_state(&expired, &cfg, now),
+            BookState::VenueEvidenceExpired
+        );
+
+        let mut missing = fresh.clone();
+        missing.data_ok = false;
+        missing.book_ts = 0;
+        assert_eq!(
+            book_state(&missing, &cfg, now),
+            BookState::MissingTimestamp
+        );
+
+        let mut incomplete = fresh.clone();
+        incomplete.yes.bids.clear();
+        assert_eq!(book_state(&incomplete, &cfg, now), BookState::Incomplete);
+        assert_eq!(
+            snap_pre_entry(&incomplete, &cfg, now),
+            PreEntry::IncompleteBook
+        );
+        assert_eq!(
+            admission_action("m", PreEntry::IncompleteBook, &limits(1)),
+            AdmissionAction::Reject("book_incomplete")
+        );
+
+        let mut invalid_tick = fresh.clone();
+        invalid_tick.yes.tick_size = rust_decimal::Decimal::ZERO;
+        assert_eq!(
+            book_state(&invalid_tick, &cfg, now),
+            BookState::InvalidTick
+        );
+        assert_eq!(
+            snap_pre_entry(&invalid_tick, &cfg, now),
+            PreEntry::InvalidBook
+        );
+        assert_eq!(
+            admission_action("m", PreEntry::InvalidBook, &limits(1)),
+            AdmissionAction::Reject("book_invalid")
+        );
     }
 }

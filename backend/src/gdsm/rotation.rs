@@ -408,6 +408,36 @@ pub fn has_position(engine: &EngineState, condition_id: &str) -> bool {
         || engine.unpaired_report.contains_key(condition_id)
 }
 
+/// A market that has never filled or merged anything and has no position, but still occupies
+/// a slot only because first-leg buy orders are resting there. These are the safe slot-release
+/// candidates (after `min_tenure_secs` and only for a qualified replacement).
+pub fn is_unfilled_positionless_with_orders(engine: &EngineState, condition_id: &str) -> bool {
+    if has_position(engine, condition_id) {
+        return false;
+    }
+    if engine
+        .fills
+        .iter()
+        .any(|f| f.condition_id == condition_id)
+        || engine
+            .merges
+            .iter()
+            .any(|m| m.condition_id == condition_id)
+        || engine
+            .markets
+            .get(condition_id)
+            .is_some_and(|m| m.merged_shares > Decimal::ZERO)
+    {
+        return false;
+    }
+    engine.orders.iter().any(|o| {
+        o.live()
+            && o.condition_id == condition_id
+            && o.side == super::engine::OrderSide::Buy
+            && o.remaining() > Decimal::ZERO
+    })
+}
+
 /// Every condition for removing a market: no position, no live order (including an order in
 /// its cancel delay or late-print grace), no queued replace.
 pub fn removal_blocker(engine: &EngineState, condition_id: &str) -> Option<&'static str> {
@@ -531,6 +561,7 @@ pub fn plan_rotation(
         }
         let market_days = eval.metrics.best_est_days().unwrap_or(f64::INFINITY);
         let factor = f64::from(cfg.min_improvement_factor);
+        let unfilled_orders = is_unfilled_positionless_with_orders(engine, id);
         let best = candidates
             .iter()
             .filter(|(cid, m)| {
@@ -538,7 +569,9 @@ pub fn plan_rotation(
                     && !used.contains(cid.as_str())
                     && !state.in_cooldown(cid, now)
                     && admission_check(m, cfg).is_ok()
-                    && m.best_est_days().is_some_and(|d| d * factor <= market_days)
+                    && (unfilled_orders
+                        || m.best_est_days()
+                            .is_some_and(|d| d * factor <= market_days))
             })
             .min_by(|a, b| {
                 let da = a.1.best_est_days().unwrap_or(f64::INFINITY);
@@ -564,6 +597,62 @@ pub fn plan_rotation(
                 cm.best_est_days().unwrap_or(f64::INFINITY)
             ),
             old_metrics: eval.metrics.clone(),
+            candidate_metrics: cm.clone(),
+        });
+    }
+
+    // Safe slot-release rotation for a positionless, fill-less market whose slot is held only
+    // by resting first-leg buy orders. It still waits for the full minimum tenure (72 h by
+    // default), never touches a market with shares/hold-first/unpaired records or any fill or
+    // merge, and drains only for a candidate that passes every existing qualification gate.
+    let mut drained: BTreeSet<String> = plan.drains.iter().map(|d| d.market.clone()).collect();
+    let unfilled: Vec<&String> = universe
+        .iter()
+        .filter(|id| !state.draining.contains_key(*id))
+        .filter(|id| !state.evaluations.contains_key(*id))
+        .filter(|id| !drained.contains(*id))
+        .filter(|id| is_unfilled_positionless_with_orders(engine, id))
+        .collect();
+    for id in unfilled {
+        let tenure_from = state.admitted_at.get(id).copied().unwrap_or(now);
+        if now.saturating_sub(tenure_from) < cfg.min_tenure_secs {
+            plan.refusals.push((id.clone(), "tenure_below_min"));
+            continue;
+        }
+        if budget == 0 {
+            plan.refusals.push((id.clone(), "daily_rotation_limit"));
+            continue;
+        }
+        let best = candidates
+            .iter()
+            .filter(|(cid, m)| {
+                !in_universe.contains(cid.as_str())
+                    && !used.contains(cid.as_str())
+                    && !state.in_cooldown(cid, now)
+                    && admission_check(m, cfg).is_ok()
+            })
+            .min_by(|a, b| {
+                let da = a.1.best_est_days().unwrap_or(f64::INFINITY);
+                let db = b.1.best_est_days().unwrap_or(f64::INFINITY);
+                da.partial_cmp(&db)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+        let Some((cid, cm)) = best else {
+            plan.refusals.push((id.clone(), "no_better_candidate"));
+            continue;
+        };
+        used.insert(cid.as_str());
+        budget -= 1;
+        drained.insert(id.clone());
+        plan.drains.push(DrainDecision {
+            market: id.clone(),
+            candidate: cid.clone(),
+            reason: format!(
+                "positionless market has no fills or merges after {} s tenure; draining resting first-leg buys for a qualified replacement",
+                now.saturating_sub(tenure_from)
+            ),
+            old_metrics: FlowMetrics::default(),
             candidate_metrics: cm.clone(),
         });
     }

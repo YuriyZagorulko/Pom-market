@@ -105,6 +105,8 @@ fn several_stale_markets_do_not_block_an_unrelated_fresh_market() {
     let mut state = EngineState::new(Decimal::from(10_000));
     let report = tick(&mut state, now, &snaps);
     assert_eq!(report.regime, Regime::Quiet);
+    assert_eq!(state.stats.book_states.get("stale_unconfirmed").copied(), Some(2));
+    assert_eq!(state.stats.book_states.get("active").copied(), Some(1));
     assert!(live_buys(&state, "stale-a").is_empty());
     assert!(live_buys(&state, "stale-b").is_empty());
     assert!(!live_buys(&state, "fresh").is_empty());

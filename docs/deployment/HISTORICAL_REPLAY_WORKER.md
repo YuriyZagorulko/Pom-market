@@ -1,4 +1,6 @@
-# GDSM Historical Replay worker (isolated)
+# Historical Replay worker (isolated)
+
+Historical Replay is strategy-agnostic historical infrastructure: it replays the independent Capture V2 archive without a live market connection. The current worker executes GDSM replay batches (`gdsm::step`), one consumer of the archive; Capture V2's recorded market list is never controlled by GDSM. Canonical architecture: `AGENTS.md` → **“Capture V2 — purpose and architectural philosophy (canonical)”**.
 
 Heavy Parquet replay and `gdsm::step` batches run in **`pom-historical-replay-worker`**, not in `pom-api` or `pom-worker`.
 

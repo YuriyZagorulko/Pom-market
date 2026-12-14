@@ -249,6 +249,7 @@ fn g6_a_print_after_the_cancel_is_effective_never_fills() {
     let r = deliver(&mut st, T0 + 5, vec![sell_print("p", Leg::Yes, "0.45", "100", T0 + 3)]);
     assert!(r.new_fills.is_empty());
     assert_eq!(order(&st, "o1").filled_shares, zero());
+    assert_eq!(st.stats.fills_after_effective_cancel, 1);
 }
 
 // 7

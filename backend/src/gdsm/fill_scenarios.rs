@@ -328,7 +328,7 @@ fn s09_print_after_placement_fills() {
     let report = deliver(
         &mut state,
         T0 + 5,
-        vec![sell("p1", Leg::Yes, "0.40", "10", T0 + 4)],
+        vec![sell("p1", Leg::Yes, "0.39", "10", T0 + 4)],
     );
     assert_eq!(report.new_fills.len(), 1);
     assert_eq!(
@@ -668,4 +668,111 @@ fn e2e_placement_queue_print_fill_persist_recover() {
     assert_eq!(order(&recovered, &bid.id).filled_shares, filled);
     assert_eq!(recovered.fills.len(), state.fills.len());
     assert!(recovered.capital.identity_ok());
+}
+
+#[test]
+fn unknown_queue_never_fills_at_touch_but_confirmed_through_still_fills_with_timestamps() {
+    let mut state = EngineState::new(d("10000"));
+    resting(&mut state, "o1", "0.40", "50", "100", T0);
+    state.orders[0].queue_ahead = None;
+    let rejected = deliver(
+        &mut state,
+        T0 + 30,
+        vec![sell("p1", Leg::Yes, "0.40", "30", T0 + 3)],
+    );
+    assert!(rejected.new_fills.is_empty());
+    assert!(rejected
+        .audits
+        .iter()
+        .any(|a| a.action == "REJECT_FILL_QUEUE_UNKNOWN"));
+    assert_eq!(state.stats.fills_rejected_conservative, 1);
+    assert_eq!(order(&state, "o1").queue_ahead, None, "unknown stays unknown");
+
+    // A print strictly through the limit is confirmed regardless of queue.
+    state.orders[0].status = OrderStatus::CancelPending;
+    state.orders[0].cancel_requested_ts = Some(T0 + 18);
+    state.orders[0].cancel_effective_ts = Some(T0 + 20);
+    let filled = deliver(
+        &mut state,
+        T0 + 31,
+        vec![sell("p2", Leg::Yes, "0.39", "10", T0 + 5)],
+    );
+    assert_eq!(filled.new_fills.len(), 1);
+    assert_eq!(filled.new_fills[0].quality, FillQuality::ConfirmedThrough);
+    assert_eq!(filled.new_fills[0].observed_ts, Some(T0 + 31));
+    assert_eq!(
+        filled.new_fills[0].cancel_effective_ts,
+        Some(T0 + 20)
+    );
+    assert_eq!(filled.new_fills[0].cancel_requested_ts, Some(T0 + 18));
+    assert_eq!(state.stats.fills_before_effective_cancel, 1);
+    assert!(state.stats.late_arriving_trade_events >= 1);
+    assert!(state.capital.identity_ok());
+}
+
+#[test]
+fn displayed_queue_ahead_sums_levels_and_is_unknown_when_improving() {
+    let book = Book {
+        bids: vec![
+            Level { price: d("0.39"), size: d("100") },
+            Level { price: d("0.38"), size: d("50") },
+        ],
+        asks: vec![Level { price: d("0.41"), size: d("100") }],
+        tick_size: d("0.01"),
+    };
+    assert_eq!(displayed_queue_ahead(&book, d("0.39")), Some(d("100")));
+    assert_eq!(displayed_queue_ahead(&book, d("0.38")), Some(d("150")));
+    assert_eq!(
+        displayed_queue_ahead(&book, d("0.40")),
+        None,
+        "improving the best bid has no displayed queue at that price"
+    );
+}
+
+#[test]
+fn placement_guard_rejects_a_crossing_or_missing_post_only_price() {
+    let mut state = EngineState::new(d("10000"));
+    let now = T0;
+    let snap = frame(now, vec![]);
+    let mut report = empty_report();
+    place_leg_internal(
+        &mut state,
+        &cfg(),
+        now,
+        &snap,
+        Leg::Yes,
+        d("0.43"), // equals the best ask: crossing, not post-only
+        None,
+        Regime::Quiet,
+        &mut report,
+        false,
+        None,
+    );
+    assert!(state.orders.is_empty());
+    assert!(report
+        .audits
+        .iter()
+        .any(|a| a.action == "REJECT_QUOTE_POST_ONLY_CROSS"));
+
+    let mut missing = snap.clone();
+    missing.yes.asks.clear();
+    let mut report2 = empty_report();
+    place_leg_internal(
+        &mut state,
+        &cfg(),
+        now,
+        &missing,
+        Leg::Yes,
+        d("0.39"),
+        None,
+        Regime::Quiet,
+        &mut report2,
+        false,
+        None,
+    );
+    assert!(state.orders.is_empty());
+    assert!(report2
+        .audits
+        .iter()
+        .any(|a| a.action == "REJECT_QUOTE_BOOK_MISSING"));
 }

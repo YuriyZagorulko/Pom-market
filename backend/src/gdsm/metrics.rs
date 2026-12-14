@@ -121,6 +121,36 @@ pub struct ExecutionMetrics {
     pub fills_above_limit: u64,
     /// Sum of (fill price - print price) x shares over buy fills that carry a print price.
     pub price_improvement_forgone_usd: Decimal,
+    /// Fill quality split (2026-12-14): confirmed through vs queue-estimated vs uncertain.
+    #[serde(default)]
+    pub fills_confirmed: u64,
+    #[serde(default)]
+    pub fills_estimated_queue: u64,
+    #[serde(default)]
+    pub fills_estimated_unknown_queue: u64,
+    #[serde(default)]
+    pub fills_estimated_unknown_side: u64,
+    #[serde(default)]
+    pub fills_with_queue_estimate: u64,
+    #[serde(default)]
+    pub fills_with_unknown_queue: u64,
+    #[serde(default)]
+    pub fills_rejected_conservative: u64,
+    #[serde(default)]
+    pub late_arriving_trade_events: u64,
+    #[serde(default)]
+    pub trade_fill_lag_max_secs: i64,
+    #[serde(default)]
+    pub fills_before_effective_cancel: u64,
+    #[serde(default)]
+    pub fills_after_effective_cancel: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct DataQualityMetrics {
+    /// Cumulative book-state observations per market-tick (`BookState::code`).
+    #[serde(default)]
+    pub book_states: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
@@ -162,6 +192,13 @@ pub struct FinancialMetrics {
     pub invested: Decimal,
     pub realized: Decimal,
     pub fees_paid: Decimal,
+    /// Explicit cost split: trading fill fees, merge fees, and gross realized before those fees.
+    #[serde(default)]
+    pub trading_fees_paid: Decimal,
+    #[serde(default)]
+    pub merge_fees_paid: Decimal,
+    #[serde(default)]
+    pub gross_realized: Decimal,
     pub marked_equity_mid: Option<Decimal>,
     pub marked_equity_bid: Option<Decimal>,
     pub unrealized_mid: Option<Decimal>,
@@ -204,6 +241,9 @@ pub struct StrategyMetrics {
     /// The unpaired-exposure caps in force (dollars, and shares of the bankroll when dynamic).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure_limits: Option<super::exposure_limits::ExposureLimitsView>,
+    /// Book/data freshness state counters from the engine.
+    #[serde(default)]
+    pub data_quality: DataQualityMetrics,
 }
 
 fn median(mut v: Vec<i64>) -> Option<i64> {
@@ -255,6 +295,7 @@ pub fn compute(state: &EngineState, cfg: &GdsmConfig, now: i64) -> StrategyMetri
         m.hold_first = Some(super::hold_first::compute_metrics(state, now));
     }
     m.exposure_limits = Some(super::exposure_limits::view(cfg, state.capital.bankroll));
+    m.data_quality.book_states = state.stats.book_states.clone();
 
     // ---- execution ----
     let buys: Vec<_> = state.orders.iter().filter(|o| o.side == OrderSide::Buy).collect();
@@ -304,7 +345,27 @@ pub fn compute(state: &EngineState, cfg: &GdsmConfig, now: i64) -> StrategyMetri
             }
             None => e.fills_without_print += 1,
         }
+        match f.quality {
+            super::engine::FillQuality::ConfirmedThrough => e.fills_confirmed += 1,
+            super::engine::FillQuality::EstimatedQueue => {
+                e.fills_estimated_queue += 1;
+                e.fills_with_queue_estimate += 1;
+            }
+            super::engine::FillQuality::EstimatedUnknownQueue => {
+                e.fills_estimated_unknown_queue += 1;
+                e.fills_with_unknown_queue += 1;
+            }
+            super::engine::FillQuality::EstimatedUnknownSide => {
+                e.fills_estimated_unknown_side += 1;
+            }
+            super::engine::FillQuality::BookWalk => {}
+        }
     }
+    e.fills_rejected_conservative = state.stats.fills_rejected_conservative;
+    e.late_arriving_trade_events = state.stats.late_arriving_trade_events;
+    e.trade_fill_lag_max_secs = state.stats.trade_fill_lag_max_secs;
+    e.fills_before_effective_cancel = state.stats.fills_before_effective_cancel;
+    e.fills_after_effective_cancel = state.stats.fills_after_effective_cancel;
 
     // ---- pairs ----
     let p = &mut m.pairs;
@@ -370,6 +431,13 @@ pub fn compute(state: &EngineState, cfg: &GdsmConfig, now: i64) -> StrategyMetri
     f.invested = c.invested;
     f.realized = c.realized;
     f.fees_paid = state.fills.iter().map(|x| x.fee).sum();
+    f.trading_fees_paid = f.fees_paid;
+    f.merge_fees_paid = state
+        .merges
+        .iter()
+        .map(|m| m.shares * cfg.merge_fee_per_share)
+        .sum();
+    f.gross_realized = c.realized + f.trading_fees_paid + f.merge_fees_paid;
     let (mid, bid) = marked_equity(state);
     f.marked_equity_mid = mid;
     f.marked_equity_bid = bid;
@@ -486,5 +554,48 @@ mod tests {
         assert_eq!(pair_cost_bucket(dec("1.00")), ">=1.00");
         assert_eq!(age_bucket(30), "<1h");
         assert_eq!(age_bucket(48 * 3600), "1-3d");
+    }
+
+    #[test]
+    fn fill_quality_and_book_state_metrics_are_exposed() {
+        use crate::gdsm::engine::{FillQuality, FillRecord};
+        let mut st = EngineState::new(dec("1000"));
+        st.stats.book_states.insert("stale_unconfirmed".into(), 3);
+        st.stats.fills_rejected_conservative = 2;
+        st.stats.late_arriving_trade_events = 4;
+        st.stats.fills_before_effective_cancel = 1;
+        st.stats.fills_after_effective_cancel = 5;
+        let fill = |id: &str, quality: FillQuality| FillRecord {
+            id: id.into(),
+            order_id: "o".into(),
+            condition_id: "m".into(),
+            leg: crate::gdsm::engine::Leg::Yes,
+            price: dec("0.4"),
+            shares: dec("1"),
+            notional: dec("0.4"),
+            fee: dec("0"),
+            quality,
+            ts: 1,
+            print_price: Some(dec("0.4")),
+            observed_ts: Some(2),
+            cancel_effective_ts: None,
+            cancel_requested_ts: None,
+        };
+        st.fills.push(fill("f1", FillQuality::ConfirmedThrough));
+        st.fills.push(fill("f2", FillQuality::EstimatedQueue));
+        st.fills.push(fill("f3", FillQuality::EstimatedUnknownQueue));
+        let m = compute(&st, &crate::gdsm::engine::paper_10k(), 2);
+        assert_eq!(m.execution.fills_confirmed, 1);
+        assert_eq!(m.execution.fills_estimated_queue, 1);
+        assert_eq!(m.execution.fills_estimated_unknown_queue, 1);
+        assert_eq!(m.execution.fills_with_unknown_queue, 1);
+        assert_eq!(m.execution.fills_rejected_conservative, 2);
+        assert_eq!(m.execution.late_arriving_trade_events, 4);
+        assert_eq!(m.execution.fills_before_effective_cancel, 1);
+        assert_eq!(m.execution.fills_after_effective_cancel, 5);
+        assert_eq!(
+            m.data_quality.book_states.get("stale_unconfirmed").copied(),
+            Some(3)
+        );
     }
 }

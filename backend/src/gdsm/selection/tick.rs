@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::super::engine::{
-    book_unusable, resting_pair_economics, EngineState, GdsmConfig, MarketSnap, OrderSide,
-    OrderStatus, Regime,
+    book_state, book_unusable, resting_pair_economics, EngineState, GdsmConfig, MarketSnap,
+    OrderSide, OrderStatus, Regime,
 };
 use super::super::runtime::{self, scan_gamma_detail_with};
 use super::super::store::{self, ListedMarket};
@@ -590,10 +590,13 @@ fn snap_decision_detail(
 ) -> serde_json::Value {
     let econ = resting_pair_economics(snap, cfg, state, Regime::Quiet);
     let depth = snap.yes.bid_depth_usd().min(snap.no.bid_depth_usd());
+    let state = book_state(snap, cfg, now);
     json!({
         "decision_ts": now,
         "book_ts": snap.book_ts,
         "book_age_secs": now.saturating_sub(snap.book_ts),
+        "book_state": state.code(),
+        "book_unusable_reason": (!state.is_usable()).then_some(state.code()),
         "book_fresh": !book_unusable(snap, cfg, now),
         "saved_regime": format!("{saved:?}"),
         "pair_cost": econ.all_in_resting.map(|value| value.to_string()),

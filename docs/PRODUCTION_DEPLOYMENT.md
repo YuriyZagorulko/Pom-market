@@ -146,7 +146,7 @@ Production disk (do not change without cause):
 5. Status: `bash scripts/clob-capture-status.sh`
 6. Stop: `bash scripts/clob-capture-down.sh`
 
-**UI “enable capture”** toggles DB settings; it does **not** start the container. Recording targets come from Historical Data catalog + watchlist + copy `desired_tokens()`.
+**UI “enable capture”** toggles DB settings; it does **not** start the container. Recording targets come from the Historical Data watchlist only: `desired_tokens()` is watchlist-only (`record_enabled` markets). Capture V2 is an independent universal archive; copy-trading and other strategy markets do not control persistent capture (`strategy_market_tokens()` is catalog/strategy metadata only, never capture authorization).
 
 Optional archive collectors (`rtds`, `data-api`, `polygon`): profile `archive` in capture compose — separate from default CLOB socket.
 
@@ -158,7 +158,7 @@ Flow:
 
 1. Import market → watchlist / catalog (`0051_historical_data_catalog.sql`).
 2. Set **record_enabled** per market (distinct from global capture enable).
-3. `desired_tokens()` merges watchlist + copy strategies for WebSocket subscription.
+3. `desired_tokens()` for WebSocket subscription and Capture V2 scope is the watchlist only (`record_enabled` markets); copy/strategy markets are catalog metadata and never authorize or manage Capture V2 recording.
 4. **Capture process must be running** for parquet segments on HDD.
 5. Purge/import/quality APIs read catalog + on-disk segments under guarded `CLOB_CAPTURE_DATA_DIR`.
 6. **`docker-compose.prod.yml`** already mounts the HDD into **api** read-only with `CLOB_CAPTURE_CATALOG_READ_ONLY=1` (fail-closed without mount/marker/UUID; no write probe). Coolify uses that file only — see `docs/deployment/CLOB_COOLIFY_STORAGE.md`.

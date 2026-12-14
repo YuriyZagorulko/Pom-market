@@ -56,7 +56,7 @@ Date of last review: **2026-12-01** (local blocker remediation — production un
 |---|-------------|--------|------------------|
 | D1 | Unified catalog API + UI | DONE | Code present; local dev validated in prior work |
 | D2 | `record_enabled` vs running capture | DONE | Documented; compose.rs messaging |
-| D3 | desired_tokens from watchlist + copy | DONE | `historical_data/sources.rs` |
+| D3 | Capture scope: watchlist-only `desired_tokens()`; strategy markets are catalog metadata only | DONE | `clob_capture/store.rs` (`desired_tokens`, `strategy_market_tokens`) |
 | D4 | Purge does not delete on catalog remove alone | DONE | Explicit purge API |
 | D5 | Integration test `historical_data_catalog` | PARTIAL | `#[ignore]` — needs test DB |
 | D6 | End-to-end record on real HDD | BLOCKED | Requires production HDD + capture up |

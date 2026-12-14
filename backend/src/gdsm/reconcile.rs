@@ -309,6 +309,9 @@ mod tests {
             quality: FillQuality::ConfirmedThrough,
             ts: 1,
             print_price: None,
+            observed_ts: None,
+            cancel_effective_ts: None,
+            cancel_requested_ts: None,
         });
         state
     }

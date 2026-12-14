@@ -1,7 +1,7 @@
 //! Live-feed paper tick. Reads public books and prints. Never places an exchange order.
 //! A failed book fetch skips that market for the tick. It does not invent a fill.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::time::Instant;
 
@@ -29,6 +29,8 @@ pub struct SnapTiming {
     pub trade_ms: u128,
     pub trades: usize,
     pub trade_error: Option<String>,
+    pub trade_pages: u64,
+    pub trade_saturated: bool,
 }
 
 /// One CLOB book read, kept with the snap it produced so every freshness and
@@ -57,6 +59,8 @@ pub struct MarketObservation {
     pub trades_completed_at_ms: i64,
     pub trades: usize,
     pub trade_error: Option<String>,
+    pub trade_pages: u64,
+    pub trade_saturated: bool,
     /// `ok`, or why no snap was built.
     pub validation: String,
 }
@@ -71,6 +75,10 @@ pub struct CollectStats {
     pub trade_requests: u64,
     pub trade_errors: u64,
     pub trade_retries: u64,
+    /// Data API pages read and requests whose sampling cap was reached.
+    pub trade_pages: u64,
+    pub trade_saturated: u64,
+    pub trade_oldest_age_max_secs: i64,
     /// Longest wait for a Data API rate slot.
     pub trade_queue_wait_ms_max: u64,
     /// Longest wait for a process-wide venue permit.
@@ -201,6 +209,9 @@ struct PrintsFetch {
     retries: u64,
     queue_wait_ms: u64,
     permit_wait_ms: u64,
+    pages: u64,
+    saturated: bool,
+    oldest_age_secs: i64,
 }
 
 async fn fetch_prints_observed(
@@ -217,7 +228,7 @@ async fn fetch_prints_observed(
         queue_wait_ms = queue_wait_ms.max(trades_rate_slot().await);
         let (permit, waited) = venue_permit(peak).await;
         permit_wait_ms = permit_wait_ms.max(waited);
-        let (prints, error, retryable) = fetch_prints(
+        let fetch = fetch_prints(
             http,
             data_api,
             &market.condition_id,
@@ -227,7 +238,7 @@ async fn fetch_prints_observed(
         .await;
         drop(permit);
         // One bounded retry for a throttled, failing or timed-out read.
-        if retryable && retries == 0 {
+        if fetch.retryable && retries == 0 {
             retries += 1;
             let jitter = {
                 use rand::Rng;
@@ -237,13 +248,16 @@ async fn fetch_prints_observed(
             continue;
         }
         return PrintsFetch {
-            prints,
-            error,
+            prints: fetch.prints,
+            error: fetch.error,
             requested_at_ms,
             completed_at_ms: Utc::now().timestamp_millis(),
             retries,
             queue_wait_ms,
             permit_wait_ms,
+            pages: fetch.pages,
+            saturated: fetch.saturated,
+            oldest_age_secs: fetch.oldest_age_secs,
         };
     }
 }
@@ -332,6 +346,10 @@ pub async fn collect_snaps(
         out.stats.trade_requests += 1 + fetch.retries;
         out.stats.trade_retries += fetch.retries;
         out.stats.trade_errors += u64::from(fetch.error.is_some());
+        out.stats.trade_pages += fetch.pages;
+        out.stats.trade_saturated += u64::from(fetch.saturated);
+        out.stats.trade_oldest_age_max_secs =
+            out.stats.trade_oldest_age_max_secs.max(fetch.oldest_age_secs);
         out.stats.trade_queue_wait_ms_max =
             out.stats.trade_queue_wait_ms_max.max(fetch.queue_wait_ms);
         out.stats.permit_wait_ms_max = out.stats.permit_wait_ms_max.max(fetch.permit_wait_ms);
@@ -436,6 +454,9 @@ pub async fn collect_snaps(
             retries: 0,
             queue_wait_ms: 0,
             permit_wait_ms: 0,
+            pages: 0,
+            saturated: false,
+            oldest_age_secs: 0,
         });
         let yes = books.get(&market.yes_token);
         let no = books.get(&market.no_token);
@@ -447,6 +468,8 @@ pub async fn collect_snaps(
             trades_completed_at_ms: fetch.completed_at_ms,
             trades: fetch.prints.len(),
             trade_error: fetch.error.clone(),
+            trade_pages: fetch.pages,
+            trade_saturated: fetch.saturated,
             validation: "ok".into(),
         };
         match (yes, no) {
@@ -462,6 +485,8 @@ pub async fn collect_snaps(
                     trade_ms: (fetch.completed_at_ms - fetch.requested_at_ms).max(0) as u128,
                     trades: fetch.prints.len(),
                     trade_error: fetch.error.clone(),
+                    trade_pages: fetch.pages,
+                    trade_saturated: fetch.saturated,
                 });
                 let prev_mid = prev_mids.get(&market.condition_id).copied();
                 out.snaps
@@ -715,6 +740,9 @@ fn log_tick_decisions(
         trade_requests = stats.trade_requests,
         trade_retries = stats.trade_retries,
         trade_errors = stats.trade_errors,
+        trade_pages = stats.trade_pages,
+        trade_saturated = stats.trade_saturated,
+        trade_oldest_age_max_s = stats.trade_oldest_age_max_secs,
         trade_queue_wait_ms_max = stats.trade_queue_wait_ms_max,
         permit_wait_ms_max = stats.permit_wait_ms_max,
         book_tokens = stats.book_tokens,
@@ -962,36 +990,70 @@ pub(crate) fn fetch_to_book(fetch: &crate::polymarket::http::BookFetch) -> Book 
     book
 }
 
-/// Prints for one market. The third value says whether the failure is worth
-/// one retry (timeout, connection error, HTTP 429 or 5xx).
-async fn fetch_prints(
-    http: &reqwest::Client,
-    data_api: &str,
+const TRADE_PAGE_LIMIT: usize = 500;
+const TRADE_MAX_PAGES: usize = 5;
+const TRADE_LOOKBACK_SECS: i64 = 900;
+
+#[derive(Clone, Debug, Default)]
+struct TradeFetch {
+    prints: Vec<Print>,
+    error: Option<String>,
+    retryable: bool,
+    pages: u64,
+    saturated: bool,
+    oldest_age_secs: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TradePageAction {
+    Done,
+    Next,
+    Saturated,
+}
+
+fn page_next_cursor(body: &Value) -> Option<String> {
+    body.get("pagination")
+        .and_then(|p| p.get("next_cursor"))
+        .and_then(|c| c.as_str())
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+}
+
+fn page_oldest_ts(body: &Value) -> Option<i64> {
+    body.get("data")
+        .and_then(|v| v.as_array())
+        .and_then(|rows| {
+            rows.iter()
+                .filter_map(|r| r.get("timestamp").and_then(|v| v.as_i64()))
+                .map(|ts| if ts > 10_000_000_000 { ts / 1000 } else { ts })
+                .min()
+        })
+}
+
+fn trade_page_action(
+    rows: usize,
+    next_cursor: Option<&str>,
+    oldest_ts: Option<i64>,
+    since: i64,
+    pages: u64,
+    max_pages: usize,
+) -> TradePageAction {
+    if rows == 0 || next_cursor.is_none() || oldest_ts.is_some_and(|ts| ts < since) {
+        TradePageAction::Done
+    } else if pages >= max_pages as u64 {
+        TradePageAction::Saturated
+    } else {
+        TradePageAction::Next
+    }
+}
+
+fn parse_print_page(
+    body: &Value,
     condition: &str,
     yes_token: &str,
     no_token: &str,
-) -> (Vec<Print>, Option<String>, bool) {
-    let url = format!("{}/v2/trades", data_api.trim_end_matches('/'));
-    // `token_id` is ignored by Data API v2 and returns an unfiltered tape.
-    let response = match http
-        .get(url)
-        .query(&[("conditionId", condition), ("limit", "40")])
-        .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(err) => return (vec![], Some(error_chain(&err)), true),
-    };
-    if !response.status().is_success() {
-        let status = response.status();
-        tracing::info!(condition, status = %status, "gdsm public trades unavailable");
-        let retry = status.as_u16() == 429 || status.is_server_error();
-        return (vec![], Some(format!("HTTP {status}")), retry);
-    }
-    let body = match response.json::<Value>().await {
-        Ok(body) => body,
-        Err(err) => return (vec![], Some(format!("trades json: {}", error_chain(&err))), true),
-    };
+    seen: &mut BTreeSet<String>,
+) -> Vec<Print> {
     let rows = body
         .get("data")
         .and_then(|v| v.as_array())
@@ -1028,6 +1090,10 @@ async fn fetch_prints(
         if ts > 10_000_000_000 {
             ts /= 1000;
         }
+        let id = format!("{tx}:{asset}:{price}:{size}:{ts}");
+        if !seen.insert(id.clone()) {
+            continue;
+        }
         let aggressor = match row
             .get("side")
             .and_then(|v| v.as_str())
@@ -1039,7 +1105,7 @@ async fn fetch_prints(
             _ => super::engine::Aggressor::Unknown,
         };
         out.push(Print {
-            id: format!("{tx}:{asset}:{price}:{size}:{ts}"),
+            id,
             leg,
             price,
             size,
@@ -1047,7 +1113,88 @@ async fn fetch_prints(
             aggressor,
         });
     }
-    (out, None, false)
+    out
+}
+
+/// Prints for one market. The third value says whether the failure is worth
+/// one retry (timeout, connection error, HTTP 429 or 5xx).
+async fn fetch_prints(
+    http: &reqwest::Client,
+    data_api: &str,
+    condition: &str,
+    yes_token: &str,
+    no_token: &str,
+) -> TradeFetch {
+    let url = format!("{}/v2/trades", data_api.trim_end_matches('/'));
+    let now = Utc::now().timestamp();
+    let since = now - TRADE_LOOKBACK_SECS;
+    let mut result = TradeFetch::default();
+    let mut seen = BTreeSet::new();
+    let mut cursor: Option<String> = None;
+    for page in 1..=TRADE_MAX_PAGES {
+        let mut query: Vec<(&str, String)> = vec![
+            ("conditionId", condition.to_string()),
+            ("limit", TRADE_PAGE_LIMIT.to_string()),
+        ];
+        if let Some(c) = &cursor {
+            query.push(("cursor", c.clone()));
+        }
+        let response = match http.get(&url).query(&query).send().await {
+            Ok(response) => response,
+            Err(err) => {
+                result.error = Some(error_chain(&err));
+                result.retryable = true;
+                result.saturated = true;
+                return result;
+            }
+        };
+        if !response.status().is_success() {
+            let status = response.status();
+            tracing::info!(condition, status = %status, "gdsm public trades unavailable");
+            result.error = Some(format!("HTTP {status}"));
+            result.retryable = status.as_u16() == 429 || status.is_server_error();
+            result.saturated = true;
+            return result;
+        }
+        let body = match response.json::<Value>().await {
+            Ok(body) => body,
+            Err(err) => {
+                result.error = Some(format!("trades json: {}", error_chain(&err)));
+                result.retryable = true;
+                result.saturated = true;
+                return result;
+            }
+        };
+        let rows = body
+            .get("data")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let batch = parse_print_page(&body, condition, yes_token, no_token, &mut seen);
+        for print in batch {
+            result.oldest_age_secs = result.oldest_age_secs.max(now - print.ts);
+            result.prints.push(print);
+        }
+        result.pages = page as u64;
+        let next = page_next_cursor(&body);
+        let oldest = page_oldest_ts(&body);
+        match trade_page_action(
+            rows,
+            next.as_deref(),
+            oldest,
+            since,
+            page as u64,
+            TRADE_MAX_PAGES,
+        ) {
+            TradePageAction::Done => return result,
+            TradePageAction::Next => cursor = next,
+            TradePageAction::Saturated => {
+                result.saturated = true;
+                return result;
+            }
+        }
+    }
+    result.saturated = true;
+    result
 }
 
 fn json_id(v: Option<&Value>) -> String {
@@ -1890,6 +2037,65 @@ mod tests {
         assert_eq!(
             gamma_markets_page_url("https://gamma-api.polymarket.com", 100),
             "https://gamma-api.polymarket.com/markets?closed=false&active=true&limit=100&offset=100"
+        );
+    }
+
+    #[test]
+    fn print_pages_dedupe_rows_and_parse_both_tokens() {
+        let row = |tx: &str, token: &str, ts: i64| {
+            serde_json::json!({
+                "condition_id": "c1",
+                "token_id": token,
+                "transaction_hash": tx,
+                "price": "0.40",
+                "size": "10",
+                "timestamp": ts,
+                "side": "SELL"
+            })
+        };
+        let page = serde_json::json!({
+            "data": [
+                row("t1", "Y", 1_800_000_000),
+                row("t1", "Y", 1_800_000_000),
+                row("t2", "N", 1_800_000_000_000i64),
+                row("t3", "OTHER", 1_800_000_000)
+            ],
+            "pagination": { "next_cursor": "cursor-2" }
+        });
+        let mut seen = BTreeSet::new();
+        let prints = parse_print_page(&page, "c1", "Y", "N", &mut seen);
+        assert_eq!(prints.len(), 2);
+        assert_eq!(prints[0].leg, Leg::Yes);
+        assert_eq!(prints[1].leg, Leg::No);
+        assert_eq!(prints[1].ts, 1_800_000_000);
+        assert_eq!(page_next_cursor(&page).as_deref(), Some("cursor-2"));
+        assert_eq!(page_oldest_ts(&page), Some(1_800_000_000));
+        // Re-reading the same page adds nothing (duplicates are controlled across pages).
+        assert!(parse_print_page(&page, "c1", "Y", "N", &mut seen).is_empty());
+    }
+
+    #[test]
+    fn trade_pagination_stops_at_end_old_window_or_cap_and_marks_saturation() {
+        let since = 1_800_000_000;
+        assert_eq!(
+            trade_page_action(500, Some("next"), Some(since + 10), since, 1, 5),
+            TradePageAction::Next
+        );
+        assert_eq!(
+            trade_page_action(10, None, Some(since + 10), since, 1, 5),
+            TradePageAction::Done
+        );
+        assert_eq!(
+            trade_page_action(500, Some("next"), Some(since - 1), since, 1, 5),
+            TradePageAction::Done
+        );
+        assert_eq!(
+            trade_page_action(500, Some("next"), Some(since + 10), since, 5, 5),
+            TradePageAction::Saturated
+        );
+        assert_eq!(
+            trade_page_action(0, Some("next"), None, since, 1, 5),
+            TradePageAction::Done
         );
     }
 }

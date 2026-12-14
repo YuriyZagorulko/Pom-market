@@ -634,3 +634,81 @@ fn s03_history_is_capped() {
     assert_eq!(s.history.len(), HISTORY_CAP);
     assert_eq!(s.history[0].at, 10);
 }
+
+#[test]
+fn u02_positionless_unfilled_orders_drain_only_after_min_tenure_for_qualified_candidate() {
+    let mut s = RotationState::default();
+    s.note_admitted("unfilled", NOW - 73 * 3600);
+    let mut e = engine();
+    live_order(&mut e, "unfilled", OrderSide::Buy);
+    let plan = plan_rotation(
+        &cfg(),
+        &s,
+        &ids(&["unfilled"]),
+        &e,
+        &[("cand".into(), good())],
+        NOW,
+    );
+    assert_eq!(plan.drains.len(), 1, "{plan:?}");
+    assert_eq!(plan.drains[0].market, "unfilled");
+    assert_eq!(plan.drains[0].candidate, "cand");
+    assert!(plan.drains[0].reason.contains("no fills or merges"));
+
+    // Younger than the minimum 72 h tenure: kept.
+    let mut young = RotationState::default();
+    young.note_admitted("unfilled", NOW - 48 * 3600);
+    let plan = plan_rotation(
+        &cfg(),
+        &young,
+        &ids(&["unfilled"]),
+        &e,
+        &[("cand".into(), good())],
+        NOW,
+    );
+    assert!(plan.drains.is_empty());
+    assert_eq!(
+        plan.refusals,
+        vec![("unfilled".to_string(), "tenure_below_min")]
+    );
+
+    // A partial/any fill or a position protects the market from this path.
+    let mut filled = e.clone();
+    filled.fills.push(crate::gdsm::engine::FillRecord {
+        id: "f".into(),
+        order_id: "o".into(),
+        condition_id: "unfilled".into(),
+        leg: Leg::Yes,
+        price: d("0.4"),
+        shares: d("1"),
+        notional: d("0.4"),
+        fee: Decimal::ZERO,
+        quality: crate::gdsm::engine::FillQuality::ConfirmedThrough,
+        ts: NOW,
+        print_price: Some(d("0.4")),
+        observed_ts: Some(NOW),
+        cancel_effective_ts: None,
+        cancel_requested_ts: None,
+    });
+    let plan = plan_rotation(
+        &cfg(),
+        &s,
+        &ids(&["unfilled"]),
+        &filled,
+        &[("cand".into(), good())],
+        NOW,
+    );
+    assert!(plan.drains.is_empty());
+    let mut positioned = e.clone();
+    let mut inv = Inventory::new("unfilled", "g", "t");
+    inv.yes_shares = d("1");
+    positioned.markets.insert("unfilled".into(), inv);
+    let plan = plan_rotation(
+        &cfg(),
+        &s,
+        &ids(&["unfilled"]),
+        &positioned,
+        &[("cand".into(), good())],
+        NOW,
+    );
+    assert!(plan.drains.is_empty());
+}

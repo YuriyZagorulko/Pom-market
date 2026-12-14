@@ -105,11 +105,13 @@ pub(super) async fn run(
         .collect();
     rotation.prune(&universe_after, now);
     store::save_rotation_state(pool, strategy_id, &rotation).await?;
+    let free_slots = usage.free(cfg.max_concurrent_markets);
     tracing::info!(
         strategy = %strategy_id,
         cap = cfg.max_concurrent_markets,
         occupied = usage.occupied.len(),
         reserved = usage.reserved.len(),
+        free_slots = free_slots.unwrap_or(0),
         kept_without_slot = usage.kept_without_slot.len(),
         released = released.len(),
         "gdsm slot usage"
@@ -118,8 +120,10 @@ pub(super) async fn run(
         "enabled": true,
         "idle_grace_secs": IDLE_SLOT_RELEASE_SECS,
         "readmit_cooldown_secs": IDLE_READMIT_COOLDOWN_SECS,
+        "cap": cfg.max_concurrent_markets,
         "occupied": usage.occupied.len(),
         "reserved": usage.reserved.len(),
+        "free_slots": free_slots,
         "kept_without_slot": usage.kept_without_slot,
         "released": released,
         "refused": refused,

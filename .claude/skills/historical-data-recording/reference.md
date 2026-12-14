@@ -8,6 +8,8 @@ Quick map for agents. Normative rules live in [SKILL.md](./SKILL.md).
 
 | Area | Path |
 |------|------|
+| Capture V2 crate (event, store, catalog, compaction, status, collector, replay) | `prototype/capture-v2/src/` |
+| V2 replay source adapter | `backend/src/historical_backtest/v2_source.rs` |
 | Module root | `backend/src/clob_capture/mod.rs` |
 | WebSocket loop | `backend/src/clob_capture/drive.rs` |
 | Subscribe / parse / facts | `backend/src/clob_capture/logic.rs` |
@@ -54,22 +56,28 @@ Supervisor routes: `GET /health`, `GET /status`, `POST /start`, `/stop`, `/recon
 
 ---
 
-## On-disk layout (CLOB)
+## On-disk layout (CLOB — Capture V2 only)
 
 Root: `CLOB_CAPTURE_DATA_DIR` / `resolve_capture_dir()` — production host path documented in [docs/PRODUCTION_DEPLOYMENT.md](../../../docs/PRODUCTION_DEPLOYMENT.md).
 
+Capture V1 layout (`v1/provider=.../dataset=l2_capture/...`) is permanently retired; do not read, recreate or add compatibility for it. The active Capture V2 store lives under `<capture dir>/v2`:
+
 ```
-{data_dir}/
-  capture-checkpoint.json
-  capture-lifecycle.jsonl
-  capture-recovery.json
-  v1/provider=polymarket_clob/dataset=l2_capture/condition={id}/token={id}/date={YYYY-MM-DD}/
-    part-{session_id}.parquet
-    part-{session_id}.manifest.json
-    part-{session_id}.parquet.tmp   # never promoted if crash mid-write
+{capture_dir}/v2/
+  catalog.jsonl                  # reader index (published catalog; compaction replaces atomically)
+  status.json                    # recorder lifecycle + heartbeat + counters
+  ingest.wal, wal.ckpt, wal.durable
+  book-checkpoint.json
+  part-cursor.json
+  retired.jsonl, retention.kept_from
+  verified.jsonl
+  dedup/                         # generations.json, gen-YYYYMMDD.log/.frozen
+  capture_v2/
+    date=YYYY-MM-DD/shard=NN/part-<NNNNNN>.parquet
+    ...                          # each authoritative part has a .seal.json beside it
 ```
 
-Archive datasets (leaders, RTDS, etc.) use other `provider`/`dataset` paths and `chain-checkpoint.json` — separate from CLOB WS.
+The authoritative record is `.seal.json` plus the Parquet it names; `catalog.jsonl` is the reader index. The recording market set is owned by Capture V2/Historical Data (`clob_capture_watchlist`, `record_enabled`), independent of GDSM/strategy Universe and worker state. Archive datasets (leaders, RTDS, etc.) use separate archive paths/checkpoints — separate from CLOB WS.
 
 ---
 

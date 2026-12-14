@@ -259,6 +259,90 @@ pub fn held_leg_buy_refusal(
     }
 }
 
+/// Precise reason a hold-first second-leg bid cannot be placed. Keeping the economic
+/// reason separate from a post-only book rule prevents “above second-leg cap” (an intentional
+/// HOLD) from being reported as an invalid post-only price.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecondLegBidBlock {
+    MissingBook,
+    NoCap,
+    TouchAboveCap,
+    NotPostOnly,
+}
+
+impl SecondLegBidBlock {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::MissingBook => "second_leg_book_unavailable",
+            Self::NoCap => "second_leg_no_cap",
+            Self::TouchAboveCap => "second_leg_above_cap",
+            Self::NotPostOnly => "second_leg_not_post_only",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SecondLegBidRejection {
+    pub block: SecondLegBidBlock,
+    pub detail: String,
+    pub touch: Option<Decimal>,
+    pub cap: Option<Decimal>,
+}
+
+/// Reason-preserving variant of [`second_leg_touch_bid`].
+pub fn second_leg_touch_bid_detail(
+    cfg: &GdsmConfig,
+    snap: &MarketSnap,
+    leg: Leg,
+    avg_other: Decimal,
+) -> Result<Decimal, SecondLegBidRejection> {
+    let b = book(snap, leg);
+    let Some(touch) =
+        super::engine::post_only_bid(b, super::engine::Regime::Quiet, zero(), zero())
+    else {
+        return Err(SecondLegBidRejection {
+            block: SecondLegBidBlock::MissingBook,
+            detail: "missing or invalid book/touch on the inventory-aware second leg".into(),
+            touch: None,
+            cap: None,
+        });
+    };
+    let Some(cap) = max_second_leg_price(cfg, avg_other) else {
+        return Err(SecondLegBidRejection {
+            block: SecondLegBidBlock::NoCap,
+            detail: format!(
+                "max_second_leg_price is zero at filled-leg average {}",
+                super::audit::dec_str(avg_other)
+            ),
+            touch: Some(touch),
+            cap: None,
+        });
+    };
+    if touch > cap {
+        return Err(SecondLegBidRejection {
+            block: SecondLegBidBlock::TouchAboveCap,
+            detail: format!(
+                "hold-first HOLD: missing-leg touch {} is above the second-leg cap {} (avg filled {})",
+                super::audit::dec_str(touch),
+                super::audit::dec_str(cap),
+                super::audit::dec_str(avg_other)
+            ),
+            touch: Some(touch),
+            cap: Some(cap),
+        });
+    }
+    super::engine::buy_on_tick(b, touch).ok_or_else(|| SecondLegBidRejection {
+        block: SecondLegBidBlock::NotPostOnly,
+        detail: format!(
+            "touch {} cannot be represented as a valid post-only bid on tick {}",
+            super::audit::dec_str(touch),
+            super::audit::dec_str(b.tick_size)
+        ),
+        touch: Some(touch),
+        cap: Some(cap),
+    })
+}
+
 /// Second-leg price under hold-first: the unshaded touch bid on the book's own tick,
 /// strictly below the ask, and only when that touch is at or below
 /// `max_second_leg_price`. When the touch is above the cap there is no bid (HOLD): a bid
@@ -270,13 +354,7 @@ pub fn second_leg_touch_bid(
     leg: Leg,
     avg_other: Decimal,
 ) -> Option<Decimal> {
-    let b = book(snap, leg);
-    let touch = super::engine::post_only_bid(b, super::engine::Regime::Quiet, zero(), zero())?;
-    let cap = max_second_leg_price(cfg, avg_other)?;
-    if touch > cap {
-        return None;
-    }
-    super::engine::buy_on_tick(b, touch)
+    second_leg_touch_bid_detail(cfg, snap, leg, avg_other).ok()
 }
 
 // ---- exposure -------------------------------------------------------------------------

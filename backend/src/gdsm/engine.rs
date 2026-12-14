@@ -254,8 +254,12 @@ impl InventoryPhase {
 pub enum FillQuality {
     /// A seller printed strictly through our bid after the order existed.
     ConfirmedThrough,
-    /// Print at the limit. Visible bid size is not our queue position, so this stays an estimate.
+    /// Print at the limit; the queue ahead was estimated from displayed depth.
     EstimatedQueue,
+    /// Print at the limit, but the queue ahead was unknown (no displayed depth at/above
+    /// our price at placement, or the order improved the best bid). This is not proof that
+    /// nothing was ahead of us. Conservative mode does not turn it into a fill.
+    EstimatedUnknownQueue,
     /// Price would reach the bid, but the tape did not say the aggressor was a seller.
     EstimatedUnknownSide,
     /// Our immediate-or-cancel sell consumed a displayed bid level (paper book walk).
@@ -1072,6 +1076,78 @@ impl Book {
     }
 }
 
+/// Detailed, machine-readable state of a market book observation. This separates a genuinely
+/// stale/invalid observation from a quiet-but-venue-confirmed book, missing timestamps, an
+/// incomplete snapshot and invalid tick metadata; callers and metrics can distinguish them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BookState {
+    Active,
+    QuietConfirmed,
+    MissingTimestamp,
+    Incomplete,
+    InvalidTick,
+    InvalidBook,
+    StaleUnconfirmed,
+    VenueEvidenceExpired,
+}
+
+impl BookState {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::QuietConfirmed => "quiet_confirmed",
+            Self::MissingTimestamp => "missing_timestamp",
+            Self::Incomplete => "incomplete_book",
+            Self::InvalidTick => "invalid_tick",
+            Self::InvalidBook => "invalid_book",
+            Self::StaleUnconfirmed => "stale_unconfirmed",
+            Self::VenueEvidenceExpired => "venue_evidence_expired",
+        }
+    }
+    pub fn is_usable(self) -> bool {
+        // An incomplete one-sided book is still a live observation (holding / residual
+        // logic must not mistake it for a stale-data halt), but it is never active and
+        // selection explicitly rejects it before admission.
+        matches!(
+            self,
+            Self::Active | Self::QuietConfirmed | Self::Incomplete
+        )
+    }
+    pub fn is_stale(self) -> bool {
+        matches!(self, Self::StaleUnconfirmed | Self::VenueEvidenceExpired)
+    }
+}
+
+/// Classify the book observation without weakening the existing freshness rule.
+pub fn book_state(snap: &MarketSnap, cfg: &GdsmConfig, now: i64) -> BookState {
+    if valid_tick(snap.yes.tick_size).is_none() || valid_tick(snap.no.tick_size).is_none() {
+        return BookState::InvalidTick;
+    }
+    let two_sided = |b: &Book| b.best_bid().is_some() && b.best_ask().is_some();
+    if !two_sided(&snap.yes) || !two_sided(&snap.no) {
+        return BookState::Incomplete;
+    }
+    if !snap.yes.valid() || !snap.no.valid() {
+        return BookState::InvalidBook;
+    }
+    if !snap.data_ok || snap.book_ts <= 0 {
+        return BookState::MissingTimestamp;
+    }
+    if now.saturating_sub(snap.book_ts) <= cfg.book_stale_secs {
+        return BookState::Active;
+    }
+    if snap.venue_confirmed_ts > 0 {
+        if snap.venue_confirmed_ts >= snap.book_ts
+            && now.saturating_sub(snap.venue_confirmed_ts) <= cfg.book_stale_secs
+        {
+            return BookState::QuietConfirmed;
+        }
+        return BookState::VenueEvidenceExpired;
+    }
+    BookState::StaleUnconfirmed
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Print {
     pub id: String,
@@ -1305,6 +1381,9 @@ pub struct RestingOrder {
     pub status: OrderStatus,
     pub placed_ts: i64,
     pub cancel_effective_ts: Option<i64>,
+    /// Local time the cancel was requested/sent (distinct from `cancel_effective_ts`).
+    #[serde(default)]
+    pub cancel_requested_ts: Option<i64>,
     pub queue_ahead: Option<Decimal>,
     pub queue_estimated: bool,
     // ---- full lifecycle (all defaulted so pre-existing snapshots still load) ----
@@ -1363,6 +1442,7 @@ impl Default for RestingOrder {
             status: OrderStatus::Open,
             placed_ts: 0,
             cancel_effective_ts: None,
+            cancel_requested_ts: None,
             queue_ahead: None,
             queue_estimated: true,
             order_type: OrderType::Limit,
@@ -1438,6 +1518,15 @@ pub struct FillRecord {
     /// limit-price rule and on fills that did not come from a print (reconciliation, liquidation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub print_price: Option<Decimal>,
+    /// Local time when the engine processed this print (distinct from the venue print `ts`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_ts: Option<i64>,
+    /// The effective cancel time that was in force for the order when this print was matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_effective_ts: Option<i64>,
+    /// Local time the cancel was requested/sent (before its effective time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_requested_ts: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1500,6 +1589,36 @@ pub struct GdsmStats {
     /// Buy placements refused by the account control (SOFT CLOSE / EMERGENCY / HARD CLOSE).
     #[serde(default)]
     pub account_control_refusals: u64,
+    /// Cumulative book-state observations per market-tick (`BookState::code`).
+    #[serde(default)]
+    pub book_states: BTreeMap<String, u64>,
+    /// Fill quality counters (2026-12-14): confirmed / estimated / uncertain and queue evidence.
+    #[serde(default)]
+    pub fills_confirmed: u64,
+    #[serde(default)]
+    pub fills_estimated_queue: u64,
+    #[serde(default)]
+    pub fills_estimated_unknown_queue: u64,
+    #[serde(default)]
+    pub fills_estimated_unknown_side: u64,
+    #[serde(default)]
+    pub fills_with_queue_estimate: u64,
+    #[serde(default)]
+    pub fills_with_unknown_queue: u64,
+    /// Fill attempts rejected by the conservative model (unknown aggressor / unknown queue).
+    #[serde(default)]
+    pub fills_rejected_conservative: u64,
+    /// Fill events whose print was already older than the freshness threshold when processed.
+    #[serde(default)]
+    pub late_arriving_trade_events: u64,
+    #[serde(default)]
+    pub trade_fill_lag_max_secs: i64,
+    /// Fills applied from a print stamped before an already-scheduled cancel became effective.
+    #[serde(default)]
+    pub fills_before_effective_cancel: u64,
+    /// Print matches rejected because their timestamp was at/after the effective cancel.
+    #[serde(default)]
+    pub fills_after_effective_cancel: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -2017,19 +2136,25 @@ pub fn screen_market_checks(
     }
     // The venue book clock (`book_ts`) is the last time the venue changed the book, not when
     // this observation was fetched: a quiet market can have an old clock and a perfectly fresh,
-    // unchanged book. `book_unusable` is the engine's own freshness rule: a book that is not
-    // active is still usable while the quiet-book confirmation holds. Using the raw clock here
-    // rejected most quiet GDSM candidates as "stale_book" (2026-12-14: 1,135 of 1,636).
-    let stale = !snap.data_ok || book_unusable(snap, cfg, now);
+    // unchanged book. `book_state` is the engine's own freshness rule and separates a
+    // genuinely stale book from missing timestamps, incomplete/invalid snapshots and quiet
+    // venue-confirmed books (2026-12-14: the coarse stale_book bucket concealed these causes).
+    let state = book_state(snap, cfg, now);
+    let stale = !state.is_usable();
     checks.push(AuditCheck {
         name: "book_freshness".into(),
         passed: !stale,
         explanation: if stale {
-            "stale book".into()
+            format!("stale book ({})", state.code())
         } else {
-            "book is fresh".into()
+            format!("book is fresh ({})", state.code())
         },
-        observed: Some(format!("book_ts={} data_ok={}", snap.book_ts, snap.data_ok)),
+        observed: Some(format!(
+            "book_ts={} data_ok={} state={}",
+            snap.book_ts,
+            snap.data_ok,
+            state.code()
+        )),
         limit: Some(format!("book_stale_secs={}", cfg.book_stale_secs)),
     });
     checks
@@ -3063,6 +3188,14 @@ fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
         audit_seq: 0,
         replacement_decisions: vec![],
     };
+    for snap in input.snaps {
+        let state_code = book_state(snap, input.config, input.now).code();
+        *state
+            .stats
+            .book_states
+            .entry(state_code.to_string())
+            .or_insert(0) += 1;
+    }
     let regime = detect_regime(state, input.config, input.now, input.snaps);
     state.regime = regime;
     report.regime = regime;
@@ -3264,11 +3397,14 @@ fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
 
     for snap in input.snaps {
         if book_unusable(snap, input.config, input.now) {
+            let state_code = book_state(snap, input.config, input.now).code();
             let reason = if !snap.data_ok {
                 "market data unavailable; hold until the book is usable"
             } else {
                 "quotes are stale; hold until the book is fresh"
             };
+            let reason = format!("{reason} ({state_code})");
+            let reason = reason.as_str();
             if super::hold_first::adaptive_selling_enabled(input.config) {
                 super::residual::record_untradable_hold(
                     state,
@@ -3907,6 +4043,14 @@ fn refusal_bucket(audit: &super::audit::DecisionAudit) -> Option<String> {
         "REJECT_QUOTE_SIMULTANEOUS_PAIR"
         | "REJECT_QUOTE_SECOND_PAIR_ASK"
         | "REJECT_QUOTE_SECOND_PAIR_LIMIT" => Some("pair_cost_exceeded".into()),
+        "REJECT_QUOTE_SECOND_LEG_ABOVE_CAP" => Some("second_leg_above_cap".into()),
+        "REJECT_QUOTE_SECOND_LEG_ECONOMICS" => Some("second_leg_economics".into()),
+        "REJECT_QUOTE_SECOND_LEG_NO_CAP" => Some("second_leg_no_cap".into()),
+        "REJECT_QUOTE_POST_ONLY_CROSS"
+        | "REJECT_QUOTE_NOT_ON_TICK" => Some("post_only_price".into()),
+        "REJECT_QUOTE_BOOK_MISSING" | "REJECT_QUOTE_BOOK_INVALID" => {
+            Some("book_invalid".into())
+        }
         "REJECT_QUOTE_ASK_DEPTH" => Some("insufficient_depth".into()),
         "REJECT_QUOTE_CAPITAL_LIMIT"
         | "REJECT_QUOTE_INSUFFICIENT_COLLATERAL"
@@ -3957,7 +4101,16 @@ fn remember_mids(state: &mut EngineState, snaps: &[MarketSnap]) {
 /// The book changed within `book_stale_secs`. Only an active book is quoted:
 /// new bids and reprices need this.
 pub(crate) fn book_active(snap: &MarketSnap, cfg: &GdsmConfig, now: i64) -> bool {
-    snap_data_ok(snap) && now.saturating_sub(snap.book_ts) <= cfg.book_stale_secs
+    match book_state(snap, cfg, now) {
+        BookState::Active => true,
+        // A one-sided/incomplete book is a live observation for the existing screen gate
+        // (`order_book_valid` rejects it before quoting); only a stale or invalid-tick
+        // observation is treated as a data halt.
+        BookState::Incomplete => {
+            snap_data_ok(snap) && now.saturating_sub(snap.book_ts) <= cfg.book_stale_secs
+        }
+        _ => false,
+    }
 }
 
 /// The book has not changed for more than `book_stale_secs`, but the venue served
@@ -3965,17 +4118,24 @@ pub(crate) fn book_active(snap: &MarketSnap, cfg: &GdsmConfig, now: i64) -> bool
 /// stale: resting bids stay and prints are matched, but nothing new is quoted.
 /// Without venue evidence (`venue_confirmed_ts == 0`) an unchanged book is stale.
 pub(crate) fn book_quiet_confirmed(snap: &MarketSnap, cfg: &GdsmConfig, now: i64) -> bool {
-    snap_data_ok(snap)
-        && !book_active(snap, cfg, now)
-        && snap.venue_confirmed_ts > 0
-        && snap.venue_confirmed_ts >= snap.book_ts
-        && now.saturating_sub(snap.venue_confirmed_ts) <= cfg.book_stale_secs
+    book_state(snap, cfg, now) == BookState::QuietConfirmed
 }
 
 /// True when this market's book is invalid or genuinely stale: its resting bids
 /// are cancelled and it is not quoted. The threshold is `book_stale_secs`.
 pub(crate) fn book_unusable(snap: &MarketSnap, cfg: &GdsmConfig, now: i64) -> bool {
-    !book_active(snap, cfg, now) && !book_quiet_confirmed(snap, cfg, now)
+    !book_state(snap, cfg, now).is_usable()
+}
+
+/// Specific reason when `book_unusable` is true; `None` for an active or
+/// venue-confirmed quiet book.
+pub(crate) fn book_unusable_reason(
+    snap: &MarketSnap,
+    cfg: &GdsmConfig,
+    now: i64,
+) -> Option<BookState> {
+    let state = book_state(snap, cfg, now);
+    (!state.is_usable()).then_some(state)
 }
 
 fn detect_regime(state: &EngineState, cfg: &GdsmConfig, now: i64, snaps: &[MarketSnap]) -> Regime {
@@ -4350,6 +4510,7 @@ fn apply_sell_print(
             "print arrived after sell cancel became effective",
             vec![],
         );
+        state.stats.fills_after_effective_cancel += 1;
         seen.insert(key);
         return true;
     }
@@ -4395,18 +4556,24 @@ fn apply_sell_print(
                     FillQuality::ConfirmedThrough,
                 )
             } else if print.price == order.limit {
-                let ahead = order.queue_ahead.unwrap_or(zero());
-                let after_queue = (*left - ahead).max(zero());
-                (
-                    min_d(order.remaining(), after_queue),
-                    FillQuality::EstimatedQueue,
-                )
+                let quality = if order.queue_ahead.is_some() {
+                    FillQuality::EstimatedQueue
+                } else {
+                    FillQuality::EstimatedUnknownQueue
+                };
+                let after_queue = match order.queue_ahead {
+                    Some(ahead) => (*left - ahead).max(zero()),
+                    None if sim == SimMode::Conservative => zero(),
+                    None => *left,
+                };
+                (min_d(order.remaining(), after_queue), quality)
             } else {
                 (zero(), FillQuality::ConfirmedThrough)
             }
         }
     };
     if print.price == order.limit
+        && order.queue_ahead.is_some()
         && !matches!(
             (sim, print.aggressor),
             (SimMode::Conservative, Aggressor::Unknown)
@@ -4421,6 +4588,10 @@ fn apply_sell_print(
             (sim, print.aggressor),
             (SimMode::Conservative, Aggressor::Unknown)
         ) {
+            let queue_unknown = print.price == order.limit && order.queue_ahead.is_none();
+            if queue_unknown {
+                state.stats.fills_rejected_conservative += 1;
+            }
             fill_reject(
                 state,
                 cfg,
@@ -4430,8 +4601,14 @@ fn apply_sell_print(
                 report,
                 order,
                 print,
-                "REJECT_FILL_PRICE",
-                if print.price == order.limit {
+                if queue_unknown {
+                    "REJECT_FILL_QUEUE_UNKNOWN"
+                } else {
+                    "REJECT_FILL_PRICE"
+                },
+                if queue_unknown {
+                    "queue ahead is unknown; conservative mode does not assume a touch fill"
+                } else if print.price == order.limit {
                     "print at the resting ask did not clear the estimated queue"
                 } else {
                     "print price is below the resting ask limit"
@@ -4486,6 +4663,14 @@ fn apply_sell_print(
     let filled_order = state.orders[order_index].clone();
     sync_pending_replace_after_order(state, &filled_order);
     state.seq += 1;
+    note_fill_quality_stats(state, quality, order);
+    note_trade_lag(state, cfg, now, print.ts);
+    if order
+        .cancel_effective_ts
+        .is_some_and(|effective| print.ts < effective)
+    {
+        state.stats.fills_before_effective_cancel += 1;
+    }
     let rec = FillRecord {
         id: format!("fill-{}", state.seq),
         order_id: order.id.clone(),
@@ -4498,6 +4683,9 @@ fn apply_sell_print(
         quality,
         ts: print.ts,
         print_price: Some(print.price),
+        observed_ts: Some(now),
+        cancel_effective_ts: order.cancel_effective_ts,
+        cancel_requested_ts: order.cancel_requested_ts,
     };
     seen.insert(key.clone());
     *left -= take;
@@ -4683,6 +4871,7 @@ fn apply_trades(
                             limit: None,
                         }],
                     );
+                    state.stats.fills_after_effective_cancel += 1;
                     seen.insert(key);
                     continue;
                 }
@@ -4760,6 +4949,7 @@ fn apply_trades(
                                 limit: Some("conservative".into()),
                             }],
                         );
+                        state.stats.fills_rejected_conservative += 1;
                         (zero(), FillQuality::EstimatedUnknownSide)
                     }
                     (_, aggressor) => {
@@ -4772,13 +4962,23 @@ fn apply_trades(
                             (min_d(order.remaining(), left), quality)
                         } else if print.price == order.limit {
                             // Displayed size ahead of us is not exchange priority. Volume at
-                            // our price consumes it; we are filled only by the excess.
-                            let ahead = order.queue_ahead.unwrap_or(zero());
-                            let after_queue = (left - ahead).max(zero());
+                            // our price consumes it; we are filled only by the excess. A
+                            // missing queue is unknown (conservative mode does not assume a
+                            // touch fill); a zero reached by consuming a tracked displayed
+                            // queue stays an estimate (`EstimatedQueue`), never confirmed.
                             let quality = if aggressor == Aggressor::Sell {
-                                FillQuality::EstimatedQueue
+                                if order.queue_ahead.is_some() {
+                                    FillQuality::EstimatedQueue
+                                } else {
+                                    FillQuality::EstimatedUnknownQueue
+                                }
                             } else {
                                 FillQuality::EstimatedUnknownSide
+                            };
+                            let after_queue = match order.queue_ahead {
+                                Some(ahead) => (left - ahead).max(zero()),
+                                None if sim == SimMode::Conservative => zero(),
+                                None => left,
                             };
                             (min_d(order.remaining(), after_queue), quality)
                         } else {
@@ -4787,6 +4987,7 @@ fn apply_trades(
                     }
                 };
                 if print.price == order.limit
+                    && order.queue_ahead.is_some()
                     && !matches!(
                         (sim, print.aggressor),
                         (SimMode::Conservative, Aggressor::Unknown)
@@ -4801,6 +5002,12 @@ fn apply_trades(
                         (sim, print.aggressor),
                         (SimMode::Conservative, Aggressor::Unknown)
                     ) {
+                        let queue_unknown = print.price == order.limit
+                            && order.queue_ahead.is_none()
+                            && print.aggressor == Aggressor::Sell;
+                        if queue_unknown {
+                            state.stats.fills_rejected_conservative += 1;
+                        }
                         fill_reject(
                             state,
                             cfg,
@@ -4810,8 +5017,14 @@ fn apply_trades(
                             report,
                             &order,
                             print,
-                            "REJECT_FILL_PRICE",
-                            if print.price == order.limit {
+                            if queue_unknown {
+                                "REJECT_FILL_QUEUE_UNKNOWN"
+                            } else {
+                                "REJECT_FILL_PRICE"
+                            },
+                            if queue_unknown {
+                                "queue ahead is unknown; conservative mode does not assume a touch fill"
+                            } else if print.price == order.limit {
                                 "print at the resting bid did not clear the estimated queue"
                             } else {
                                 "print price is above the resting bid limit"
@@ -4819,10 +5032,14 @@ fn apply_trades(
                             vec![super::audit::AuditCheck {
                                 name: "limit_price".into(),
                                 passed: false,
-                                explanation: "no fill at this print".into(),
+                                explanation: if queue_unknown {
+                                    "queue ahead unknown at the limit".into()
+                                } else {
+                                    "no fill at this print".into()
+                                },
                                 observed: Some(format!(
-                                    "print={} limit={}",
-                                    print.price, order.limit
+                                    "print={} limit={} queue={:?}",
+                                    print.price, order.limit, order.queue_ahead
                                 )),
                                 limit: Some(super::audit::dec_str(order.limit)),
                             }],
@@ -4900,6 +5117,14 @@ fn apply_trades(
                 );
                 sync_pending_replace_after_order(state, &filled_order);
                 state.seq += 1;
+                note_fill_quality_stats(state, quality, &order);
+                note_trade_lag(state, cfg, now, print.ts);
+                if order
+                    .cancel_effective_ts
+                    .is_some_and(|effective| print.ts < effective)
+                {
+                    state.stats.fills_before_effective_cancel += 1;
+                }
                 let rec = FillRecord {
                     id: format!("fill-{}", state.seq),
                     order_id: order.id.clone(),
@@ -4912,6 +5137,9 @@ fn apply_trades(
                     quality,
                     ts: print.ts,
                     print_price: Some(print.price),
+                    observed_ts: Some(now),
+                    cancel_effective_ts: order.cancel_effective_ts,
+                    cancel_requested_ts: order.cancel_requested_ts,
                 };
                 seen.insert(key.clone());
                 left -= take;
@@ -6407,15 +6635,55 @@ fn quote_hybrid_second_leg(
         .map(|m| m.avg(filled))
         .unwrap_or(zero());
     let Some(limit) = px else {
-        let (action, reason) = if book_px.is_none() {
+        let (action, reason, observed, cap) = if book_px.is_none() {
             (
                 "REJECT_QUOTE_NO_POST_ONLY",
-                "no post-only price on the missing inventory leg",
+                "no post-only price on the missing inventory leg".to_string(),
+                None,
+                max_second_leg_price(cfg, avg_filled).map(super::audit::dec_str),
+            )
+        } else if super::hold_first::enabled(cfg) {
+            match super::hold_first::second_leg_touch_bid_detail(cfg, snap, second, avg_filled) {
+                Err(rej) => {
+                    let action = match rej.block {
+                        super::hold_first::SecondLegBidBlock::NoCap => {
+                            "REJECT_QUOTE_SECOND_LEG_NO_CAP"
+                        }
+                        super::hold_first::SecondLegBidBlock::TouchAboveCap => {
+                            "REJECT_QUOTE_SECOND_LEG_ABOVE_CAP"
+                        }
+                        super::hold_first::SecondLegBidBlock::MissingBook
+                        | super::hold_first::SecondLegBidBlock::NotPostOnly => {
+                            "REJECT_QUOTE_NO_POST_ONLY"
+                        }
+                    };
+                    (
+                        action,
+                        rej.detail,
+                        rej.touch.map(super::audit::dec_str),
+                        rej.cap.map(super::audit::dec_str),
+                    )
+                }
+                Ok(_) => (
+                    "REJECT_QUOTE_SECOND_LEG_ECONOMICS",
+                    "inventory-aware second-leg bid failed validation".to_string(),
+                    book_px.map(super::audit::dec_str),
+                    max_second_leg_price(cfg, avg_filled).map(super::audit::dec_str),
+                ),
+            }
+        } else if max_second_leg_price(cfg, avg_filled).is_none() {
+            (
+                "REJECT_QUOTE_SECOND_LEG_NO_CAP",
+                "max_second_leg_price is zero for the filled-leg average".to_string(),
+                book_px.map(super::audit::dec_str),
+                None,
             )
         } else {
             (
                 "REJECT_QUOTE_SECOND_LEG_ECONOMICS",
-                "inventory-aware second-leg bid is not a valid post-only price",
+                "inventory-aware second-leg bid is not a valid post-only price".to_string(),
+                book_px.map(super::audit::dec_str),
+                max_second_leg_price(cfg, avg_filled).map(super::audit::dec_str),
             )
         };
         quote_reject(
@@ -6426,7 +6694,7 @@ fn quote_hybrid_second_leg(
             regime,
             report,
             action,
-            reason,
+            &reason,
             vec![super::audit::AuditCheck {
                 name: "pair_economics".into(),
                 passed: false,
@@ -6434,8 +6702,8 @@ fn quote_hybrid_second_leg(
                     "missing {:?} vs filled {:?} avg {}",
                     second, filled, avg_filled
                 ),
-                observed: book_px.map(super::audit::dec_str),
-                limit: max_second_leg_price(cfg, avg_filled).map(super::audit::dec_str),
+                observed,
+                limit: cap,
             }],
             vec![format!("PLACE_BID_{}", super::audit::leg_label(second))],
         );
@@ -6699,6 +6967,7 @@ pub(crate) fn schedule_order_cancel(
     let effective = now + cfg.cancel_delay_secs;
     state.orders[index].status = OrderStatus::CancelPending;
     state.orders[index].cancel_effective_ts = Some(effective);
+    state.orders[index].cancel_requested_ts = Some(now);
     let class = execution::classify_cancel_trigger(trigger);
     state.cancel_meta.insert(
         order.id.clone(),
@@ -7429,6 +7698,56 @@ fn place_leg(
     );
 }
 
+/// Displayed queue ahead at our limit: all bid size at or above our price. `None` means the
+/// queue cannot be estimated from the visible book (no bid at/above our improved price or no
+/// displayed depth). A zero return is never inferred when the queue is actually unknown.
+fn displayed_queue_ahead(book: &Book, limit: Decimal) -> Option<Decimal> {
+    let best = book.best_bid()?;
+    if limit > best.price {
+        return None;
+    }
+    let ahead: Decimal = book
+        .bids
+        .iter()
+        .filter(|level| level.price >= limit && level.size > zero())
+        .map(|level| level.size)
+        .sum();
+    (ahead > zero()).then_some(ahead)
+}
+
+fn note_fill_quality_stats(
+    state: &mut EngineState,
+    quality: FillQuality,
+    order: &RestingOrder,
+) {
+    match quality {
+        FillQuality::ConfirmedThrough => state.stats.fills_confirmed += 1,
+        FillQuality::EstimatedQueue => {
+            state.stats.fills_estimated_queue += 1;
+            if order.queue_estimated {
+                state.stats.fills_with_queue_estimate += 1;
+            }
+        }
+        FillQuality::EstimatedUnknownQueue => {
+            state.stats.fills_estimated_unknown_queue += 1;
+            state.stats.fills_with_unknown_queue += 1;
+        }
+        FillQuality::EstimatedUnknownSide => {
+            state.stats.fills_estimated_unknown_side += 1;
+            state.stats.fills_with_unknown_queue += 1;
+        }
+        FillQuality::BookWalk => {}
+    }
+}
+
+fn note_trade_lag(state: &mut EngineState, cfg: &GdsmConfig, now: i64, print_ts: i64) {
+    let lag = now.saturating_sub(print_ts).max(0);
+    state.stats.trade_fill_lag_max_secs = state.stats.trade_fill_lag_max_secs.max(lag);
+    if lag > cfg.book_stale_secs {
+        state.stats.late_arriving_trade_events += 1;
+    }
+}
+
 fn place_leg_internal(
     state: &mut EngineState,
     cfg: &GdsmConfig,
@@ -7467,6 +7786,100 @@ fn place_leg_internal(
     }
     let before = state.state_slice(&snap.condition_id, cfg);
     if state.live_leg_count(&snap.condition_id, leg, OrderSide::Buy) > 0 {
+        return;
+    }
+    // Final submission-time post-only guard against the current snapshot: never submit a
+    // passive bid that is off-tick, lacks a valid ask, or would immediately cross the book.
+    let placement_book = match leg {
+        Leg::Yes => &snap.yes,
+        Leg::No => &snap.no,
+    };
+    if valid_tick(placement_book.tick_size).is_none() {
+        place_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            leg,
+            "REJECT_QUOTE_BOOK_INVALID",
+            "book tick metadata is missing or invalid at submission",
+            super::audit::AuditCheck {
+                name: "post_only_tick".into(),
+                passed: false,
+                explanation: "invalid tick size".into(),
+                observed: Some(super::audit::dec_str(placement_book.tick_size)),
+                limit: None,
+            },
+        );
+        return;
+    }
+    let Some(best_ask) = placement_book.best_ask().map(|level| level.price) else {
+        place_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            leg,
+            "REJECT_QUOTE_BOOK_MISSING",
+            "no ask on the book at submission: post-only validity cannot be established",
+            super::audit::AuditCheck {
+                name: "post_only_ask".into(),
+                passed: false,
+                explanation: "missing best ask".into(),
+                observed: Some(super::audit::dec_str(limit)),
+                limit: None,
+            },
+        );
+        return;
+    };
+    if limit <= zero() || limit >= best_ask {
+        place_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            leg,
+            "REJECT_QUOTE_POST_ONLY_CROSS",
+            &format!(
+                "post-only bid {} would cross best ask {}",
+                super::audit::dec_str(limit),
+                super::audit::dec_str(best_ask)
+            ),
+            super::audit::AuditCheck {
+                name: "post_only".into(),
+                passed: false,
+                explanation: "limit is not strictly below best ask".into(),
+                observed: Some(super::audit::dec_str(limit)),
+                limit: Some(super::audit::dec_str(best_ask)),
+            },
+        );
+        return;
+    }
+    if buy_on_tick(placement_book, limit) != Some(limit) {
+        place_reject(
+            state,
+            cfg,
+            snap,
+            now,
+            regime,
+            report,
+            leg,
+            "REJECT_QUOTE_NOT_ON_TICK",
+            "post-only bid is not representable on the venue tick and below the ask",
+            super::audit::AuditCheck {
+                name: "post_only_tick_rounding".into(),
+                passed: false,
+                explanation: "buy_on_tick rejected the limit".into(),
+                observed: Some(super::audit::dec_str(limit)),
+                limit: Some(super::audit::dec_str(placement_book.tick_size)),
+            },
+        );
         return;
     }
     // Hold-first: the held leg is never bought again while it is unpaired (no averaging
@@ -8156,7 +8569,7 @@ fn place_leg_internal(
         Leg::Yes => &snap.yes,
         Leg::No => &snap.no,
     };
-    let queue_ahead = book.best_bid().map(|b| b.size);
+    let queue_ahead = displayed_queue_ahead(book, limit);
     report.funnel.orders_submitted += 1;
     // A bid placed while the opposite side is already owned is completing a pair; otherwise it
     // is acquiring the first side. The role only drives audit/UI grouping, never economics.
@@ -8798,6 +9211,31 @@ mod tests {
     }
 
     #[test]
+    fn merge_fee_and_gross_net_accounting_are_reported_separately() {
+        let mut cfg = cfg_small();
+        cfg.fee_bps = 0;
+        cfg.capital_cost_bps = 0;
+        cfg.merge_fee_per_share = dec("0.01");
+        let now = 10;
+        let mut state = EngineState::new(dec("1000"));
+        let mut inv = Inventory::new("c1", "g", "t");
+        inv.add(Leg::Yes, dec("10"), dec("4"), now);
+        inv.add(Leg::No, dec("10"), dec("5"), now);
+        state.capital.available -= dec("9");
+        state.capital.invested += dec("9");
+        state.markets.insert("c1".into(), inv);
+        let rec = merge_market_test(&mut state, &cfg, "c1", now).unwrap();
+        assert_eq!(rec.shares, dec("10"));
+        assert_eq!(rec.collateral, dec("9.9"), "merge fee reduces collateral");
+        assert_eq!(rec.pnl, dec("0.9"));
+        let m = crate::gdsm::metrics::compute(&state, &cfg, now);
+        assert_eq!(m.financial.merge_fees_paid, dec("0.1"));
+        assert_eq!(m.financial.trading_fees_paid, dec("0"));
+        assert_eq!(m.financial.realized, dec("0.9"));
+        assert_eq!(m.financial.gross_realized, dec("1.0"));
+    }
+
+    #[test]
     fn insufficient_collateral_and_caps() {
         let mut cfg = cfg_small();
         cfg.min_clip_usd = dec("40");
@@ -8876,7 +9314,10 @@ mod tests {
             },
         );
         assert_eq!(report.new_fills.len(), 1);
-        assert_eq!(report.new_fills[0].quality, FillQuality::EstimatedQueue);
+        assert_eq!(
+            report.new_fills[0].quality,
+            FillQuality::EstimatedUnknownQueue
+        );
     }
 
     #[test]
@@ -10351,7 +10792,7 @@ mod tests {
         assert_eq!(c.new_fills[0].shares, dec("4"));
         let kinds: Vec<_> = o.new_fills.iter().map(|f| f.quality).collect();
         assert!(kinds.contains(&FillQuality::ConfirmedThrough));
-        assert!(kinds.contains(&FillQuality::EstimatedQueue));
+        assert!(kinds.contains(&FillQuality::EstimatedUnknownQueue));
         assert!(kinds.contains(&FillQuality::EstimatedUnknownSide));
         assert!(o
             .new_fills
@@ -11518,7 +11959,7 @@ mod tests {
         state.pending_replaces.push(PendingReplace {
             condition_id: "c1".into(),
             leg: Leg::Yes,
-            limit: dec("0.47"),
+            limit: dec("0.42"),
             queued_ts: now,
             target_shares: Some(dec("8")),
             replaces_order_id: Some("ord-y".into()),
@@ -11619,7 +12060,7 @@ mod tests {
         state.pending_replaces.push(PendingReplace {
             condition_id: "c1".into(),
             leg: Leg::Yes,
-            limit: dec("0.47"),
+            limit: dec("0.42"),
             queued_ts: now,
             target_shares: Some(dec("25")),
             replaces_order_id: Some("gone".into()),
@@ -11679,7 +12120,7 @@ mod tests {
         state.pending_replaces.push(PendingReplace {
             condition_id: "c1".into(),
             leg: Leg::Yes,
-            limit: dec("0.47"),
+            limit: dec("0.42"),
             queued_ts: now,
             target_shares: Some(dec("12")),
             replaces_order_id: Some("ord-y".into()),
@@ -12051,6 +12492,8 @@ mod tests {
                 .audits
                 .iter()
                 .any(|a| a.action == "REJECT_QUOTE_SECOND_LEG_ECONOMICS"
+                    || a.action == "REJECT_QUOTE_SECOND_LEG_ABOVE_CAP"
+                    || a.action == "REJECT_QUOTE_SECOND_LEG_NO_CAP"
                     || a.action == "REJECT_QUOTE_NO_POST_ONLY"
                     || a.action == "REJECT_QUOTE_PAIR_ECONOMICS"));
         } else {
@@ -12865,6 +13308,8 @@ mod tests {
             .audits
             .iter()
             .any(|a| a.action == "REJECT_QUOTE_SECOND_LEG_ECONOMICS"
+                || a.action == "REJECT_QUOTE_SECOND_LEG_ABOVE_CAP"
+                || a.action == "REJECT_QUOTE_SECOND_LEG_NO_CAP"
                 || a.action == "REJECT_QUOTE_NO_POST_ONLY"
                 || a.action == "REJECT_QUOTE_PAIR_ECONOMICS"));
         assert!(state.capital.identity_ok());

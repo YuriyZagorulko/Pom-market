@@ -65,6 +65,44 @@ Capture **V1 is permanently retired** and its data is deleted. Capture V2 (`<cap
 
 Before any change touching `backend/src/clob_capture/`, `capture_supervisor/`, `historical_data/`, `historical_backtest/` replay paths, `historical_replay/`, capture compose/scripts, or `packages/historical-data-ui` recording surfaces, **read that skill end-to-end** and update the skill when architecture or integrity rules change.
 
+## Capture V2 — purpose and architectural philosophy (canonical)
+
+This section is the canonical statement of why POM Market Capture V2 exists and which architectural rules every change must preserve. Agent skills and docs repeat or reference it; do not override it with strategy-specific requirements.
+
+**Purpose.** Capture V2 is an independent, long-lived system for collecting and storing historical Polymarket market data. Its primary goal is POM Market's own archive that makes Historical Replay fast and repeatable: test GDSM and other trading strategies, compare algorithms, change parameters and rerun experiments on the same recorded history without waiting days or weeks for live market events. Capture V2 is universal research infrastructure for trading-algorithm research and development — not a component built for GDSM, and not dependent on GDSM.
+
+**Independence from trading strategies.** Capture V2 must work independently of GDSM, any other trading strategy and its configuration, open orders, positions, and any bot's current Universe. Never design Capture V2 to record only markets currently used by GDSM. Do not add dynamic GDSM → Capture V2 integration to manage the recorded market list. Capture V2 owns its market set: its own selected markets, selection criteria and collection settings. It maintains that set itself and keeps recording regardless of changes in trading strategies.
+
+**Intended workflow.**
+1. Capture V2 selects and records a set of Polymarket markets (for example 30, 50 or 100), independent of any strategy.
+2. Recording continues whether or not any strategy uses those markets; market events are stored in the historical archive.
+3. Historical Replay replays the recorded history.
+4. GDSM or another strategy runs on that historical data.
+5. A developer changes strategy parameters and repeats the experiment on the same dataset.
+6. Results of different experiments are compared on identical underlying market data.
+
+**Universal archive.** The same Capture V2 archive must serve GDSM, alternative trading strategies, limit-order placement algorithm comparisons, market-behaviour research, execution analysis, adverse-selection research, strategy-parameter optimisation and repeatable experiments. The archive and its schema must not contain assumptions specific to any trading strategy.
+
+**Data quality and replay realism.** Capture V2 collects the most complete and accurate public Polymarket market information available: order-book changes, available trade data, price changes, event timestamps, required market/token identifiers, and the information needed to restore the sequence of market events. Historical Replay uses the recorded data and keeps experiments reproducible. Do not present simulation as exact reproduction of real trading: public Polymarket data cannot reliably reconstruct other participants' queue, our exact queue position, or every detail of real execution. The limit-order execution model — delay, queue, cancels, partial fills — must therefore be explicit, testable and conservative where possible. Replay results must respect historical-data and execution-model limitations.
+
+**Component boundaries.**
+- **Capture V2:** collection, recording, integrity and storage of historical data; owns its recorded market set; makes no trading decisions; never places, cancels or executes orders.
+- **Historical Replay:** replays recorded data; provides controlled playback speed; supplies the historical environment for strategy tests; must not require a live market connection to replay already-recorded history.
+- **Trading strategies (GDSM and others):** use Replay for historical experiments; can run independently of Capture V2; never control Capture V2's recording lifecycle.
+
+**Architectural prohibitions (mandatory for all future changes).**
+- Never bind the Capture V2 market list to the GDSM Universe or to any strategy Universe.
+- Never delete historical data merely because a market is no longer interesting to GDSM or another strategy.
+- Never stop recording a market because a strategy closed a position or removed it from its Universe.
+- Never add a dependency from Capture V2 on trading-worker state.
+- Never turn Capture V2 into a component of a trading strategy.
+- Never restore Capture V1 and never add V1 compatibility. V1 is permanently retired; Capture V2 is the sole system for recording and storing market history.
+- Never degrade the integrity, reliability or recoverability of historical data for the sake of Replay speed.
+
+**Development question and priorities.** For any new Capture V2 or Historical Replay feature ask: “Does this help create a high-quality universal historical archive and test different trading strategies quickly, reproducibly and realistically on it?” Priorities in order: (1) completeness and quality of historical data; (2) recording and recovery reliability; (3) efficient storage of large data volumes; (4) ability to replay long historical periods; (5) high Historical Replay speed; (6) repeatability and comparability of experiments; (7) realistic and verifiable execution model.
+
+Implementation details: `.cursor/skills/historical-data-recording/SKILL.md` (mirror copies live in `.claude/skills/` and `.cline/skills/`). Agent-role excerpts: gdsm, historical-data-recording and pom-market skills.
+
 ## Database and migrations
 
 - Schema changes **only** via the next file in `backend/migrations/00NN_*.sql`. Never edit SQL that is already applied (checksum mismatch stops API/worker). Run `scripts/verify-migration-checksums.sh` when debugging startup failures.

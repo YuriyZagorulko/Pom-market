@@ -229,7 +229,20 @@ fn b1_second_leg_rests_at_the_unshaded_touch_inside_the_cap() {
 fn b2_touch_above_the_cap_holds_with_no_bid() {
     let c = cfg();
     let mut st = held("c1", Leg::Yes, "100", "40", T0);
-    hybrid(&mut st, &c, T0 + 10, snap_no(T0 + 10, "0.60", "0.62"));
+    let snap = snap_no(T0 + 10, "0.60", "0.62");
+    let detail = hold_first::second_leg_touch_bid_detail(&c, &snap, Leg::No, d("0.40"));
+    assert_eq!(
+        detail.as_ref().unwrap_err().block,
+        hold_first::SecondLegBidBlock::TouchAboveCap
+    );
+    let report = hybrid(&mut st, &c, T0 + 10, snap);
+    assert!(
+        report
+            .audits
+            .iter()
+            .any(|a| a.action == "REJECT_QUOTE_SECOND_LEG_ABOVE_CAP"),
+        "the intentional HOLD is reported as above-cap, not an invalid post-only price"
+    );
     assert!(live_buys(&st, "c1", Leg::No).is_empty(), "no bid resting at the cap below the touch");
     assert_eq!(sells(&st), 0);
     let rec = record(&st, "c1");

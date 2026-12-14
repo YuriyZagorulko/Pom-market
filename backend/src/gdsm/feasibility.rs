@@ -548,6 +548,39 @@ mod tests {
     }
 
     #[test]
+    fn completion_gap_ticks_use_exact_tick_rounding_at_cap_boundaries() {
+        let now = 1_700_000_000i64;
+        let cfg = paper_10k();
+        // first_avg 0.40 -> cap 0.58. Opposite bid 0.60 is exactly 2 ticks above the cap
+        // (ceil((0.60 - 0.58) / 0.01) = 2), not 1 or 3.
+        let s = snap(
+            now,
+            book("0.40", "800", "0.43", "800"),
+            book("0.60", "800", "0.63", "800"),
+        );
+        let gap2 = assess_passive_completion_path(&s, &cfg, Leg::Yes, dec("0.40"), dec("2"));
+        assert!(gap2.feasible, "{}", gap2.detail);
+        assert!(gap2.detail.contains("gap 2"));
+        let gap1 = assess_passive_completion_path(&s, &cfg, Leg::Yes, dec("0.40"), dec("1"));
+        assert_eq!(gap1.code, "completion_path_unrealistic");
+        assert!(!gap1.feasible);
+
+        // A cap between ticks must be floored before measuring the gap: avg 0.405 -> cap 0.575
+        // -> tick floor 0.57; bid 0.58 is one tick above 0.57, not zero.
+        let s2 = snap(
+            now,
+            book("0.405", "800", "0.43", "800"),
+            book("0.58", "800", "0.61", "800"),
+        );
+        let floor_gap = assess_passive_completion_path(&s2, &cfg, Leg::Yes, dec("0.405"), dec("1"));
+        assert!(floor_gap.feasible, "{}", floor_gap.detail);
+        assert!(floor_gap.detail.contains("cap 0.57"));
+        assert!(floor_gap.detail.contains("gap 1"));
+        let zero = assess_passive_completion_path(&s2, &cfg, Leg::Yes, dec("0.405"), dec("0"));
+        assert_eq!(zero.code, "completion_path_unrealistic");
+    }
+
+    #[test]
     fn balanced_book_allows_feasible_first_leg() {
         let now = 1_700_000_000i64;
         let cfg = paper_10k();

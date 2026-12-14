@@ -54,10 +54,10 @@ pub use audit::{
     ExecutionAudit, MarketContext, PnlSlice, StateSlice, AUDIT_VERSION,
 };
 pub use engine::{
-    enforce_control_without_books, friction, max_second_leg_price, normalize_engine_after_load,
-    pair_ok, paper_10k, paper_strategy_defaults, post_only_bid, step_controlled, AccountControl,
-    OrderLegRole, MAX_SELECTION_SCAN_INTERVAL_SECS, MIN_SELECTION_SCAN_INTERVAL_SECS,
-    RECOMMENDED_SELECTION_SCAN_INTERVAL_SECS,
+    book_state, enforce_control_without_books, friction, max_second_leg_price,
+    normalize_engine_after_load, pair_ok, paper_10k, paper_strategy_defaults, post_only_bid,
+    step_controlled, AccountControl, BookState, OrderLegRole, MAX_SELECTION_SCAN_INTERVAL_SECS,
+    MIN_SELECTION_SCAN_INTERVAL_SECS, RECOMMENDED_SELECTION_SCAN_INTERVAL_SECS,
     reconcile_duplicates_after_load, release_orders, release_orders_for_market, replay,
     resting_pair_economics, screen_market,
     screen_market_checks, screen_meta, step, Aggressor, Book, EngineState, FillQuality, FillRecord,

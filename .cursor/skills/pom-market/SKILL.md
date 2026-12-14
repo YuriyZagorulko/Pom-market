@@ -209,6 +209,14 @@ Coolify may host Docker, networks, volumes, and routing.
 
 - `postgres-data` volume, user accounts, strategies, orders, executions, wallets, capture Parquet, HDD archive.
 
+**Capture V2 is an independent historical archive (canonical: `AGENTS.md` → “Capture V2 — purpose and architectural philosophy”).**
+
+- Capture V2 is universal research infrastructure for Historical Replay and strategy research — not a component of GDSM or any trading strategy.
+- Never tie its recorded market list (`clob_capture_watchlist` / `record_enabled`) to GDSM or any strategy Universe, open orders, positions or worker state; never add dynamic GDSM → Capture V2 watchlist management.
+- Never delete historical capture data because a strategy lost interest, closed a position, or removed a market from its Universe; never stop recording for those reasons.
+- Capture V2 makes no trading decisions and never places/cancels/executes orders. Historical Replay is strategy-agnostic and must not require a live market connection for recorded history.
+- Capture V1 is permanently retired: never restore V1 data, recorder or a V1 compatibility/fallback layer. Full rules and code map: `.cursor/skills/historical-data-recording/SKILL.md`.
+
 **Migrations**
 
 - **Only** linear SQL in `backend/migrations/00NN_*.sql` — never edit applied files.
@@ -410,6 +418,7 @@ List **exact commands** executed. Never mark PASS for a check that was not run.
 
 | Date | Change |
 |------|--------|
+| 2026-12-14 | Added mandatory Capture V2 architecture/independence block and canonical reference | Capture V2 is an independent universal historical archive, not a GDSM component; see `AGENTS.md` canonical block and historical-data-recording skill |
 | 2026-12-14 | Resilient deploy transport: SSH key only in an ephemeral agent, keepalives, a remote result wrapper with reconnect/poll, staging kept on failure, registry probe and bounded image pulls. The cutover runs a patched copy of the Coolify compose (no `build:`, `${POM_ADMIN_IMAGE}`/`${POM_USER_IMAGE}`, `pull_policy: never`); the stored raw is updated after verification through the application model (the API does not accept raw) or the owner UI, and auto-deploy stays off. The extra market hostname is added to the user domains. Supervisor management bind restricted to loopback plus the API network gateway. |
 | 2026-12-13 | Unified release: every deploy updates every component (backend, capture, supervisor from the image, admin/user from CI images). Capture pin and `recreate_capture` removed; manifest v2; component table; `degraded` status; automatic monotonic order (no older release over a newer one). |
 | 2026-12-13 | Automatic deploy from `main` is a permanent rule; agents never disable or cancel it without explicit owner permission. Separate auto/manual queues; host deploy order rule (a manual deploy holds until the next push); release-run provenance check (workflow id 440216163). |
