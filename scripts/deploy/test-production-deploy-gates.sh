@@ -942,7 +942,7 @@ run_cutover_full() {
   chmod 755 "$dir/home/.local/bin/pom-capture-supervisor"
   cp "$dir/home/.local/bin/pom-capture-supervisor" "$dir/proc/4242/exe"
   echo '{"status":"ok"}' >"$dir/sup/health.json"
-  printf '{"supervisor":{"desired":"%s"},"backend_image":{"expected_image":"pom-market-backend:previous","running_container_image":"%s","digest_mismatch":false}}\n' \
+  printf '{"supervisor":{"desired":"%s"},"container":"running","backend_image":{"expected_image":"pom-market-backend:previous","running_container_image":"%s","digest_mismatch":false}}\n' \
     "${FAKE_SUP_DESIRED:-running}" "$OTHER_CONFIG" >"$dir/sup/status.json"
   set +e
   env -i PATH="$FAKEBIN:/usr/local/bin:/usr/bin:/bin" HOME="$dir/home" \

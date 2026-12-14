@@ -41,12 +41,18 @@ pom_sup_status_fields() {
 import json, sys
 d = json.load(sys.stdin)
 bi = d.get("backend_image") or {}
-c = d.get("container") or {}
+c = d.get("container")
+# The supervisor returns "container" as the string state ("running") in current builds;
+# older builds returned an object. Accept both shapes.
+if isinstance(c, dict):
+    running = c.get("running", c.get("state") == "running")
+else:
+    running = c == "running"
 print("desired=" + str((d.get("supervisor") or {}).get("desired")))
 print("expected_image=" + str(bi.get("expected_image")))
 print("running_image=" + str(bi.get("running_container_image")))
 print("digest_mismatch=" + str(bi.get("digest_mismatch")).lower())
-print("container_running=" + str(c.get("running", c.get("state") == "running")).lower())
+print("container_running=" + str(bool(running)).lower())
 '
 }
 
