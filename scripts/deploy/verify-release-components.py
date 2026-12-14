@@ -70,7 +70,7 @@ SYSTEMCTL = os.environ.get("SYSTEMCTL_BIN", "systemctl")
 PROC_ROOT = os.environ.get("POM_PROC_ROOT", "/proc")
 FMT = (
     "{{.Id}}|{{.Image}}|{{.State.Status}}|{{.State.ExitCode}}|"
-    "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|"
+    "{{if index .State \"Health\"}}{{.State.Health.Status}}{{else}}none{{end}}|"
     '{{index .Config.Labels "org.opencontainers.image.revision"}}'
 )
 

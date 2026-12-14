@@ -575,6 +575,13 @@ YAML
     if [[ "$args" == *"{{.State.ExitCode}}"* ]]; then
       # verify-release-components.py: name|image|status|exit|health|revision of name-<service>.
       svc="${2#name-}"; svc="${svc%-old}"
+      # docker inspect --format errors on a container without a healthcheck when the format
+      # reads .State.Health directly (map has no entry for key "Health"). The capture and the
+      # one-shot migrate have no healthcheck; emulate Docker so a revert to that format fails.
+      if [[ "$args" == *'{{if .State.Health}}'* && ( "$svc" == migrate || "$svc" == clob-capture ) ]]; then
+        echo 'template parsing error: template: :1: map has no entry for key "Health"' >&2
+        exit 1
+      fi
       case "$svc" in
         admin) img="$FAKE_ADMIN_RUNNING" ;;
         user) img="$FAKE_USER_RUNNING" ;;
