@@ -6,11 +6,15 @@ Checks the real running state (containers, the supervisor process), never .env v
   Component | Expected commit | Expected digest | Actual commit | Actual digest | Health
 
   api, worker, historical-replay-worker, clob-capture  backend image of the release
-  migrate                                              last run exited 0 on the release
+  migrate                                              last run exited 0 on the release; a
+                                                       one-shot container the cutover did not
+                                                       retain is accepted
   capture-supervisor                                   systemd MainPID executable sha256 ==
                                                        the release's pom-capture-supervisor,
                                                        /status: capture on the release image,
-                                                       no digest_mismatch, desired running
+                                                       no digest_mismatch, desired running,
+                                                       recorder state running and heartbeat
+                                                       fresh
   admin, user                                          frontend images of the release
   CONFIRM_LIVE_TRADING                                 exactly "false" in api and worker
 
@@ -28,6 +32,7 @@ Environment:
   CAPTURE_SUPERVISOR_UNIT  systemd user unit (default pom-capture-supervisor)
   CAPTURE_SUPERVISOR_BIN   installed binary (default ~/.local/bin/pom-capture-supervisor)
   SKIP_MIGRATE             1 = the migrate row is informational
+  CAPTURE_HEARTBEAT_MAX_MS  a recorder heartbeat older than this fails (default 180000)
   VERIFY_OUT_JSON          where to write the table as JSON (optional)
   VERIFY_ATTEMPTS / VERIFY_INTERVAL_SEC  retries while components start (default 24 x 10 s)
   DOCKER_BIN, SYSTEMCTL_BIN, POM_PROC_ROOT  test overrides
@@ -71,13 +76,15 @@ FMT = (
 
 
 def containers(project, service, all_states=False):
+    # Names, not ids: a supervised capture container can be recreated between listing and
+    # inspecting, and the name resolves the current container while the old id 404s.
     cmd = [DOCKER, "ps"]
     if all_states:
         cmd.append("-a")
     cmd += [
         "--filter", f"label=com.docker.compose.project={project}",
         "--filter", f"label=com.docker.compose.service={service}",
-        "--format", "{{.ID}}",
+        "--format", "{{.Names}}",
     ]
     return [line for line in run(cmd).stdout.split() if line]
 
@@ -146,12 +153,28 @@ def container_row(rel, name, project, service, art, require_health, one_shot=Fal
         if stopped_or_old:
             row["note"] = f"{len(stopped_or_old)} stopped container(s) of this service present"
     if not ids:
-        row["problems"].append("no container" if one_shot else "no running container")
+        if one_shot:
+            # `docker compose up migrate` normally leaves the exited container, but a cleanup
+            # (or --rm) may remove it. The cutover runs migrate and fails the deploy if it did
+            # not exit 0; an absent one-shot here is not a missing running component.
+            row["health"] = "not retained"
+            row["note"] = "one-shot container not retained after exit 0; the cutover ran it before verification"
+            row["ok"] = True
+        else:
+            row["problems"].append("no running container")
         return row
     if len(ids) > 1 and not one_shot:
         row["problems"].append(f"{len(ids)} running containers (old container still running)")
-    infos = [inspect(c) for c in ids]
-    if any(i is None for i in infos):
+    infos = []
+    for _ in range(3):
+        infos = [inspect(c) for c in ids]
+        if infos and all(i is not None for i in infos):
+            break
+        time.sleep(1)
+        ids = containers(project, service, all_states=one_shot)
+        if not ids:
+            break
+    if not ids or not infos or any(i is None for i in infos):
         row["problems"].append("inspect failed")
         return row
     info = infos[0]
@@ -245,7 +268,18 @@ def supervisor_row(rel):
             row["problems"].append(f"capture desired state {desired}")
         if bi.get("stale_capture_pin_ignored"):
             row["note"] = f"stale POM_CAPTURE_IMAGE pin still in .env (ignored): {bi['stale_capture_pin_ignored']}"
-        row["health"] = f"{active}, health {(health or {}).get('status')}, desired {desired}"
+        cap = status.get("capture") or {}
+        rec = cap.get("recorder") or {}
+        rec_state = rec.get("state")
+        if rec_state not in (None, "running"):
+            row["problems"].append(f"capture recorder {rec_state} ({rec.get('reason') or 'no reason'})")
+        try:
+            heartbeat = float(rec.get("heartbeat_age_ms"))
+        except (TypeError, ValueError):
+            heartbeat = None
+        if heartbeat is not None and heartbeat > float(os.environ.get("CAPTURE_HEARTBEAT_MAX_MS", "180000")):
+            row["problems"].append(f"capture recorder heartbeat {int(heartbeat)} ms old")
+        row["health"] = f"{active}, health {(health or {}).get('status')}, desired {desired}, recorder {rec_state or 'unknown'}"
     row["ok"] = not row["problems"]
     return row
 

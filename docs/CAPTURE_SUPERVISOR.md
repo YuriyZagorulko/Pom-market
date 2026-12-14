@@ -76,6 +76,15 @@ For API-only tests, omit `CAPTURE_SUPERVISOR_URL` — supervisor is mocked in te
 
 **Recording state** (API `recording_state`, Admin "Recording state"): `starting`, `running`, `stopping`, `stopped`, `error`, `degraded`. A live recorder without a market frame for 120 s is `degraded`.
 
+**Store compatibility after a capture upgrade.** A V2 store written by a capture build before the recorder/status fix (2026-12-13, `7cd4fcf`) can make a newer recorder stop at `phase=starting`, `detail=opening store`, with a stale heartbeat and supervisor `capture.recorder.state=error`, while its container stays up. Do **not** delete the store and do **not** treat the running container as healthy. Preserve the old store and start a fresh one:
+
+1. `systemctl --user stop pom-capture-supervisor`; `docker stop` the `clob-capture` container.
+2. `mv <capture>/v2 <capture>/v2-<old-build>-<UTC>` — the old parquet, catalog, committed ids and dedup stay in place.
+3. Create an empty `v2` owned by the capture user, start the container, start the supervisor.
+4. Verify `status.json` `phase=running` with a fresh heartbeat and a new parquet; then the supervisor `/status` `capture.recorder.state=running`.
+
+The old store remains for replay or investigation; it is not the active store. The deploy's component table fails on a recorder error, so a hung recorder cannot be recorded as a successful deploy.
+
 **Recording phase** (`recording_active` in Admin) uses:
 
 - `degraded` on the health row (open WebSocket gap or parse errors, updated on each progress tick)

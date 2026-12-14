@@ -136,6 +136,12 @@ Recording should run continuously and **resume automatically** after transient f
 - Restore subscriptions from DB + `drive.rs` initial subscribe after reconnect.
 - Restore writer position from `capture-checkpoint.json` + confirmed segment manifests.
 
+### Store recovery after a capture upgrade
+
+- A V2 store written by a capture build before the recorder/status fix (`7cd4fcf`, 2026-12-13) can hang a newer recorder at `detail=opening store` (`phase=starting`, stale heartbeat, supervisor `capture.recorder.state=error`) while its container runs. **Never delete the store.**
+- Stop the supervisor and the capture container; rename `v2` to `v2-<old-build>-<UTC>`; create an empty `v2` owned by the capture user; start the container and then the supervisor. Verify `phase=running`, a fresh heartbeat and a new parquet. The old store remains for replay/investigation and is not the active store.
+- The deploy's component table fails on a recorder error, so a hung recorder cannot be reported as a successful deploy.
+
 ### Network recovery
 
 - Detect disconnect, heartbeat stall, peer close (`drive.rs`).

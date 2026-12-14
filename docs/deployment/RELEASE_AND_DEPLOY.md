@@ -172,9 +172,9 @@ After verification, `coolify-domain-sync.sh` adds `POM_MARKET_DOMAIN` (productio
 | Component | Expected commit | Expected digest | Actual commit | Actual digest | Health |
 |-----------|-----------------|-----------------|---------------|---------------|--------|
 
-- containers (api, worker, historical-replay-worker, clob-capture, admin, user): exactly one running container per service, its `.Image` is the release digest, its revision label is the release SHA, and its health check passes;
-- migrate: the one-shot container ran the release image (informational when `SKIP_MIGRATE`);
-- capture supervisor: the systemd `MainPID` executable and the installed binary have the release sha256, `/health` is ok, `/status` expects the release image, runs it, has capture desired `running`, and reports no `digest_mismatch`;
+- containers (api, worker, historical-replay-worker, clob-capture, admin, user): exactly one running container per service, its `.Image` is the release digest, its revision label is the release SHA, and its health check passes. Containers are looked up by service **name** at verification time, so a supervised capture container recreated during verification is still the current one;
+- migrate: the one-shot container ran the release image; when the cutover did not retain it, the row is accepted with a note (the cutover fails the deploy unless migrate exited 0; `SKIP_MIGRATE` makes it informational);
+- capture supervisor: the systemd `MainPID` executable and the installed binary have the release sha256, `/health` is ok, `/status` expects the release image, runs it, has capture desired `running`, reports no `digest_mismatch`, and its `capture.recorder.state` is `running` with a heartbeat younger than `CAPTURE_HEARTBEAT_MAX_MS` (180 s default). A recorder stuck in `starting`/`error` fails the deploy even when its container is up;
 - `CONFIRM_LIVE_TRADING` on api and worker is exactly `false`.
 
 The table is written to `components.md` and `components.json` in the snapshot, into `deployment-result.json`, and into the job summary.

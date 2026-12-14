@@ -548,8 +548,16 @@ YAML
     else : >"$dest"; fi
     exit 0 ;;
   ps)
+    if [[ "$args" == *"{{.Names}}"* && "$args" == *"com.docker.compose.service="* ]]; then
+      # verify-release-components.py: container names of one compose service. Names are
+      # stable when a supervised capture container is recreated.
+      svc="${args##*com.docker.compose.service=}"; svc="${svc%% *}"
+      [[ " ${FAKE_MISSING_SERVICES:-} " == *" $svc "* ]] && exit 0
+      echo "name-${svc}"
+      [[ " ${FAKE_DUP_SERVICES:-} " == *" $svc "* ]] && echo "name-${svc}-old"
+      exit 0
+    fi
     if [[ "$args" == *"{{.ID}}"* && "$args" == *"com.docker.compose.service="* ]]; then
-      # verify-release-components.py: container ids of one compose service.
       svc="${args##*com.docker.compose.service=}"; svc="${svc%% *}"
       [[ " ${FAKE_MISSING_SERVICES:-} " == *" $svc "* ]] && exit 0
       echo "cid-${svc}"
@@ -565,8 +573,8 @@ YAML
     printf 'api-1\nworker-1\npom-market-capture-clob-capture-1\n'; exit 0 ;;
   inspect)
     if [[ "$args" == *"{{.State.ExitCode}}"* ]]; then
-      # verify-release-components.py: id|image|status|exit|health|revision of cid-<service>.
-      svc="${2#cid-}"; svc="${svc%-old}"
+      # verify-release-components.py: name|image|status|exit|health|revision of name-<service>.
+      svc="${2#name-}"; svc="${svc%-old}"
       case "$svc" in
         admin) img="$FAKE_ADMIN_RUNNING" ;;
         user) img="$FAKE_USER_RUNNING" ;;
@@ -659,8 +667,8 @@ case "$cmd" in
     mismatch=true
     [[ "$running" == "$FAKE_RUNNING" && "$expected" == "${FAKE_RELEASE_IMAGE}" ]] && mismatch=false
     echo '{"status":"ok"}' >"$POM_SUPERVISOR_FAKE_DIR/health.json"
-    printf '{"supervisor":{"desired":"running"},"backend_image":{"expected_image":"%s","running_container_image":"%s","digest_mismatch":%s,"stale_capture_pin_ignored":null}}\n' \
-      "$expected" "$running" "$mismatch" >"$POM_SUPERVISOR_FAKE_DIR/status.json"
+    printf '{"supervisor":{"desired":"running"},"backend_image":{"expected_image":"%s","running_container_image":"%s","digest_mismatch":%s,"stale_capture_pin_ignored":null},"capture":{"recorder":{"state":"%s","heartbeat_age_ms":%s,"reason":"%s"}}}\n' \
+      "$expected" "$running" "$mismatch" "${FAKE_SUP_RECORDER:-running}" "${FAKE_SUP_HEARTBEAT_MS:-1000}" "${FAKE_SUP_RECORDER_REASON:-}" >"$POM_SUPERVISOR_FAKE_DIR/status.json"
     exit 0 ;;
 esac
 exit 0
@@ -942,7 +950,7 @@ run_cutover_full() {
   chmod 755 "$dir/home/.local/bin/pom-capture-supervisor"
   cp "$dir/home/.local/bin/pom-capture-supervisor" "$dir/proc/4242/exe"
   echo '{"status":"ok"}' >"$dir/sup/health.json"
-  printf '{"supervisor":{"desired":"%s"},"container":"running","backend_image":{"expected_image":"pom-market-backend:previous","running_container_image":"%s","digest_mismatch":false}}\n' \
+  printf '{"supervisor":{"desired":"%s"},"container":"running","backend_image":{"expected_image":"pom-market-backend:previous","running_container_image":"%s","digest_mismatch":false},"capture":{"recorder":{"state":"running","heartbeat_age_ms":1000}}}\n' \
     "${FAKE_SUP_DESIRED:-running}" "$OTHER_CONFIG" >"$dir/sup/status.json"
   set +e
   env -i PATH="$FAKEBIN:/usr/local/bin:/usr/bin:/bin" HOME="$dir/home" \
@@ -1137,6 +1145,17 @@ assert_degraded sup-old "scenario 3: supervisor expecting an old image"
 run_cutover sup-nostart FAKE_SUP_START_FAIL=1
 assert_degraded sup-nostart "scenario 7: supervisor does not start after the capture recreate"
 [[ "$(cut_components sup-nostart)" == none ]] && pass "scenario 7: a partial deploy has no success table" || fail_test "scenario 7: table written"
+# Scenario 13: the supervisor row checks the capture recorder itself, not only the container:
+# a recorder in error (heartbeat stale) blocks success. A one-shot migrate the cutover did not
+# retain is not a failure: the cutover ran it and fails the deploy if it did not exit 0.
+run_cutover rec-error FAKE_SUP_RECORDER=error FAKE_SUP_RECORDER_REASON="recorder heartbeat is 300s old"
+assert_degraded rec-error "scenario 13: capture recorder not running"
+grep -q "capture recorder error" "$WORK/cut-rec-error/out" && pass "scenario 13: the table names the recorder error" \
+  || fail_test "scenario 13: recorder error not named"
+run_cutover migrate-absent FAKE_MISSING_SERVICES=migrate
+if [[ "$(cut_rc migrate-absent)" == 0 ]]; then pass "scenario 13: absent one-shot migrate accepted (cutover ran it)"; else fail_test "scenario 13: absent one-shot migrate failed"; show_out migrate-absent; fi
+[[ "$(cut_components migrate-absent)" == *"migrate=ok"* ]] && pass "scenario 13: migrate row ok when not retained" \
+  || fail_test "scenario 13: migrate row $(cut_components migrate-absent)"
 
 # F3-F6: preflight failures leave everything as it was.
 assert_untouched() {
