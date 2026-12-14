@@ -400,7 +400,15 @@ if [[ -n "$COOLIFY_APP_UUID" ]]; then
   docker cp "coolify:/var/www/html/storage/app/applications/${COOLIFY_APP_UUID}/.env" \
     "$COOLIFY_COMPOSE_DIR/.env" || fail "preflight: cannot read Coolify env for ${COOLIFY_APP_UUID}"
   chmod 600 "$COOLIFY_COMPOSE_DIR/.env"
-  COMPOSE_FILE="$COOLIFY_COMPOSE_DIR/docker-compose.yaml"
+  # Coolify's stored compose still carries build: blocks and the mutable pom-market-<app>:prod
+  # frontend tags (the 2026-12-12 application). Patch the copy this cutover runs: the build
+  # blocks are removed, admin/user use the release CI images, pull_policy is never. The
+  # original file stays in the snapshot for audit and rollback.
+  COMPOSE_FILE="$COOLIFY_COMPOSE_DIR/docker-compose.release.yaml"
+  python3 "${SCRIPT_DIR}/release-compose-patch.py" \
+    "$COOLIFY_COMPOSE_DIR/docker-compose.yaml" "$COMPOSE_FILE" \
+    --app-uuid "$COOLIFY_APP_UUID" --market-domain "${POM_MARKET_DOMAIN:-}" --market-labels \
+    || fail "preflight: cannot prepare the Coolify compose for the release"
   ENV_FILE="$COOLIFY_COMPOSE_DIR/.env"
   COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-$COOLIFY_APP_UUID}"
   echo "production-remote-cutover: using Coolify compose project ${COMPOSE_PROJECT_NAME}"
@@ -411,6 +419,16 @@ if [[ -n "$COOLIFY_APP_UUID" ]]; then
   [[ -f "$COOLIFY_SYNC" ]] || fail "preflight: coolify-env-sync.sh missing"
   COOLIFY_APP_UUID="$COOLIFY_APP_UUID" bash "$COOLIFY_SYNC" check "$BACKEND_IMAGE_ENV" \
     || fail "preflight: Coolify API check failed (COOLIFY_API_URL / COOLIFY_API_TOKEN_FILE in the host cutover env); without it a later Coolify Deploy could roll the backend back"
+  COOLIFY_COMPOSE_SYNC="${SCRIPT_DIR}/coolify-compose-sync.sh"
+  [[ -f "$COOLIFY_COMPOSE_SYNC" ]] || fail "preflight: coolify-compose-sync.sh missing"
+  COOLIFY_APP_UUID="$COOLIFY_APP_UUID" bash "$COOLIFY_COMPOSE_SYNC" check "$BACKEND_IMAGE_ENV" \
+    || fail "preflight: Coolify compose check failed"
+  if [[ -n "${POM_MARKET_DOMAIN:-}" ]]; then
+    COOLIFY_DOMAIN_SYNC="${SCRIPT_DIR}/coolify-domain-sync.sh"
+    [[ -f "$COOLIFY_DOMAIN_SYNC" ]] || fail "preflight: coolify-domain-sync.sh missing"
+    COOLIFY_APP_UUID="$COOLIFY_APP_UUID" POM_MARKET_DOMAIN="$POM_MARKET_DOMAIN" \
+      bash "$COOLIFY_DOMAIN_SYNC" check || fail "preflight: Coolify domain check failed"
+  fi
 else
   # Without COOLIFY_APP_UUID nothing is written to Coolify. Refuse that when Coolify manages
   # the target compose project: its stored env would keep the previous image.
@@ -531,9 +549,42 @@ if [[ "$SKIP_BACKUP" != "1" ]]; then
 fi
 echo "production-remote-cutover: preflight postgres OK (${PG_CONTAINER})"
 
+# The registry is a network dependency of preflight. Prove it is reachable before the first
+# pull (a DNS or TLS failure then fails fast with a clear message, not after a long hang).
+registry_probe() {
+  local registry="$1" code
+  getent hosts "$registry" >/dev/null 2>&1 \
+    || fail "preflight: cannot resolve registry ${registry} (DNS/network)"
+  code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "https://${registry}/v2/" 2>/dev/null || true)"
+  case "$code" in
+    200|401) ;;
+    *) fail "preflight: registry ${registry} unreachable (HTTP ${code:-none})" ;;
+  esac
+  echo "production-remote-cutover: preflight registry OK (${registry}, HTTP ${code})"
+}
+
+# Bounded pull with a per-attempt timeout. A stalled registry connection must not abort a
+# deploy that has changed nothing yet (2026-12-13: the admin pull stalled for minutes and the
+# SSH session was reset). docker resumes completed layers on the next attempt.
+pull_with_retry() {
+  local ref="$1" attempt=1 max="${POM_PULL_ATTEMPTS:-4}" per_try="${POM_PULL_TIMEOUT_SEC:-900}" pause="${POM_PULL_RETRY_SLEEP_SEC:-20}"
+  [[ "$max" =~ ^[0-9]+$ && "$max" -ge 1 ]] || max=4
+  while (( attempt <= max )); do
+    if timeout "$per_try" docker pull --platform "${POM_PULL_PLATFORM:-linux/amd64}" "$ref"; then
+      return 0
+    fi
+    echo "production-remote-cutover: WARN pull attempt ${attempt}/${max} failed for ${ref}; retrying in ${pause}s" >&2
+    attempt=$((attempt + 1))
+    (( attempt > max )) || sleep "$pause"
+    pause=$((pause * 2))
+  done
+  return 1
+}
+
+registry_probe "$(printf '%s' "$POM_REGISTRY_IMAGE" | cut -d/ -f1)"
+
 # Pull by registry manifest digest (never by tag), then prove the image config digest.
-docker pull --platform "${POM_PULL_PLATFORM:-linux/amd64}" \
-  "${POM_REGISTRY_IMAGE}@${POM_REGISTRY_MANIFEST_DIGEST}" || fail "preflight: image pull failed"
+pull_with_retry "${POM_REGISTRY_IMAGE}@${POM_REGISTRY_MANIFEST_DIGEST}" || fail "preflight: image pull failed after retries"
 docker tag "${POM_REGISTRY_IMAGE}@${POM_REGISTRY_MANIFEST_DIGEST}" "${POM_BACKEND_IMAGE}"
 got="$(bash scripts/deploy/resolve-image-config-digest.sh "${POM_BACKEND_IMAGE}")"
 if [[ "$got" != "${POM_BACKEND_IMAGE_CONFIG_DIGEST}" ]]; then
@@ -550,8 +601,8 @@ for app in admin user; do
   up="${app^^}"
   img_var="POM_${up}_IMAGE"; repo_var="POM_${up}_REGISTRY_IMAGE"
   man_var="POM_${up}_REGISTRY_MANIFEST_DIGEST"; cfg_var="POM_${up}_IMAGE_CONFIG_DIGEST"
-  docker pull --platform "${POM_PULL_PLATFORM:-linux/amd64}" "${!repo_var}@${!man_var}" \
-    || fail "preflight: ${app} image pull failed (is the GHCR package public?)"
+  pull_with_retry "${!repo_var}@${!man_var}" \
+    || fail "preflight: ${app} image pull failed after retries (is the GHCR package public?)"
   docker tag "${!repo_var}@${!man_var}" "${!img_var}"
   got="$(bash scripts/deploy/resolve-image-config-digest.sh "${!img_var}")"
   [[ "$got" == "${!cfg_var}" ]] || fail "preflight: ${app} image config $got != expected ${!cfg_var}"
@@ -572,7 +623,8 @@ echo "production-remote-cutover: merged POM_* into $REPO_ENV_FILE"
 unset_env_keys "$REPO_ENV_FILE" "${CAPTURE_PIN_KEYS[@]}"
 if [[ "$ENV_FILE" != "$REPO_ENV_FILE" ]]; then
   merge_pom_env "$BACKEND_IMAGE_ENV" "$ENV_FILE"
-  echo "production-remote-cutover: merged POM_* into the Coolify compose env copy"
+  unset_env_keys "$ENV_FILE" "${CAPTURE_PIN_KEYS[@]}"
+  echo "production-remote-cutover: merged POM_* into the Coolify compose env copy (stale capture pin removed)"
 fi
 if [[ -f "$SUPERVISOR_ENV" ]]; then
   merge_pom_env "$BACKEND_IMAGE_ENV" "$SUPERVISOR_ENV"
@@ -656,6 +708,18 @@ if [[ -n "$COOLIFY_APP_UUID" ]]; then
     || fail "Coolify env sync failed"
   POM_COOLIFY_ENV_SYNCED="yes"
   echo "production-remote-cutover: Coolify stored env now names ${POM_BACKEND_IMAGE}, ${POM_ADMIN_IMAGE}, ${POM_USER_IMAGE}"
+
+  # The Coolify API does not accept docker_compose_raw (only docker_compose_domains and
+  # settings fields); rewriting the stored raw needs the application model (post-verify
+  # `coolify-compose-sync.sh apply`) or the owner UI. The running fleet already uses the
+  # patched copy of this cutover and Coolify auto-deploy is off, so this is not a release
+  # blocker and is not attempted here.
+  if [[ -n "${POM_MARKET_DOMAIN:-}" ]]; then
+    COOLIFY_APP_UUID="$COOLIFY_APP_UUID" COOLIFY_DOMAIN_BACKUP_DIR="$SNAP" \
+      POM_MARKET_DOMAIN="$POM_MARKET_DOMAIN" \
+      bash "$COOLIFY_DOMAIN_SYNC" apply \
+      || fail "Coolify domain sync failed"
+  fi
 fi
 
 POM_CUTOVER_PHASE="done"

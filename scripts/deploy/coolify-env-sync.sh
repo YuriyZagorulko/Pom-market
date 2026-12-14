@@ -25,6 +25,7 @@
 # credential. Other Coolify variables are neither printed nor changed.
 set -euo pipefail
 
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fail() {
   echo "coolify-env-sync: $*" >&2
   exit 1
@@ -96,59 +97,28 @@ PY
 
 ENVS_URL="${COOLIFY_API_URL}/api/v1/applications/${COOLIFY_APP_UUID}/envs"
 
-read_envs() {
-  local code
-  code="$(coolify_curl "$WORK/envs.json" "$ENVS_URL")" || fail "Coolify API not reachable at ${COOLIFY_API_URL}"
-  [[ "$code" == "200" ]] || fail "GET applications/${COOLIFY_APP_UUID}/envs returned HTTP ${code} (token, permissions or application uuid)"
+# The envs response contains credential values. It is compared in a pipeline and is never
+# written to a file; coolify-env-compare.py prints only release-key messages (image refs and
+# digests) and "HTTP_CODE RC". Every non-preview row of a key counts: a duplicate old value
+# is still a difference.
+env_compare() {
+  local result
+  result="$({
+    printf 'header = "Authorization: Bearer '
+    tr -d '\r\n"\\' <"$COOLIFY_API_TOKEN_FILE"
+    printf '"\n'
+  } | "$CURL_BIN" --config - -sS --max-time 20 -H 'Accept: application/json' \
+      -w '\n%{http_code}' "$ENVS_URL" \
+    | python3 "${HERE}/coolify-env-compare.py" "$WORK/release.json")" \
+    || { ENV_CODE=000; ENV_RC=1; return 0; }
+  ENV_CODE="${result%% *}"
+  ENV_RC="${result##* }"
 }
 
-# Compares Coolify's stored release keys with the release. Prints one line per key.
-# Exit 0: all same; 3: some differ or are missing; 1: response unusable.
-compare_envs() {
-  python3 - "$WORK/envs.json" "$WORK/release.json" <<'PY'
-import json, sys
-try:
-    doc = json.load(open(sys.argv[1]))
-except ValueError:
-    print("coolify-env-sync: Coolify returned a body that is not JSON", file=sys.stderr)
-    sys.exit(1)
-rows = doc.get("data", doc) if isinstance(doc, dict) else doc
-if not isinstance(rows, list):
-    print("coolify-env-sync: unexpected envs response shape", file=sys.stderr)
-    sys.exit(1)
-release = json.load(open(sys.argv[2]))
-# Every non-preview row of a key counts: a duplicate row with an old value is a difference.
-stored = {}
-for r in rows:
-    if not isinstance(r, dict) or r.get("is_preview"):
-        continue
-    if r.get("key") in release:
-        stored.setdefault(r["key"], []).append(r.get("value"))
-rc = 0
-for k, want in release.items():
-    vals = stored.get(k, [])
-    if not vals:
-        print(f"coolify-env-sync: {k} missing in Coolify (release {want})")
-        rc = 3
-    elif any(v is None for v in vals):
-        print(f"coolify-env-sync: {k} value not readable with this token (needs read access to values)", file=sys.stderr)
-        sys.exit(1)
-    elif any(v != want for v in vals):
-        other = sorted({v for v in vals if v != want})
-        print(f"coolify-env-sync: {k} differs: Coolify {', '.join(other)} release {want}" + (f" ({len(vals)} rows)" if len(vals) > 1 else ""))
-        rc = 3
-    else:
-        print(f"coolify-env-sync: {k} same ({want})")
-sys.exit(rc)
-PY
-}
-
-read_envs
-set +e
-compare_envs
-rc=$?
-set -e
-[[ "$rc" == "0" || "$rc" == "3" ]] || fail "cannot read Coolify's stored release keys"
+env_compare
+[[ "$ENV_CODE" == "200" ]] || fail "GET applications/${COOLIFY_APP_UUID}/envs returned HTTP ${ENV_CODE} (token, permissions or application uuid)"
+[[ "$ENV_RC" == "0" || "$ENV_RC" == "3" ]] || fail "cannot read Coolify's stored release keys"
+rc="$ENV_RC"
 
 if [[ "$MODE" == "check" ]]; then
   if [[ "$rc" == "0" ]]; then
@@ -170,10 +140,10 @@ release = json.load(open(sys.argv[1]))
 body = {"data": [{"key": k, "value": v, "is_preview": False, "is_literal": True} for k, v in release.items()]}
 json.dump(body, open(sys.argv[2], "w"))
 PY
-code="$(coolify_curl "$WORK/patch.json" -X PATCH -H 'Content-Type: application/json' \
+code="$(coolify_curl /dev/null -X PATCH -H 'Content-Type: application/json' \
   --data-binary "@$WORK/body.json" "${ENVS_URL}/bulk")" || fail "Coolify API not reachable for PATCH"
 [[ "$code" =~ ^20[0-9]$ ]] || fail "PATCH applications/${COOLIFY_APP_UUID}/envs/bulk returned HTTP ${code}"
 
-read_envs
-compare_envs || fail "Coolify's stored release keys still differ after PATCH"
+env_compare
+[[ "$ENV_CODE" == "200" && "$ENV_RC" == "0" ]] || fail "Coolify's stored release keys still differ after PATCH"
 echo "coolify-env-sync: apply OK (Coolify stores ${COOLIFY_APP_UUID} release keys of $(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["POM_GIT_SHA_FULL"])' "$WORK/release.json"))"

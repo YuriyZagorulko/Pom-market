@@ -17,7 +17,7 @@ Install `deploy/pom-capture-supervisor.service`. It starts after Docker, uses `R
 | Variable | Role |
 |----------|------|
 | `CAPTURE_SUPERVISOR_TOKEN` | Shared secret (API + supervisor) |
-| `CAPTURE_SUPERVISOR_BIND` | Default `127.0.0.1:9471`. One address or a comma-separated list, e.g. `127.0.0.1:9471,172.17.0.1:9471` (loopback for host tools plus the docker bridge gateway for the API container). A wildcard (`0.0.0.0`, `[::]`) is accepted but logged as a warning and reported by `check-production-env.sh`: it exposes the supervisor on every interface |
+| `CAPTURE_SUPERVISOR_BIND` | Default `127.0.0.1:9471`. One address or a comma-separated list, e.g. `127.0.0.1:9471,172.17.0.1:9471` (loopback for host tools plus the docker bridge gateway for the API container). Production uses `127.0.0.1:9471,<docker bridge gateway>:9471` (the gateway of the network the API uses — `10.0.8.1` in the current Coolify project), never a wildcard. A wildcard (`0.0.0.0`, `[::]`) is accepted but logged as a warning and reported by `check-production-env.sh`: it exposes the supervisor on every interface |
 | `WORKER_DATABASE_URL` or `SUPERVISOR_DATABASE_URL` | Postgres (worker role) |
 | `CAPTURE_REPO_ROOT` | Repo root containing `docker-compose.capture.yml` |
 | `CLOB_CAPTURE_DISK_UUID` | Expected HDD UUID |

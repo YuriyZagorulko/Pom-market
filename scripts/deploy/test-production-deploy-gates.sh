@@ -529,7 +529,22 @@ case "$1" in
     dest="${!#}"; mkdir -p "$(dirname "$dest")"
     if [[ "$2" == *:/usr/local/bin/pom-capture-supervisor ]]; then printf '%s' "${FAKE_SUP_IMAGE_CONTENT:-}" >"$dest"
     elif [[ "$2" == coolify:*/.env && -n "${FAKE_COOLIFY_ENV:-}" ]]; then cat "$FAKE_COOLIFY_ENV" >"$dest"
-    elif [[ "$2" == coolify:*/docker-compose.yaml ]]; then echo "services: {}" >"$dest"
+    elif [[ "$2" == coolify:*/docker-compose.yaml ]]; then
+      cat >"$dest" <<'YAML'
+services:
+    api:
+        image: '${POM_BACKEND_IMAGE:?x}'
+        build:
+            context: .
+    admin:
+        build:
+            context: .
+        image: 'pom-market-admin:prod'
+    user:
+        build:
+            context: .
+        image: 'pom-market-user:prod'
+YAML
     else : >"$dest"; fi
     exit 0 ;;
   ps)
@@ -809,35 +824,68 @@ cat >"$WORK/sshbin/ssh" <<'FAKE'
 #!/usr/bin/env bash
 cmd="${!#}"
 echo "ssh $cmd" >>"$FAKE_SSH_LOG"
-if [[ "$cmd" == *production-deploy-entry.sh* ]]; then exit "${FAKE_SSH_RC:-0}"; fi
+case "$cmd" in
+  *"test -f"*run-deploy.sh*) exit "${FAKE_SSH_STAGE_RC:-0}" ;;
+  *"test -f"*finished*) exit "${FAKE_SSH_FINISHED_RC:-1}" ;;
+  *"cat"*exit_code*) printf '%s\n' "${FAKE_REMOTE_EXIT:-0}"; exit 0 ;;
+  *"rm -rf"*) exit 0 ;;
+  *"chmod +x"*) exit 0 ;;
+  *"bash '"*run-deploy.sh*) exit "${FAKE_SSH_RC:-0}" ;;
+  *"ls -1dt"*) exit 0 ;;
+esac
 exit 0
 FAKE
-printf '#!/usr/bin/env bash\nexit 0\n' >"$WORK/sshbin/scp"
+cat >"$WORK/sshbin/scp" <<'FAKE'
+#!/usr/bin/env bash
+mkdir -p "$FAKE_SCP_DIR"
+args=("$@")
+dest="${args[${#args[@]}-1]}"
+dest_path="${dest#*:}"
+if [[ "$dest_path" == */ ]]; then dest_path=""; else dest_path="$(basename "$dest_path")"; fi
+for ((i=0; i<${#args[@]}-1; i++)); do
+  [[ -f "${args[$i]}" ]] || continue
+  name="$dest_path"
+  [[ -n "$name" ]] || name="$(basename "${args[$i]}")"
+  cp "${args[$i]}" "$FAKE_SCP_DIR/$name"
+done
+exit 0
+FAKE
 chmod +x "$WORK/sshbin/ssh" "$WORK/sshbin/scp"
+rm -f "$WORK/testkey" "$WORK/testkey.pub"
+ssh-keygen -q -t ed25519 -N '' -f "$WORK/testkey"
 cissh() {
   local rel="$1"
   shift
   : >"$WORK/ssh.log"
   : >"$WORK/gh-out"
-  env -i PATH="$WORK/sshbin:$PATH" HOME="$WORK" FAKE_SSH_LOG="$WORK/ssh.log" GITHUB_OUTPUT="$WORK/gh-out" \
+  rm -rf "$WORK/scp"; mkdir -p "$WORK/scp"
+  env -i PATH="$WORK/sshbin:$PATH" HOME="$WORK" RUNNER_TEMP="$WORK" \
+    FAKE_SSH_LOG="$WORK/ssh.log" FAKE_SCP_DIR="$WORK/scp" GITHUB_OUTPUT="$WORK/gh-out" \
     GITHUB_RUN_ID=555 DEPLOY_DIR="$rel" PRODUCTION_SSH_HOST=h PRODUCTION_SSH_USER=u PRODUCTION_SSH_PORT=22602 \
-    PRODUCTION_SSH_PRIVATE_KEY="-----BEGIN KEY-----
-x
------END KEY-----" PRODUCTION_DEPLOY_ROOT=/srv/pom "$@" bash "$DEPLOY/ci-ssh-production-deploy.sh"
+    PRODUCTION_SSH_PRIVATE_KEY="$(cat "$WORK/testkey")" PRODUCTION_DEPLOY_ROOT=/srv/pom "$@" bash "$DEPLOY/ci-ssh-production-deploy.sh"
 }
 make_release "$WORK/rel-ssh"
 expect_ok "ci-ssh: automatic deploy" cissh "$WORK/rel-ssh" DEPLOY_MODE=automatic DEPLOY_ORDER_AT=2026-12-13T12:00:00Z
-grep -q "DEPLOY_MODE='automatic'" "$WORK/ssh.log" && grep -q "DEPLOY_ORDER_AT='2026-12-13T12:00:00Z'" "$WORK/ssh.log" \
-  && ! grep -q "RECREATE_CAPTURE" "$WORK/ssh.log" \
-  && pass "ci-ssh: mode and order time reach the host; no capture switch" || fail_test "ci-ssh: host command $(cat "$WORK/ssh.log")"
+grep -q "DEPLOY_MODE='automatic'" "$WORK/scp/run-deploy.sh" && grep -q "DEPLOY_ORDER_AT='2026-12-13T12:00:00Z'" "$WORK/scp/run-deploy.sh" \
+  && ! grep -q "RECREATE_CAPTURE" "$WORK/scp/run-deploy.sh" \
+  && pass "ci-ssh: mode and order time reach the host wrapper; no capture switch" || fail_test "ci-ssh: wrapper $(cat "$WORK/scp/run-deploy.sh" 2>/dev/null)"
+grep -q "rm -rf" "$WORK/ssh.log" && pass "ci-ssh: success removes the staging directory" || fail_test "ci-ssh: success leaves staging"
 grep -qx "result=deployed" "$WORK/gh-out" && pass "ci-ssh: reports deployed" || fail_test "ci-ssh: no deployed result"
+grep -q "ssh-add -" "$DEPLOY/ci-ssh-production-deploy.sh" && ! grep -q "KEY_FILE" "$DEPLOY/ci-ssh-production-deploy.sh" \
+  && pass "ci-ssh: key goes through an ephemeral agent, not a temp file" || fail_test "ci-ssh: key still written to a temp file"
+grep -q "ServerAliveInterval=15" "$DEPLOY/ci-ssh-production-deploy.sh" \
+  && pass "ci-ssh: keepalives on every connection" || fail_test "ci-ssh: no keepalive"
 expect_ok "ci-ssh: host skip (75) ends green" cissh "$WORK/rel-ssh" DEPLOY_MODE=automatic DEPLOY_ORDER_AT=2026-12-13T12:00:00Z FAKE_SSH_RC=75
 grep -qx "result=skipped" "$WORK/gh-out" && pass "ci-ssh: host skip reported as skipped" || fail_test "ci-ssh: skip not reported"
 expect_fail "ci-ssh: host failure fails the job" cissh "$WORK/rel-ssh" DEPLOY_MODE=manual FAKE_SSH_RC=1
+grep -q "rm -rf" "$WORK/ssh.log" && fail_test "ci-ssh: failure removed the staging directory" || pass "ci-ssh: failure keeps staging for diagnosis"
+expect_ok "ci-ssh: a lost connection is recovered from the remote result file" cissh "$WORK/rel-ssh" DEPLOY_MODE=manual FAKE_SSH_RC=255 FAKE_SSH_FINISHED_RC=0 FAKE_REMOTE_EXIT=0
+grep -qx "result=deployed" "$WORK/gh-out" && pass "ci-ssh: recovered connection reports deployed" || fail_test "ci-ssh: recovered connection result missing"
+expect_fail "ci-ssh: a lost connection without a result fails without cleanup" cissh "$WORK/rel-ssh" DEPLOY_MODE=manual FAKE_SSH_RC=255 FAKE_SSH_FINISHED_RC=1 DEPLOY_RECONNECT_TIMEOUT_SEC=1 DEPLOY_RECONNECT_POLL_SEC=1
 expect_fail "ci-ssh: automatic without order time refused" cissh "$WORK/rel-ssh" DEPLOY_MODE=automatic
 expect_ok "ci-ssh: a leftover RECREATE_CAPTURE from an old workflow is ignored" cissh "$WORK/rel-ssh" DEPLOY_MODE=automatic DEPLOY_ORDER_AT=2026-12-13T12:00:00Z RECREATE_CAPTURE=0
-! grep -q "RECREATE_CAPTURE" "$WORK/ssh.log" && pass "ci-ssh: RECREATE_CAPTURE never reaches the host" || fail_test "ci-ssh: RECREATE_CAPTURE passed on"
-for f in capture-release-lib.sh supervisor-status.py verify-release-components.py; do
+! grep -q "RECREATE_CAPTURE" "$WORK/scp/run-deploy.sh" && pass "ci-ssh: RECREATE_CAPTURE never reaches the host" || fail_test "ci-ssh: RECREATE_CAPTURE passed on"
+for f in capture-release-lib.sh supervisor-status.py verify-release-components.py coolify-compose-sync.sh coolify-domain-sync.sh release-compose-patch.py; do
   grep -qx "  $f" "$DEPLOY/ci-ssh-production-deploy.sh" && pass "ci-ssh: ships $f to the host" || fail_test "ci-ssh: $f not shipped"
 done
 expect_fail "ci-ssh: injected order time refused" cissh "$WORK/rel-ssh" DEPLOY_MODE=automatic "DEPLOY_ORDER_AT=2026-12-13T12:00:00Z' ; id ; '"
@@ -1164,7 +1212,7 @@ if any(os.environ["FAKE_TOKEN_MARKER"] in a for a in args):
     log.write("coolify-curl TOKEN IN ARGV\n"); sys.exit(2)
 cfg = sys.stdin.read() if "--config" in args else ""
 authed = os.environ["FAKE_TOKEN_MARKER"] in cfg
-out = args[args.index("-o") + 1]
+out = args[args.index("-o") + 1] if "-o" in args else None
 method = args[args.index("-X") + 1] if "-X" in args else "GET"
 url = args[-1]
 mode = os.environ.get("FAKE_COOLIFY_MODE", "ok")
@@ -1172,28 +1220,74 @@ state_path = os.environ["FAKE_COOLIFY_STATE"]
 state = json.load(open(state_path)) if os.path.exists(state_path) else {}
 log.write(f"coolify-curl {method} {url}\n")
 def reply(code, body):
-    open(out, "w").write(json.dumps(body)); sys.stdout.write(str(code)); sys.exit(0)
+    payload = json.dumps(body)
+    if out == "/dev/null":
+        sys.stdout.write(str(code))
+    elif out:
+        open(out, "w").write(payload)
+        sys.stdout.write(str(code))
+    else:
+        sys.stdout.write(payload + "\n" + str(code))
+    sys.exit(0)
+DEFAULT_RAW = """x-pom-backend: &pom_backend
+  image: '${POM_BACKEND_IMAGE:?x}'
+  build:
+    context: .
+services:
+    api:
+        <<: *pom_backend
+    admin:
+        build:
+            context: .
+        image: 'pom-market-admin:prod'
+    user:
+        build:
+            context: .
+        image: 'pom-market-user:prod'
+"""
+DEFAULT_DOMAINS = json.dumps({
+    "api": {"domain": "https://pommarket-api.pomvix.com"},
+    "admin": {"domain": "https://pommarket-admin.pomvix.com"},
+    "user": {"domain": "https://pommarket.pomvix.com"},
+})
 if not authed or mode == "unauthorized":
     reply(401, {"message": "Unauthenticated."})
-if not url.endswith("/api/v1/applications/testapp/envs") and not url.endswith("/api/v1/applications/testapp/envs/bulk"):
-    reply(404, {"message": "not found"})
-if method == "GET":
-    rows = [{"key": k, "value": v, "is_preview": False} for k, v in state.items()]
-    rows.append({"key": "POM_BACKEND_IMAGE", "value": "preview-only:x", "is_preview": True})
-    if mode == "stale_duplicate":
-        rows.append({"key": "POM_BACKEND_IMAGE", "value": "ghcr.io/x/pom-market-backend:0000000000aa", "is_preview": False})
-    reply(200, rows)
-if method == "PATCH":
-    if mode == "patch_fail":
-        reply(500, {"message": "boom"})
-    body = json.load(open(args[args.index("--data-binary") + 1][1:]))
-    if mode != "patch_noop":
-        for r in body["data"]:
-            state[r["key"]] = r["value"]
+if url.endswith("/api/v1/applications/testapp/envs") or url.endswith("/api/v1/applications/testapp/envs/bulk"):
+    if method == "GET":
+        rows = [{"key": k, "value": v, "is_preview": False} for k, v in state.items() if not k.startswith("__")]
+        rows.append({"key": "POM_BACKEND_IMAGE", "value": "preview-only:x", "is_preview": True})
+        if mode == "stale_duplicate":
+            rows.append({"key": "POM_BACKEND_IMAGE", "value": "ghcr.io/x/pom-market-backend:0000000000aa", "is_preview": False})
+        reply(200, rows)
+    if method == "PATCH":
+        if mode == "patch_fail":
+            reply(500, {"message": "boom"})
+        body = json.load(open(args[args.index("--data-binary") + 1][1:]))
+        if mode != "patch_noop":
+            for r in body["data"]:
+                state[r["key"]] = r["value"]
+            json.dump(state, open(state_path, "w"))
+        reply(201, {"message": "Environment variables updated."})
+    reply(405, {})
+if url.endswith("/api/v1/applications/testapp"):
+    if method == "GET":
+        reply(200, {
+            "uuid": "testapp",
+            "docker_compose_raw": state.get("__app_raw__", DEFAULT_RAW),
+            "docker_compose_domains": state.get("__app_domains__", DEFAULT_DOMAINS),
+        })
+    if method == "PATCH":
+        body = json.load(open(args[args.index("--data-binary") + 1][1:]))
+        if "docker_compose_raw" in body:
+            state["__app_raw__"] = body["docker_compose_raw"]
+        if "docker_compose_domains" in body:
+            state["__app_domains__"] = body["docker_compose_domains"]
         json.dump(state, open(state_path, "w"))
-    reply(201, {"message": "Environment variables updated."})
-reply(405, {})
+        reply(200, {"message": "Application updated."})
+    reply(405, {})
+reply(404, {"message": "not found"})
 FAKE
+
 chmod +x "$FAKEBIN/fake-coolify-curl"
 mkdir -p "$WORK/coolify-home/.config/pommarket"
 printf '%s\n' "$TOKEN_MARKER" >"$WORK/coolify-home/.config/pommarket/coolify-api-token"
@@ -1231,6 +1325,33 @@ d="$WORK/cut-coolify"
 if [[ "$(cut_rc coolify)" == 0 ]]; then pass "cutover: Coolify compose path succeeds"; else fail_test "cutover: Coolify path failed"; show_out coolify; fi
 if compgen -G "$d/snap/*/coolify-compose/.env" >/dev/null; then fail_test "cutover: Coolify env copy left in the snapshot"; else pass "cutover: Coolify env copy removed from the snapshot"; fi
 compgen -G "$d/snap/*/coolify-compose/docker-compose.yaml" >/dev/null && pass "cutover: Coolify compose copy kept for audit" || fail_test "cutover: Coolify compose copy missing"
+grep -Rqs "POM_ADMIN_IMAGE" "$d/snap/"*/coolify-compose/docker-compose.release.yaml \
+  && ! grep -Rqs "pom-market-admin:prod" "$d/snap/"*/coolify-compose/docker-compose.release.yaml \
+  && pass "cutover: frontend compose uses the release CI image, not the mutable :prod tag" \
+  || fail_test "cutover: frontend compose still mutable"
+grep -q 'artisan tinker' "$DEPLOY/coolify-compose-sync.sh" \
+  && ! grep -q -- '-X PATCH' "$DEPLOY/coolify-compose-sync.sh" \
+  && pass "coolify-compose-sync: stored raw is updated through the application model (API cannot), with read-back" \
+  || fail_test "coolify-compose-sync: raw update mechanism missing"
+! grep -Rqs "^ *build:" "$d/snap/"*/coolify-compose/docker-compose.release.yaml \
+  && pass "cutover: build blocks removed from the compose the cutover runs" \
+  || fail_test "cutover: build blocks remain in the cutover compose"
+run_coolify coolify-domain "$WORK/coolify-home" "$WORK/env-ok" POM_MARKET_DOMAIN=market.pomvix.com
+d="$WORK/cut-coolify-domain"
+if [[ "$(cut_rc coolify-domain)" == 0 ]]; then pass "cutover: Coolify domain path succeeds"; else fail_test "cutover: Coolify domain path failed"; show_out coolify-domain; fi
+python3 - "$WORK/coolify-state-coolify-domain.json" <<'PY' && pass "cutover: market domain added to the Coolify user service" || fail_test "cutover: market domain missing in Coolify state"
+import json,sys
+state=json.load(open(sys.argv[1]))
+d=state.get("__app_domains__")
+if isinstance(d,str):
+    d=json.loads(d)
+if isinstance(d,list):
+    d={item["name"]:item for item in d if isinstance(item,dict) and item.get("name")}
+assert "https://market.pomvix.com" in d["user"]["domain"].split(",")
+PY
+grep -Rqs "market.pomvix.com" "$d/snap/"*/coolify-compose/docker-compose.release.yaml \
+  && pass "cutover: the running user container gets the market Traefik router" \
+  || fail_test "cutover: market Traefik labels missing"
 run_coolify coolify-noenv "$WORK/coolify-home" "$WORK/env-no-token"
 assert_untouched coolify-noenv "Coolify env missing CAPTURE_SUPERVISOR_TOKEN"
 if compgen -G "$WORK/cut-coolify-noenv/snap/*/coolify-compose/.env" >/dev/null; then fail_test "cutover: Coolify env copy left after failed preflight"; else pass "cutover: Coolify env copy removed after failed preflight"; fi

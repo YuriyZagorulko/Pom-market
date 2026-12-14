@@ -132,6 +132,10 @@ A rollback is the only way back to an older image, and it is an explicit manual 
 
 `ci-ssh-production-deploy.sh` copies the release files and the deploy scripts to the host and runs, under the deploy flock, `production-deploy-entry.sh` → `verify-deployment-handoff.sh` → `sync-production-deploy-root.sh` → `production-remote-cutover.sh`.
 
+### Deploy transport and recovery
+
+The SSH private key lives only in an ephemeral `ssh-agent` loaded from stdin (never a temp file). Every connection uses keepalives (`ServerAliveInterval=15`, `ServerAliveCountMax=8`, `TCPKeepAlive`). The host cutover runs under a small wrapper that writes `exit_code` and `finished`; if the CI connection is reset, the wrapper keeps running and the job reconnects and waits for that result instead of failing on one TCP connection. The remote staging directory is removed only after a confirmed success or skip; a failure keeps it for diagnosis. Image pulls run under a per-attempt `timeout` with bounded retries (`POM_PULL_ATTEMPTS`, default 4) after a registry DNS/TLS probe, so a stalled registry connection fails the preflight safely instead of hanging the deploy.
+
 ### Controls the host cannot change
 
 `$HOME/.config/pommarket/production-cutover.env` may set host defaults (`COOLIFY_APP_UUID`, `COMPOSE_PROJECT_NAME`, health URLs, …). It can **not** set `SKIP_BACKUP`, `SKIP_MIGRATE`, `DEPLOY_MODE` or `DEPLOY_ORDER_AT`: a value there is ignored with a `WARN` line. It also cannot replace the release paths the caller passed (`BACKEND_IMAGE_ENV`, `POM_DEPLOY_ROOT`, `EXPECTED_GIT_SHA_FULL`, `RELEASE_MANIFEST`). `RECREATE_CAPTURE` no longer exists; a leftover value anywhere is ignored with a warning.
@@ -139,14 +143,16 @@ A rollback is the only way back to an older image, and it is an explicit manual 
 ### Preflight: nothing running changes until all of it passes
 
 1. Release identity: full SHA, published registry repository and manifest digest, config digest ≠ manifest digest, alias = config digest, backend tag = `<sha12>`, admin and user references `repo:<sha12>` with their digests, no mutable tag (`latest`, `prod`, …); the manifest (v2, all components) matches the env file; deploy root `HEAD` = release SHA.
-2. Coolify compose: when `COOLIFY_APP_UUID` is set, its `docker-compose.yaml` and `.env` are copied into the snapshot (read-only for Coolify), and `coolify-env-sync.sh check` proves the Coolify API answers for that application with the host's token (§6). When `COOLIFY_APP_UUID` is not set but the target compose project carries the `coolify.managed=true` label, the deploy is refused. Admin and user in that compose must name the release image or the legacy `pom-market-<app>:prod`; anything else is refused.
+2. Coolify compose: when `COOLIFY_APP_UUID` is set, its `docker-compose.yaml` and `.env` are copied into the snapshot (read-only for Coolify), and `coolify-env-sync.sh check` plus `coolify-compose-sync.sh check` prove the Coolify API answers for that application with the host's token (§6). When `COOLIFY_APP_UUID` is not set but the target compose project carries the `coolify.managed=true` label, the deploy is refused. The copied compose is patched before use: `build:` blocks are removed, admin/user images become `${POM_ADMIN_IMAGE}`/`${POM_USER_IMAGE}`, and `pull_policy: never` is added; a legacy `pom-market-<app>:prod` is still accepted and tagged for an old file. Any other image is refused.
 3. Required environment, names only (`check-production-env.sh` with `production-required-env.list`), in the env file the backend containers are created from. See §5.
 4. Compose model: `docker compose config` with the release's `POM_*` exported (no file written) must contain migrate, api, worker, historical-replay-worker, each with exactly `POM_BACKEND_IMAGE`.
 5. PostgreSQL: container found, `pg_isready`, database size known and the snapshot disk has at least that much free space.
-6. Images: pull the backend, admin and user images by `repo@<manifest digest>`, tag them, and prove each config digest and revision label equals the release.
+6. Images: probe the registry (DNS + `https://<registry>/v2/`), then pull the backend, admin and user images by `repo@<manifest digest>` with a per-attempt timeout and bounded retries, tag them, and prove each config digest and revision label equals the release.
 7. Capture (`capture-release-lib.sh`): capture compose resolves to the release image; `capture-v2-preflight.sh` (HDD, budget, store directory); the supervisor unit's `ExecStart` is the expected host path; the release supervisor binary is copied out of the release image into the snapshot, its sha256 equals the manifest and `ldd` finds every library; the running supervisor answers `/health` and `/status` with capture desired `running`.
 
 A failure here prints `FAILED in phase preflight; no running service was changed, the current release keeps running`, writes `status: failed`, and leaves every env file untouched.
+
+After verification, `coolify-domain-sync.sh` adds `POM_MARKET_DOMAIN` (production: `market.pomvix.com`) to the user service domains; a failure there is `degraded` — the release is already running and verified — never a rollback. The cutover runs a **patched copy** of the Coolify application compose (every `build:` removed, admin/user `${POM_ADMIN_IMAGE}`/`${POM_USER_IMAGE}`, `pull_policy: never`). The Coolify API does **not** accept `docker_compose_raw` (its PATCH allow-list covers domains and settings only), so the stored compose is not written by the deploy: Coolify auto-deploy stays off, and the stored raw is updated after verification through the application model (`coolify-compose-sync.sh apply`, tinker with backup and read-back) or the owner UI. That keeps a later manual Coolify Deploy from rebuilding or starting an older frontend.
 
 ### Apply
 

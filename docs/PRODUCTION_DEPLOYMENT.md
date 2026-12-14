@@ -71,6 +71,8 @@ flowchart TB
 | Admin | `https://pommarket-admin.pomvix.com` | Example; set `ADMIN_ORIGIN` to your chosen host |
 | Public API | `https://pommarket-api.pomvix.com` | Optional; `PUBLIC_API_ORIGIN` for CORS |
 
+`market.pomvix.com` is an additional hostname for the user app (the same service as `pommarket.pomvix.com`). The deploy keeps it in the Coolify user domains (`POM_MARKET_DOMAIN`) so Traefik has a router and a certificate; without that entry Cloudflare returns 526 (origin default certificate). `pommarket.pomvix.com` remains the primary.
+
 If Admin or API hostnames are not final, define them in Coolify before first login and update `.env` — API validates origins in production.
 
 Internal API URL for Next.js: **`http://api:4321`** (`API_INTERNAL_URL`), never the public API hostname.

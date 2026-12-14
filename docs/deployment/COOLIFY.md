@@ -67,6 +67,8 @@ Optional host overrides (Coolify env UI): `CLOB_CAPTURE_HOST_DATA`, `CLOB_CAPTUR
 
 **Coolify gate (read before deploy):** backend services in `docker-compose.prod.yml` (migrate, api, worker, historical-replay-worker) have **no `build:`** and `pull_policy: never`, so Coolify cannot build or pull a backend image; admin and user are CI images with no `build:` either. Production services are recreated only by the GitHub Actions cutover ([RELEASE_AND_DEPLOY.md](RELEASE_AND_DEPLOY.md)); do not use Coolify Deploy/Redeploy or Git auto-deploy for them.
 
+The cutover runs a **patched copy** of the application compose (every `build:` removed, admin/user `${POM_ADMIN_IMAGE}`/`${POM_USER_IMAGE}`, `pull_policy: never`); `coolify-env-sync.sh` writes the release env keys after verification. The Coolify API does not accept `docker_compose_raw` (PATCH allow-list: domains and settings), so the stored raw is **not** PATCHed: keep Coolify auto-deploy off and update the stored raw after verification through the application model (`coolify-compose-sync.sh apply`, tinker, backup + read-back) or the owner UI. `coolify-domain-sync.sh` adds `POM_MARKET_DOMAIN` (production `market.pomvix.com`) to the user domains.
+
 | Setting | Action |
 |---------|--------|
 | Docker Registry | Add your registry (read credentials on VPS). |
