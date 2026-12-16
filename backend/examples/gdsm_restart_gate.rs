@@ -61,7 +61,9 @@ async fn main() {
     let app_url = env::var("APP_DATABASE_URL").expect("APP_DATABASE_URL");
     refuse_unless_isolated(&migration_url);
     refuse_unless_isolated(&app_url);
-    migrate(&migration_url).await.expect("migrate disposable database");
+    migrate(&migration_url)
+        .await
+        .expect("migrate disposable database");
     let migration = connect(&migration_url).await.unwrap();
     let app = connect(&app_url).await.unwrap();
     let current: String = sqlx::query_scalar("SELECT current_database()")
@@ -78,7 +80,10 @@ async fn main() {
         }
         "dump" => {
             let id = strategy_id(&migration).await;
-            println!("{}", serde_json::to_string(&dump(&migration, id).await).unwrap());
+            println!(
+                "{}",
+                serde_json::to_string(&dump(&migration, id).await).unwrap()
+            );
         }
         "clear-mid" => {
             let id = strategy_id(&migration).await;
@@ -317,7 +322,10 @@ async fn dump(migration: &sqlx::PgPool, id: Uuid) -> Dump {
         strategy_id: id,
         status,
         decision: inv.last_residual.as_ref().map(|e| e.decision.clone()),
-        reason: inv.last_residual.as_ref().map(|e| e.rejection_reason.clone()),
+        reason: inv
+            .last_residual
+            .as_ref()
+            .map(|e| e.rejection_reason.clone()),
         pair_cost: inv
             .last_residual
             .as_ref()

@@ -616,7 +616,11 @@ mod tests {
         i.no_target_since = Some(i.now - settings().confirm_secs);
         let out = run(&i);
         assert_eq!(out.outcome, ReplacementOutcome::CancelForSafety);
-        assert!(out.reason.contains("outside the passive band"), "{}", out.reason);
+        assert!(
+            out.reason.contains("outside the passive band"),
+            "{}",
+            out.reason
+        );
     }
 
     #[test]
@@ -634,7 +638,11 @@ mod tests {
             let mut i = base(Some("0.40"));
             i.tick = d(tick);
             let out = run(&i);
-            assert_eq!(out.outcome, ReplacementOutcome::CancelForSafety, "tick {tick}");
+            assert_eq!(
+                out.outcome,
+                ReplacementOutcome::CancelForSafety,
+                "tick {tick}"
+            );
             assert!(out.reason.contains("tick metadata"), "{}", out.reason);
         }
     }

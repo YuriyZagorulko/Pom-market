@@ -26,14 +26,24 @@ fn body(closed: bool, accepting: bool, yes_winner: bool, no_winner: bool) -> ser
 #[test]
 fn resolved_yes_market_is_closed_with_the_yes_winner() {
     let v = classify_clob_market(CID, &body(true, false, true, false));
-    assert_eq!(v, MarketClosure::Closed { winner: Some(Leg::Yes) });
+    assert_eq!(
+        v,
+        MarketClosure::Closed {
+            winner: Some(Leg::Yes)
+        }
+    );
     assert_eq!(v.label(), "resolved");
 }
 
 #[test]
 fn resolved_no_market_is_closed_with_the_no_winner() {
     let v = classify_clob_market(CID, &body(true, false, false, true));
-    assert_eq!(v, MarketClosure::Closed { winner: Some(Leg::No) });
+    assert_eq!(
+        v,
+        MarketClosure::Closed {
+            winner: Some(Leg::No)
+        }
+    );
 }
 
 #[test]

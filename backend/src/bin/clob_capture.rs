@@ -76,10 +76,7 @@ async fn main() -> anyhow::Result<()> {
     run_capture_v2(cache, cfg).await
 }
 
-async fn run_capture_v2(
-    cache: PathBuf,
-    cfg: pommarket::config::Config,
-) -> anyhow::Result<()> {
+async fn run_capture_v2(cache: PathBuf, cfg: pommarket::config::Config) -> anyhow::Result<()> {
     let explicit: Vec<String> = std::env::var("CAPTURE_V2_TOKENS")
         .unwrap_or_default()
         .split(',')
@@ -107,20 +104,21 @@ async fn run_capture_v2(
         );
         None
     };
-    let url = std::env::var("CAPTURE_V2_WS_URL").unwrap_or_else(|_| {
-        "wss://ws-subscriptions-clob.polymarket.com/ws/market".into()
-    });
+    let url = std::env::var("CAPTURE_V2_WS_URL")
+        .unwrap_or_else(|_| "wss://ws-subscriptions-clob.polymarket.com/ws/market".into());
     let halt = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let halt_signal = Arc::clone(&halt);
     tokio::spawn(async move {
-        let mut terminate = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(signal) => signal,
-            Err(_) => return,
-        };
-        let mut interrupt = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
-            Ok(signal) => signal,
-            Err(_) => return,
-        };
+        let mut terminate =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(signal) => signal,
+                Err(_) => return,
+            };
+        let mut interrupt =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
+                Ok(signal) => signal,
+                Err(_) => return,
+            };
         tokio::select! {
             _ = terminate.recv() => {}
             _ = interrupt.recv() => {}
@@ -253,9 +251,10 @@ async fn run_capture_v2(
 }
 
 async fn load_v2_tokens(db: &Arc<ResilientDbPool>) -> TokenLoad {
-    match with_worker_pool(db, |pool| async move {
-        Ok(load_capture_v2_tokens(&pool).await)
-    })
+    match with_worker_pool(
+        db,
+        |pool| async move { Ok(load_capture_v2_tokens(&pool).await) },
+    )
     .await
     {
         Ok(load) => load,
@@ -296,7 +295,9 @@ async fn write_session_start(db: &Arc<ResilientDbPool>, tokens: usize) -> anyhow
         let mut tx = begin_as(&pool, None, "worker").await?;
         let previous = health(&mut tx).await.ok();
         let row = session_start_health(tokens, previous.as_ref(), Utc::now());
-        write_health(&mut tx, &row).await.map_err(anyhow::Error::msg)?;
+        write_health(&mut tx, &row)
+            .await
+            .map_err(anyhow::Error::msg)?;
         tx.commit().await?;
         Ok(())
     })
@@ -321,7 +322,9 @@ async fn mirror_v2_health(
             let mut tx = begin_as(&pool, None, "worker").await?;
             let previous = health(&mut tx).await.ok();
             let row = health_from_v2_status(&status, tokens, previous.as_ref(), Utc::now());
-            write_health(&mut tx, &row).await.map_err(anyhow::Error::msg)?;
+            write_health(&mut tx, &row)
+                .await
+                .map_err(anyhow::Error::msg)?;
             tx.commit().await?;
             Ok(())
         }

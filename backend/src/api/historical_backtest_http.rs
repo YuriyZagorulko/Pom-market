@@ -11,8 +11,8 @@ use std::str::FromStr;
 
 use crate::gdsm::{paper_10k, QuoteMode, SimMode};
 use crate::historical_backtest::{
-    idempotency_key, preflight, refresh_catalog, run_gdsm_v2, synthetic_spec, v2_dataset_id, v2_root,
-    write_synthetic_v2_tape, Catalog, Coverage, MarketSpec, RunSpec, STRATEGY_VERSION,
+    idempotency_key, preflight, refresh_catalog, run_gdsm_v2, synthetic_spec, v2_dataset_id,
+    v2_root, write_synthetic_v2_tape, Catalog, Coverage, MarketSpec, RunSpec, STRATEGY_VERSION,
 };
 
 use super::{bad, require_user, ApiError, AppState};
@@ -45,13 +45,12 @@ async fn catalog(
             ))
         }
     };
-    let catalog = if query.refresh.unwrap_or(false)
-        || !dir.join("v2").join("catalog.jsonl").is_file()
-    {
-        refresh_catalog(&dir).map_err(bad)?
-    } else {
-        crate::historical_backtest::load_catalog(&dir)
-    };
+    let catalog =
+        if query.refresh.unwrap_or(false) || !dir.join("v2").join("catalog.jsonl").is_file() {
+            refresh_catalog(&dir).map_err(bad)?
+        } else {
+            crate::historical_backtest::load_catalog(&dir)
+        };
     Ok(Json(
         json!({ "indexed": catalog.indexed, "generated_at_ms": catalog.generated_at_ms, "markets": catalog.markets, "segments": catalog.segments.len() }),
     ))
@@ -133,11 +132,10 @@ async fn run(
     let spec = run_spec(&body, markets)?;
     let (from_ms, to_ms) = (body.from_ms, body.to_ms);
     let id_root = root.clone();
-    let dataset_id =
-        tokio::task::spawn_blocking(move || v2_dataset_id(&id_root, from_ms, to_ms))
-            .await
-            .map_err(|err| bad(err.to_string()))?
-            .map_err(bad)?;
+    let dataset_id = tokio::task::spawn_blocking(move || v2_dataset_id(&id_root, from_ms, to_ms))
+        .await
+        .map_err(|err| bad(err.to_string()))?
+        .map_err(bad)?;
     let shas = vec![dataset_id];
     let key = idempotency_key(&spec, &shas);
     if let Ok(Some(existing)) =
@@ -150,12 +148,11 @@ async fn run(
         }
     }
     let run_spec_owned = spec.clone();
-    let replay = tokio::task::spawn_blocking(move || {
-        run_gdsm_v2(&root, &run_spec_owned, from_ms, to_ms)
-    })
-    .await
-    .map_err(|err| bad(err.to_string()))?
-    .map_err(bad)?;
+    let replay =
+        tokio::task::spawn_blocking(move || run_gdsm_v2(&root, &run_spec_owned, from_ms, to_ms))
+            .await
+            .map_err(|err| bad(err.to_string()))?
+            .map_err(bad)?;
     let report = serde_json::to_value(&replay.output.report).unwrap_or(json!({}));
     let persisted = persist(&state, user.id, &key, &body, &shas, &report).await;
     Ok(Json(

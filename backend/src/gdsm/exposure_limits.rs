@@ -54,8 +54,14 @@ impl ExposureLimitPercentages {
 
     fn entries(&self) -> [(&'static str, Decimal); 4] {
         [
-            ("max_unpaired_per_market_pct", self.max_unpaired_per_market_pct),
-            ("max_event_group_unpaired_pct", self.max_event_group_unpaired_pct),
+            (
+                "max_unpaired_per_market_pct",
+                self.max_unpaired_per_market_pct,
+            ),
+            (
+                "max_event_group_unpaired_pct",
+                self.max_event_group_unpaired_pct,
+            ),
             ("shared_event_exposure_pct", self.shared_event_exposure_pct),
             ("max_unpaired_total_pct", self.max_unpaired_total_pct),
         ]
@@ -121,7 +127,9 @@ pub fn resolved_for(
     cfg: &GdsmConfig,
     bankroll: Decimal,
 ) -> Option<Result<ResolvedExposureLimits, String>> {
-    cfg.exposure_limits_pct.as_ref().map(|p| resolve(p, bankroll))
+    cfg.exposure_limits_pct
+        .as_ref()
+        .map(|p| resolve(p, bankroll))
 }
 
 fn write(cfg: &mut GdsmConfig, r: &ResolvedExposureLimits) {

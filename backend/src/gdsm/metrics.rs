@@ -61,7 +61,13 @@ pub fn marked_equity(state: &EngineState) -> (Option<Decimal>, Option<Decimal>) 
 
 impl EquityCurve {
     /// Record one sample. Call only after the marks were refreshed for `now`.
-    pub fn sample(&mut self, state_mid: Option<Decimal>, state_bid: Option<Decimal>, bankroll: Decimal, now: i64) {
+    pub fn sample(
+        &mut self,
+        state_mid: Option<Decimal>,
+        state_bid: Option<Decimal>,
+        bankroll: Decimal,
+        now: i64,
+    ) {
         if state_mid.is_none() && state_bid.is_none() {
             self.skipped_unmarked += 1;
             return;
@@ -278,7 +284,10 @@ pub fn age_bucket(secs: i64) -> &'static str {
     }
 }
 
-fn counts(labels: &[&'static str], items: impl Iterator<Item = &'static str>) -> Vec<(String, u64)> {
+fn counts(
+    labels: &[&'static str],
+    items: impl Iterator<Item = &'static str>,
+) -> Vec<(String, u64)> {
     let mut out: Vec<(String, u64)> = labels.iter().map(|l| (l.to_string(), 0)).collect();
     for item in items {
         if let Some(slot) = out.iter_mut().find(|(l, _)| l == item) {
@@ -298,16 +307,29 @@ pub fn compute(state: &EngineState, cfg: &GdsmConfig, now: i64) -> StrategyMetri
     m.data_quality.book_states = state.stats.book_states.clone();
 
     // ---- execution ----
-    let buys: Vec<_> = state.orders.iter().filter(|o| o.side == OrderSide::Buy).collect();
+    let buys: Vec<_> = state
+        .orders
+        .iter()
+        .filter(|o| o.side == OrderSide::Buy)
+        .collect();
     let e = &mut m.execution;
     e.buy_orders_new = buys.len() as u64;
-    e.replaced = buys.iter().filter(|o| o.replaces_order_id.is_some()).count() as u64;
+    e.replaced = buys
+        .iter()
+        .filter(|o| o.replaces_order_id.is_some())
+        .count() as u64;
     e.cancelled = buys
         .iter()
         .filter(|o| matches!(o.status, OrderStatus::Cancelled | OrderStatus::Expired))
         .count() as u64;
-    e.filled = buys.iter().filter(|o| o.status == OrderStatus::Filled).count() as u64;
-    e.partial_now = buys.iter().filter(|o| o.live() && o.filled_shares > dust).count() as u64;
+    e.filled = buys
+        .iter()
+        .filter(|o| o.status == OrderStatus::Filled)
+        .count() as u64;
+    e.partial_now = buys
+        .iter()
+        .filter(|o| o.live() && o.filled_shares > dust)
+        .count() as u64;
     e.resting_now = buys.iter().filter(|o| o.live()).count() as u64;
     let finished: Vec<_> = buys
         .iter()
@@ -323,7 +345,11 @@ pub fn compute(state: &EngineState, cfg: &GdsmConfig, now: i64) -> StrategyMetri
         e.fill_rate = Some(Decimal::from(any_fill as u64) / Decimal::from(finished.len() as u64));
     }
     e.median_lifetime_secs = median(state.stats.order_lifetimes_secs.clone());
-    e.max_resting_age_secs = buys.iter().filter(|o| o.live()).map(|o| now - o.placed_ts).max();
+    e.max_resting_age_secs = buys
+        .iter()
+        .filter(|o| o.live())
+        .map(|o| now - o.placed_ts)
+        .max();
     let limits: std::collections::BTreeMap<&str, (Decimal, OrderSide)> = state
         .orders
         .iter()
@@ -383,7 +409,10 @@ pub fn compute(state: &EngineState, cfg: &GdsmConfig, now: i64) -> StrategyMetri
     if p.merged_shares > dust {
         p.avg_pair_cost = Some(total_cost / p.merged_shares);
     }
-    p.cost_buckets = counts(&["<0.90", "0.90-0.95", "0.95-0.98", "0.98-1.00", ">=1.00"], pair_costs.into_iter());
+    p.cost_buckets = counts(
+        &["<0.90", "0.90-0.95", "0.95-0.98", "0.98-1.00", ">=1.00"],
+        pair_costs.into_iter(),
+    );
     p.median_completion_secs = median(state.stats.pair_complete_secs.clone());
     for inv in state.markets.values() {
         p.held_paired_shares += inv.paired();
@@ -417,7 +446,9 @@ pub fn compute(state: &EngineState, cfg: &GdsmConfig, now: i64) -> StrategyMetri
         }
     }
     let sum_opt = |f: &dyn Fn(&super::positions::UnpairedPosition) -> Option<Decimal>| {
-        report.values().try_fold(zero(), |acc, r| f(r).map(|v| acc + v))
+        report
+            .values()
+            .try_fold(zero(), |acc, r| f(r).map(|v| acc + v))
     };
     u.unrealized_mid = sum_opt(&|r| r.unrealized_mid);
     u.unrealized_executable = sum_opt(&|r| r.unrealized_executable_bid);
@@ -477,7 +508,8 @@ pub fn compute(state: &EngineState, cfg: &GdsmConfig, now: i64) -> StrategyMetri
         .filter(|o| o.leg_role == OrderLegRole::FirstLeg && o.filled_shares > dust)
         .count();
     if first_role == 0 && !state.fills.is_empty() {
-        m.notes.push("no fills attributed to first-leg orders (legacy orders have no role)".into());
+        m.notes
+            .push("no fills attributed to first-leg orders (legacy orders have no role)".into());
     }
     m
 }
@@ -509,14 +541,22 @@ mod tests {
         st.markets.insert("m".into(), inv("m", "100", "0", "50"));
         st.marks.insert(
             "m".into(),
-            MarketMark { mid_value: Some(dec("50")), executable_bid_value: Some(dec("49")), ..Default::default() },
+            MarketMark {
+                mid_value: Some(dec("50")),
+                executable_bid_value: Some(dec("49")),
+                ..Default::default()
+            },
         );
         note_marked_equity(&mut st, 1);
         assert_eq!(st.equity.mid_max_drawdown, zero());
         // Price falls to 0.30 mid: nothing realised, cost-basis equity unchanged.
         st.marks.insert(
             "m".into(),
-            MarketMark { mid_value: Some(dec("30")), executable_bid_value: Some(dec("29")), ..Default::default() },
+            MarketMark {
+                mid_value: Some(dec("30")),
+                executable_bid_value: Some(dec("29")),
+                ..Default::default()
+            },
         );
         note_marked_equity(&mut st, 2);
         assert_eq!(st.capital.realized, zero());
@@ -535,7 +575,13 @@ mod tests {
         st.capital.available = dec("950");
         st.capital.invested = dec("50");
         st.markets.insert("m".into(), inv("m", "100", "0", "50"));
-        st.marks.insert("m".into(), MarketMark { unavailable: true, ..Default::default() });
+        st.marks.insert(
+            "m".into(),
+            MarketMark {
+                unavailable: true,
+                ..Default::default()
+            },
+        );
         note_marked_equity(&mut st, 1);
         assert_eq!(st.equity.samples, 0);
         assert_eq!(st.equity.skipped_unmarked, 1);
@@ -583,7 +629,8 @@ mod tests {
         };
         st.fills.push(fill("f1", FillQuality::ConfirmedThrough));
         st.fills.push(fill("f2", FillQuality::EstimatedQueue));
-        st.fills.push(fill("f3", FillQuality::EstimatedUnknownQueue));
+        st.fills
+            .push(fill("f3", FillQuality::EstimatedUnknownQueue));
         let m = compute(&st, &crate::gdsm::engine::paper_10k(), 2);
         assert_eq!(m.execution.fills_confirmed, 1);
         assert_eq!(m.execution.fills_estimated_queue, 1);

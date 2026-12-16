@@ -36,6 +36,7 @@ fn strict_replay_rejects_gap_tape() {
     let events = vec![ReplayEvent {
         ts_ms: 1000,
         ordinal: 0,
+        event_id: "0".into(),
         segment_sha: "sha".into(),
         row_index: 0,
         condition_id: "c".into(),
@@ -66,6 +67,7 @@ fn book_reset_after_gap_uses_empty_visible_book() {
         ReplayEvent {
             ts_ms: 1,
             ordinal: 0,
+            event_id: "0".into(),
             segment_sha: "a".into(),
             row_index: 0,
             condition_id: "c".into(),
@@ -81,6 +83,7 @@ fn book_reset_after_gap_uses_empty_visible_book() {
         ReplayEvent {
             ts_ms: 2,
             ordinal: 1,
+            event_id: "1".into(),
             segment_sha: "a".into(),
             row_index: 1,
             condition_id: "c".into(),

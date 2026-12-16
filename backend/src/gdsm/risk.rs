@@ -186,7 +186,7 @@ pub async fn positions_risk(
         Value,
         Option<chrono::DateTime<Utc>>,
     )> = sqlx::query_as(
-        "SELECT g.id, g.name, a.id, a.name, a.trading_control_state, g.engine_state, g.deleted_at
+        "SELECT g.id, g.name, a.id, a.name, a.trading_control_state, gdsm_read_engine(g.id, g.engine_state) AS engine_state, g.deleted_at
              FROM gdsm_strategies g JOIN trading_accounts a ON a.id = g.trading_account_id
              WHERE g.user_id = $1 AND ($2::uuid IS NULL OR a.id = $2)
              ORDER BY a.name, g.name",

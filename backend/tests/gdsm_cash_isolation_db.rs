@@ -9,8 +9,9 @@ use pommarket::db::{connect, migrate};
 use pommarket::ensure_login_roles;
 use pommarket::gdsm::fixtures::{book, rich_snap};
 use pommarket::gdsm::{
-    add_market, apply_snaps, create_strategy, remove_market, remove_market_worker, set_status,
-    Aggressor, CreateGdsm, ListedMarket, OrderStatus, Persisted, Print, QuoteMode, SimMode,
+    add_market, apply_snaps, create_strategy, load_engine_order_page, remove_market,
+    remove_market_worker, set_status, Aggressor, CreateGdsm, ListedMarket, OrderStatus, Persisted,
+    Print, QuoteMode, SimMode,
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -20,9 +21,12 @@ use uuid::Uuid;
 
 fn disposable_urls() -> (String, String, String) {
     let port = env::var("DISPOSABLE_PG_PORT").unwrap_or_else(|_| "5541".into());
-    let password = env::var("DISPOSABLE_PG_PASSWORD").unwrap_or_else(|_| "pommarket_dev_password".into());
-    let app_password = env::var("DISPOSABLE_APP_PASSWORD").unwrap_or_else(|_| "app_dev_password".into());
-    let worker_password = env::var("DISPOSABLE_WORKER_PASSWORD").unwrap_or_else(|_| "worker_dev_password".into());
+    let password =
+        env::var("DISPOSABLE_PG_PASSWORD").unwrap_or_else(|_| "pommarket_dev_password".into());
+    let app_password =
+        env::var("DISPOSABLE_APP_PASSWORD").unwrap_or_else(|_| "app_dev_password".into());
+    let worker_password =
+        env::var("DISPOSABLE_WORKER_PASSWORD").unwrap_or_else(|_| "worker_dev_password".into());
     let name = "pommarket_disp";
     let migration = format!("postgres://pommarket:{password}@127.0.0.1:{port}/{name}");
     let app = format!("postgres://pommarket_app:{app_password}@127.0.0.1:{port}/{name}");
@@ -66,7 +70,10 @@ async fn assert_cash(pool: &PgPool, id: Uuid) {
         .filter(|order| order.live())
         .map(|order| order.reserved_usd)
         .sum();
-    assert_eq!(reserved, reserved_orders, "reserved cash does not match live orders");
+    assert_eq!(
+        reserved, reserved_orders,
+        "reserved cash does not match live orders"
+    );
 }
 
 fn market_from(snap: &pommarket::gdsm::MarketSnap) -> ListedMarket {
@@ -103,25 +110,29 @@ fn three_snaps(now: i64) -> Vec<pommarket::gdsm::MarketSnap> {
 }
 
 async fn load_state(pool: &PgPool, id: Uuid) -> Persisted {
-    let loaded: Value = sqlx::query_scalar("SELECT engine_state FROM gdsm_strategies WHERE id = $1")
-        .bind(id)
-        .fetch_one(pool)
-        .await
-        .unwrap();
+    let loaded: Value =
+        sqlx::query_scalar("SELECT engine_state FROM gdsm_strategies WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
     serde_json::from_value(loaded).unwrap()
 }
 
 async fn fill_count(pool: &PgPool, id: Uuid) -> i64 {
-    sqlx::query_scalar(
-        "SELECT count(*) FROM gdsm_journal WHERE strategy_id = $1 AND kind = 'fill'",
-    )
-    .bind(id)
-    .fetch_one(pool)
-    .await
-    .unwrap()
+    sqlx::query_scalar("SELECT count(*) FROM gdsm_journal WHERE strategy_id = $1 AND kind = 'fill'")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
-fn crossing_print(id: &str, order: &pommarket::gdsm::RestingOrder, size: Decimal, ts: i64) -> Print {
+fn crossing_print(
+    id: &str,
+    order: &pommarket::gdsm::RestingOrder,
+    size: Decimal,
+    ts: i64,
+) -> Print {
     Print {
         id: id.into(),
         leg: order.leg,
@@ -155,8 +166,12 @@ async fn seed_user(migration: &PgPool, label: &str) -> (Uuid, Uuid) {
 #[tokio::test]
 async fn cash_identity_holds_across_orders_fills_removal_and_stop() {
     let (migration_url, app_url, worker_url) = disposable_urls();
-    migrate(&migration_url).await.expect("migrate disposable database");
-    migrate(&migration_url).await.expect("second migrate is idempotent");
+    migrate(&migration_url)
+        .await
+        .expect("migrate disposable database");
+    migrate(&migration_url)
+        .await
+        .expect("second migrate is idempotent");
     let migration = connect(&migration_url).await.unwrap();
     let app_password =
         env::var("DISPOSABLE_APP_PASSWORD").unwrap_or_else(|_| "app_dev_password".into());
@@ -228,9 +243,13 @@ async fn cash_identity_holds_across_orders_fills_removal_and_stop() {
     .unwrap();
     let snaps = three_snaps(now);
     for snap in &snaps {
-        add_market(&app, user_a, id_a, market_from(snap)).await.unwrap();
+        add_market(&app, user_a, id_a, market_from(snap))
+            .await
+            .unwrap();
     }
-    add_market(&app, user_b, id_b, market_from(&snaps[0])).await.unwrap();
+    add_market(&app, user_b, id_b, market_from(&snaps[0]))
+        .await
+        .unwrap();
     set_status(&app, user_a, id_a, true).await.unwrap();
     set_status(&app, user_b, id_b, true).await.unwrap();
     assert_cash(&migration, id_a).await;
@@ -244,6 +263,16 @@ async fn cash_identity_holds_across_orders_fills_removal_and_stop() {
         "expected first-leg orders, notes {:?}",
         report.notes
     );
+    let (page_engine, _, total_orders) = load_engine_order_page(&app, user_a, id_a, 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(page_engine.orders.len(), 1);
+    assert!(total_orders >= report.placed.len());
+    let (past_end, _, same_total) = load_engine_order_page(&app, user_a, id_a, total_orders, 1)
+        .await
+        .unwrap();
+    assert!(past_end.orders.is_empty());
+    assert_eq!(same_total, total_orders);
     assert_cash(&migration, id_a).await;
     let again = apply_snaps(&worker, None, "worker", id_a, &snaps, now + 1)
         .await
@@ -391,8 +420,16 @@ async fn cash_identity_holds_across_orders_fills_removal_and_stop() {
         .await
         .expect_err("closed-market auto-remove must refuse live orders");
     assert!(blocked.contains("not safe"), "{blocked}");
-    remove_market(&app, user_a, id_a, "mkt-b").await.unwrap();
-    remove_market(&app, user_a, id_a, "mkt-b").await.unwrap();
+    let api_blocked = remove_market(&app, user_a, id_a, "mkt-b")
+        .await
+        .expect_err("API removal must refuse live orders");
+    assert!(api_blocked.contains("not safe"), "{api_blocked}");
+    let mut empty_market = market_from(&snaps[0]);
+    empty_market.condition_id = "mkt-empty".into();
+    add_market(&app, user_a, id_a, empty_market).await.unwrap();
+    remove_market(&app, user_a, id_a, "mkt-empty")
+        .await
+        .unwrap();
     assert_cash(&migration, id_a).await;
     assert_cash(&migration, id_b).await;
     let persisted = load_state(&migration, id_a).await;
@@ -400,18 +437,18 @@ async fn cash_identity_holds_across_orders_fills_removal_and_stop() {
         .engine
         .orders
         .iter()
-        .filter(|order| order.condition_id == "mkt-b")
-        .all(|order| order.status == OrderStatus::Cancelled || !order.live()));
+        .any(|order| order.condition_id == "mkt-b" && order.live()));
     assert!(persisted
         .engine
         .orders
         .iter()
         .any(|order| order.condition_id != "mkt-b" && order.live()));
-    let b_live: Value = sqlx::query_scalar("SELECT engine_state FROM gdsm_strategies WHERE id = $1")
-        .bind(id_b)
-        .fetch_one(&migration)
-        .await
-        .unwrap();
+    let b_live: Value =
+        sqlx::query_scalar("SELECT engine_state FROM gdsm_strategies WHERE id = $1")
+            .bind(id_b)
+            .fetch_one(&migration)
+            .await
+            .unwrap();
     let strategy_b: Persisted = serde_json::from_value(b_live).unwrap();
     assert!(strategy_b.engine.orders.iter().any(|order| order.live()));
 
@@ -426,10 +463,10 @@ async fn cash_identity_holds_across_orders_fills_removal_and_stop() {
     .await
     .unwrap();
     let failed = remove_market(&app, user_a, id_a, "mkt-c").await;
-    let message = failed.expect_err("short reserved cash was accepted");
+    let message = failed.expect_err("market with live obligations was accepted");
     assert!(
-        message.contains("reserved cash"),
-        "removal failed for a different reason: {message}"
+        message.contains("not safe"),
+        "unexpected removal error: {message}"
     );
     let still: Value = sqlx::query_scalar("SELECT engine_state FROM gdsm_strategies WHERE id = $1")
         .bind(id_a)
@@ -451,11 +488,12 @@ async fn cash_identity_holds_across_orders_fills_removal_and_stop() {
         .await
         .unwrap();
     assert_eq!(stopped, "stopped");
-    let b_after: Value = sqlx::query_scalar("SELECT engine_state FROM gdsm_strategies WHERE id = $1")
-        .bind(id_b)
-        .fetch_one(&migration)
-        .await
-        .unwrap();
+    let b_after: Value =
+        sqlx::query_scalar("SELECT engine_state FROM gdsm_strategies WHERE id = $1")
+            .bind(id_b)
+            .fetch_one(&migration)
+            .await
+            .unwrap();
     let stopped_b: Persisted = serde_json::from_value(b_after).unwrap();
     assert!(stopped_b.engine.orders.iter().all(|order| !order.live()));
     let a_status: String = sqlx::query_scalar("SELECT status FROM gdsm_strategies WHERE id = $1")

@@ -113,7 +113,10 @@ fn s01_sixteen_occupied_slots_leave_room_for_a_new_market() {
     assert_eq!(usage.occupied.len(), 16);
     assert_eq!(usage.reserved.len(), 0);
     assert_eq!(usage.idle_due.len(), 4);
-    assert_eq!(usage.kept_without_slot, vec!["resolved".to_string(), "dust".to_string()]);
+    assert_eq!(
+        usage.kept_without_slot,
+        vec!["resolved".to_string(), "dust".to_string()]
+    );
     assert_eq!(usage.used(), 16);
     assert_eq!(usage.free(20), Some(4));
     let state = AdmissionState::with_slots(universe.len(), usage.used(), 8, 20);
@@ -129,7 +132,12 @@ fn s02_twenty_occupied_slots_refuse_the_twenty_first() {
     use crate::gdsm::selection::{admission_action, AdmissionAction, AdmissionState, PreEntry};
     let st = with_occupied(20);
     let universe: Vec<String> = (0..20).map(|i| format!("m{i:02}")).collect();
-    let usage = slot_usage(&st, universe.iter().map(String::as_str), &BTreeMap::new(), T0);
+    let usage = slot_usage(
+        &st,
+        universe.iter().map(String::as_str),
+        &BTreeMap::new(),
+        T0,
+    );
     assert_eq!(usage.used(), 20);
     let state = AdmissionState::with_slots(20, usage.used(), 8, 20);
     assert_eq!(
@@ -148,7 +156,11 @@ fn s11_admissions_within_one_scan_cannot_pass_the_cap() {
     let usage = slot_usage(&st, ids.iter().map(String::as_str), &BTreeMap::new(), T0);
     assert_eq!(usage.used(), 17);
     let dup = slot_usage(&st, ["idle", "idle", "idle"], &BTreeMap::new(), T0);
-    assert_eq!(dup.reserved, vec!["idle".to_string()], "a repeated id is reserved once");
+    assert_eq!(
+        dup.reserved,
+        vec!["idle".to_string()],
+        "a repeated id is reserved once"
+    );
     let mut state = AdmissionState::with_slots(17, usage.used(), 50, 20);
     let mut entered = 0;
     for i in 0..10 {
@@ -173,11 +185,20 @@ fn s11_a_just_admitted_market_is_reserved_not_free() {
     admitted.insert("fresh".to_string(), T0 - 600);
     let usage = slot_usage(&st, universe.iter().copied(), &admitted, T0);
     assert_eq!(usage.reserved, vec!["fresh".to_string()]);
-    assert_eq!(usage.used(), 20, "a fresh entry keeps its slot during the grace");
+    assert_eq!(
+        usage.used(),
+        20,
+        "a fresh entry keeps its slot during the grace"
+    );
     // Unknown admission time and no activity: reserved, never released blind.
     let usage = slot_usage(&st, universe.iter().copied(), &BTreeMap::new(), T0);
     assert_eq!(usage.reserved, vec!["fresh".to_string()]);
-    assert!(!idle_release_due(&st, "fresh", None, T0 + 10 * IDLE_SLOT_RELEASE_SECS));
+    assert!(!idle_release_due(
+        &st,
+        "fresh",
+        None,
+        T0 + 10 * IDLE_SLOT_RELEASE_SECS
+    ));
 }
 
 // --------------------------------------------------------------------------- resolved / dust
@@ -187,7 +208,10 @@ fn s03_a_resolved_market_takes_no_slot_and_keeps_its_accounting() {
     let mut st = EngineState::new(d("10000"));
     held(&mut st, "c1", "0", "121");
     st.capital.invested = d("96.8");
-    assert!(occupies_slot(&st, "c1"), "an open one-sided position occupies a slot");
+    assert!(
+        occupies_slot(&st, "c1"),
+        "an open one-sided position occupies a slot"
+    );
     mark_market_closed(&mut st, "c1", T0);
     assert!(!occupies_slot(&st, "c1"), "closed: nothing can be traded");
     record_resolution(&mut st, "c1", Leg::Yes, "test", T0 + 1);
@@ -196,7 +220,10 @@ fn s03_a_resolved_market_takes_no_slot_and_keeps_its_accounting() {
     let inv = &st.markets["c1"];
     assert_eq!(inv.no_shares, d("121"), "shares untouched");
     assert_eq!(st.capital.invested, d("96.8"), "capital untouched");
-    assert!(st.resolved_markets.contains_key("c1"), "valuation record kept");
+    assert!(
+        st.resolved_markets.contains_key("c1"),
+        "valuation record kept"
+    );
     assert!(
         crate::gdsm::rotation::removal_blocker(&st, "c1").is_some(),
         "a market with shares is never removed: it stays for accounting"
@@ -241,7 +268,10 @@ fn s04_a_dust_market_needs_a_free_slot_to_open_a_new_order() {
     held(&mut st, "dust", "0.38", "0");
     st.venue_min_order.insert(leg_key("dust", Leg::No), d("5"));
     run(&mut st, &cfg, T0, &[snap(T0, "fresh")]);
-    assert!(live_buy(&st, "fresh"), "the dust market did not hold the only slot");
+    assert!(
+        live_buy(&st, "fresh"),
+        "the dust market did not hold the only slot"
+    );
 }
 
 #[test]
@@ -263,8 +293,18 @@ fn s06_an_empty_entry_is_released_only_after_the_grace() {
     let st = EngineState::new(d("10000"));
     let admitted = Some(T0);
     assert!(is_empty_entry(&st, "idle"));
-    assert!(!idle_release_due(&st, "idle", admitted, T0 + IDLE_SLOT_RELEASE_SECS - 1));
-    assert!(idle_release_due(&st, "idle", admitted, T0 + IDLE_SLOT_RELEASE_SECS));
+    assert!(!idle_release_due(
+        &st,
+        "idle",
+        admitted,
+        T0 + IDLE_SLOT_RELEASE_SECS - 1
+    ));
+    assert!(idle_release_due(
+        &st,
+        "idle",
+        admitted,
+        T0 + IDLE_SLOT_RELEASE_SECS
+    ));
 }
 
 #[test]
@@ -274,8 +314,18 @@ fn s06_recent_activity_restarts_the_idle_clock() {
     st.orders[0].cancel_effective_ts = Some(T0 + 5_000);
     st.orders[0].updated_at = T0 + 5_000;
     assert_eq!(last_activity(&st, "idle"), Some(T0 + 5_000));
-    assert!(!idle_release_due(&st, "idle", Some(T0), T0 + IDLE_SLOT_RELEASE_SECS + 10));
-    assert!(idle_release_due(&st, "idle", Some(T0), T0 + 5_000 + IDLE_SLOT_RELEASE_SECS));
+    assert!(!idle_release_due(
+        &st,
+        "idle",
+        Some(T0),
+        T0 + IDLE_SLOT_RELEASE_SECS + 10
+    ));
+    assert!(idle_release_due(
+        &st,
+        "idle",
+        Some(T0),
+        T0 + 5_000 + IDLE_SLOT_RELEASE_SECS
+    ));
 }
 
 // --------------------------------------------------------------------------- still occupied
@@ -287,7 +337,10 @@ fn s07_an_open_position_occupies_a_slot() {
     assert!(occupies_slot(&st, "c1"));
     assert!(!is_empty_entry(&st, "c1"));
     held(&mut st, "c2", "50", "50");
-    assert!(occupies_slot(&st, "c2"), "a matched pair waiting for its merge");
+    assert!(
+        occupies_slot(&st, "c2"),
+        "a matched pair waiting for its merge"
+    );
 }
 
 #[test]
@@ -348,11 +401,22 @@ fn s10_counting_twice_is_stable_and_never_negative() {
         replaces_order_id: None,
     });
     assert_eq!(occupied_count(&st), 3);
-    assert_eq!(occupied_count(&st), 3, "pure: a second evaluation changes nothing");
+    assert_eq!(
+        occupied_count(&st),
+        3,
+        "pure: a second evaluation changes nothing"
+    );
     let usage = slot_usage(&st, ["m00", "m00", "m01"], &BTreeMap::new(), T0);
-    assert_eq!(usage.used(), 3, "a repeated universe id is not counted twice");
+    assert_eq!(
+        usage.used(),
+        3,
+        "a repeated universe id is not counted twice"
+    );
     mark_market_closed(&mut st, "m00", T0);
-    assert!(!mark_market_closed(&mut st, "m00", T0 + 1), "closing twice is a no-op");
+    assert!(
+        !mark_market_closed(&mut st, "m00", T0 + 1),
+        "closing twice is a no-op"
+    );
     assert_eq!(occupied_count(&st), 2);
 }
 
@@ -370,8 +434,12 @@ fn s11_engine_cap_holds_at_twenty() {
 
 #[test]
 fn s12_limits_filters_and_economics_are_unchanged() {
-    for cfg in [paper_10k(), paper_strategy_defaults()] {
-        assert_eq!(cfg.max_concurrent_markets, 20);
+    let creation = paper_strategy_defaults();
+    assert_eq!(creation.max_concurrent_markets, 0);
+    assert_eq!(creation.technical_max_markets, Some(200));
+    assert_eq!(creation.max_open_orders, 400);
+    assert_eq!(paper_10k().max_open_orders, 40);
+    for cfg in [paper_10k(), creation] {
         assert_eq!(cfg.max_pair_cost, d("0.98"));
         assert_eq!(cfg.min_net_edge, d("0.01"));
         assert_eq!(cfg.min_depth_usd, d("50"));
@@ -382,7 +450,6 @@ fn s12_limits_filters_and_economics_are_unchanged() {
         assert_eq!(cfg.max_unpaired_per_market_usd, d("500"));
         assert_eq!(cfg.max_unpaired_total_usd, d("2100"));
         assert_eq!(cfg.max_event_group_unpaired_usd, d("500"));
-        assert_eq!(cfg.max_open_orders, 40);
         assert!(cfg.hold_first);
         assert!(!cfg.adaptive_unpaired);
         assert_eq!(
@@ -391,5 +458,8 @@ fn s12_limits_filters_and_economics_are_unchanged() {
             "second-leg target is still 0.98 - average"
         );
     }
-    assert_eq!(paper_strategy_defaults().market_rotation.exclude_est_days, 30);
+    assert_eq!(
+        paper_strategy_defaults().market_rotation.exclude_est_days,
+        30
+    );
 }

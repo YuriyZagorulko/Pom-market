@@ -55,6 +55,21 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
+// Catalog scans and range preflight read Parquet synchronously. Bound their
+// concurrency and keep them off the async runtime serving health and GDSM.
+async fn archive_task<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    static ARCHIVE_SCAN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let permit = ARCHIVE_SCAN.acquire().await.map_err(|err| bad(err.to_string()))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        task()
+    })
+    .await
+    .map_err(|err| bad(err.to_string()))?
+}
+
 #[derive(Deserialize)]
 struct DatasetQuery {
     refresh: Option<bool>,
@@ -88,7 +103,7 @@ async fn datasets(
             }
         });
     }
-    let catalog = load_catalog(&dir);
+    let catalog = archive_task(move || Ok(load_catalog(&dir))).await?;
     let markets: Vec<Value> = catalog
         .markets
         .values()
@@ -162,23 +177,14 @@ async fn check(
             .filter_map(|source| source.split('/').next().map(str::to_string))
             .collect();
     }
-    // Replay-scoped validation: metadata + Parquet headers for the selected
-    // markets/window only. Nothing is hashed and the archive is not walked.
-    let validation_dir = dir.clone();
-    let validation_markets = markets.clone();
-    let validation = tokio::task::spawn_blocking(move || {
-        let catalog = crate::historical_backtest::load_catalog(&validation_dir);
-        crate::historical_backtest::validate_for_replay(
-            &validation_dir,
-            &catalog,
-            &filter,
-            &validation_markets,
-        )
-    })
-    .await
-    .map_err(|err| bad(err.to_string()))?;
-    let catalog = crate::historical_backtest::load_catalog(&dir);
-    let mut preflight = preflight(&catalog, &markets, &body.sources, &coverage);
+    let (catalog, validation, mut preflight) = archive_task(move || {
+        let catalog = load_catalog(&dir);
+        let validation = crate::historical_backtest::validate_for_replay(
+            &dir, &catalog, &filter, &markets,
+        );
+        let preflight = preflight(&catalog, &markets, &body.sources, &coverage);
+        Ok((catalog, validation, preflight))
+    }).await?;
     if !validation.ready {
         preflight.ready = false;
         preflight.reasons.push(validation.failure_summary());
@@ -314,11 +320,10 @@ async fn launch(
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
     let config = build_config(&body)?;
-    preflight_run(&config)?;
     ReplayLimits::from_env()
         .validate_config(&config)
         .map_err(bad)?;
-    let tape_fingerprint = fingerprint_for_config(&config)?;
+    let tape_fingerprint = ready_fingerprint(config.clone()).await?;
     // Single atomic step: create-or-reuse plus queue. Concurrent identical
     // submissions converge on one row; the database unique index is the backstop.
     let outcome = create_or_get_active_run(
@@ -545,11 +550,10 @@ async fn ready(
         .await
         .map_err(bad)?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "replay not found".into()))?;
-    preflight_run(&row.config)?;
     ReplayLimits::from_env()
         .validate_config(&row.config)
         .map_err(bad)?;
-    let fingerprint = fingerprint_for_config(&row.config)?;
+    let fingerprint = ready_fingerprint(row.config).await?;
     patch_run(
         &state.pool.get(),
         user.id,
@@ -699,27 +703,30 @@ fn build_config(body: &CreateBody) -> Result<Value, ApiError> {
     }))
 }
 
-fn preflight_run(config: &Value) -> Result<(), ApiError> {
-    let dir = capture_dir().map_err(bad)?;
-    let catalog = crate::historical_backtest::load_catalog(&dir);
-    let body: CreateBody =
-        serde_json::from_value(config.clone()).map_err(|err| bad(err.to_string()))?;
-    let markets = specs(&body.markets)?;
-    let coverage = Coverage {
-        from_ms: body.from_ms,
-        to_ms: body.to_ms,
-    };
-    let gate = preflight(&catalog, &markets, &body.sources, &coverage);
-    if !gate.ready {
-        return Err(bad(gate.reasons.join("; ")));
-    }
-    Ok(())
+async fn ready_fingerprint(config: Value) -> Result<String, ApiError> {
+    archive_task(move || {
+        let dir = capture_dir().map_err(bad)?;
+        let catalog = load_catalog(&dir);
+        let body: CreateBody =
+            serde_json::from_value(config).map_err(|err| bad(err.to_string()))?;
+        let markets = specs(&body.markets)?;
+        let coverage = Coverage {
+            from_ms: body.from_ms,
+            to_ms: body.to_ms,
+        };
+        let gate = preflight(&catalog, &markets, &body.sources, &coverage);
+        if !gate.ready {
+            return Err(bad(gate.reasons.join("; ")));
+        }
+        fingerprint_for_config(&catalog, &body, markets)
+    }).await
 }
 
-fn fingerprint_for_config(config: &Value) -> Result<String, ApiError> {
-    let body: CreateBody =
-        serde_json::from_value(config.clone()).map_err(|err| bad(err.to_string()))?;
-    let markets = specs(&body.markets)?;
+fn fingerprint_for_config(
+    catalog: &crate::historical_backtest::Catalog,
+    body: &CreateBody,
+    markets: Vec<MarketSpec>,
+) -> Result<String, ApiError> {
     let mut filter = EventFilter::default();
     filter.from_ms = body.from_ms;
     filter.to_ms = body.to_ms;
@@ -727,10 +734,8 @@ fn fingerprint_for_config(config: &Value) -> Result<String, ApiError> {
         .iter()
         .map(|market| market.condition_id.clone())
         .collect();
-    let dir = capture_dir().map_err(bad)?;
-    let catalog = load_catalog(&dir);
-    let spec = run_spec_from_body(&body, markets)?;
-    fingerprint_from_catalog(&catalog, &spec, &filter).map_err(bad)
+    let spec = run_spec_from_body(body, markets)?;
+    fingerprint_from_catalog(catalog, &spec, &filter).map_err(bad)
 }
 
 fn run_spec_from_body(

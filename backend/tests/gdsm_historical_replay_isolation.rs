@@ -34,13 +34,16 @@ fn dedicated_replay_worker_binary_exists() {
 
 #[test]
 fn replay_worker_uses_gdsm_with_records_path() {
-    // The worker replays Capture V2 only: `run_gdsm_v2` feeds `run_gdsm_with_records`, which
+    // The worker replays Capture V2 only: `run_gdsm_v2_with_limits` feeds the bounded
+    // merge to `run_gdsm_sorted_iter`, the executor behind `run_gdsm_streaming`, which
     // calls `gdsm::step`. The retired V1 Parquet tape readers are not on the worker path.
     let worker = include_str!("../src/historical_replay/worker.rs");
-    assert!(worker.contains("run_gdsm_v2("));
+    assert!(worker.contains("run_gdsm_v2_with_limits("));
     assert!(worker.contains("classify("));
     assert!(!worker.contains("MergedReplayEvents"));
     assert!(!worker.contains("run_gdsm_streaming"));
     let v2 = include_str!("../src/historical_backtest/v2_source.rs");
-    assert!(v2.contains("run_gdsm_with_records("));
+    assert!(v2.contains("run_gdsm_sorted_iter("));
+    let executor = include_str!("../src/historical_backtest/execute.rs");
+    assert!(executor.contains("fn run_gdsm_sorted_iter<"));
 }

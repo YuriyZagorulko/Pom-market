@@ -209,7 +209,15 @@ mod tests {
         let mut cfg = paper_10k();
         cfg.min_meaningful_improve_ticks = dec("2");
         cfg.reprice_hysteresis_ticks = Decimal::ONE;
-        let v = execution_reprice(dec("2"), &cfg, Some(dec("0.40")), dec("0.42"), 1, -1, dec("0.01"));
+        let v = execution_reprice(
+            dec("2"),
+            &cfg,
+            Some(dec("0.40")),
+            dec("0.42"),
+            1,
+            -1,
+            dec("0.01"),
+        );
         assert_eq!(v.decision, RepriceDecision::Hold);
         assert!(v.reason.contains("oscillat"));
     }
@@ -218,14 +226,56 @@ mod tests {
     fn competitive_bid_is_kept_when_the_touch_drops_or_disappears() {
         let limit = dec("0.028");
         let ask = Some(dec("0.04"));
-        assert!(keep_resting_bid(true, 0, 5_000, limit, Some(dec("0.021")), ask));
+        assert!(keep_resting_bid(
+            true,
+            0,
+            5_000,
+            limit,
+            Some(dec("0.021")),
+            ask
+        ));
         assert!(keep_resting_bid(true, 0, 5_000, limit, None, ask));
         assert!(keep_resting_bid(true, 0, 5_000, limit, None, None));
-        assert!(!keep_resting_bid(true, 0, 5_000, limit, Some(dec("0.030")), ask));
-        assert!(!keep_resting_bid(false, 0, 5_000, limit, Some(dec("0.021")), ask));
-        assert!(!keep_resting_bid(true, 0, 5_000, dec("0.04"), Some(dec("0.03")), ask));
-        assert!(keep_resting_bid(false, 120, 40, limit, Some(dec("0.030")), ask));
-        assert!(!keep_resting_bid(false, 120, 121, limit, Some(dec("0.030")), ask));
+        assert!(!keep_resting_bid(
+            true,
+            0,
+            5_000,
+            limit,
+            Some(dec("0.030")),
+            ask
+        ));
+        assert!(!keep_resting_bid(
+            false,
+            0,
+            5_000,
+            limit,
+            Some(dec("0.021")),
+            ask
+        ));
+        assert!(!keep_resting_bid(
+            true,
+            0,
+            5_000,
+            dec("0.04"),
+            Some(dec("0.03")),
+            ask
+        ));
+        assert!(keep_resting_bid(
+            false,
+            120,
+            40,
+            limit,
+            Some(dec("0.030")),
+            ask
+        ));
+        assert!(!keep_resting_bid(
+            false,
+            120,
+            121,
+            limit,
+            Some(dec("0.030")),
+            ask
+        ));
     }
 
     #[test]

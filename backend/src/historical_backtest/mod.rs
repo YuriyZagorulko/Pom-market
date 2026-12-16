@@ -36,10 +36,6 @@ pub use merge_fanin::{
     FanInPrepListener, FanInPrepSnapshot, CANCELLED_MSG as REPLAY_PREP_CANCELLED,
 };
 pub use merge_stats::{reset_merge_stats, snapshot_merge_stats};
-pub use v2_source::{
-    classify, run_gdsm_v2, v2_dataset_id, v2_root, write_multi_market_v2_tape,
-    write_synthetic_v2_tape, ReplaySource, V1_RETIRED,
-};
 pub use replay::{
     load_events, load_segment_events, sort_events, visible_book, EventFilter, ReplayEvent,
     ReplayKind,
@@ -55,6 +51,10 @@ pub use store::{find_by_fingerprint, finish_run, get_run, list_runs, start_run, 
 pub use streaming::{
     reset_tape_scan_probe, scan_tape_metrics, scan_tape_metrics_with_progress, tape_scan_probe,
     FallibleMerge, MergedReplayEvents, TapeScanMetrics, TapeScanProgress,
+};
+pub use v2_source::{
+    classify, run_gdsm_v2, run_gdsm_v2_with_limits, v2_dataset_id, v2_root, write_multi_market_v2_tape,
+    write_synthetic_v2_tape, ReplaySource, V1_RETIRED,
 };
 
 /// `(files hashed, bytes hashed)` for the capture archive since the last reset.

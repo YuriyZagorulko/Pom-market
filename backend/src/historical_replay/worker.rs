@@ -901,7 +901,10 @@ pub(crate) fn replay_batch_error_is_transient(err: &str) -> bool {
 }
 
 fn replay_store_is_read_only(err: &str) -> bool {
-    std::env::var("CLOB_CAPTURE_CATALOG_READ_ONLY").ok().as_deref() == Some("1")
+    std::env::var("CLOB_CAPTURE_CATALOG_READ_ONLY")
+        .ok()
+        .as_deref()
+        == Some("1")
         || err.contains("Read-only file system")
         || err.contains("os error 30")
 }
@@ -917,7 +920,8 @@ async fn finish_v2_replay(
     limits: &ReplayLimits,
 ) -> Result<(), String> {
     let root = crate::historical_backtest::v2_root(&cfg.sources).ok_or_else(|| {
-        "no Capture V2 store: set CLOB_CAPTURE_DATA_DIR or select V2_ONLY:/absolute/path".to_string()
+        "no Capture V2 store: set CLOB_CAPTURE_DATA_DIR or select V2_ONLY:/absolute/path"
+            .to_string()
     })?;
     // The guard stops V2 retention from deleting sealed parts while this replay reads
     // them. Production mounts the store read-only into this worker
@@ -957,10 +961,17 @@ async fn finish_v2_replay(
     lease.finish_preparation();
     // The replay is CPU-bound: run it off the async runtime so the worker's other
     // tasks (integrity loop, health) keep running.
-    let (blocking_root, blocking_spec) = (root.clone(), spec.clone());
+    let (blocking_root, blocking_spec, blocking_limits) =
+        (root.clone(), spec.clone(), limits.clone());
     let (from_ms, to_ms) = (cfg.from_ms, cfg.to_ms);
     let replay = tokio::task::spawn_blocking(move || {
-        crate::historical_backtest::run_gdsm_v2(&blocking_root, &blocking_spec, from_ms, to_ms)
+        crate::historical_backtest::run_gdsm_v2_with_limits(
+            &blocking_root,
+            &blocking_spec,
+            from_ms,
+            to_ms,
+            &blocking_limits,
+        )
     })
     .await
     .map_err(|err| format!("V2 replay task failed: {err}"))?;
@@ -995,14 +1006,20 @@ async fn finish_v2_replay(
     });
     if let Some(obj) = progress.as_object_mut() {
         obj.insert("decisions_evaluated".into(), json!(replay.audit.len()));
-        obj.insert("orders_generated".into(), json!(replay.output.report.orders));
+        obj.insert(
+            "orders_generated".into(),
+            json!(replay.output.report.orders),
+        );
         obj.insert("orders_filled".into(), json!(replay.output.report.fills));
-        obj.insert("merges_performed".into(), json!(replay.output.report.merges));
+        obj.insert(
+            "merges_performed".into(),
+            json!(replay.output.report.merges),
+        );
     }
     // Decisions are keyed by (run_id, decision_id) and inserted ON CONFLICT DO NOTHING,
     // so a worker that dies after this point and replays the run again does not
     // duplicate them.
-    persist_decisions(pool, run_id, &replay.audit).await?;
+    persist_decisions(pool, run_id, &replay.audit, limits).await?;
     let journal_rows: Vec<(i64, i64, Value)> = replay
         .records
         .iter()
@@ -1077,10 +1094,14 @@ async fn persist_decisions(
     pool: &PgPool,
     run_id: Uuid,
     envelopes: &[crate::historical_backtest::StepAuditEnvelope],
+    limits: &ReplayLimits,
 ) -> Result<(), String> {
-    let mut rows = Vec::new();
-    for envelope in envelopes {
-        for decision in &envelope.decisions {
+    // Keep one transactional decision write, but materialize only the payload
+    // being bound. Copying one envelope's triggers into every decision across
+    // the whole run can dwarf the replay engine itself.
+    let rows = envelopes.iter().flat_map(|envelope| {
+        envelope.decisions.iter().map(move |decision| {
+            limits.process_memory_ok()?;
             let decision_id = format!(
                 "{}:{}:{}",
                 envelope.step_index, decision.seq, decision.action
@@ -1089,7 +1110,7 @@ async fn persist_decisions(
             if let Value::Object(ref mut map) = payload {
                 map.insert(
                     "triggers".into(),
-                    serde_json::to_value(&envelope.triggers).unwrap_or(json!([])),
+                    serde_json::to_value(&envelope.triggers).map_err(|err| err.to_string())?,
                 );
                 map.insert("processing_ts".into(), json!(Utc::now().to_rfc3339()));
                 map.insert(
@@ -1098,17 +1119,18 @@ async fn persist_decisions(
                 );
                 map.insert("audit_version".into(), json!(crate::gdsm::AUDIT_VERSION));
             }
-            rows.push((
+            limits.process_memory_ok()?;
+            Ok((
                 decision_id,
                 envelope.step_index,
                 envelope.historical_ts,
-                decision.condition_id.clone(),
-                decision.action.clone(),
+                decision.condition_id.as_str(),
+                decision.action.as_str(),
                 payload,
-            ));
-        }
-    }
-    store::append_decisions(pool, run_id, &rows).await
+            ))
+        })
+    });
+    store::append_decision_rows(pool, run_id, rows).await
 }
 
 async fn process_claim(
@@ -1154,7 +1176,7 @@ async fn process_claim(
             return Ok(());
         }
     }
-    limits.memory_ok()?;
+    limits.process_memory_ok()?;
     let claiming = build_progress(&ProgressInput {
         status: "running".into(),
         current_stage: STAGE_CLAIMING.into(),

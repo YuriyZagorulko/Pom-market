@@ -5,7 +5,9 @@ use std::path::Path;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::historical_backtest::{v2_dataset_id, v2_root, EventFilter, MarketSpec, STRATEGY_VERSION};
+use crate::historical_backtest::{
+    v2_dataset_id, v2_root, EventFilter, MarketSpec, STRATEGY_VERSION,
+};
 
 pub const DATASET_FINGERPRINT_VERSION: &str = "strategy-lab-dataset-2-capture-v2";
 

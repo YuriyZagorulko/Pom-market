@@ -77,7 +77,9 @@ pub fn recording_phase(
     }
     let events_stale = health
         .last_event_at
-        .map(|at| Utc::now().signed_duration_since(at) > chrono::Duration::seconds(EVENT_STALE_SECS))
+        .map(|at| {
+            Utc::now().signed_duration_since(at) > chrono::Duration::seconds(EVENT_STALE_SECS)
+        })
         .unwrap_or(false);
     if events_stale {
         return RecordingPhase::Degraded;

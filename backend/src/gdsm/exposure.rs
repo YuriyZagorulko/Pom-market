@@ -120,7 +120,10 @@ pub fn contribution<'a>(
 }
 
 /// The engine's own exposure, using the step's snapshots for groups of markets without inventory.
-pub fn own_exposure(state: &EngineState, extra_groups: &BTreeMap<String, String>) -> SharedExposure {
+pub fn own_exposure(
+    state: &EngineState,
+    extra_groups: &BTreeMap<String, String>,
+) -> SharedExposure {
     contribution(state.markets.values(), state.orders.iter(), |cid| {
         extra_groups.get(cid).cloned()
     })
@@ -130,14 +133,8 @@ pub fn own_exposure(state: &EngineState, extra_groups: &BTreeMap<String, String>
 #[derive(Clone, Debug, PartialEq)]
 pub enum SharedCheck {
     Ok,
-    EventCap {
-        projected: Decimal,
-        cap: Decimal,
-    },
-    OutcomeCap {
-        projected: Decimal,
-        cap: Decimal,
-    },
+    EventCap { projected: Decimal, cap: Decimal },
+    OutcomeCap { projected: Decimal, cap: Decimal },
 }
 
 /// Would `reserve` more first-leg exposure on (`group`, `condition_id`, `leg`) break an
@@ -174,7 +171,14 @@ mod tests {
     use super::*;
     use crate::gdsm::engine::{dec, OrderStatus};
 
-    fn inv(cid: &str, group: &str, yes: &str, yes_cost: &str, no: &str, no_cost: &str) -> Inventory {
+    fn inv(
+        cid: &str,
+        group: &str,
+        yes: &str,
+        yes_cost: &str,
+        no: &str,
+        no_cost: &str,
+    ) -> Inventory {
         let mut i = Inventory::new(cid, group, "t");
         i.yes_shares = dec(yes);
         i.yes_cost = dec(yes_cost);
@@ -183,7 +187,13 @@ mod tests {
         i
     }
 
-    fn order(cid: &str, leg: Leg, role: OrderLegRole, status: OrderStatus, reserved: &str) -> RestingOrder {
+    fn order(
+        cid: &str,
+        leg: Leg,
+        role: OrderLegRole,
+        status: OrderStatus,
+        reserved: &str,
+    ) -> RestingOrder {
         RestingOrder {
             id: format!("o-{cid}-{leg:?}-{role:?}"),
             condition_id: cid.into(),
@@ -206,9 +216,27 @@ mod tests {
             inv("c2", "other", "50", "20", "50", "28"),
         ];
         let orders = vec![
-            order("c1", Leg::Yes, OrderLegRole::SecondLeg, OrderStatus::Open, "40"),
-            order("c3", Leg::No, OrderLegRole::FirstLeg, OrderStatus::Open, "10"),
-            order("c3", Leg::No, OrderLegRole::FirstLeg, OrderStatus::Cancelled, "99"),
+            order(
+                "c1",
+                Leg::Yes,
+                OrderLegRole::SecondLeg,
+                OrderStatus::Open,
+                "40",
+            ),
+            order(
+                "c3",
+                Leg::No,
+                OrderLegRole::FirstLeg,
+                OrderStatus::Open,
+                "10",
+            ),
+            order(
+                "c3",
+                Leg::No,
+                OrderLegRole::FirstLeg,
+                OrderStatus::Cancelled,
+                "99",
+            ),
         ];
         let out = contribution(markets.iter(), orders.iter(), |cid| {
             (cid == "c3").then(|| "netanyahu".to_string())
@@ -236,7 +264,16 @@ mod tests {
         }
         assert_eq!(external.strategies, 3);
         let own = SharedExposure::default();
-        let blocked = check(&external, &own, "netanyahu", "c1", Leg::No, dec("40"), dec("3000"), dec("2000"));
+        let blocked = check(
+            &external,
+            &own,
+            "netanyahu",
+            "c1",
+            Leg::No,
+            dec("40"),
+            dec("3000"),
+            dec("2000"),
+        );
         assert_eq!(
             blocked,
             SharedCheck::OutcomeCap {
@@ -245,7 +282,16 @@ mod tests {
             }
         );
         // The opposite outcome hedges, it is a different outcome key; the event cap still binds.
-        let event = check(&external, &own, "netanyahu", "c1", Leg::Yes, dec("40"), dec("3000"), dec("2000"));
+        let event = check(
+            &external,
+            &own,
+            "netanyahu",
+            "c1",
+            Leg::Yes,
+            dec("40"),
+            dec("3000"),
+            dec("2000"),
+        );
         assert_eq!(
             event,
             SharedCheck::EventCap {
@@ -255,7 +301,16 @@ mod tests {
         );
         // An unrelated event is unaffected.
         assert_eq!(
-            check(&external, &own, "other", "c9", Leg::No, dec("40"), dec("3000"), dec("2000")),
+            check(
+                &external,
+                &own,
+                "other",
+                "c9",
+                Leg::No,
+                dec("40"),
+                dec("3000"),
+                dec("2000")
+            ),
             SharedCheck::Ok
         );
     }
@@ -266,7 +321,16 @@ mod tests {
         external.add("g", "c1", Leg::No, dec("5000"));
         let own = SharedExposure::default();
         assert_eq!(
-            check(&external, &own, "g", "c1", Leg::No, dec("40"), dec("0"), dec("0")),
+            check(
+                &external,
+                &own,
+                "g",
+                "c1",
+                Leg::No,
+                dec("40"),
+                dec("0"),
+                dec("0")
+            ),
             SharedCheck::Ok
         );
     }

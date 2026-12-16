@@ -5,14 +5,17 @@
 //! exit-pending <root>
 //! ack-loop <root>
 
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::exit;
 use std::time::{Duration, Instant};
 
 use capture_v2::event::CaptureEvent;
 use capture_v2::store::{Config, Store};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -29,6 +32,12 @@ fn main() {
             let seconds: u64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(3600);
             let batch: usize = args.next().and_then(|v| v.parse().ok()).unwrap_or(16);
             hour(Path::new(&root), seconds, batch);
+        }
+        "trace" => {
+            let root = args.next().unwrap_or_else(|| usage());
+            let trace = args.next().unwrap_or_else(|| usage());
+            let factor: f64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+            trace_ingest(Path::new(&root), Path::new(&trace), factor);
         }
         "exit-pending" => {
             let root = args.next().unwrap_or_else(|| usage());
@@ -51,7 +60,9 @@ fn main() {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: ingestprobe bench|hour|lowrate|pressure|exit-pending|ack-loop <root> ...");
+    eprintln!(
+        "usage: ingestprobe bench|hour|trace|lowrate|pressure|exit-pending|ack-loop <root> ..."
+    );
     exit(2);
 }
 
@@ -80,7 +91,11 @@ fn event(index: u64, kind: &str, received_us: i64) -> CaptureEvent {
     let ask_px = cents(ask);
     let bid2 = cents(bid - 1);
     let ask2 = cents(ask + 1);
-    let price = if kind == "trade" { ask_px.clone() } else { bid_px.clone() };
+    let price = if kind == "trade" {
+        ask_px.clone()
+    } else {
+        bid_px.clone()
+    };
     let side = if index % 2 == 0 { "BUY" } else { "SELL" };
     let raw = format!(
         r#"{{"event_type":"{kind}","market":"0xcond","asset_id":"{token}","price":"{price}","size":"10","side":"{side}"}}"#
@@ -99,12 +114,8 @@ fn event(index: u64, kind: &str, received_us: i64) -> CaptureEvent {
     event.tick_size = Some("0.01".into());
     event.timestamp_exchange_ms = Some(received_us / 1000);
     if kind == "book" {
-        event.bids_json = Some(format!(
-            r#"[["{bid_px}","100"],["{bid2}","80"]]"#
-        ));
-        event.asks_json = Some(format!(
-            r#"[["{ask_px}","90"],["{ask2}","70"]]"#
-        ));
+        event.bids_json = Some(format!(r#"[["{bid_px}","100"],["{bid2}","80"]]"#));
+        event.asks_json = Some(format!(r#"[["{ask_px}","90"],["{ask2}","70"]]"#));
     }
     event
 }
@@ -125,6 +136,170 @@ fn production(root: &Path, batch: usize) -> Config {
 struct Hist {
     buckets: [u64; 64],
     max_us: u128,
+}
+
+#[derive(Deserialize)]
+struct TraceHeader {
+    kind: String,
+    schema_version: u32,
+    first_received_us: i64,
+}
+
+#[derive(Deserialize)]
+struct TraceRow {
+    at_us: i64,
+    event_type: String,
+    market: u32,
+    token: u8,
+    outcome: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SealMeta {
+    sha256: String,
+    bytes: u64,
+}
+
+fn verify_sealed_part(path: &Path, expected_sha: &str, expected_bytes: u64) {
+    let mut seal_name = path.as_os_str().to_os_string();
+    seal_name.push(".seal.json");
+    let seal_path = std::path::PathBuf::from(seal_name);
+    let seal: SealMeta =
+        serde_json::from_slice(&fs::read(&seal_path).expect("read seal")).expect("parse seal");
+    assert_eq!(seal.sha256, expected_sha, "catalog and seal SHA-256 differ");
+    assert_eq!(
+        seal.bytes, expected_bytes,
+        "catalog and seal byte count differ"
+    );
+    let mut file = File::open(path).expect("open sealed part");
+    let mut hash = Sha256::new();
+    let mut bytes = 0u64;
+    let mut buffer = [0u8; 1024 * 1024];
+    loop {
+        let count = file.read(&mut buffer).expect("read sealed part");
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+        bytes = bytes.saturating_add(count as u64);
+    }
+    assert_eq!(
+        hex::encode(hash.finalize()),
+        expected_sha,
+        "sealed part checksum failed"
+    );
+    assert_eq!(bytes, expected_bytes, "sealed part size failed");
+}
+
+fn trace_ingest(root: &Path, trace_path: &Path, factor: f64) {
+    assert!(
+        factor.is_finite() && factor > 0.0,
+        "trace speed must be positive"
+    );
+    let contents = fs::read_to_string(trace_path).expect("read normalized Capture V2 trace");
+    let mut lines = contents.lines();
+    let header: TraceHeader =
+        serde_json::from_str(lines.next().expect("trace header")).expect("parse trace header");
+    assert_eq!(header.kind, "gdsm_capture_v2_trace");
+    assert_eq!(header.schema_version, 2);
+    let rows = lines
+        .map(|line| serde_json::from_str::<TraceRow>(line).expect("parse trace event"))
+        .collect::<Vec<_>>();
+    assert!(!rows.is_empty(), "trace contains no rows");
+    assert!(
+        !root.exists(),
+        "Capture V2 trace output already exists; preserve it and use a new run project"
+    );
+    fs::create_dir_all(root).expect("create isolated Capture V2 trace store");
+    let mut store = Store::open(production(root, 16)).expect("open Capture V2 Store");
+    let started = Instant::now();
+    let mut hist = Hist {
+        buckets: [0; 64],
+        max_us: 0,
+    };
+    let mut backpressure = 0u64;
+    let mut accepted = 0u64;
+    for (index, row) in rows.iter().enumerate() {
+        let due = Duration::from_secs_f64((row.at_us.max(0) as f64 / factor) / 1_000_000.0);
+        if let Some(delay) = due.checked_sub(started.elapsed()) {
+            std::thread::sleep(delay);
+        }
+        let received_us = header.first_received_us.saturating_add(row.at_us);
+        let mut captured = if row.event_type == "gap" {
+            CaptureEvent::skeleton("clob_ws", "gap", "{\"event_type\":\"gap\"}", received_us)
+        } else {
+            event(index as u64, &row.event_type, received_us)
+        };
+        captured.event_id = format!("capture-trace-{index:012}");
+        captured.condition_id =
+            (row.event_type != "gap").then(|| format!("capture-profile-{:04}", row.market));
+        captured.market_id = captured.condition_id.clone();
+        captured.token_id = (row.event_type != "gap")
+            .then(|| format!("capture-profile-{:04}-{}", row.market, row.token));
+        captured.outcome = row.outcome.clone();
+        captured.source = "clob_ws".into();
+        captured.timestamp_exchange_ms = Some(received_us / 1_000);
+        let one = Instant::now();
+        loop {
+            match store.push(captured.clone()) {
+                Ok(_) => {
+                    accepted += 1;
+                    hist.add(one.elapsed().as_micros());
+                    break;
+                }
+                Err(capture_v2::Error::Backpressure(_, _)) => {
+                    backpressure += 1;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(capture_v2::Error::Duplicate(_)) => panic!("unexpected duplicate trace row"),
+                Err(error) => panic!("Capture V2 trace ingestion failed: {error}"),
+            }
+        }
+    }
+    let stats = store.shutdown().expect("seal Capture V2 trace store");
+    let entries = capture_v2::catalog::load(root).expect("read published V2 catalog");
+    let mut persisted = 0u64;
+    let mut ids = HashSet::new();
+    for entry in &entries {
+        let part = root.join(&entry.path);
+        verify_sealed_part(&part, &entry.sha256, entry.bytes);
+        let events = capture_v2::replay::read_events(&part).expect("read back sealed V2 part");
+        for event in events {
+            persisted += 1;
+            ids.insert(event.event_id);
+        }
+    }
+    let loss = accepted.saturating_sub(persisted);
+    println!(
+        "trace_factor={factor} input_rows={} accepted={} persisted={} unique_ids={} loss={} duplicates={} backpressure={} sealed_files={} sealed_rows={} write_p50_p95_p99_max_us={:?} elapsed_s={:.3}",
+        rows.len(),
+        accepted,
+        persisted,
+        ids.len(),
+        loss,
+        stats.duplicates,
+        backpressure,
+        stats.sealed_files,
+        stats.sealed_rows,
+        [
+            hist.percentile(0.50),
+            hist.percentile(0.95),
+            hist.percentile(0.99),
+            hist.max_us
+        ],
+        started.elapsed().as_secs_f64()
+    );
+    assert_eq!(accepted, rows.len() as u64);
+    assert_eq!(
+        persisted, accepted,
+        "sealed Capture V2 rows must match accepted count"
+    );
+    assert_eq!(
+        ids.len() as u64,
+        accepted,
+        "persisted event IDs must be unique"
+    );
+    assert_eq!(loss, 0);
 }
 
 impl Hist {
@@ -160,7 +335,10 @@ fn bench(root: &Path, count: usize, batch: usize) {
     let _ = fs::remove_dir_all(root);
     let started = Instant::now();
     let mut store = Store::open(production(root, batch)).expect("open");
-    let mut hist = Hist { buckets: [0; 64], max_us: 0 };
+    let mut hist = Hist {
+        buckets: [0; 64],
+        max_us: 0,
+    };
     let mut dup = 0u64;
     let mut backpressure_us = 0u128;
     for index in 0..count {
@@ -220,7 +398,10 @@ fn hour(root: &Path, seconds: u64, batch: usize) {
     let mut duplicates = 0u64;
     let mut backpressure = 0u64;
     let mut backpressure_us = 0u128;
-    let mut hist = Hist { buckets: [0; 64], max_us: 0 };
+    let mut hist = Hist {
+        buckets: [0; 64],
+        max_us: 0,
+    };
     let mut last_cpu = cpu_ticks();
     let compact_every: u64 = std::env::var("CAPTURE_V2_COMPACT_EVERY_S")
         .ok()
@@ -414,7 +595,9 @@ fn exit_pending(root: &Path) {
     cfg.wal_sync_every = 1;
     let mut store = Store::open(cfg).expect("open");
     for index in 0..20 {
-        store.push(event(index, "price_change", TAPE_ORIGIN_US + index as i64)).expect("push");
+        store
+            .push(event(index, "price_change", TAPE_ORIGIN_US + index as i64))
+            .expect("push");
     }
     // Skip Drop flush. WAL is synced. The dedup batch is still pending.
     exit(0);
@@ -429,7 +612,9 @@ fn ack_loop(root: &Path) {
     let mut store = Store::open(cfg).expect("open");
     let mut acked = 0u64;
     for index in 0.. {
-        store.push(event(index, "price_change", TAPE_ORIGIN_US + index as i64)).expect("push");
+        store
+            .push(event(index, "price_change", TAPE_ORIGIN_US + index as i64))
+            .expect("push");
         if index % 8 == 7 {
             store.sync_durable().expect("sync");
             acked = index + 1;

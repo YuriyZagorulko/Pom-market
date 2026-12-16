@@ -178,8 +178,7 @@ pub fn walk_discovery(items: &[DiscoveryItem], mut state: AdmissionState) -> Dis
         match admission_action(&item.condition_id, item.gate, &state) {
             AdmissionAction::Enter => {
                 if !claim_admission(&mut state, &item.condition_id) {
-                    out.skipped
-                        .push((item.condition_id.clone(), "duplicate"));
+                    out.skipped.push((item.condition_id.clone(), "duplicate"));
                     continue;
                 }
                 if out.seen_at_first_entry.is_none() {
@@ -216,8 +215,8 @@ mod tests {
         max_second_leg_price, normalize_engine_after_load, pair_ok, paper_10k, step, EngineState,
         OrderSide, OrderStatus, QuoteMode, SimMode, StepInput,
     };
-    use std::str::FromStr;
     use rust_decimal::Decimal;
+    use std::str::FromStr;
 
     fn ready(id: &str) -> DiscoveryItem {
         DiscoveryItem {
@@ -318,18 +317,12 @@ mod tests {
         let walk = walk_discovery(&items, limits(3));
         assert_eq!(walk.entered, vec!["ok"]);
         assert!(walk.rejected.iter().any(|(_, r)| *r == "stale_book"));
-        assert!(walk
-            .rejected
-            .iter()
-            .any(|(_, r)| *r == "missing_timestamp"));
+        assert!(walk.rejected.iter().any(|(_, r)| *r == "missing_timestamp"));
         assert!(walk
             .rejected
             .iter()
             .any(|(_, r)| *r == "insufficient_depth"));
-        assert!(walk
-            .rejected
-            .iter()
-            .any(|(_, r)| *r == "insufficient_edge"));
+        assert!(walk.rejected.iter().any(|(_, r)| *r == "insufficient_edge"));
     }
 
     #[test]
@@ -413,7 +406,10 @@ mod tests {
                 snaps: &[snap.clone()],
             },
         );
-        assert!(again.placed.is_empty(), "a second tick must not stack the bid");
+        assert!(
+            again.placed.is_empty(),
+            "a second tick must not stack the bid"
+        );
         assert_eq!(live_buys(&state, &snap.condition_id), live);
         assert!(state.capital.identity_ok());
 
@@ -443,11 +439,7 @@ mod tests {
         // 0.98 - 0.40 = 0.58: ceiling and edge are independent (edge at the cap is 0.02).
         assert!(cap <= Decimal::from_str("0.58").unwrap());
         assert!(pair_ok(&cfg, avg, cap));
-        assert!(!pair_ok(
-            &cfg,
-            avg,
-            Decimal::from_str("0.60").unwrap()
-        ));
+        assert!(!pair_ok(&cfg, avg, Decimal::from_str("0.60").unwrap()));
         let now = 1_700_000_000i64;
         let snap = rich_snap(now);
         let mut state = EngineState::new(Decimal::from(10_000));
@@ -498,7 +490,11 @@ mod tests {
 
     use crate::gdsm::engine::{book_unusable, screen_market_checks};
 
-    fn book_freshness(snap: &crate::gdsm::MarketSnap, cfg: &crate::gdsm::GdsmConfig, now: i64) -> bool {
+    fn book_freshness(
+        snap: &crate::gdsm::MarketSnap,
+        cfg: &crate::gdsm::GdsmConfig,
+        now: i64,
+    ) -> bool {
         screen_market_checks(snap, cfg, now)
             .iter()
             .find(|check| check.name == "book_freshness")
@@ -600,10 +596,7 @@ mod tests {
 
         let mut stale = fresh.clone();
         stale.book_ts = now - 300;
-        assert_eq!(
-            book_state(&stale, &cfg, now),
-            BookState::StaleUnconfirmed
-        );
+        assert_eq!(book_state(&stale, &cfg, now), BookState::StaleUnconfirmed);
         assert_eq!(snap_pre_entry(&stale, &cfg, now), PreEntry::Stale);
         assert_eq!(
             admission_action("m", PreEntry::Stale, &limits(1)),
@@ -621,10 +614,7 @@ mod tests {
         let mut missing = fresh.clone();
         missing.data_ok = false;
         missing.book_ts = 0;
-        assert_eq!(
-            book_state(&missing, &cfg, now),
-            BookState::MissingTimestamp
-        );
+        assert_eq!(book_state(&missing, &cfg, now), BookState::MissingTimestamp);
 
         let mut incomplete = fresh.clone();
         incomplete.yes.bids.clear();
@@ -640,10 +630,7 @@ mod tests {
 
         let mut invalid_tick = fresh.clone();
         invalid_tick.yes.tick_size = rust_decimal::Decimal::ZERO;
-        assert_eq!(
-            book_state(&invalid_tick, &cfg, now),
-            BookState::InvalidTick
-        );
+        assert_eq!(book_state(&invalid_tick, &cfg, now), BookState::InvalidTick);
         assert_eq!(
             snap_pre_entry(&invalid_tick, &cfg, now),
             PreEntry::InvalidBook

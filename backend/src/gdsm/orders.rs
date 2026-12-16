@@ -24,6 +24,17 @@ pub fn order_rows(
     now: i64,
     books: &BTreeMap<String, (Option<Decimal>, Option<Decimal>)>,
 ) -> Vec<Value> {
+    order_page(engine, universe, now, books, 0, usize::MAX)
+}
+
+pub(crate) fn order_page(
+    engine: &EngineState,
+    universe: &[ListedMarket],
+    now: i64,
+    books: &BTreeMap<String, (Option<Decimal>, Option<Decimal>)>,
+    offset: usize,
+    limit: usize,
+) -> Vec<Value> {
     let tokens: BTreeMap<&str, (&str, &str)> = universe
         .iter()
         .map(|m| {
@@ -38,9 +49,12 @@ pub fn order_rows(
         .map(|m| (m.condition_id.as_str(), m.title.as_str()))
         .collect();
 
-    let mut rows: Vec<Value> = engine
+    engine
         .orders
         .iter()
+        .rev()
+        .skip(offset)
+        .take(limit)
         .map(|order| {
             let (yes_token, no_token) = tokens
                 .get(order.condition_id.as_str())
@@ -99,9 +113,7 @@ pub fn order_rows(
                 "is_open": order.live(),
             })
         })
-        .collect();
-    rows.reverse();
-    rows
+        .collect()
 }
 
 fn leg_label(leg: Leg) -> &'static str {

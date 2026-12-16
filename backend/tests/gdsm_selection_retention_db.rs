@@ -16,8 +16,8 @@ use pommarket::gdsm::selection_retention::{
 };
 use pommarket::gdsm::{
     create_strategy, get_selection_status, insert_selection_decision, paper_10k,
-    try_begin_selection_scan, CreateGdsm, QuoteMode, SelectionContextCache, SelectionMode,
-    SimMode, SELECTION_SCAN_STALE_SECS,
+    try_begin_selection_scan, CreateGdsm, QuoteMode, SelectionContextCache, SelectionMode, SimMode,
+    SELECTION_SCAN_STALE_SECS,
 };
 use rust_decimal::Decimal;
 use serde_json::json;
@@ -48,13 +48,21 @@ async fn boot() -> Db {
     .unwrap();
     let cfg = pommarket::config::Config::from_env().unwrap();
     let worker = connect(&cfg.worker_database_url).await.unwrap();
-    let app = connect(&env::var("APP_DATABASE_URL").unwrap()).await.unwrap();
-    // Start from a table with nothing past the window (single-threaded run).
-    sqlx::query("DELETE FROM gdsm_selection_decisions WHERE created_at < now() - interval '7 days'")
-        .execute(&migration)
+    let app = connect(&env::var("APP_DATABASE_URL").unwrap())
         .await
         .unwrap();
-    Db { migration, worker, app }
+    // Start from a table with nothing past the window (single-threaded run).
+    sqlx::query(
+        "DELETE FROM gdsm_selection_decisions WHERE created_at < now() - interval '7 days'",
+    )
+    .execute(&migration)
+    .await
+    .unwrap();
+    Db {
+        migration,
+        worker,
+        app,
+    }
 }
 
 async fn cleanup(migration: &PgPool) {
@@ -182,34 +190,73 @@ async fn seven_day_window_deletes_old_detail_and_keeps_the_rest() {
     rows(&db, sid, run, "candidate_evaluated", "6 days 23 hours", 5).await;
     rows(&db, sid, run, "candidate_evaluated", "1 hour", 5).await;
     // Lifecycle rows are kept whatever their age.
-    for action in ["auto_add", "auto_remove", "rotation_executed", "market_closed_detected"] {
+    for action in [
+        "auto_add",
+        "auto_remove",
+        "rotation_executed",
+        "market_closed_detected",
+    ] {
         rows(&db, sid, run, action, "60 days", 1).await;
     }
 
-    let summary = prune_once(&db.worker, &small(5, 100), Utc::now()).await.unwrap();
+    let summary = prune_once(&db.worker, &small(5, 100), Utc::now())
+        .await
+        .unwrap();
     assert_eq!(summary.deleted, 24, "{summary:?}");
     assert!(summary.caught_up);
     assert_eq!(summary.batches, 5, "4 full batches of 5 and a short one");
 
     assert_eq!(count(&db, sid, "created_at < now() - interval '7 days' AND action = ANY(ARRAY['candidate_evaluated','candidate_not_evaluated','auto_add_skipped','auto_add_revalidate_skipped','auto_remove_skipped','rotation_candidate'])").await, 0);
     assert_eq!(count(&db, sid, "action = 'candidate_evaluated'").await, 10);
-    assert_eq!(count(&db, sid, "action IN ('auto_add','auto_remove','rotation_executed','market_closed_detected')").await, 4);
-    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM gdsm_selection_runs WHERE strategy_id = $1")
-        .bind(sid)
-        .fetch_one(&db.migration)
-        .await
-        .unwrap();
+    assert_eq!(
+        count(
+            &db,
+            sid,
+            "action IN ('auto_add','auto_remove','rotation_executed','market_closed_detected')"
+        )
+        .await,
+        4
+    );
+    let runs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM gdsm_selection_runs WHERE strategy_id = $1",
+    )
+    .bind(sid)
+    .fetch_one(&db.migration)
+    .await
+    .unwrap();
     assert_eq!(runs, 1, "selection runs are never pruned");
 
     // A second pass finds nothing: the same rows are never deleted twice.
-    let again = prune_once(&db.worker, &small(5, 100), Utc::now()).await.unwrap();
-    assert_eq!((again.deleted, again.batches, again.caught_up), (0, 1, true));
+    let again = prune_once(&db.worker, &small(5, 100), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        (again.deleted, again.batches, again.caught_up),
+        (0, 1, true)
+    );
 
     // Turned off: nothing is touched.
     rows(&db, sid, run, "candidate_evaluated", "9 days", 3).await;
-    let off = RetentionConfig { retention_days: 0, ..small(5, 100) };
-    assert_eq!(prune_once(&db.worker, &off, Utc::now()).await.unwrap().deleted, 0);
-    assert_eq!(count(&db, sid, "created_at < now() - interval '7 days' AND action = 'candidate_evaluated'").await, 3);
+    let off = RetentionConfig {
+        retention_days: 0,
+        ..small(5, 100)
+    };
+    assert_eq!(
+        prune_once(&db.worker, &off, Utc::now())
+            .await
+            .unwrap()
+            .deleted,
+        0
+    );
+    assert_eq!(
+        count(
+            &db,
+            sid,
+            "created_at < now() - interval '7 days' AND action = 'candidate_evaluated'"
+        )
+        .await,
+        3
+    );
     cleanup(&db.migration).await;
 }
 
@@ -219,9 +266,16 @@ async fn a_pass_is_bounded_and_the_next_pass_continues() {
     let db = boot().await;
     let (_, sid, run) = seed(&db).await;
     rows(&db, sid, run, "candidate_evaluated", "10 days", 25).await;
-    let first = prune_once(&db.worker, &small(10, 2), Utc::now()).await.unwrap();
-    assert_eq!((first.deleted, first.batches, first.caught_up), (20, 2, false));
-    let second = prune_once(&db.worker, &small(10, 2), Utc::now()).await.unwrap();
+    let first = prune_once(&db.worker, &small(10, 2), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        (first.deleted, first.batches, first.caught_up),
+        (20, 2, false)
+    );
+    let second = prune_once(&db.worker, &small(10, 2), Utc::now())
+        .await
+        .unwrap();
     assert_eq!((second.deleted, second.caught_up), (5, true));
     assert_eq!(count(&db, sid, "true").await, 0);
     cleanup(&db.migration).await;
@@ -236,11 +290,12 @@ async fn an_interrupted_batch_rolls_back_and_a_second_pruner_yields_without_wait
 
     // Interrupted cleanup: a batch took the pruning lock, deleted rows and never committed.
     let mut crashed = db.migration.begin().await.unwrap();
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(PRUNE_LOCK_KEY)
-        .fetch_one(&mut *crashed)
-        .await
-        .unwrap();
+    let locked: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(PRUNE_LOCK_KEY)
+            .fetch_one(&mut *crashed)
+            .await
+            .unwrap();
     assert!(locked);
     sqlx::query(
         "DELETE FROM gdsm_selection_decisions WHERE id IN (
@@ -257,14 +312,25 @@ async fn an_interrupted_batch_rolls_back_and_a_second_pruner_yields_without_wait
         .expect("a held batch lock never blocks the pruner")
         .unwrap();
     assert_eq!(busy, None);
-    let pass = prune_once(&db.worker, &small(100, 10), Utc::now()).await.unwrap();
+    let pass = prune_once(&db.worker, &small(100, 10), Utc::now())
+        .await
+        .unwrap();
     assert!(pass.yielded && pass.deleted == 0, "{pass:?}");
     crashed.rollback().await.unwrap();
-    assert_eq!(count(&db, sid, "true").await, 12, "the rolled-back rows are all still there");
+    assert_eq!(
+        count(&db, sid, "true").await,
+        12,
+        "the rolled-back rows are all still there"
+    );
 
     // Restart: the next pass picks up where the interrupted one left off.
-    let resumed = prune_once(&db.worker, &small(100, 10), Utc::now()).await.unwrap();
-    assert_eq!((resumed.deleted, resumed.caught_up, resumed.yielded), (12, true, false));
+    let resumed = prune_once(&db.worker, &small(100, 10), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        (resumed.deleted, resumed.caught_up, resumed.yielded),
+        (12, true, false)
+    );
     assert_eq!(count(&db, sid, "true").await, 0);
     cleanup(&db.migration).await;
 }
@@ -315,7 +381,10 @@ async fn concurrent_pruners_and_selection_inserts_do_not_conflict() {
         300,
         "every old row deleted exactly once: {a:?} {b:?} {rest:?}"
     );
-    assert_eq!(count(&db, sid, "created_at < now() - interval '7 days'").await, 0);
+    assert_eq!(
+        count(&db, sid, "created_at < now() - interval '7 days'").await,
+        0
+    );
     assert_eq!(count(&db, sid, "run_id = (SELECT id FROM gdsm_selection_runs WHERE status = 'running' AND strategy_id = $1 LIMIT 1)").await, 60);
     cleanup(&db.migration).await;
 }
@@ -359,7 +428,10 @@ async fn pruning_never_waits_on_the_paper_strategy_row_or_the_selection_run() {
         .await
         .unwrap();
     let mut save = db.migration.begin().await.unwrap();
-    sqlx::query("SET LOCAL lock_timeout = '2s'").execute(&mut *save).await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '2s'")
+        .execute(&mut *save)
+        .await
+        .unwrap();
     sqlx::query("UPDATE gdsm_strategies SET updated_at = now() WHERE id = $1")
         .bind(sid)
         .execute(&mut *save)
@@ -387,8 +459,34 @@ async fn selection_status_api_after_pruning() {
     rows(&db, sid, run, "candidate_evaluated", "2 days", 4).await;
     rows(&db, sid, run, "candidate_evaluated", "5 minutes", 2).await;
 
-    prune_once(&db.worker, &small(100, 10), Utc::now()).await.unwrap();
+    prune_once(&db.worker, &small(100, 10), Utc::now())
+        .await
+        .unwrap();
+    // An older archive order is outside the selection projection. Its sparse
+    // payload must not force rehydration or validation of the archived ledger.
+    sqlx::query(
+        r#"INSERT INTO gdsm_engine_history (strategy_id,user_id,kind,key,payload)
+         VALUES ($1,$2,'order','archive-selection-fixture','{"id":"archive-selection-fixture","placed_ts":1}')"#,
+    )
+    .bind(sid)
+    .bind(user)
+    .execute(&db.migration)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"UPDATE gdsm_strategies SET engine_state = jsonb_set(
+             (engine_state || '{"history_version":1}') || jsonb_build_object('universe', $2::jsonb),
+             '{engine,rotation_draining}', '{"selection-projection":10}') WHERE id=$1"#,
+    )
+    .bind(sid)
+    .bind(json!([{"condition_id":"selection-projection","event_group":"fixture","title":"Fixture",
+        "yes_token":"yes","no_token":"no","end_ts":2000000000,"tags":[],"neg_risk":false,"closed":false}]))
+    .execute(&db.migration)
+    .await
+    .unwrap();
     let status = get_selection_status(&db.app, user, sid).await.unwrap();
+    assert_eq!(status["active_markets"], json!(1));
+    assert_eq!(status["market_rotation"]["universe"][0]["draining_since"], json!(10));
     let counts = &status["counts"];
     assert_eq!(counts["admitted"], json!(1), "auto_add is kept, all time");
     assert_eq!(counts["rejected_or_skipped"], json!(3), "last 24 h");

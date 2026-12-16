@@ -143,7 +143,8 @@ mod migration_source_tests {
         for w in versions.windows(2) {
             let gap: Vec<i64> = (w[0] + 1..w[1]).collect();
             assert!(
-                gap.iter().all(|v| OUT_OF_CHAIN_MIGRATION_VERSIONS.contains(v)),
+                gap.iter()
+                    .all(|v| OUT_OF_CHAIN_MIGRATION_VERSIONS.contains(v)),
                 "non-sequential migration versions: {w:?}"
             );
         }

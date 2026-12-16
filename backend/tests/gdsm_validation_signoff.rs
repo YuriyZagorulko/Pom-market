@@ -2,9 +2,9 @@
 //! Synthetic tapes only unless `CLOB_CAPTURE_DATA_DIR` is set (never fabricate historical evidence).
 
 use pommarket::gdsm::{
-    evaluate_residual, normalize_engine_after_load, paper_10k, performance_snapshot, step,
-    Book, EngineState, GdsmConfig, Inventory, InventoryPhase, Leg, Level, OrderSide,
-    OrderStatus, QuoteMode, ResidualPolicy, RestingOrder, SimMode, StepInput,
+    evaluate_residual, normalize_engine_after_load, paper_10k, performance_snapshot, step, Book,
+    EngineState, GdsmConfig, Inventory, InventoryPhase, Leg, Level, OrderSide, OrderStatus,
+    QuoteMode, ResidualPolicy, RestingOrder, SimMode, StepInput,
 };
 use pommarket::historical_backtest::{
     load_events, run_gdsm, run_gdsm_with_records, write_synthetic_tape, EventFilter,
@@ -148,7 +148,10 @@ fn policy_replay_metrics_on_synthetic_tape() {
     }
     eprintln!("SIGNOFF synthetic policy comparison: {:?}", rows);
     let wait = rows.iter().find(|r| r.label == "redesign_wait").unwrap();
-    let legacy = rows.iter().find(|r| r.label == "legacy_production_like").unwrap();
+    let legacy = rows
+        .iter()
+        .find(|r| r.label == "legacy_production_like")
+        .unwrap();
     assert!(
         wait.unpaired <= legacy.unpaired + dec("0.01"),
         "wait policy must not add unpaired risk vs legacy on same tape"
@@ -199,7 +202,9 @@ fn scenario_uneconomic_second_leg_no_buy() {
     let now = 100i64;
     let mut state = EngineState::new(dec("10000"));
     seed_netanyahu_no(&mut state, now);
-    let cap = pommarket::gdsm::max_second_leg_price(&cfg, state.markets[NETANYAHU_CID].avg(Leg::No)).unwrap();
+    let cap =
+        pommarket::gdsm::max_second_leg_price(&cfg, state.markets[NETANYAHU_CID].avg(Leg::No))
+            .unwrap();
     let mut snap = pommarket::gdsm::fixtures::rich_snap(now);
     snap.condition_id = NETANYAHU_CID.into();
     snap.yes = book("0.58", "100", "0.70", "100");
@@ -216,7 +221,10 @@ fn scenario_uneconomic_second_leg_no_buy() {
             snaps: &[snap],
         },
     );
-    assert!(state.orders.iter().all(|o| o.leg != Leg::Yes || !o.live() || o.limit <= cap));
+    assert!(state
+        .orders
+        .iter()
+        .all(|o| o.leg != Leg::Yes || !o.live() || o.limit <= cap));
 }
 
 #[test]
@@ -241,7 +249,10 @@ fn scenario_book_outage_residual_unwind_still_runs() {
             snaps: &[snap],
         },
     );
-    assert!(state.orders.iter().any(|o| o.side == OrderSide::Sell && o.live()));
+    assert!(state
+        .orders
+        .iter()
+        .any(|o| o.side == OrderSide::Sell && o.live()));
 }
 
 #[test]
@@ -250,7 +261,9 @@ fn scenario_recovery_quotes_second_leg_when_economic() {
     let now = 300i64;
     let mut state = EngineState::new(dec("10000"));
     seed_netanyahu_no(&mut state, now);
-    let cap = pommarket::gdsm::max_second_leg_price(&cfg, state.markets[NETANYAHU_CID].avg(Leg::No)).unwrap();
+    let cap =
+        pommarket::gdsm::max_second_leg_price(&cfg, state.markets[NETANYAHU_CID].avg(Leg::No))
+            .unwrap();
     let mut snap = pommarket::gdsm::fixtures::rich_snap(now);
     snap.condition_id = NETANYAHU_CID.into();
     snap.yes = book("0.54", "500", "0.56", "500");
@@ -265,12 +278,10 @@ fn scenario_recovery_quotes_second_leg_when_economic() {
             snaps: &[snap],
         },
     );
-    assert!(
-        state
-            .orders
-            .iter()
-            .any(|o| o.leg == Leg::Yes && o.side == OrderSide::Buy && o.live())
-    );
+    assert!(state
+        .orders
+        .iter()
+        .any(|o| o.leg == Leg::Yes && o.side == OrderSide::Buy && o.live()));
 }
 
 #[test]
@@ -319,12 +330,10 @@ fn scenario_partial_second_leg_no_overbuy() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-                                       ..Default::default()
-                                   });
-    let need = pommarket::gdsm::remaining_second_leg_shares(
-        &state.markets[NETANYAHU_CID],
-        dec("50"),
-    );
+        ..Default::default()
+    });
+    let need =
+        pommarket::gdsm::remaining_second_leg_shares(&state.markets[NETANYAHU_CID], dec("50"));
     assert!(need < dec("171.83"));
     assert!(need > dec("100"));
 }
@@ -351,8 +360,8 @@ fn scenario_correlated_event_group_exposure() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-                                       ..Default::default()
-                                   });
+        ..Default::default()
+    });
     let exposure = pommarket::gdsm::event_group_exposure(&state, "netanyahu");
     let target = dec("64.35") + dec("8") + dec("4");
     assert!(
@@ -382,8 +391,8 @@ fn scenario_restart_unwind_no_duplicate_sell() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-                                       ..Default::default()
-                                   });
+        ..Default::default()
+    });
     let raw = serde_json::to_value(&state).unwrap();
     let mut restored: EngineState = serde_json::from_value(raw).unwrap();
     normalize_engine_after_load(&mut restored);
@@ -419,9 +428,14 @@ fn capture_data_inventory_for_signoff() {
         "/mnt/pommarket-clob/market_capture",
     ];
     if dir.is_empty() {
-        eprintln!("BLOCKED: CLOB_CAPTURE_DATA_DIR unset — Netanyahu historical replay unavailable.");
+        eprintln!(
+            "BLOCKED: CLOB_CAPTURE_DATA_DIR unset — Netanyahu historical replay unavailable."
+        );
         for p in paths {
-            eprintln!("  checked mount: {p} exists={}", std::path::Path::new(p).is_dir());
+            eprintln!(
+                "  checked mount: {p} exists={}",
+                std::path::Path::new(p).is_dir()
+            );
         }
         eprintln!("  To connect: export CLOB_CAPTURE_DATA_DIR=/path/to/market_capture (catalog/index.json + segments/)");
         return;
@@ -450,8 +464,14 @@ fn replay_with_audit_trail_enabled() {
     write_synthetic_tape(&dir).unwrap();
     let events = load_events(&dir, &EventFilter::default()).unwrap();
     let mut audit: Option<Vec<StepAuditEnvelope>> = Some(Vec::new());
-    let out = run_gdsm_with_records(events, &netanyahu_spec(wait_cfg()), None, &mut None, &mut audit)
-        .unwrap();
+    let out = run_gdsm_with_records(
+        events,
+        &netanyahu_spec(wait_cfg()),
+        None,
+        &mut None,
+        &mut audit,
+    )
+    .unwrap();
     let audits = audit.unwrap_or_default();
     assert!(!audits.is_empty());
     let perf = performance_snapshot(&out.state, &wait_cfg(), &[], 0);

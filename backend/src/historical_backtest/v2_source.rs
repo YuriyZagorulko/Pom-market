@@ -43,7 +43,10 @@ pub fn v2_root(sources: &[String]) -> Option<std::path::PathBuf> {
     if let Some(root) = explicit_v2_root(sources) {
         return Some(root);
     }
-    if sources.iter().any(|source| source.starts_with("V2_ONLY:") || source.contains("capture_v2")) {
+    if sources
+        .iter()
+        .any(|source| source.starts_with("V2_ONLY:") || source.contains("capture_v2"))
+    {
         return None;
     }
     crate::clob_capture::resolve_capture_dir(None)
@@ -194,7 +197,8 @@ pub fn explain(
 ) -> Vec<String> {
     let Some(root) = v2_root(sources) else {
         return vec![
-            "no Capture V2 store: set CLOB_CAPTURE_DATA_DIR or select V2_ONLY:/absolute/path".into(),
+            "no Capture V2 store: set CLOB_CAPTURE_DATA_DIR or select V2_ONLY:/absolute/path"
+                .into(),
         ];
     };
     let query = capture_v2::catalog::Query {
@@ -204,7 +208,20 @@ pub fn explain(
         token_id: None,
         contiguous: coverage.from_ms.is_none() && coverage.to_ms.is_none(),
     };
-    let loaded = match capture_v2::catalog::read_range(&root, &query) {
+    let condition_ids = markets
+        .iter()
+        .map(|market| market.condition_id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let token_ids = markets
+        .iter()
+        .flat_map(|market| [market.yes_token.clone(), market.no_token.clone()])
+        .collect::<std::collections::BTreeSet<_>>();
+    let loaded = match capture_v2::catalog::read_range_for_markets(
+        &root,
+        &query,
+        Some(&condition_ids),
+        Some(&token_ids),
+    ) {
         Ok(loaded) => loaded,
         Err(err) => return vec![err],
     };
@@ -213,8 +230,14 @@ pub fn explain(
         reasons.push(format!(
             "V2 capture {} has no events in the requested range (sealed {}..{})",
             root.display(),
-            loaded.from_us.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
-            loaded.to_us.map(|v| v.to_string()).unwrap_or_else(|| "none".into())
+            loaded
+                .from_us
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "none".into()),
+            loaded
+                .to_us
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "none".into())
         ));
     }
     for market in markets {
@@ -230,10 +253,7 @@ pub fn explain(
             ));
             continue;
         }
-        let yes = loaded
-            .tokens
-            .iter()
-            .any(|token| token == &market.yes_token);
+        let yes = loaded.tokens.iter().any(|token| token == &market.yes_token);
         let no = loaded.tokens.iter().any(|token| token == &market.no_token);
         if !yes || !no {
             reasons.push(format!(
@@ -254,6 +274,9 @@ pub struct V2Replay {
     pub to_us: Option<i64>,
     pub events_loaded: usize,
     pub seals_read: usize,
+    pub peak_arrow_batch_bytes: usize,
+    pub peak_stream_buffer_bytes: usize,
+    pub peak_accounted_job_bytes: usize,
     /// Identity of the events this replay read; see [`v2_dataset_id`].
     pub dataset_id: String,
     /// One journal record per GDSM step, in step order.
@@ -281,14 +304,22 @@ fn dataset_id_of(events: &[CaptureEvent]) -> String {
         hash.update(event.event_id.as_bytes());
         hash.update(b"\n");
     }
-    format!("capture_v2:{}:{}", hex::encode(hash.finalize()), events.len())
+    format!(
+        "capture_v2:{}:{}",
+        hex::encode(hash.finalize()),
+        events.len()
+    )
 }
 
 /// Identity of the Capture V2 data a replay over this window reads: a hash of the event
 /// ids in tape order plus their count. Compaction rewrites files but keeps event ids, so the
 /// identity follows the data, not the file layout. Used for idempotency keys and for the
 /// Strategy Lab dataset fingerprint.
-pub fn v2_dataset_id(root: &Path, from_ms: Option<i64>, to_ms: Option<i64>) -> Result<String, String> {
+pub fn v2_dataset_id(
+    root: &Path,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+) -> Result<String, String> {
     let loaded = capture_v2::catalog::read_range(root, &window_query(from_ms, to_ms))?;
     Ok(dataset_id_of(&loaded.events))
 }
@@ -300,32 +331,122 @@ pub fn run_gdsm_v2(
     from_ms: Option<i64>,
     to_ms: Option<i64>,
 ) -> Result<V2Replay, String> {
-    let loaded = capture_v2::catalog::read_range(root, &window_query(from_ms, to_ms))?;
-    let dataset_id = dataset_id_of(&loaded.events);
-    let mut skipped_events = std::collections::BTreeMap::new();
-    let mut events = Vec::with_capacity(loaded.events.len());
-    for event in &loaded.events {
-        match to_replay(event)? {
-            Some(replay) => events.push(replay),
-            None => *skipped_events.entry(event.event_type.clone()).or_insert(0) += 1,
+    use sha2::Digest;
+
+    run_gdsm_v2_with_limits(
+        root,
+        spec,
+        from_ms,
+        to_ms,
+        &crate::historical_replay::ReplayLimits::default(),
+    )
+}
+
+pub fn run_gdsm_v2_with_limits(
+    root: &Path,
+    spec: &super::execute::RunSpec,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    limits: &crate::historical_replay::ReplayLimits,
+) -> Result<V2Replay, String> {
+    use sha2::Digest;
+
+    let query = window_query(from_ms, to_ms);
+    let store_root = if capture_v2::catalog::catalog_path(root).is_file() {
+        root.to_path_buf()
+    } else {
+        root.join("v2")
+    };
+    let seals_read = capture_v2::catalog::verify_range(&store_root, &query)?;
+    let filter = super::replay::EventFilter {
+        from_ms,
+        to_ms,
+        conditions: spec
+            .markets
+            .iter()
+            .map(|market| market.condition_id.clone())
+            .collect(),
+        providers: Vec::new(),
+    };
+    let replay_root = root;
+    let budget = super::segment_stream::StreamBudget::from_limits(limits);
+    let mut merged = super::streaming::MergedReplayEvents::open_with_cursor_prep(
+        replay_root, &filter, None, budget.clone(), None, limits.max_merge_temp_disk_bytes, &mut None,
+    )?;
+    let mut fallible = super::streaming::FallibleMerge::new(&mut merged);
+    let mut hasher = sha2::Sha256::new();
+    let mut events_loaded = 0usize;
+    let mut gaps_seen = 0u64;
+    let mut gap_notes = Vec::new();
+    let mut min_ts_ms = None::<i64>;
+    let mut max_ts_ms = None::<i64>;
+    let mut events = std::iter::from_fn(|| {
+        let mut event = fallible.next()?;
+        // Capture V2 replay fingerprints are based on event identity, not Parquet
+        // compaction layout. Keep the canonical V2 source key used by the pre-streaming path.
+        event.segment_sha = "capture_v2".into();
+        hasher.update(event.event_id.as_bytes());
+        hasher.update(b"\n");
+        events_loaded = events_loaded.saturating_add(1);
+        min_ts_ms = Some(min_ts_ms.map_or(event.ts_ms, |ts| ts.min(event.ts_ms)));
+        max_ts_ms = Some(max_ts_ms.map_or(event.ts_ms, |ts| ts.max(event.ts_ms)));
+        if let super::replay::ReplayKind::Gap { reason } = &event.kind {
+            gaps_seen = gaps_seen.saturating_add(1);
+            gap_notes.push(format!("gap at {} ms: {reason}", event.ts_ms));
         }
-    }
+        Some(event)
+    });
     let mut records = Some(Vec::new());
     let mut audit = Some(Vec::new());
-    let output =
-        super::execute::run_gdsm_with_records(events, spec, None, &mut records, &mut audit)?;
+    let mut output = super::execute::run_gdsm_sorted_iter(
+        &mut events,
+        None,
+        spec,
+        None,
+        &mut records,
+        &mut audit,
+        None,
+        Some(&budget),
+    )?;
+    drop(events);
+    budget.check_process()?;
+    if let Some(error) = fallible.take_error() {
+        return Err(error);
+    }
+    if spec.integrity_mode == super::replay_integrity::ReplayIntegrityMode::Strict && gaps_seen > 0 {
+        return Err(format!(
+            "strict replay blocked: {gaps_seen} gap row(s) in selected range"
+        ));
+    }
+    output.integrity.gaps_seen = gaps_seen;
+    output.integrity.notes = gap_notes.clone();
+    if spec.integrity_mode == super::replay_integrity::ReplayIntegrityMode::Strict {
+        output.integrity.strict_violations = gaps_seen;
+        output.integrity.stopped_early = gaps_seen > 0;
+    }
+    output.report.integrity_gaps_seen = gaps_seen;
+    output.report.integrity_notes = gap_notes;
+    let dataset_id = format!(
+        "capture_v2:{}:{}",
+        hex::encode(hasher.finalize()),
+        events_loaded
+    );
+    let (peak_arrow_batch_bytes, peak_stream_buffer_bytes, peak_accounted_job_bytes) = budget.memory_peaks();
     Ok(V2Replay {
         output,
         source: "capture_v2".into(),
         root: root.to_path_buf(),
-        from_us: loaded.from_us,
-        to_us: loaded.to_us,
-        events_loaded: loaded.events.len(),
-        seals_read: loaded.seals,
+        from_us: min_ts_ms.map(|ts| ts.saturating_mul(1000)),
+        to_us: max_ts_ms.map(|ts| ts.saturating_mul(1000)),
+        events_loaded,
+        seals_read,
+        peak_arrow_batch_bytes,
+        peak_stream_buffer_bytes,
+        peak_accounted_job_bytes,
         dataset_id,
         records: records.unwrap_or_default(),
         audit: audit.unwrap_or_default(),
-        skipped_events,
+        skipped_events: std::collections::BTreeMap::new(),
     })
 }
 
@@ -350,7 +471,10 @@ fn level_is_bid(event: &CaptureEvent) -> Result<bool, String> {
     match event.side.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
         Some(side) if side == "buy" || side == "bid" => Ok(true),
         Some(side) if side == "sell" || side == "ask" => Ok(false),
-        other => Err(format!("{} has an unknown level side {other:?}", event.event_id)),
+        other => Err(format!(
+            "{} has an unknown level side {other:?}",
+            event.event_id
+        )),
     }
 }
 
@@ -359,7 +483,10 @@ fn print_aggressor_sell(event: &CaptureEvent) -> Result<bool, String> {
     match event.side.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
         Some(side) if side == "sell" => Ok(true),
         Some(side) if side == "buy" => Ok(false),
-        other => Err(format!("{} has an unknown trade side {other:?}", event.event_id)),
+        other => Err(format!(
+            "{} has an unknown trade side {other:?}",
+            event.event_id
+        )),
     }
 }
 
@@ -402,16 +529,25 @@ pub fn to_replay(event: &CaptureEvent) -> Result<Option<super::replay::ReplayEve
             .iter()
             .map(|level| {
                 let (px, sz) = match level {
-                    serde_json::Value::Object(map) => (text_of(map.get("price")), text_of(map.get("size"))),
-                    serde_json::Value::Array(pair) if pair.len() == 2 => (text_of(pair.first()), text_of(pair.get(1))),
+                    serde_json::Value::Object(map) => {
+                        (text_of(map.get("price")), text_of(map.get("size")))
+                    }
+                    serde_json::Value::Array(pair) if pair.len() == 2 => {
+                        (text_of(pair.first()), text_of(pair.get(1)))
+                    }
                     _ => (None, None),
                 };
                 let (Some(px), Some(sz)) = (px, sz) else {
-                    return Err(format!("{} has a book level that is not price/size", event.event_id));
+                    return Err(format!(
+                        "{} has a book level that is not price/size",
+                        event.event_id
+                    ));
                 };
                 Ok((
-                    Decimal::from_str(&px).map_err(|_| format!("bad price in {}", event.event_id))?,
-                    Decimal::from_str(&sz).map_err(|_| format!("bad size in {}", event.event_id))?,
+                    Decimal::from_str(&px)
+                        .map_err(|_| format!("bad price in {}", event.event_id))?,
+                    Decimal::from_str(&sz)
+                        .map_err(|_| format!("bad size in {}", event.event_id))?,
                 ))
             })
             .collect()
@@ -454,6 +590,7 @@ pub fn to_replay(event: &CaptureEvent) -> Result<Option<super::replay::ReplayEve
     Ok(Some(super::replay::ReplayEvent {
         ts_ms,
         ordinal: event.ingest_seq,
+        event_id: event.event_id.clone(),
         segment_sha: "capture_v2".into(),
         row_index: 0,
         condition_id: event.condition_id.clone().unwrap_or_default(),
@@ -470,10 +607,7 @@ mod tests {
 
     #[test]
     fn v2_does_not_fall_back_to_l2_capture() {
-        assert_eq!(
-            classify(&["V2_ONLY".into()]).unwrap(),
-            ReplaySource::V2Only
-        );
+        assert_eq!(classify(&["V2_ONLY".into()]).unwrap(), ReplaySource::V2Only);
         assert!(classify(&["V2_ONLY".into(), "polymarket_clob/l2_capture".into()]).is_err());
         assert_eq!(classify(&[]).unwrap(), ReplaySource::V2Only);
         assert_eq!(
@@ -494,11 +628,18 @@ mod tests {
         let spec = super::super::execute::synthetic_spec(rust_decimal::Decimal::new(10_000, 0), 0);
         let first = run_gdsm_v2(&root, &spec, None, None).unwrap();
         let second = run_gdsm_v2(&root, &spec, None, None).unwrap();
-        assert_eq!(first.output.report.fingerprint, second.output.report.fingerprint);
+        assert_eq!(
+            first.output.report.fingerprint,
+            second.output.report.fingerprint
+        );
         assert_eq!(first.dataset_id, second.dataset_id);
         assert_eq!(first.dataset_id, v2_dataset_id(&root, None, None).unwrap());
         assert_eq!(first.events_loaded, 10);
-        assert!(first.output.report.merges >= 1, "report: {:?}", first.output.report.merges);
+        assert!(
+            first.output.report.merges >= 1,
+            "report: {:?}",
+            first.output.report.merges
+        );
         assert_eq!(first.records.len(), second.records.len());
         assert!(!first.records.is_empty());
         let actions: Vec<&str> = first
@@ -519,18 +660,58 @@ mod tests {
     }
 
     #[test]
+    fn v2_replay_loads_selected_markets_and_keeps_unscoped_gaps() {
+        let dir = std::env::temp_dir().join(format!("capv2-market-filter-{}", uuid::Uuid::new_v4()));
+        let markets = write_multi_market_v2_tape(&dir, 2).unwrap();
+        let root = capture_v2::service::v2_dir(&dir);
+        let mut config = capture_v2::Config::new(&root);
+        config.wal_sync_every = 1;
+        config.row_group_rows = 1;
+        config.target_bytes = 1;
+        let mut store = capture_v2::Store::open(config).unwrap();
+        let mut gap = CaptureEvent::skeleton(
+            "polymarket_clob_ws",
+            "gap",
+            r#"{"reason":"feed gap"}"#,
+            1_700_000_000_001_000,
+        );
+        gap.event_id = "unscoped-feed-gap".into();
+        store.push(gap).unwrap();
+        store.shutdown().unwrap();
+
+        let condition_ids = [markets[0].condition_id.clone()]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        let token_ids = [markets[0].yes_token.clone(), markets[0].no_token.clone()]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        let loaded = capture_v2::catalog::read_range_for_markets(
+            &root,
+            &capture_v2::catalog::Query::full(),
+            Some(&condition_ids),
+            Some(&token_ids),
+        )
+        .unwrap();
+        assert_eq!(loaded.events.len(), 11);
+        assert!(loaded.events.iter().any(|event| event.event_id == "unscoped-feed-gap"));
+        assert!(loaded.events.iter().all(|event| {
+            event.event_id == "unscoped-feed-gap"
+                || event.condition_id.as_deref() == Some(markets[0].condition_id.as_str())
+        }));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn v2_replay_reads_the_published_catalog_only() {
-        let dir = std::env::temp_dir().join(format!(
-            "capv2-replay-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("capv2-replay-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut config = capture_v2::Config::new(&dir);
         config.wal_sync_every = 1;
         config.row_group_rows = 1;
         config.target_bytes = 1;
         let mut store = capture_v2::Store::open(config).unwrap();
-        let mut event = CaptureEvent::skeleton("test", "gap", r#"{"id":"fixture"}"#, 1_700_000_000_000_000);
+        let mut event =
+            CaptureEvent::skeleton("test", "gap", r#"{"id":"fixture"}"#, 1_700_000_000_000_000);
         event.event_id = "fixture".into();
         event.token_id = Some("yes".into());
         store.push(event).unwrap();
@@ -538,7 +719,11 @@ mod tests {
         let loaded = load_v2(&dir).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].event_id, "fixture");
-        std::fs::write(dir.join("capture_v2").join("orphan.parquet"), b"unpublished").unwrap();
+        std::fs::write(
+            dir.join("capture_v2").join("orphan.parquet"),
+            b"unpublished",
+        )
+        .unwrap();
         let again = load_v2(&dir).unwrap();
         assert_eq!(again.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
@@ -558,7 +743,10 @@ mod tests {
         // No market and no readable V2 store: never ready, and never falls back to V1.
         assert!(!v2.ready);
         assert!(!v2.reasons.is_empty(), "{:?}", v2.reasons);
-        assert!(v2.reasons.iter().all(|reason| !reason.contains("l2_capture")));
+        assert!(v2
+            .reasons
+            .iter()
+            .all(|reason| !reason.contains("l2_capture")));
         let v1 = preflight(
             &Catalog::default(),
             &[],
@@ -576,17 +764,12 @@ mod tests {
     #[test]
     fn v2_replay_matches_the_same_events_through_gdsm_step() {
         use crate::gdsm::{paper_10k, QuoteMode, SimMode};
-        use crate::historical_backtest::execute::{
-            preflight, Coverage, MarketSpec, RunSpec,
-        };
+        use crate::historical_backtest::execute::{preflight, Coverage, MarketSpec, RunSpec};
         use crate::historical_backtest::replay_integrity::ReplayIntegrityMode;
         use rust_decimal::Decimal;
         use std::str::FromStr;
 
-        let dir = std::env::temp_dir().join(format!(
-            "capv2-gdsm-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("capv2-gdsm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut config = capture_v2::Config::new(&dir);
         config.wal_sync_every = 1;
@@ -655,10 +838,8 @@ mod tests {
         use std::str::FromStr;
 
         let dir = std::env::temp_dir().join(format!("capv2-gdsm-compact-{}", std::process::id()));
-        let copy = std::env::temp_dir().join(format!(
-            "capv2-gdsm-compact-copy-{}",
-            std::process::id()
-        ));
+        let copy =
+            std::env::temp_dir().join(format!("capv2-gdsm-compact-copy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&copy);
         let mut config = capture_v2::Config::new(&dir);
@@ -675,7 +856,8 @@ mod tests {
             (2, "yes", "[[\"0.41\",\"100\"]]", "[[\"0.43\",\"80\"]]"),
             (3, "no", "[[\"0.57\",\"90\"]]", "[[\"0.59\",\"70\"]]"),
         ] {
-            let mut event = CaptureEvent::skeleton("polymarket", "book", "{}", stamp + index * 1_000_000);
+            let mut event =
+                CaptureEvent::skeleton("polymarket", "book", "{}", stamp + index * 1_000_000);
             event.event_id = format!("b{index}");
             event.condition_id = Some("c1".into());
             event.token_id = Some(token.into());
@@ -724,9 +906,18 @@ mod tests {
         let compacted = run_gdsm_v2(&copy, &spec, None, None).unwrap();
         assert_eq!(original.events_loaded, compacted.events_loaded);
         assert_eq!(original.output.report, compacted.output.report);
-        assert_eq!(original.output.state.fills.len(), compacted.output.state.fills.len());
-        assert_eq!(original.output.state.orders.len(), compacted.output.state.orders.len());
-        assert_eq!(original.output.state.merges.len(), compacted.output.state.merges.len());
+        assert_eq!(
+            original.output.state.fills.len(),
+            compacted.output.state.fills.len()
+        );
+        assert_eq!(
+            original.output.state.orders.len(),
+            compacted.output.state.orders.len()
+        );
+        assert_eq!(
+            original.output.state.merges.len(),
+            compacted.output.state.merges.len()
+        );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&copy);
     }
@@ -797,10 +988,22 @@ mod tests {
             ),
         )
         .unwrap();
-        assert!(same, "compacted replay diverged; see /tmp/capture-v2-gdsm-hour.txt");
-        assert_eq!(left_run.output.state.fills.len(), right_run.output.state.fills.len());
-        assert_eq!(left_run.output.state.orders.len(), right_run.output.state.orders.len());
-        assert_eq!(left_run.output.state.merges.len(), right_run.output.state.merges.len());
+        assert!(
+            same,
+            "compacted replay diverged; see /tmp/capture-v2-gdsm-hour.txt"
+        );
+        assert_eq!(
+            left_run.output.state.fills.len(),
+            right_run.output.state.fills.len()
+        );
+        assert_eq!(
+            left_run.output.state.orders.len(),
+            right_run.output.state.orders.len()
+        );
+        assert_eq!(
+            left_run.output.state.merges.len(),
+            right_run.output.state.merges.len()
+        );
     }
 
     #[test]
@@ -864,19 +1067,113 @@ mod tests {
             store.push(event).unwrap();
         };
         for (second, suffix) in [(0i64, "a"), (1, "b"), (2, "c"), (3, "d"), (4, "e")] {
-            push(&mut store, &format!("yes-book-{suffix}"), "book", "yes", second, "", "", "", true);
-            push(&mut store, &format!("no-book-{suffix}"), "book", "no", second, "", "", "", true);
+            push(
+                &mut store,
+                &format!("yes-book-{suffix}"),
+                "book",
+                "yes",
+                second,
+                "",
+                "",
+                "",
+                true,
+            );
+            push(
+                &mut store,
+                &format!("no-book-{suffix}"),
+                "book",
+                "no",
+                second,
+                "",
+                "",
+                "",
+                true,
+            );
         }
-        push(&mut store, "yes-partial", "trade", "yes", 1, "0.39", "10", "sell", false);
-        push(&mut store, "yes-rest", "trade", "yes", 2, "0.39", "1000", "sell", false);
-        push(&mut store, "no-partial", "trade", "no", 3, "0.49", "8", "sell", false);
-        push(&mut store, "no-rest", "trade", "no", 4, "0.49", "1000", "sell", false);
+        push(
+            &mut store,
+            "yes-partial",
+            "trade",
+            "yes",
+            1,
+            "0.39",
+            "10",
+            "sell",
+            false,
+        );
+        push(
+            &mut store, "yes-rest", "trade", "yes", 2, "0.39", "1000", "sell", false,
+        );
+        push(
+            &mut store,
+            "no-partial",
+            "trade",
+            "no",
+            3,
+            "0.49",
+            "8",
+            "sell",
+            false,
+        );
+        push(
+            &mut store, "no-rest", "trade", "no", 4, "0.49", "1000", "sell", false,
+        );
         let review = 1 + 2_592_000;
-        push(&mut store, "yes-review", "book", "yes", review, "", "", "", true);
-        push(&mut store, "no-review", "book", "no", review, "", "", "", true);
-        push(&mut store, "yes-review-2", "book", "yes", review + 1, "", "", "", true);
-        push(&mut store, "no-review-2", "book", "no", review + 1, "", "", "", true);
-        push(&mut store, "yes-sell-print", "trade", "yes", review + 1, "0.44", "3", "buy", false);
+        push(
+            &mut store,
+            "yes-review",
+            "book",
+            "yes",
+            review,
+            "",
+            "",
+            "",
+            true,
+        );
+        push(
+            &mut store,
+            "no-review",
+            "book",
+            "no",
+            review,
+            "",
+            "",
+            "",
+            true,
+        );
+        push(
+            &mut store,
+            "yes-review-2",
+            "book",
+            "yes",
+            review + 1,
+            "",
+            "",
+            "",
+            true,
+        );
+        push(
+            &mut store,
+            "no-review-2",
+            "book",
+            "no",
+            review + 1,
+            "",
+            "",
+            "",
+            true,
+        );
+        push(
+            &mut store,
+            "yes-sell-print",
+            "trade",
+            "yes",
+            review + 1,
+            "0.44",
+            "3",
+            "buy",
+            false,
+        );
         store.shutdown().unwrap();
 
         let copy = std::env::temp_dir().join(format!("capv2-trade-c-{}", std::process::id()));
@@ -971,7 +1268,11 @@ mod tests {
             .min()
             .unwrap();
         assert!(yes_ts < no_ts, "yes {yes_ts} no {no_ts}");
-        assert!(first.output.report.partial_fills >= 1, "{:?}", first.output.report);
+        assert!(
+            first.output.report.partial_fills >= 1,
+            "{:?}",
+            first.output.report
+        );
         let sell_ids: Vec<_> = first
             .output
             .state
@@ -1021,7 +1322,8 @@ mod tests {
     // ---- Tick-size metadata (2026-12-10) -------------------------------------------------
 
     fn tick_event(id: &str, kind: &str, token: &str, us: i64) -> CaptureEvent {
-        let mut event = CaptureEvent::skeleton("clob_ws", kind, &format!("{{\"id\":\"{id}\"}}"), us);
+        let mut event =
+            CaptureEvent::skeleton("clob_ws", kind, &format!("{{\"id\":\"{id}\"}}"), us);
         event.event_id = id.into();
         event.condition_id = Some("c-tick".into());
         event.token_id = Some(token.into());
@@ -1029,7 +1331,14 @@ mod tests {
         event
     }
 
-    fn tick_book(id: &str, token: &str, us: i64, bid: &str, ask: &str, tick: Option<&str>) -> CaptureEvent {
+    fn tick_book(
+        id: &str,
+        token: &str,
+        us: i64,
+        bid: &str,
+        ask: &str,
+        tick: Option<&str>,
+    ) -> CaptureEvent {
         let mut event = tick_event(id, "book", token, us);
         event.bids_json = Some(format!(r#"[["{bid}","1000"]]"#));
         event.asks_json = Some(format!(r#"[["{ask}","1000"]]"#));
@@ -1051,20 +1360,33 @@ mod tests {
         use rust_decimal::Decimal;
         use std::str::FromStr;
         let mut book = tick_book("obj", "yes", 1, "0.40", "0.42", Some("0.01"));
-        book.bids_json = Some(r#"[{"price":"0.4","size":"120.5"},{"price":"0.39","size":"10"}]"#.into());
+        book.bids_json =
+            Some(r#"[{"price":"0.4","size":"120.5"},{"price":"0.39","size":"10"}]"#.into());
         book.asks_json = Some(r#"[{"price":"0.42","size":"80"}]"#.into());
         match to_replay(&book).unwrap().unwrap().kind {
             ReplayKind::Book { bids, asks, tick } => {
-                assert_eq!(bids, vec![
-                    (Decimal::from_str("0.4").unwrap(), Decimal::from_str("120.5").unwrap()),
-                    (Decimal::from_str("0.39").unwrap(), Decimal::from(10)),
-                ]);
+                assert_eq!(
+                    bids,
+                    vec![
+                        (
+                            Decimal::from_str("0.4").unwrap(),
+                            Decimal::from_str("120.5").unwrap()
+                        ),
+                        (Decimal::from_str("0.39").unwrap(), Decimal::from(10)),
+                    ]
+                );
                 assert_eq!(asks.len(), 1);
                 assert_eq!(tick, Decimal::from_str("0.01").unwrap());
             }
             other => panic!("{other:?}"),
         }
-        for bad in [r#"[{"price":"0.4"}]"#, r#"[["0.4"]]"#, r#"[{"price":"x","size":"1"}]"#, r#"{"price":"0.4"}"#, r#"[7]"#] {
+        for bad in [
+            r#"[{"price":"0.4"}]"#,
+            r#"[["0.4"]]"#,
+            r#"[{"price":"x","size":"1"}]"#,
+            r#"{"price":"0.4"}"#,
+            r#"[7]"#,
+        ] {
             book.bids_json = Some(bad.into());
             assert!(to_replay(&book).is_err(), "{bad}");
         }
@@ -1081,7 +1403,17 @@ mod tests {
                 "{good}"
             );
         }
-        for bad in [None, Some(""), Some("abc"), Some("0"), Some("-0.01"), Some("0.03"), Some("0.2"), Some("1"), Some("NaN")] {
+        for bad in [
+            None,
+            Some(""),
+            Some("abc"),
+            Some("0"),
+            Some("-0.01"),
+            Some("0.03"),
+            Some("0.2"),
+            Some("1"),
+            Some("NaN"),
+        ] {
             assert_eq!(v2_tick(bad), Decimal::ZERO, "{bad:?}");
         }
     }
@@ -1092,10 +1424,22 @@ mod tests {
         use rust_decimal::Decimal;
         use std::str::FromStr;
         let d = |t: &str| Decimal::from_str(t).unwrap();
-        assert_eq!(replay_tick(&tick_book("b1", "yes", 1, "0.401", "0.405", Some("0.001"))), d("0.001"));
-        assert_eq!(replay_tick(&tick_book("b2", "yes", 1, "0.40", "0.42", Some("0.01"))), d("0.01"));
-        assert_eq!(replay_tick(&tick_book("b3", "yes", 1, "0.40", "0.42", None)), Decimal::ZERO);
-        assert_eq!(replay_tick(&tick_book("b4", "yes", 1, "0.40", "0.42", Some("bogus"))), Decimal::ZERO);
+        assert_eq!(
+            replay_tick(&tick_book("b1", "yes", 1, "0.401", "0.405", Some("0.001"))),
+            d("0.001")
+        );
+        assert_eq!(
+            replay_tick(&tick_book("b2", "yes", 1, "0.40", "0.42", Some("0.01"))),
+            d("0.01")
+        );
+        assert_eq!(
+            replay_tick(&tick_book("b3", "yes", 1, "0.40", "0.42", None)),
+            Decimal::ZERO
+        );
+        assert_eq!(
+            replay_tick(&tick_book("b4", "yes", 1, "0.40", "0.42", Some("bogus"))),
+            Decimal::ZERO
+        );
         let mut change = tick_event("t1", "tick_size_change", "yes", 1);
         change.tick_size = Some("0.001".into());
         assert_eq!(replay_tick(&change), d("0.001"));
@@ -1105,7 +1449,12 @@ mod tests {
         let mut level = tick_event("l1", "price_change", "yes", 1);
         level.price = Some("0.43".into());
         level.size = Some("10".into());
-        for (side, bid) in [("BUY", true), ("buy", true), ("SELL", false), ("sell", false)] {
+        for (side, bid) in [
+            ("BUY", true),
+            ("buy", true),
+            ("SELL", false),
+            ("sell", false),
+        ] {
             level.side = Some(side.into());
             match to_replay(&level).unwrap().unwrap().kind {
                 ReplayKind::Level { bid: got, .. } => assert_eq!(got, bid, "{side}"),
@@ -1124,7 +1473,9 @@ mod tests {
         for (side, sell) in [("SELL", true), ("BUY", false)] {
             print.side = Some(side.into());
             match to_replay(&print).unwrap().unwrap().kind {
-                ReplayKind::Trade { id, aggressor_sell, .. } => {
+                ReplayKind::Trade {
+                    id, aggressor_sell, ..
+                } => {
                     assert_eq!(aggressor_sell, sell, "{side}");
                     assert_eq!(id, "0xhash");
                 }
@@ -1132,7 +1483,12 @@ mod tests {
             }
         }
         for skip in V2_NON_REPLAY_TYPES {
-            assert!(to_replay(&tick_event("s", skip, "yes", 1)).unwrap().is_none(), "{skip}");
+            assert!(
+                to_replay(&tick_event("s", skip, "yes", 1))
+                    .unwrap()
+                    .is_none(),
+                "{skip}"
+            );
         }
         assert!(to_replay(&tick_event("u", "mystery", "yes", 1)).is_err());
     }
@@ -1142,20 +1498,54 @@ mod tests {
         use rust_decimal::Decimal;
         use std::str::FromStr;
         let dir = std::env::temp_dir().join(format!("capv2-tick-store-{}", std::process::id()));
-        let copy = std::env::temp_dir().join(format!("capv2-tick-store-copy-{}", std::process::id()));
+        let copy =
+            std::env::temp_dir().join(format!("capv2-tick-store-copy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&copy);
         let base = 1_700_000_000_000_000i64;
         let rows = |offset: i64| {
-            let mut change = tick_event(&format!("t{offset}"), "tick_size_change", "c", base + offset + 3);
+            let mut change = tick_event(
+                &format!("t{offset}"),
+                "tick_size_change",
+                "c",
+                base + offset + 3,
+            );
             change.tick_size = Some("0.005".into());
             change.previous_size = Some("0.01".into());
             vec![
-                tick_book(&format!("a{offset}"), "a", base + offset, "0.40", "0.42", Some("0.01")),
-                tick_book(&format!("b{offset}"), "b", base + offset + 1, "0.401", "0.405", Some("0.001")),
-                tick_book(&format!("c{offset}"), "c", base + offset + 2, "0.40", "0.42", Some("0.01")),
+                tick_book(
+                    &format!("a{offset}"),
+                    "a",
+                    base + offset,
+                    "0.40",
+                    "0.42",
+                    Some("0.01"),
+                ),
+                tick_book(
+                    &format!("b{offset}"),
+                    "b",
+                    base + offset + 1,
+                    "0.401",
+                    "0.405",
+                    Some("0.001"),
+                ),
+                tick_book(
+                    &format!("c{offset}"),
+                    "c",
+                    base + offset + 2,
+                    "0.40",
+                    "0.42",
+                    Some("0.01"),
+                ),
                 change,
-                tick_book(&format!("d{offset}"), "d", base + offset + 4, "0.40", "0.42", None),
+                tick_book(
+                    &format!("d{offset}"),
+                    "d",
+                    base + offset + 4,
+                    "0.40",
+                    "0.42",
+                    None,
+                ),
             ]
         };
         // Sealed parts, one row each, then compacted in a copy.
@@ -1177,7 +1567,11 @@ mod tests {
             .success());
         let report = capture_v2::compact::run_with(
             &copy,
-            &capture_v2::compact::Options { target_bytes: u64::MAX, min_files: 2, max_files: 64 },
+            &capture_v2::compact::Options {
+                target_bytes: u64::MAX,
+                min_files: 2,
+                max_files: 64,
+            },
         )
         .unwrap();
         assert!(report.batches >= 1, "{report:?}");
@@ -1201,7 +1595,13 @@ mod tests {
         let expect = |events: &[CaptureEvent], copies: usize| {
             let ticks: Vec<(String, String, Decimal)> = events
                 .iter()
-                .map(|e| (e.event_type.clone(), e.token_id.clone().unwrap(), replay_tick(e)))
+                .map(|e| {
+                    (
+                        e.event_type.clone(),
+                        e.token_id.clone().unwrap(),
+                        replay_tick(e),
+                    )
+                })
                 .collect();
             for (kind, token, want) in [
                 ("book", "a", d("0.01")),
@@ -1210,9 +1610,15 @@ mod tests {
                 ("tick_size_change", "c", d("0.005")),
                 ("book", "d", Decimal::ZERO),
             ] {
-                let seen: Vec<_> = ticks.iter().filter(|(k, t, _)| k == kind && t == token).collect();
+                let seen: Vec<_> = ticks
+                    .iter()
+                    .filter(|(k, t, _)| k == kind && t == token)
+                    .collect();
                 assert_eq!(seen.len(), copies, "{kind} {token}: {ticks:?}");
-                assert!(seen.iter().all(|(_, _, tick)| *tick == want), "{kind} {token}: {seen:?}");
+                assert!(
+                    seen.iter().all(|(_, _, tick)| *tick == want),
+                    "{kind} {token}: {seen:?}"
+                );
             }
         };
         expect(&capture_v2::catalog::load_events(&copy).unwrap(), 1);
@@ -1253,14 +1659,33 @@ mod tests {
         }
     }
 
-    fn tick_tape(condition: &str, yes_tick: Option<&str>, no_tick: Option<&str>, prices: [&str; 4]) -> Vec<CaptureEvent> {
+    fn tick_tape(
+        condition: &str,
+        yes_tick: Option<&str>,
+        no_tick: Option<&str>,
+        prices: [&str; 4],
+    ) -> Vec<CaptureEvent> {
         let base = 1_700_000_000_000_000i64;
         let mut events = Vec::new();
         for second in 0..6i64 {
             let us = base + second * 1_000_000;
-            let mut yes = tick_book(&format!("{condition}-y{second}"), &format!("{condition}-yes"), us, prices[0], prices[1], yes_tick);
+            let mut yes = tick_book(
+                &format!("{condition}-y{second}"),
+                &format!("{condition}-yes"),
+                us,
+                prices[0],
+                prices[1],
+                yes_tick,
+            );
             yes.condition_id = Some(condition.into());
-            let mut no = tick_book(&format!("{condition}-n{second}"), &format!("{condition}-no"), us + 1, prices[2], prices[3], no_tick);
+            let mut no = tick_book(
+                &format!("{condition}-n{second}"),
+                &format!("{condition}-no"),
+                us + 1,
+                prices[2],
+                prices[3],
+                no_tick,
+            );
             no.condition_id = Some(condition.into());
             events.push(yes);
             events.push(no);
@@ -1268,8 +1693,14 @@ mod tests {
         events
     }
 
-    fn replay_of(events: &[CaptureEvent], spec: &super::super::execute::RunSpec) -> super::super::execute::RunOutput {
-        let replay: Vec<_> = events.iter().filter_map(|e| to_replay(e).unwrap()).collect();
+    fn replay_of(
+        events: &[CaptureEvent],
+        spec: &super::super::execute::RunSpec,
+    ) -> super::super::execute::RunOutput {
+        let replay: Vec<_> = events
+            .iter()
+            .filter_map(|e| to_replay(e).unwrap())
+            .collect();
         super::super::execute::run_gdsm(replay, spec, None).unwrap()
     }
 
@@ -1277,18 +1708,41 @@ mod tests {
     fn replay_prices_each_market_on_its_recorded_tick() {
         use rust_decimal::Decimal;
         use std::str::FromStr;
-        let fine = tick_tape("fine", Some("0.001"), Some("0.001"), ["0.401", "0.419", "0.501", "0.519"]);
-        let coarse = tick_tape("coarse", Some("0.01"), Some("0.01"), ["0.40", "0.42", "0.50", "0.52"]);
+        let fine = tick_tape(
+            "fine",
+            Some("0.001"),
+            Some("0.001"),
+            ["0.401", "0.419", "0.501", "0.519"],
+        );
+        let coarse = tick_tape(
+            "coarse",
+            Some("0.01"),
+            Some("0.01"),
+            ["0.40", "0.42", "0.50", "0.52"],
+        );
         let mut both = fine.clone();
         both.extend(coarse.clone());
-        let spec = tick_spec(&[("fine", "fine-yes", "fine-no"), ("coarse", "coarse-yes", "coarse-no")]);
+        let spec = tick_spec(&[
+            ("fine", "fine-yes", "fine-no"),
+            ("coarse", "coarse-yes", "coarse-no"),
+        ]);
         let out = replay_of(&both, &spec);
         let on_grid = |cond: &str, tick: &str| {
             let tick = Decimal::from_str(tick).unwrap();
-            let orders: Vec<_> = out.state.orders.iter().filter(|o| o.condition_id == cond).collect();
+            let orders: Vec<_> = out
+                .state
+                .orders
+                .iter()
+                .filter(|o| o.condition_id == cond)
+                .collect();
             assert!(!orders.is_empty(), "{cond} placed no order");
             for order in &orders {
-                assert_eq!((order.limit / tick).fract(), Decimal::ZERO, "{cond} {} off {tick}", order.limit);
+                assert_eq!(
+                    (order.limit / tick).fract(),
+                    Decimal::ZERO,
+                    "{cond} {} off {tick}",
+                    order.limit
+                );
             }
             orders.iter().map(|o| o.limit).collect::<Vec<_>>()
         };
@@ -1296,7 +1750,9 @@ mod tests {
         on_grid("coarse", "0.01");
         // A 0.01 assumption could not have produced these prices.
         assert!(
-            fine_limits.iter().any(|l| (*l / Decimal::from_str("0.01").unwrap()).fract() != Decimal::ZERO),
+            fine_limits
+                .iter()
+                .any(|l| (*l / Decimal::from_str("0.01").unwrap()).fract() != Decimal::ZERO),
             "{fine_limits:?}"
         );
     }
@@ -1304,14 +1760,31 @@ mod tests {
     #[test]
     fn a_market_without_tick_metadata_is_not_quoted() {
         let spec = tick_spec(&[("none", "none-yes", "none-no")]);
-        for (yes, no) in [(None, None), (Some("0.01"), None), (Some("bogus"), Some("0.01")), (Some("0.03"), Some("0.03"))] {
+        for (yes, no) in [
+            (None, None),
+            (Some("0.01"), None),
+            (Some("bogus"), Some("0.01")),
+            (Some("0.03"), Some("0.03")),
+        ] {
             let tape = tick_tape("none", yes, no, ["0.40", "0.42", "0.50", "0.52"]);
             let out = replay_of(&tape, &spec);
-            assert!(out.state.orders.is_empty(), "{yes:?}/{no:?}: {:?}", out.state.orders);
+            assert!(
+                out.state.orders.is_empty(),
+                "{yes:?}/{no:?}: {:?}",
+                out.state.orders
+            );
             assert!(out.state.fills.is_empty());
         }
-        let valid = tick_tape("none", Some("0.01"), Some("0.01"), ["0.40", "0.42", "0.50", "0.52"]);
-        assert!(!replay_of(&valid, &spec).state.orders.is_empty(), "control: a valid tick quotes");
+        let valid = tick_tape(
+            "none",
+            Some("0.01"),
+            Some("0.01"),
+            ["0.40", "0.42", "0.50", "0.52"],
+        );
+        assert!(
+            !replay_of(&valid, &spec).state.orders.is_empty(),
+            "control: a valid tick quotes"
+        );
     }
 
     #[test]
@@ -1321,11 +1794,19 @@ mod tests {
         let mut tape = tick_tape("chg", None, None, ["0.40", "0.42", "0.50", "0.52"]);
         tape[0].tick_size = Some("0.01".into());
         tape[1].tick_size = Some("0.01".into());
-        assert!(!replay_of(&tape, &spec).state.orders.is_empty(), "tick carried from the first book");
+        assert!(
+            !replay_of(&tape, &spec).state.orders.is_empty(),
+            "tick carried from the first book"
+        );
         // An explicit change to an unusable tick stops quoting.
         let mut bad = tape.clone();
         for token in ["chg-yes", "chg-no"] {
-            let mut change = tick_event(&format!("x-{token}"), "tick_size_change", token, 1_700_000_000_000_500);
+            let mut change = tick_event(
+                &format!("x-{token}"),
+                "tick_size_change",
+                token,
+                1_700_000_000_000_500,
+            );
             change.condition_id = Some("chg".into());
             change.tick_size = Some("0.3".into());
             bad.insert(2, change);
@@ -1342,23 +1823,32 @@ mod tests {
         assert!(
             out.state.orders.iter().all(|o| o.placed_ts < 1_700_000_001),
             "orders after the gap: {:?}",
-            out.state.orders.iter().map(|o| o.placed_ts).collect::<Vec<_>>()
+            out.state
+                .orders
+                .iter()
+                .map(|o| o.placed_ts)
+                .collect::<Vec<_>>()
         );
     }
 
     fn v2_events_again(dir: &std::path::Path) -> Vec<super::super::replay::ReplayEvent> {
         let loaded = capture_v2::catalog::load_events(dir).unwrap();
-        loaded.iter().filter_map(|event| to_replay(event).unwrap()).collect()
+        loaded
+            .iter()
+            .filter_map(|event| to_replay(event).unwrap())
+            .collect()
     }
 
     #[test]
     fn every_repeated_outage_reaches_replay_as_its_own_gap_before_and_after_compaction() {
         let dir = std::env::temp_dir().join(format!("capv2-replay-outages-{}", std::process::id()));
-        let copy = std::env::temp_dir().join(format!("capv2-replay-outages-copy-{}", std::process::id()));
+        let copy =
+            std::env::temp_dir().join(format!("capv2-replay-outages-copy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&copy);
         let base = 1_700_000_000_000_000i64;
-        let tokens: std::collections::BTreeSet<String> = ["a", "b"].iter().map(|t| t.to_string()).collect();
+        let tokens: std::collections::BTreeSet<String> =
+            ["a", "b"].iter().map(|t| t.to_string()).collect();
         let mut config = capture_v2::Config::new(&dir);
         config.wal_sync_every = 1;
         config.row_group_rows = 1;
@@ -1368,7 +1858,14 @@ mod tests {
         for outage in 0..3i64 {
             let at = base + outage * 10_000_000;
             for token in &tokens {
-                let book = tick_book(&format!("book-{outage}-{token}"), token, at - 1, "0.40", "0.42", Some("0.01"));
+                let book = tick_book(
+                    &format!("book-{outage}-{token}"),
+                    token,
+                    at - 1,
+                    "0.40",
+                    "0.42",
+                    Some("0.01"),
+                );
                 store.set_now_us(book.timestamp_received_us);
                 store.push(book).unwrap();
             }
@@ -1385,43 +1882,76 @@ mod tests {
             .success());
         let report = capture_v2::compact::run_with(
             &copy,
-            &capture_v2::compact::Options { target_bytes: u64::MAX, min_files: 2, max_files: 64 },
+            &capture_v2::compact::Options {
+                target_bytes: u64::MAX,
+                min_files: 2,
+                max_files: 64,
+            },
         )
         .unwrap();
         assert!(report.batches >= 1, "{report:?}");
         for root in [&dir, &copy] {
             let events = load_v2(root).unwrap();
-            let replay: Vec<super::super::replay::ReplayEvent> =
-                events.iter().filter_map(|e| to_replay(e).unwrap()).collect();
+            let replay: Vec<super::super::replay::ReplayEvent> = events
+                .iter()
+                .filter_map(|e| to_replay(e).unwrap())
+                .collect();
             let gaps: Vec<&super::super::replay::ReplayEvent> = replay
                 .iter()
                 .filter(|e| matches!(e.kind, super::super::replay::ReplayKind::Gap { .. }))
                 .collect();
-            assert_eq!(gaps.len(), 6, "{}: every outage of every token must replay", root.display());
+            assert_eq!(
+                gaps.len(),
+                6,
+                "{}: every outage of every token must replay",
+                root.display()
+            );
             for token in &tokens {
-                assert_eq!(gaps.iter().filter(|e| &e.token_id == token).count(), 3, "{token}");
+                assert_eq!(
+                    gaps.iter().filter(|e| &e.token_id == token).count(),
+                    3,
+                    "{token}"
+                );
                 // Each outage replays at its own receive time, in order.
-                let times: Vec<i64> = gaps.iter().filter(|e| &e.token_id == token).map(|e| e.ts_ms).collect();
-                let expected: Vec<i64> = (0..3i64).map(|outage| (base + outage * 10_000_000) / 1000).collect();
+                let times: Vec<i64> = gaps
+                    .iter()
+                    .filter(|e| &e.token_id == token)
+                    .map(|e| e.ts_ms)
+                    .collect();
+                let expected: Vec<i64> = (0..3i64)
+                    .map(|outage| (base + outage * 10_000_000) / 1000)
+                    .collect();
                 assert_eq!(times, expected, "{token}");
             }
             // Both tokens of one outage share its time (a simultaneous outage).
             for outage in 0..3i64 {
                 let at = (base + outage * 10_000_000) / 1000;
-                assert_eq!(gaps.iter().filter(|e| e.ts_ms == at).count(), 2, "outage {outage}");
+                assert_eq!(
+                    gaps.iter().filter(|e| e.ts_ms == at).count(),
+                    2,
+                    "outage {outage}"
+                );
             }
             // Book, then that outage's gap, for each token, three times.
             let kinds: Vec<(&str, bool)> = replay
                 .iter()
-                .map(|e| (e.token_id.as_str(), matches!(e.kind, super::super::replay::ReplayKind::Gap { .. })))
+                .map(|e| {
+                    (
+                        e.token_id.as_str(),
+                        matches!(e.kind, super::super::replay::ReplayKind::Gap { .. }),
+                    )
+                })
                 .collect();
             for token in ["a", "b"] {
-                let seq: Vec<bool> = kinds.iter().filter(|(t, _)| *t == token).map(|(_, gap)| *gap).collect();
+                let seq: Vec<bool> = kinds
+                    .iter()
+                    .filter(|(t, _)| *t == token)
+                    .map(|(_, gap)| *gap)
+                    .collect();
                 assert_eq!(seq, [false, true, false, true, false, true], "{token}");
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&copy);
     }
-
 }

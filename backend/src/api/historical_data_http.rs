@@ -15,10 +15,9 @@ use crate::clob_capture::{
 use crate::db::begin_as;
 use crate::historical_backtest::{load_catalog, refresh_catalog};
 use crate::historical_data::{
-    apply_polymarket_import, audit_log, backfill_watchlist_icons,
-    insert_audit, list_markets, list_recording_events, market_detail,
-    preview_polymarket_import, quality_overview, recording, status_overview, storage_overview,
-    supervisor_client::CaptureSupervisorClient, MarketListQuery,
+    apply_polymarket_import, audit_log, backfill_watchlist_icons, insert_audit, list_markets,
+    list_recording_events, market_detail, preview_polymarket_import, quality_overview, recording,
+    status_overview, storage_overview, supervisor_client::CaptureSupervisorClient, MarketListQuery,
 };
 
 use super::{bad, internal, require_user, ApiError, AppState};
@@ -59,7 +58,10 @@ pub fn routes() -> Router<AppState> {
         )
         // V1 archive operations are retired: Capture V2 manages its own store
         // (compaction, `CAPTURE_V2_MAX_BYTES` retention, seal hashes).
-        .route("/api/v1/historical-data/archive/purge", post(retired_v1_archive))
+        .route(
+            "/api/v1/historical-data/archive/purge",
+            post(retired_v1_archive),
+        )
         .route("/api/v1/historical-data/audit", get(audit))
         .route("/api/v1/historical-data/quality", get(quality))
         .route(
@@ -105,18 +107,16 @@ async fn integrity_status(
     let catalog = tokio::task::spawn_blocking(move || load_catalog(&dir))
         .await
         .map_err(internal)?;
-    let summary =
-        crate::historical_data::integrity::integrity_summary(
-            &state.pool.get(),
-            Some(user.id),
-            user.role(),
-            &catalog,
-        )
-        .await
-        .map_err(bad)?;
+    let summary = crate::historical_data::integrity::integrity_summary(
+        &state.pool.get(),
+        Some(user.id),
+        user.role(),
+        &catalog,
+    )
+    .await
+    .map_err(bad)?;
     Ok(Json(summary))
 }
-
 
 async fn integrity_cancel(
     State(state): State<AppState>,

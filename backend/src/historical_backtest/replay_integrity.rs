@@ -87,6 +87,7 @@ mod tests {
         ReplayEvent {
             ts_ms: ts,
             ordinal: 0,
+            event_id: "gap-event".into(),
             segment_sha: "abc".into(),
             row_index: 0,
             condition_id: "c".into(),

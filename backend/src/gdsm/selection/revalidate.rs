@@ -7,7 +7,7 @@ use crate::polymarket::http::PublicClient;
 use super::super::engine::{
     resting_pair_economics, screen_market_checks, screen_meta, EngineState, GdsmConfig, Regime,
 };
-use super::super::runtime::collect_snaps;
+use super::super::runtime::collect_discovery_snaps;
 use super::super::store::ListedMarket;
 use super::codes;
 use super::execution::assess_execution_suitability;
@@ -44,7 +44,7 @@ pub async fn revalidate_auto_add(
         return fail(codes::meta_code_from_err(&err), err);
     }
 
-    let collected = collect_snaps(
+    let collected = collect_discovery_snaps(
         client,
         data_api,
         &[market.clone()],

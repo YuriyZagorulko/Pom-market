@@ -105,7 +105,10 @@ fn several_stale_markets_do_not_block_an_unrelated_fresh_market() {
     let mut state = EngineState::new(Decimal::from(10_000));
     let report = tick(&mut state, now, &snaps);
     assert_eq!(report.regime, Regime::Quiet);
-    assert_eq!(state.stats.book_states.get("stale_unconfirmed").copied(), Some(2));
+    assert_eq!(
+        state.stats.book_states.get("stale_unconfirmed").copied(),
+        Some(2)
+    );
     assert_eq!(state.stats.book_states.get("active").copied(), Some(1));
     assert!(live_buys(&state, "stale-a").is_empty());
     assert!(live_buys(&state, "stale-b").is_empty());
@@ -219,7 +222,11 @@ fn a_stale_cancel_does_not_touch_a_healthy_bid_and_recovery_replaces_once() {
     assert_eq!(restored.regime, Regime::Quiet);
     assert_eq!(live_buys(&state, "keep"), keep);
     let again = live_buys(&state, "drop");
-    assert_eq!(again.len(), drop.len(), "recovery must not stack a second live bid");
+    assert_eq!(
+        again.len(),
+        drop.len(),
+        "recovery must not stack a second live bid"
+    );
     assert!(again.iter().all(|id| !drop.contains(id)));
     let third = tick(
         &mut state,
@@ -249,7 +256,7 @@ fn a_new_market_does_not_cancel_an_existing_bid() {
 }
 
 #[test]
-fn an_event_jump_still_blocks_new_quotes_on_fresh_markets() {
+fn an_event_jump_stops_its_group_and_keeps_independent_markets_trading() {
     let now = 1_700_000_000i64;
     let mut state = EngineState::new(Decimal::from(10_000));
     tick(
@@ -260,19 +267,221 @@ fn an_event_jump_still_blocks_new_quotes_on_fresh_markets() {
     let quiet = live_buys(&state, "quiet");
     let mut jumped = market(now + 1, "jumpy", 0);
     jumped.jump = money("0.10");
+    let mut independent = market(now + 1, "independent", 0);
+    independent.event_group = "other".into();
     let report = tick(
         &mut state,
         now + 1,
-        &[market(now + 1, "quiet", 0), jumped, market(now + 1, "stale", 16)],
+        &[
+            market(now + 1, "quiet", 0),
+            jumped,
+            market(now + 1, "stale", 16),
+            independent,
+        ],
     );
     assert_eq!(report.regime, Regime::Event);
-    assert!(report.placed.is_empty());
+    assert!(!live_buys(&state, "independent").is_empty());
+    assert!(live_buys(&state, "jumpy").iter().all(|id| state
+        .orders
+        .iter()
+        .any(|o| &o.id == id && o.status == OrderStatus::CancelPending)));
     assert_eq!(live_buys(&state, "quiet"), quiet);
+    assert!(state
+        .orders
+        .iter()
+        .filter(|o| o.condition_id == "quiet")
+        .all(|o| o.status == OrderStatus::CancelPending));
     assert!(report
         .audits
         .iter()
         .any(|row| row.action == "REGIME_EVENT_HALT"));
     assert!(state.capital.identity_ok());
+}
+
+#[test]
+fn scoped_event_cancels_related_orders_without_waiting_for_their_book() {
+    use super::engine::{step_market_events, AccountControl};
+    use std::collections::BTreeMap;
+
+    let now = 1_700_000_000;
+    let cfg = paper_10k();
+    let mut state = EngineState::new(Decimal::from(10_000));
+    let related = market(now, "related", 0);
+    let mut independent = market(now, "independent", 0);
+    independent.event_group = "independent-group".into();
+    tick(&mut state, now, &[related.clone(), independent]);
+    assert!(!live_buys(&state, "related").is_empty());
+    let independent_ids = live_buys(&state, "independent");
+
+    state.event_group_markets = super::engine::event_group_market_map([
+        (related.condition_id.clone(), related.event_group.clone()),
+        ("independent".into(), "independent-group".into()),
+    ]);
+    let mut jumped = market(now + 1, "jumpy", 0);
+    jumped.jump = money("0.10");
+    step_market_events(
+        &mut state,
+        StepInput {
+            now: now + 1,
+            mode: QuoteMode::Hybrid,
+            sim: SimMode::Conservative,
+            config: &cfg,
+            snaps: &[jumped],
+        },
+        AccountControl::Run,
+        &BTreeMap::new(),
+        true,
+    );
+    assert!(state
+        .orders
+        .iter()
+        .filter(|order| order.condition_id == "related")
+        .all(|order| order.status == OrderStatus::CancelPending));
+    assert_eq!(live_buys(&state, "independent"), independent_ids);
+    assert!(state.capital.identity_ok());
+}
+
+#[test]
+fn scoped_completion_keeps_a_slot_when_opening_order_capacity_is_full() {
+    use super::engine::{step, step_market_events, AccountControl, Aggressor, Print};
+    use std::collections::BTreeMap;
+
+    let now = 1_700_000_000;
+    let mut cfg = paper_10k();
+    let mut state = EngineState::new(Decimal::from(10_000));
+    let mut completing = market(now, "completing", 0);
+    let mut occupied = market(now, "occupied", 0);
+    occupied.event_group = "occupied-group".into();
+    step(
+        &mut state,
+        StepInput {
+            now,
+            mode: QuoteMode::Sequential,
+            sim: SimMode::Conservative,
+            config: &cfg,
+            snaps: &[occupied, completing.clone()],
+        },
+    );
+    let bid = state
+        .orders
+        .iter()
+        .find(|order| order.condition_id == "completing")
+        .unwrap()
+        .clone();
+    assert!(!live_buys(&state, "occupied").is_empty());
+
+    cfg.max_open_orders = 1;
+    cfg.max_concurrent_markets = 1;
+    completing.book_ts = now + 2;
+    completing.trades = vec![Print {
+        id: "fill-for-completion".into(),
+        leg: bid.leg,
+        price: bid.limit - money("0.01"),
+        size: bid.original_shares,
+        ts: now + 1,
+        aggressor: Aggressor::Sell,
+    }];
+    let report = step_market_events(
+        &mut state,
+        StepInput {
+            now: now + 2,
+            mode: QuoteMode::Sequential,
+            sim: SimMode::Conservative,
+            config: &cfg,
+            snaps: &[completing],
+        },
+        AccountControl::Run,
+        &BTreeMap::new(),
+        true,
+    );
+    assert_eq!(report.new_fills.len(), 1);
+    assert!(!live_buys(&state, "occupied").is_empty());
+    assert!(state
+        .orders
+        .iter()
+        .any(|order| order.condition_id == "completing" && order.leg != bid.leg && order.live()));
+    assert!(state.capital.identity_ok());
+    assert!(!state.technical_reduce_only);
+}
+
+#[test]
+fn technical_pressure_blocks_new_first_leg_and_clears_after_step() {
+    use super::engine::{step_market_events, AccountControl};
+    use std::collections::BTreeMap;
+
+    let now = 1_700_000_000;
+    let cfg = paper_10k();
+    let mut state = EngineState::new(Decimal::from(10_000));
+    let snap = market(now, "capacity-new", 0);
+    let report = step_market_events(
+        &mut state,
+        StepInput {
+            now,
+            mode: QuoteMode::Hybrid,
+            sim: SimMode::Conservative,
+            config: &cfg,
+            snaps: std::slice::from_ref(&snap),
+        },
+        AccountControl::Run,
+        &BTreeMap::from([("capacity-new".into(), now)]),
+        true,
+    );
+    assert!(live_buys(&state, "capacity-new").is_empty());
+    assert!(report
+        .notes
+        .iter()
+        .any(|note| note.contains("REJECT_QUOTE_TECHNICAL_CAPACITY")));
+    assert!(!state.technical_reduce_only);
+    let recovered = market(now + 1, "capacity-new", 0);
+    step_market_events(
+        &mut state,
+        StepInput {
+            now: now + 1,
+            mode: QuoteMode::Hybrid,
+            sim: SimMode::Conservative,
+            config: &cfg,
+            snaps: std::slice::from_ref(&recovered),
+        },
+        AccountControl::Run,
+        &BTreeMap::from([("capacity-new".into(), now + 1)]),
+        false,
+    );
+    assert!(!live_buys(&state, "capacity-new").is_empty());
+    assert!(state.capital.identity_ok());
+}
+
+#[test]
+fn technical_pressure_preserves_pending_first_leg_replacement() {
+    use super::engine::{step_market_events, AccountControl, Leg, PendingReplace};
+    use std::collections::BTreeMap;
+
+    let now = 1_700_000_000;
+    let cfg = paper_10k();
+    let mut state = EngineState::new(Decimal::from(10_000));
+    state.pending_replaces.push(PendingReplace {
+        condition_id: "capacity-replace".into(),
+        leg: Leg::Yes,
+        limit: money("0.30"),
+        queued_ts: now,
+        target_shares: Some(Decimal::from(50)),
+        replaces_order_id: Some("cancelled-first-leg".into()),
+    });
+    let snap = market(now, "capacity-replace", 0);
+    step_market_events(
+        &mut state,
+        StepInput {
+            now,
+            mode: QuoteMode::Hybrid,
+            sim: SimMode::Conservative,
+            config: &cfg,
+            snaps: std::slice::from_ref(&snap),
+        },
+        AccountControl::Run,
+        &BTreeMap::from([("capacity-replace".into(), now)]),
+        true,
+    );
+    assert_eq!(state.pending_replaces.len(), 1);
+    assert!(live_buys(&state, "capacity-replace").is_empty());
 }
 
 #[test]
@@ -392,5 +601,82 @@ fn releasing_one_market_keeps_the_other_market_bid() {
         .iter()
         .filter(|order| order.condition_id == "gone")
         .all(|order| !matches!(order.status, OrderStatus::Open | OrderStatus::Partial)));
+    assert!(state.capital.identity_ok());
+}
+
+#[test]
+fn partial_observation_cannot_release_another_markets_cancel_reserve() {
+    use super::engine::{step_market_events, AccountControl, Aggressor, Print};
+    use std::collections::BTreeMap;
+
+    let now = 1_700_000_000;
+    let cfg = paper_10k();
+    let mut state = EngineState::new(Decimal::from(10_000));
+    let old = market(now, "old-cancel", 0);
+    tick(&mut state, now, &[old.clone()]);
+    let index = state
+        .orders
+        .iter()
+        .position(|order| order.condition_id == "old-cancel")
+        .unwrap();
+    let old_id = state.orders[index].id.clone();
+    let leg = state.orders[index].leg;
+    let effective = now + 30;
+    state.orders[index].status = OrderStatus::CancelPending;
+    state.orders[index].cancel_effective_ts = Some(effective);
+    let time = effective + cfg.late_print_grace_secs + 1;
+    let independent = market(time, "independent", 0);
+    step_market_events(
+        &mut state,
+        StepInput {
+            now: time,
+            mode: QuoteMode::Hybrid,
+            sim: SimMode::Conservative,
+            config: &cfg,
+            snaps: &[independent],
+        },
+        AccountControl::Run,
+        &BTreeMap::from([("independent".into(), time)]),
+        true,
+    );
+    assert_eq!(state.orders[index].status, OrderStatus::CancelPending);
+    assert!(state.orders[index].reserved_usd > Decimal::ZERO);
+
+    let mut recovered = market(time + 1, "old-cancel", 0);
+    recovered.trades = vec![Print {
+        id: "late-before-cancel".into(),
+        leg,
+        price: state.orders[index].limit - money("0.01"),
+        size: Decimal::ONE,
+        ts: effective - 1,
+        aggressor: Aggressor::Sell,
+    }];
+    let input = |now| StepInput {
+        now,
+        mode: QuoteMode::Hybrid,
+        sim: SimMode::Conservative,
+        config: &cfg,
+        snaps: std::slice::from_ref(&recovered),
+    };
+    let report = step_market_events(
+        &mut state,
+        input(time + 1),
+        AccountControl::Run,
+        &BTreeMap::from([("old-cancel".into(), time + 1)]),
+        true,
+    );
+    assert!(report
+        .new_fills
+        .iter()
+        .any(|fill| fill.order_id == old_id && fill.shares == Decimal::ONE));
+    assert_eq!(state.orders[index].status, OrderStatus::Cancelled);
+    let again = step_market_events(
+        &mut state,
+        input(time + 2),
+        AccountControl::Run,
+        &BTreeMap::from([("old-cancel".into(), time + 2)]),
+        true,
+    );
+    assert!(again.new_fills.is_empty());
     assert!(state.capital.identity_ok());
 }

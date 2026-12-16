@@ -79,11 +79,10 @@ pub const PRETRADE_CHECKS: &[&str] = &[
     "no_duplicate_live_orders",
 ];
 
-pub fn pretrade_failures(state: &EngineState, control: AccountControl, now: i64) -> Vec<String> {
-    reconcile(state, control, now)
-        .checks
+pub fn pretrade_failures(state: &EngineState, _control: AccountControl, _now: i64) -> Vec<String> {
+    super::reconcile::live_checks(state)
         .into_iter()
-        .filter(|c| !c.passed && PRETRADE_CHECKS.contains(&c.name.as_str()))
+        .filter(|c| !c.passed)
         .map(|c| format!("{}: {}", c.name, c.detail))
         .collect()
 }
@@ -274,7 +273,7 @@ pub async fn reconcile_account(
     let ctx = lock_account(&mut tx, account_id, user_id).await?;
     let now = Utc::now();
     let rows: Vec<(Uuid, String, String, Value, Value)> = sqlx::query_as(
-        "SELECT id, name, status, config, engine_state FROM gdsm_strategies
+        "SELECT id, name, status, config, gdsm_read_engine(id, engine_state) AS engine_state FROM gdsm_strategies
          WHERE trading_account_id = $1 AND deleted_at IS NULL
          ORDER BY id FOR SHARE",
     )
@@ -392,7 +391,7 @@ pub async fn apply_account_control_now(
         .map_err(|e| e.to_string())?;
     let ctx = lock_account(&mut tx, account_id, Some(user_id)).await?;
     let rows: Vec<(Uuid, String, Value, Value)> = sqlx::query_as(
-        "SELECT id, status, config, engine_state FROM gdsm_strategies
+        "SELECT id, status, config, gdsm_read_engine(id, engine_state) AS engine_state FROM gdsm_strategies
          WHERE trading_account_id = $1 AND user_id = $2 AND deleted_at IS NULL
          ORDER BY id FOR UPDATE",
     )

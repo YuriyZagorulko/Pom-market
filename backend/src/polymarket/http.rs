@@ -72,7 +72,10 @@ fn book_fetch_from(
     Some(BookFetch {
         timestamp_secs: super::parse::book_timestamp_secs(body),
         timestamp_ms: super::parse::book_timestamp_ms(body),
-        hash: body.get("hash").and_then(|v| v.as_str()).map(str::to_string),
+        hash: body
+            .get("hash")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
         served_at_secs: served.served_at_secs,
         cache_status: served.cache_status.clone(),
         requested_at_ms,
@@ -173,7 +176,11 @@ impl PublicClient {
             PublicHost::DataApi => &self.data_api,
             PublicHost::Gamma => &self.gamma,
         };
-        let url = format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'));
+        let url = format!(
+            "{}/{}",
+            base.trim_end_matches('/'),
+            path.trim_start_matches('/')
+        );
         let response = self
             .http
             .get(url)
@@ -276,12 +283,15 @@ impl PublicClient {
                 batch.rejected_rows += 1;
                 continue;
             }
-            let Some(fetch) = book_fetch_from(row, &served, requested_at_ms, completed_at_ms) else {
+            let Some(fetch) = book_fetch_from(row, &served, requested_at_ms, completed_at_ms)
+            else {
                 batch.rejected_rows += 1;
                 continue;
             };
             let keep = match batch.books.get(&asset) {
-                Some(existing) => fetch.timestamp_ms.unwrap_or(0) > existing.timestamp_ms.unwrap_or(0),
+                Some(existing) => {
+                    fetch.timestamp_ms.unwrap_or(0) > existing.timestamp_ms.unwrap_or(0)
+                }
                 None => true,
             };
             if keep {

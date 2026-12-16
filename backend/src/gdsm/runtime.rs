@@ -114,6 +114,9 @@ pub struct CollectedSnaps {
 pub(crate) const VENUE_MAX_IN_FLIGHT: usize = 16;
 static VENUE_PERMITS: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(VENUE_MAX_IN_FLIGHT);
+static DISCOVERY_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static DISCOVERY_NEXT_SLOT: std::sync::Mutex<Option<tokio::time::Instant>> =
+    std::sync::Mutex::new(None);
 /// Venue `min_order_size` per token from the last book read (2026-12-12). Copied into
 /// `EngineState::venue_min_order` before each step (`note_venue_minimums`), so the dust policy
 /// uses the exchange's own minimum. Process-local: a fresh worker learns it on its first read.
@@ -162,6 +165,7 @@ pub(crate) const VENUE_REQUEST_TIMEOUT_SECS: u64 = 8;
 
 struct VenuePermit {
     _permit: tokio::sync::SemaphorePermit<'static>,
+    _discovery: Option<tokio::sync::SemaphorePermit<'static>>,
 }
 
 impl Drop for VenuePermit {
@@ -171,8 +175,21 @@ impl Drop for VenuePermit {
 }
 
 /// Waits for a process-wide venue permit. Returns the permit and the wait in ms.
-async fn venue_permit(peak: &std::sync::atomic::AtomicUsize) -> (VenuePermit, u64) {
+async fn venue_permit(
+    peak: &std::sync::atomic::AtomicUsize,
+    discovery: bool,
+) -> (VenuePermit, u64) {
     let started = Instant::now();
+    let discovery = if discovery {
+        Some(
+            DISCOVERY_PERMITS
+                .acquire()
+                .await
+                .expect("discovery permits open"),
+        )
+    } else {
+        None
+    };
     let permit = VENUE_PERMITS
         .acquire()
         .await
@@ -180,19 +197,29 @@ async fn venue_permit(peak: &std::sync::atomic::AtomicUsize) -> (VenuePermit, u6
     let now = VENUE_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     peak.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
     (
-        VenuePermit { _permit: permit },
+        VenuePermit {
+            _permit: permit,
+            _discovery: discovery,
+        },
         started.elapsed().as_millis() as u64,
     )
 }
 
 /// Waits for the next Data API rate slot. Returns the wait in ms.
 pub(crate) async fn trades_rate_slot() -> u64 {
-    let interval = std::time::Duration::from_millis(1000 / TRADES_PER_SECOND.max(1));
+    rate_slot(&TRADES_NEXT_SLOT, TRADES_PER_SECOND).await
+}
+
+pub(super) async fn discovery_trades_rate_slot() -> u64 {
+    let reserved = rate_slot(&DISCOVERY_NEXT_SLOT, 5).await;
+    reserved + trades_rate_slot().await
+}
+
+async fn rate_slot(lock: &std::sync::Mutex<Option<tokio::time::Instant>>, rate: u64) -> u64 {
+    let interval = std::time::Duration::from_millis(1000 / rate);
     let now = tokio::time::Instant::now();
     let slot = {
-        let mut next = TRADES_NEXT_SLOT
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut next = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let slot = next.map_or(now, |n| n.max(now));
         *next = Some(slot + interval);
         slot
@@ -219,14 +246,20 @@ async fn fetch_prints_observed(
     data_api: &str,
     market: &ListedMarket,
     peak: &std::sync::atomic::AtomicUsize,
+    discovery: bool,
 ) -> PrintsFetch {
     let mut retries = 0u64;
     let mut queue_wait_ms = 0u64;
     let mut permit_wait_ms = 0u64;
     let requested_at_ms = Utc::now().timestamp_millis();
     loop {
-        queue_wait_ms = queue_wait_ms.max(trades_rate_slot().await);
-        let (permit, waited) = venue_permit(peak).await;
+        let waited = if discovery {
+            discovery_trades_rate_slot().await
+        } else {
+            trades_rate_slot().await
+        };
+        queue_wait_ms = queue_wait_ms.max(waited);
+        let (permit, waited) = venue_permit(peak, discovery).await;
         permit_wait_ms = permit_wait_ms.max(waited);
         let fetch = fetch_prints(
             http,
@@ -234,6 +267,7 @@ async fn fetch_prints_observed(
             &market.condition_id,
             &market.yes_token,
             &market.no_token,
+            discovery,
         )
         .await;
         drop(permit);
@@ -262,6 +296,44 @@ async fn fetch_prints_observed(
     }
 }
 
+pub(super) async fn read_execution_tape(
+    http: &reqwest::Client,
+    data_api: &str,
+    market: &ListedMarket,
+) -> (Vec<Print>, Option<i64>) {
+    let result = fetch_prints_observed(
+        http,
+        data_api,
+        market,
+        &std::sync::atomic::AtomicUsize::new(0),
+        false,
+    )
+    .await;
+    // The fetch started at this instant. A later HTTP response cannot prove the
+    // venue published trades all the way through the response's local timestamp.
+    let covered =
+        (result.error.is_none() && !result.saturated).then_some(result.requested_at_ms / 1_000);
+    (result.prints, covered)
+}
+
+pub(super) fn note_token_minimum(token: &str, min: Decimal) {
+    if min > Decimal::ZERO {
+        if let Ok(mut map) = VENUE_MIN_ORDER.lock() {
+            map.insert(token.to_string(), min);
+        }
+    }
+}
+
+pub(super) async fn execution_fallback_book(
+    client: &PublicClient,
+    token: &str,
+) -> Option<BookFetch> {
+    let timeout = std::time::Duration::from_secs(VENUE_REQUEST_TIMEOUT_SECS);
+    let peak = std::sync::atomic::AtomicUsize::new(0);
+    let (_permit, _) = venue_permit(&peak, false).await;
+    client.order_book_timed(token, Some(timeout)).await.ok()
+}
+
 fn book_observation(token: &str, source: &'static str, fetch: &BookFetch) -> BookObservation {
     BookObservation {
         token_id: token.to_string(),
@@ -288,6 +360,27 @@ pub async fn collect_snaps(
     markets: &[ListedMarket],
     now: i64,
     prev_mids: &BTreeMap<String, Decimal>,
+) -> CollectedSnaps {
+    collect_snaps_with_lane(client, data_api, markets, now, prev_mids, false).await
+}
+
+pub(super) async fn collect_discovery_snaps(
+    client: &PublicClient,
+    data_api: &str,
+    markets: &[ListedMarket],
+    now: i64,
+    prev_mids: &BTreeMap<String, Decimal>,
+) -> CollectedSnaps {
+    collect_snaps_with_lane(client, data_api, markets, now, prev_mids, true).await
+}
+
+async fn collect_snaps_with_lane(
+    client: &PublicClient,
+    data_api: &str,
+    markets: &[ListedMarket],
+    now: i64,
+    prev_mids: &BTreeMap<String, Decimal>,
+    discovery: bool,
 ) -> CollectedSnaps {
     use futures_util::stream::{self, StreamExt};
 
@@ -335,7 +428,12 @@ pub async fn collect_snaps(
         .map(|(index, market)| {
             let http = &http;
             let peak = &peak;
-            async move { (index, fetch_prints_observed(http, data_api, market, peak).await) }
+            async move {
+                (
+                    index,
+                    fetch_prints_observed(http, data_api, market, peak, discovery).await,
+                )
+            }
         })
         .collect();
     let fetched: Vec<(usize, PrintsFetch)> = stream::iter(trade_futures)
@@ -348,8 +446,10 @@ pub async fn collect_snaps(
         out.stats.trade_errors += u64::from(fetch.error.is_some());
         out.stats.trade_pages += fetch.pages;
         out.stats.trade_saturated += u64::from(fetch.saturated);
-        out.stats.trade_oldest_age_max_secs =
-            out.stats.trade_oldest_age_max_secs.max(fetch.oldest_age_secs);
+        out.stats.trade_oldest_age_max_secs = out
+            .stats
+            .trade_oldest_age_max_secs
+            .max(fetch.oldest_age_secs);
         out.stats.trade_queue_wait_ms_max =
             out.stats.trade_queue_wait_ms_max.max(fetch.queue_wait_ms);
         out.stats.permit_wait_ms_max = out.stats.permit_wait_ms_max.max(fetch.permit_wait_ms);
@@ -378,7 +478,7 @@ pub async fn collect_snaps(
         .map(|chunk| {
             let peak = &peak;
             async move {
-                let (permit, waited) = venue_permit(peak).await;
+                let (permit, waited) = venue_permit(peak, discovery).await;
                 let result = client.order_books_batch(&chunk, timeout).await;
                 drop(permit);
                 (chunk, result, waited)
@@ -417,7 +517,7 @@ pub async fn collect_snaps(
         .map(|token| {
             let peak = &peak;
             async move {
-                let (permit, waited) = venue_permit(peak).await;
+                let (permit, waited) = venue_permit(peak, discovery).await;
                 let result = client.order_book_timed(&token, Some(timeout)).await;
                 drop(permit);
                 (token, result, waited)
@@ -489,8 +589,13 @@ pub async fn collect_snaps(
                     trade_saturated: fetch.saturated,
                 });
                 let prev_mid = prev_mids.get(&market.condition_id).copied();
-                out.snaps
-                    .push(snap_from_reads(market, yes_fetch, no_fetch, fetch.prints, prev_mid));
+                out.snaps.push(snap_from_reads(
+                    market,
+                    yes_fetch,
+                    no_fetch,
+                    fetch.prints,
+                    prev_mid,
+                ));
             }
             _ => {
                 let error = [&market.yes_token, &market.no_token]
@@ -550,11 +655,31 @@ pub async fn tick_running(
     Ok(())
 }
 
-pub(crate) async fn tick_strategy(
+async fn tick_strategy(
     pool: &PgPool,
     client: &PublicClient,
     data_api: &str,
     id: uuid::Uuid,
+) -> Result<(), String> {
+    tick_strategy_scope(pool, client, data_api, id, None).await
+}
+
+pub(crate) async fn tick_admitted_market(
+    pool: &PgPool,
+    client: &PublicClient,
+    data_api: &str,
+    id: uuid::Uuid,
+    condition: &str,
+) -> Result<(), String> {
+    tick_strategy_scope(pool, client, data_api, id, Some(condition)).await
+}
+
+async fn tick_strategy_scope(
+    pool: &PgPool,
+    client: &PublicClient,
+    data_api: &str,
+    id: uuid::Uuid,
+    condition: Option<&str>,
 ) -> Result<(), String> {
     let mut tx = crate::db::begin_as(pool, None, "worker")
         .await
@@ -567,7 +692,12 @@ pub(crate) async fn tick_strategy(
             .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
     let Some(raw) = raw else { return Ok(()) };
-    let persisted: Persisted = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+    let mut persisted: Persisted = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+    if let Some(condition) = condition {
+        persisted
+            .universe
+            .retain(|market| market.condition_id == condition);
+    }
     if persisted.universe.is_empty() {
         return Ok(());
     }
@@ -620,7 +750,17 @@ pub(crate) async fn tick_strategy(
         return Ok(());
     }
     let apply_started = Instant::now();
-    let report = store::apply_snaps(pool, None, "worker", id, &snaps, now).await?;
+    let report = if condition.is_some() {
+        let complete = collected
+            .observations
+            .iter()
+            .filter(|row| !row.trade_saturated && row.trade_error.is_none())
+            .map(|row| (row.condition_id.clone(), row.trades_requested_at_ms / 1_000))
+            .collect();
+        store::apply_market_events(pool, id, &snaps, &complete).await?
+    } else {
+        store::apply_snaps(pool, None, "worker", id, &snaps, now).await?
+    };
     let apply_ms = apply_started.elapsed().as_millis() as u64;
     log_tick_decisions(
         id,
@@ -719,9 +859,17 @@ fn log_tick_decisions(
         .collect();
     let mut states: BTreeMap<&'static str, usize> = BTreeMap::new();
     for snap in snaps {
-        *states.entry(market_book_state(report, &snap.condition_id)).or_insert(0) += 1;
+        *states
+            .entry(market_book_state(report, &snap.condition_id))
+            .or_insert(0) += 1;
     }
-    let kinds = |kind: &str| report.order_events.iter().filter(|e| e.kind == kind).count();
+    let kinds = |kind: &str| {
+        report
+            .order_events
+            .iter()
+            .filter(|e| e.kind == kind)
+            .count()
+    };
     let book_age_max = book_ages.iter().copied().max().unwrap_or(0);
     let lag_max = decision_lag_ms.iter().copied().max().unwrap_or(0);
     tracing::info!(
@@ -894,27 +1042,27 @@ fn snap_from_reads(
         })
         .sum();
     MarketSnap {
-            condition_id: market.condition_id.clone(),
-            event_group: market.event_group.clone(),
-            title: market.title.clone(),
-            yes_token: market.yes_token.clone(),
-            no_token: market.no_token.clone(),
-            liquidity_usd: visible_notional(&yes) + visible_notional(&no),
-            yes,
-            no,
-            trades,
-            data_ok,
-            book_ts,
-            venue_confirmed_ts,
-            jump,
-            volatility: jump,
-            neg_risk: market.neg_risk,
-            closed: market.closed,
-            resolved: false,
-            end_ts: market.end_ts,
-            tags: market.tags.clone(),
-            binary: true,
-            signed_flow,
+        condition_id: market.condition_id.clone(),
+        event_group: market.event_group.clone(),
+        title: market.title.clone(),
+        yes_token: market.yes_token.clone(),
+        no_token: market.no_token.clone(),
+        liquidity_usd: visible_notional(&yes) + visible_notional(&no),
+        yes,
+        no,
+        trades,
+        data_ok,
+        book_ts,
+        venue_confirmed_ts,
+        jump,
+        volatility: jump,
+        neg_risk: market.neg_risk,
+        closed: market.closed,
+        resolved: false,
+        end_ts: market.end_ts,
+        tags: market.tags.clone(),
+        binary: true,
+        signed_flow,
     }
 }
 
@@ -938,7 +1086,11 @@ fn snap_clock(yes_secs: Option<i64>, no_secs: Option<i64>, now: i64) -> (bool, i
 /// Older of the two venue serve clocks, or 0 when either book has no uncached
 /// venue clock. A clock far ahead of the local clock is not evidence. The local
 /// clock is only used to reject such a value, never as the confirmation itself.
-fn venue_confirmation(yes_served: Option<i64>, no_served: Option<i64>, local_now: i64) -> i64 {
+pub(super) fn venue_confirmation(
+    yes_served: Option<i64>,
+    no_served: Option<i64>,
+    local_now: i64,
+) -> i64 {
     let (Some(yes), Some(no)) = (yes_served, no_served) else {
         return 0;
     };
@@ -992,7 +1144,7 @@ pub(crate) fn fetch_to_book(fetch: &crate::polymarket::http::BookFetch) -> Book 
 
 const TRADE_PAGE_LIMIT: usize = 500;
 const TRADE_MAX_PAGES: usize = 5;
-const TRADE_LOOKBACK_SECS: i64 = 900;
+pub(super) const TRADE_LOOKBACK_SECS: i64 = 900;
 
 #[derive(Clone, Debug, Default)]
 struct TradeFetch {
@@ -1124,6 +1276,7 @@ async fn fetch_prints(
     condition: &str,
     yes_token: &str,
     no_token: &str,
+    discovery: bool,
 ) -> TradeFetch {
     let url = format!("{}/v2/trades", data_api.trim_end_matches('/'));
     let now = Utc::now().timestamp();
@@ -1132,6 +1285,13 @@ async fn fetch_prints(
     let mut seen = BTreeSet::new();
     let mut cursor: Option<String> = None;
     for page in 1..=TRADE_MAX_PAGES {
+        if page > 1 {
+            if discovery {
+                discovery_trades_rate_slot().await;
+            } else {
+                trades_rate_slot().await;
+            }
+        }
         let mut query: Vec<(&str, String)> = vec![
             ("conditionId", condition.to_string()),
             ("limit", TRADE_PAGE_LIMIT.to_string()),
@@ -1522,31 +1682,33 @@ impl GammaPageWalker {
             let url = (self.url)(offset);
             found.health.pages_requested += 1;
             self.pages_fetched += 1;
-            let page = match fetch_gamma_page(http, &url, &self.label, offset, &mut found.health).await {
-                Ok(page) => page,
-                Err(error) => {
-                    found.health.pages_failed += 1;
-                    found
-                        .health
-                        .incomplete(format!("{}: page at offset {offset} failed: {error}", self.label));
-                    *found.rejected.entry(error).or_insert(0) += 1;
-                    self.consecutive_failures += 1;
-                    if self.consecutive_failures >= GAMMA_MAX_CONSECUTIVE_PAGE_FAILURES {
+            let page =
+                match fetch_gamma_page(http, &url, &self.label, offset, &mut found.health).await {
+                    Ok(page) => page,
+                    Err(error) => {
+                        found.health.pages_failed += 1;
                         found.health.incomplete(format!(
-                            "{}: walk stopped after {} failed pages in a row",
-                            self.label, self.consecutive_failures
+                            "{}: page at offset {offset} failed: {error}",
+                            self.label
                         ));
-                        self.done = true;
-                        return None;
+                        *found.rejected.entry(error).or_insert(0) += 1;
+                        self.consecutive_failures += 1;
+                        if self.consecutive_failures >= GAMMA_MAX_CONSECUTIVE_PAGE_FAILURES {
+                            found.health.incomplete(format!(
+                                "{}: walk stopped after {} failed pages in a row",
+                                self.label, self.consecutive_failures
+                            ));
+                            self.done = true;
+                            return None;
+                        }
+                        // Keep the rows already collected and move on; the scan stays incomplete.
+                        // The skipped window is a known hole, so the next page is not compared
+                        // against the last id (that would re-read the failed window).
+                        self.last_id = None;
+                        self.offset = offset.saturating_add(self.step());
+                        continue;
                     }
-                    // Keep the rows already collected and move on; the scan stays incomplete.
-                    // The skipped window is a known hole, so the next page is not compared
-                    // against the last id (that would re-read the failed window).
-                    self.last_id = None;
-                    self.offset = offset.saturating_add(self.step());
-                    continue;
-                }
-            };
+                };
             self.consecutive_failures = 0;
             found.health.pages_completed += 1;
             found.pages += 1;
@@ -1687,7 +1849,10 @@ pub(crate) fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
     text
 }
 
-async fn fetch_gamma_once(http: &reqwest::Client, url: &str) -> Result<Vec<Value>, GammaFetchError> {
+async fn fetch_gamma_once(
+    http: &reqwest::Client,
+    url: &str,
+) -> Result<Vec<Value>, GammaFetchError> {
     let transient = |message: String| GammaFetchError {
         transient: true,
         message,
@@ -1710,7 +1875,10 @@ async fn fetch_gamma_once(http: &reqwest::Client, url: &str) -> Result<Vec<Value
         .await
         .map_err(|e| transient(format!("gamma body: {}", error_chain(&e))))?;
     let body: Value = serde_json::from_slice(&bytes).map_err(|e| {
-        transient(format!("gamma body is not json ({} bytes): {e}", bytes.len()))
+        transient(format!(
+            "gamma body is not json ({} bytes): {e}",
+            bytes.len()
+        ))
     })?;
     if let Some(rows) = body.as_array() {
         return Ok(rows.clone());
@@ -1957,7 +2125,10 @@ mod tests {
     #[test]
     fn venue_confirmation_needs_both_books_and_keeps_the_older_clock() {
         let now = 1_700_000_100;
-        assert_eq!(venue_confirmation(Some(now - 3), Some(now - 1), now), now - 3);
+        assert_eq!(
+            venue_confirmation(Some(now - 3), Some(now - 1), now),
+            now - 3
+        );
         // One book without an uncached venue clock: no evidence for the market.
         assert_eq!(venue_confirmation(Some(now), None, now), 0);
         assert_eq!(venue_confirmation(None, Some(now), now), 0);
@@ -1989,9 +2160,15 @@ mod tests {
         assert_eq!(snap_clock(Some(0), Some(now), now), (false, 0));
         assert_eq!(snap_clock(Some(-5), Some(now), now), (false, 0));
         // Both clocks are past the 120s future bound, so the book is unusable.
-        assert_eq!(snap_clock(Some(now + 121), Some(now + 180), now), (false, 0));
+        assert_eq!(
+            snap_clock(Some(now + 121), Some(now + 180), now),
+            (false, 0)
+        );
         // One far-future clock does not move book_ts forward. The older valid clock remains.
-        assert_eq!(snap_clock(Some(now + 121), Some(now - 1), now), (true, now - 1));
+        assert_eq!(
+            snap_clock(Some(now + 121), Some(now - 1), now),
+            (true, now - 1)
+        );
     }
 
     #[test]

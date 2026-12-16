@@ -147,6 +147,14 @@ fn open_heads(
     budget: &StreamBudget,
     cursor: Option<&TapeCursor>,
 ) -> Result<(BinaryHeap<HeapEntry>, Vec<Option<Head>>), String> {
+    let reader_count = sources
+        .iter()
+        .map(|source| match source {
+            Source::Parquet { paths, .. } => paths.len(),
+            Source::Jsonl(_) => 1,
+        })
+        .sum();
+    budget.check_active_readers(reader_count)?;
     let mut heads: Vec<Option<Head>> = Vec::new();
     let mut heap = BinaryHeap::new();
     for source in sources {

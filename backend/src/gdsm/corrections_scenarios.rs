@@ -19,8 +19,14 @@ fn d(s: &str) -> Decimal {
 
 fn bk(bid: &str, ask: &str, tick: &str) -> Book {
     Book {
-        bids: vec![Level { price: d(bid), size: d("500") }],
-        asks: vec![Level { price: d(ask), size: d("500") }],
+        bids: vec![Level {
+            price: d(bid),
+            size: d("500"),
+        }],
+        asks: vec![Level {
+            price: d(ask),
+            size: d("500"),
+        }],
         tick_size: d(tick),
     }
 }
@@ -71,7 +77,13 @@ fn sell_print(id: &str, leg: Leg, price: &str, size: &str, ts: i64) -> Print {
     }
 }
 
-fn run(state: &mut EngineState, cfg: &GdsmConfig, mode: QuoteMode, now: i64, snap: MarketSnap) -> StepReport {
+fn run(
+    state: &mut EngineState,
+    cfg: &GdsmConfig,
+    mode: QuoteMode,
+    now: i64,
+    snap: MarketSnap,
+) -> StepReport {
     step(
         state,
         StepInput {
@@ -85,8 +97,7 @@ fn run(state: &mut EngineState, cfg: &GdsmConfig, mode: QuoteMode, now: i64, sna
 }
 
 fn reload(state: &EngineState) -> EngineState {
-    let mut s: EngineState =
-        serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+    let mut s: EngineState = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
     normalize_engine_after_load(&mut s);
     s
 }
@@ -144,7 +155,15 @@ fn deliver(state: &mut EngineState, now: i64, trades: Vec<Print>) -> StepReport 
     let mut report = empty_report();
     let mut snap = mk(now, bk("0.47", "0.53", "0.01"), bk("0.45", "0.49", "0.01"));
     snap.trades = trades;
-    apply_trades(state, &cfg(), SimMode::Conservative, now, Regime::Quiet, &[snap], &mut report);
+    apply_trades(
+        state,
+        &cfg(),
+        SimMode::Conservative,
+        now,
+        Regime::Quiet,
+        &[snap],
+        &mut report,
+    );
     report
 }
 
@@ -161,11 +180,23 @@ fn order<'a>(state: &'a EngineState, id: &str) -> &'a RestingOrder {
 fn g1_a_050_bid_hit_by_a_048_sale_fills_at_050_not_048() {
     let mut st = EngineState::new(d("10000"));
     rest_yes(&mut st, "o1", "0.50", "100", "0");
-    let r = deliver(&mut st, T0 + 5, vec![sell_print("p", Leg::Yes, "0.48", "100", T0 + 3)]);
+    let r = deliver(
+        &mut st,
+        T0 + 5,
+        vec![sell_print("p", Leg::Yes, "0.48", "100", T0 + 3)],
+    );
     assert_eq!(r.new_fills.len(), 1);
     let f = &r.new_fills[0];
-    assert_eq!(f.price, d("0.50"), "a resting maker bid trades at its own limit");
-    assert_eq!(f.print_price, Some(d("0.48")), "the print price is kept for audit");
+    assert_eq!(
+        f.price,
+        d("0.50"),
+        "a resting maker bid trades at its own limit"
+    );
+    assert_eq!(
+        f.print_price,
+        Some(d("0.48")),
+        "the print price is kept for audit"
+    );
     assert_eq!(f.notional, d("50"));
     assert_eq!(st.markets["c1"].avg(Leg::Yes), d("0.50"));
     assert_eq!(st.capital.invested, d("50"));
@@ -179,7 +210,11 @@ fn g1_a_050_bid_hit_by_a_048_sale_fills_at_050_not_048() {
 fn g2_a_trade_at_051_never_fills_a_050_bid() {
     let mut st = EngineState::new(d("10000"));
     rest_yes(&mut st, "o1", "0.50", "100", "0");
-    let r = deliver(&mut st, T0 + 5, vec![sell_print("p", Leg::Yes, "0.51", "100", T0 + 3)]);
+    let r = deliver(
+        &mut st,
+        T0 + 5,
+        vec![sell_print("p", Leg::Yes, "0.51", "100", T0 + 3)],
+    );
     assert!(r.new_fills.is_empty());
     assert_eq!(order(&st, "o1").filled_shares, zero());
     assert_eq!(st.capital.reserved, d("50"));
@@ -191,7 +226,11 @@ fn g2_a_trade_at_051_never_fills_a_050_bid() {
 fn g3_partial_fill_books_only_what_traded_at_the_limit() {
     let mut st = EngineState::new(d("10000"));
     rest_yes(&mut st, "o1", "0.50", "100", "0");
-    let r = deliver(&mut st, T0 + 5, vec![sell_print("p", Leg::Yes, "0.48", "40", T0 + 3)]);
+    let r = deliver(
+        &mut st,
+        T0 + 5,
+        vec![sell_print("p", Leg::Yes, "0.48", "40", T0 + 3)],
+    );
     assert_eq!(r.new_fills.len(), 1);
     assert_eq!(r.new_fills[0].shares, d("40"));
     assert_eq!(r.new_fills[0].price, d("0.50"));
@@ -209,11 +248,18 @@ fn g4_two_bids_compete_for_one_print_and_never_exceed_its_size() {
     let mut st = EngineState::new(d("10000"));
     rest_yes(&mut st, "a", "0.50", "30", "0");
     rest_yes(&mut st, "b", "0.50", "30", "0");
-    let r = deliver(&mut st, T0 + 5, vec![sell_print("p", Leg::Yes, "0.48", "40", T0 + 3)]);
+    let r = deliver(
+        &mut st,
+        T0 + 5,
+        vec![sell_print("p", Leg::Yes, "0.48", "40", T0 + 3)],
+    );
     let total: Decimal = r.new_fills.iter().map(|f| f.shares).sum();
     assert_eq!(total, d("40"));
     assert!(r.new_fills.iter().all(|f| f.price == d("0.50")));
-    assert_eq!(order(&st, "a").filled_shares + order(&st, "b").filled_shares, d("40"));
+    assert_eq!(
+        order(&st, "a").filled_shares + order(&st, "b").filled_shares,
+        d("40")
+    );
     assert!(st.capital.identity_ok());
 }
 
@@ -246,7 +292,11 @@ fn g6_a_print_after_the_cancel_is_effective_never_fills() {
     rest_yes(&mut st, "o1", "0.50", "100", "0");
     st.orders[0].status = OrderStatus::CancelPending;
     st.orders[0].cancel_effective_ts = Some(T0 + 2);
-    let r = deliver(&mut st, T0 + 5, vec![sell_print("p", Leg::Yes, "0.45", "100", T0 + 3)]);
+    let r = deliver(
+        &mut st,
+        T0 + 5,
+        vec![sell_print("p", Leg::Yes, "0.45", "100", T0 + 3)],
+    );
     assert!(r.new_fills.is_empty());
     assert_eq!(order(&st, "o1").filled_shares, zero());
     assert_eq!(st.stats.fills_after_effective_cancel, 1);
@@ -257,10 +307,18 @@ fn g6_a_print_after_the_cancel_is_effective_never_fills() {
 fn g7_a_print_exactly_at_the_limit_fills_only_after_the_queue_ahead() {
     let mut st = EngineState::new(d("10000"));
     rest_yes(&mut st, "o1", "0.50", "100", "100");
-    let r = deliver(&mut st, T0 + 5, vec![sell_print("p1", Leg::Yes, "0.50", "60", T0 + 3)]);
+    let r = deliver(
+        &mut st,
+        T0 + 5,
+        vec![sell_print("p1", Leg::Yes, "0.50", "60", T0 + 3)],
+    );
     assert!(r.new_fills.is_empty(), "60 traded, 100 was ahead");
     assert_eq!(order(&st, "o1").queue_ahead, Some(d("40")));
-    let r = deliver(&mut st, T0 + 6, vec![sell_print("p2", Leg::Yes, "0.50", "70", T0 + 4)]);
+    let r = deliver(
+        &mut st,
+        T0 + 6,
+        vec![sell_print("p2", Leg::Yes, "0.50", "70", T0 + 4)],
+    );
     assert_eq!(r.new_fills.len(), 1);
     assert_eq!(r.new_fills[0].shares, d("30"));
     assert_eq!(r.new_fills[0].price, d("0.50"));
@@ -272,23 +330,41 @@ fn g7_a_print_exactly_at_the_limit_fills_only_after_the_queue_ahead() {
 fn g8_cash_reserve_and_position_after_each_fill() {
     let mut st = EngineState::new(d("10000"));
     rest_yes(&mut st, "o1", "0.50", "100", "0");
-    assert_eq!((st.capital.available, st.capital.reserved), (d("9950"), d("50")));
-    deliver(&mut st, T0 + 5, vec![sell_print("p1", Leg::Yes, "0.48", "25", T0 + 3)]);
+    assert_eq!(
+        (st.capital.available, st.capital.reserved),
+        (d("9950"), d("50"))
+    );
+    deliver(
+        &mut st,
+        T0 + 5,
+        vec![sell_print("p1", Leg::Yes, "0.48", "25", T0 + 3)],
+    );
     assert_eq!(st.capital.available, d("9950"));
     assert_eq!(st.capital.reserved, d("37.5"));
     assert_eq!(st.capital.invested, d("12.5"));
     assert_eq!(st.markets["c1"].yes_shares, d("25"));
     assert!(st.capital.identity_ok());
-    deliver(&mut st, T0 + 6, vec![sell_print("p2", Leg::Yes, "0.45", "25", T0 + 4)]);
+    deliver(
+        &mut st,
+        T0 + 6,
+        vec![sell_print("p2", Leg::Yes, "0.45", "25", T0 + 4)],
+    );
     assert_eq!(st.capital.reserved, d("25"));
     assert_eq!(st.capital.invested, d("25"));
     assert_eq!(st.markets["c1"].yes_shares, d("50"));
-    assert_eq!(st.markets["c1"].yes_cost, d("25"), "both fills at 0.50, not 0.48/0.45");
+    assert_eq!(
+        st.markets["c1"].yes_cost,
+        d("25"),
+        "both fills at 0.50, not 0.48/0.45"
+    );
     assert!(st.capital.identity_ok());
     // Metrics: no fill above its limit; the price forgone versus the prints is visible.
     let m = super::super::metrics::compute(&st, &cfg(), T0 + 6);
     assert_eq!(m.execution.fills_above_limit, 0);
-    assert_eq!(m.execution.price_improvement_forgone_usd, d("25") * d("0.02") + d("25") * d("0.05"));
+    assert_eq!(
+        m.execution.price_improvement_forgone_usd,
+        d("25") * d("0.02") + d("25") * d("0.05")
+    );
 }
 
 // ------------------------------------------------------------------------------------------
@@ -297,7 +373,11 @@ fn g8_cash_reserve_and_position_after_each_fill() {
 
 #[test]
 fn f1_quiet_bid_joins_the_touch_on_each_tick_grid() {
-    for (tick, bid, ask) in [("0.01", "0.45", "0.47"), ("0.001", "0.452", "0.455"), ("0.005", "0.450", "0.460")] {
+    for (tick, bid, ask) in [
+        ("0.01", "0.45", "0.47"),
+        ("0.001", "0.452", "0.455"),
+        ("0.005", "0.450", "0.460"),
+    ] {
         let px = post_only_bid(&bk(bid, ask, tick), Regime::Quiet, zero(), zero()).unwrap();
         assert_eq!(px, d(bid), "tick {tick}");
         assert_eq!((px / d(tick)).fract(), zero(), "on the {tick} grid");
@@ -309,7 +389,13 @@ fn f2_off_grid_prices_round_down_to_the_tick() {
     assert_eq!(floor_to_tick(d("0.4537"), d("0.001")), d("0.453"));
     assert_eq!(floor_to_tick(d("0.457"), d("0.005")), d("0.455"));
     assert_eq!(floor_to_tick(d("0.459"), d("0.01")), d("0.45"));
-    let px = post_only_bid(&bk("0.4537", "0.4600", "0.001"), Regime::Quiet, zero(), zero()).unwrap();
+    let px = post_only_bid(
+        &bk("0.4537", "0.4600", "0.001"),
+        Regime::Quiet,
+        zero(),
+        zero(),
+    )
+    .unwrap();
     assert_eq!(px, d("0.453"));
 }
 
@@ -318,23 +404,65 @@ fn f3_shading_is_counted_in_ticks_of_the_book_not_in_cents() {
     // Trending shades one tick; a full flow shade (0.01) is one more tick.
     let fine = bk("0.452", "0.455", "0.001");
     let coarse = bk("0.45", "0.47", "0.01");
-    assert_eq!(post_only_bid(&fine, Regime::Trending, zero(), zero()), Some(d("0.451")));
-    assert_eq!(post_only_bid(&coarse, Regime::Trending, zero(), zero()), Some(d("0.44")));
-    assert_eq!(post_only_bid(&fine, Regime::Quiet, zero(), d("0.01")), Some(d("0.451")));
-    assert_eq!(post_only_bid(&coarse, Regime::Quiet, zero(), d("0.01")), Some(d("0.44")));
+    assert_eq!(
+        post_only_bid(&fine, Regime::Trending, zero(), zero()),
+        Some(d("0.451"))
+    );
+    assert_eq!(
+        post_only_bid(&coarse, Regime::Trending, zero(), zero()),
+        Some(d("0.44"))
+    );
+    assert_eq!(
+        post_only_bid(&fine, Regime::Quiet, zero(), d("0.01")),
+        Some(d("0.451"))
+    );
+    assert_eq!(
+        post_only_bid(&coarse, Regime::Quiet, zero(), d("0.01")),
+        Some(d("0.44"))
+    );
     // The old flat $0.01 shade would have put the fine-tick bid ten ticks back, at 0.442.
-    assert_ne!(post_only_bid(&fine, Regime::Quiet, zero(), d("0.01")), Some(d("0.442")));
+    assert_ne!(
+        post_only_bid(&fine, Regime::Quiet, zero(), d("0.01")),
+        Some(d("0.442"))
+    );
 }
 
 #[test]
 fn f4_price_boundaries() {
     // Lowest valid price is one tick; shading below it leaves no bid.
-    assert_eq!(post_only_bid(&bk("0.001", "0.003", "0.001"), Regime::Quiet, zero(), zero()), Some(d("0.001")));
-    assert_eq!(post_only_bid(&bk("0.001", "0.003", "0.001"), Regime::Trending, zero(), zero()), None);
+    assert_eq!(
+        post_only_bid(
+            &bk("0.001", "0.003", "0.001"),
+            Regime::Quiet,
+            zero(),
+            zero()
+        ),
+        Some(d("0.001"))
+    );
+    assert_eq!(
+        post_only_bid(
+            &bk("0.001", "0.003", "0.001"),
+            Regime::Trending,
+            zero(),
+            zero()
+        ),
+        None
+    );
     // Top of the range stays strictly below the ask.
-    assert_eq!(post_only_bid(&bk("0.998", "0.999", "0.001"), Regime::Quiet, zero(), zero()), Some(d("0.998")));
+    assert_eq!(
+        post_only_bid(
+            &bk("0.998", "0.999", "0.001"),
+            Regime::Quiet,
+            zero(),
+            zero()
+        ),
+        Some(d("0.998"))
+    );
     // A crossed or locked book has no post-only price.
-    assert_eq!(post_only_bid(&bk("0.50", "0.50", "0.01"), Regime::Quiet, zero(), zero()), None);
+    assert_eq!(
+        post_only_bid(&bk("0.50", "0.50", "0.01"), Regime::Quiet, zero(), zero()),
+        None
+    );
     assert_eq!(buy_on_tick(&bk("0.45", "0.47", "0.01"), d("0.47")), None);
 }
 
@@ -344,7 +472,11 @@ fn f5_missing_or_invalid_tick_metadata_never_prices_a_bid() {
         assert_eq!(valid_tick(d(tick)), None, "tick {tick}");
         let b = bk("0.45", "0.47", tick);
         assert!(!b.valid(), "tick {tick}");
-        assert_eq!(post_only_bid(&b, Regime::Quiet, zero(), zero()), None, "tick {tick}");
+        assert_eq!(
+            post_only_bid(&b, Regime::Quiet, zero(), zero()),
+            None,
+            "tick {tick}"
+        );
         assert_eq!(buy_on_tick(&b, d("0.45")), None, "tick {tick}");
     }
     for tick in ["0.1", "0.01", "0.005", "0.001", "0.0001"] {
@@ -356,14 +488,27 @@ fn f5_missing_or_invalid_tick_metadata_never_prices_a_bid() {
 fn f6_engine_quotes_on_the_grid_of_each_book() {
     let c = cfg();
     for (tick, yes, no) in [
-        ("0.01", bk("0.40", "0.43", "0.01"), bk("0.52", "0.55", "0.01")),
-        ("0.001", bk("0.402", "0.405", "0.001"), bk("0.521", "0.524", "0.001")),
+        (
+            "0.01",
+            bk("0.40", "0.43", "0.01"),
+            bk("0.52", "0.55", "0.01"),
+        ),
+        (
+            "0.001",
+            bk("0.402", "0.405", "0.001"),
+            bk("0.521", "0.524", "0.001"),
+        ),
     ] {
         let mut st = EngineState::new(d("10000"));
         let r = run(&mut st, &c, QuoteMode::Hybrid, T0, mk(T0, yes, no));
         assert!(!r.placed.is_empty(), "tick {tick}: {:?}", r.notes);
         for o in st.orders.iter().filter(|o| o.live()) {
-            assert_eq!((o.limit / d(tick)).fract(), zero(), "tick {tick}: limit {}", o.limit);
+            assert_eq!(
+                (o.limit / d(tick)).fract(),
+                zero(),
+                "tick {tick}: limit {}",
+                o.limit
+            );
         }
     }
 }
@@ -372,7 +517,13 @@ fn f6_engine_quotes_on_the_grid_of_each_book() {
 fn f7_a_book_without_tick_metadata_is_not_quoted() {
     let c = cfg();
     let mut st = EngineState::new(d("10000"));
-    let r = run(&mut st, &c, QuoteMode::Hybrid, T0, mk(T0, bk("0.40", "0.43", "0"), bk("0.52", "0.55", "0.01")));
+    let r = run(
+        &mut st,
+        &c,
+        QuoteMode::Hybrid,
+        T0,
+        mk(T0, bk("0.40", "0.43", "0"), bk("0.52", "0.55", "0.01")),
+    );
     assert!(r.placed.is_empty(), "{:?}", r.notes);
     assert!(st.orders.is_empty());
 }
@@ -387,12 +538,22 @@ fn f7_a_book_without_tick_metadata_is_not_quoted() {
 fn a_valid_pair_rests_both_legs_and_merges_inside_the_ceiling() {
     let c = cfg();
     let mut st = EngineState::new(d("10000"));
-    run(&mut st, &c, QuoteMode::Hybrid, T0, mk(T0, bk("0.40", "0.43", "0.01"), bk("0.52", "0.55", "0.01")));
+    run(
+        &mut st,
+        &c,
+        QuoteMode::Hybrid,
+        T0,
+        mk(T0, bk("0.40", "0.43", "0.01"), bk("0.52", "0.55", "0.01")),
+    );
     let yes = live_buys(&st, Leg::Yes);
     let no = live_buys(&st, Leg::No);
     assert_eq!((yes.len(), no.len()), (1, 1));
     assert!(pair_ok(&c, yes[0].limit, no[0].limit));
-    let mut f = mk(T0 + 5, bk("0.40", "0.43", "0.01"), bk("0.52", "0.55", "0.01"));
+    let mut f = mk(
+        T0 + 5,
+        bk("0.40", "0.43", "0.01"),
+        bk("0.52", "0.55", "0.01"),
+    );
     f.trades = vec![
         sell_print("y", Leg::Yes, "0.39", "5000", T0 + 4),
         sell_print("n", Leg::No, "0.51", "5000", T0 + 4),
@@ -415,9 +576,19 @@ fn a_valid_pair_rests_both_legs_and_merges_inside_the_ceiling() {
 #[test]
 fn b_no_first_leg_without_a_completion_path() {
     let c = cfg();
-    for mode in [QuoteMode::Hybrid, QuoteMode::Asymmetric, QuoteMode::Sequential] {
+    for mode in [
+        QuoteMode::Hybrid,
+        QuoteMode::Asymmetric,
+        QuoteMode::Sequential,
+    ] {
         let mut st = EngineState::new(d("10000"));
-        let r = run(&mut st, &c, mode, T0, mk(T0, bk("0.40", "0.42", "0.01"), bk("0.70", "0.73", "0.01")));
+        let r = run(
+            &mut st,
+            &c,
+            mode,
+            T0,
+            mk(T0, bk("0.40", "0.42", "0.01"), bk("0.70", "0.73", "0.01")),
+        );
         assert!(r.placed.is_empty(), "{mode:?}: {:?}", r.notes);
         assert!(st.orders.is_empty());
     }
@@ -453,21 +624,52 @@ fn c_completion_resumes_when_the_missing_side_becomes_attractive() {
     let c = adaptive();
     let cap = max_second_leg_price(&c, d("0.50")).unwrap();
     let mut st = one_sided_yes(T0);
-    run(&mut st, &c, QuoteMode::Hybrid, T0, mk(T0, bk("0.47", "0.48", "0.01"), bk("0.56", "0.60", "0.01")));
-    assert_eq!(st.markets["c1"].last_residual.as_ref().unwrap().decision, "hold");
+    run(
+        &mut st,
+        &c,
+        QuoteMode::Hybrid,
+        T0,
+        mk(T0, bk("0.47", "0.48", "0.01"), bk("0.56", "0.60", "0.01")),
+    );
+    assert_eq!(
+        st.markets["c1"].last_residual.as_ref().unwrap().decision,
+        "hold"
+    );
     assert!(live_buys(&st, Leg::No).is_empty());
-    assert_eq!(st.unpaired_report["c1"].status, super::super::positions::CompletionStatus::WaitingForMissingSide);
+    assert_eq!(
+        st.unpaired_report["c1"].status,
+        super::super::positions::CompletionStatus::WaitingForMissingSide
+    );
 
     let inside = floor_to_tick(cap, d("0.01"));
-    let back = mk(T0 + 600, bk("0.47", "0.48", "0.01"), bk(&inside.to_string(), &(inside + d("0.04")).to_string(), "0.01"));
+    let back = mk(
+        T0 + 600,
+        bk("0.47", "0.48", "0.01"),
+        bk(
+            &inside.to_string(),
+            &(inside + d("0.04")).to_string(),
+            "0.01",
+        ),
+    );
     let r = run(&mut st, &c, QuoteMode::Hybrid, T0 + 600, back);
-    assert_eq!(st.markets["c1"].last_residual.as_ref().unwrap().decision, "rest_second_leg", "{:?}", r.notes);
+    assert_eq!(
+        st.markets["c1"].last_residual.as_ref().unwrap().decision,
+        "rest_second_leg",
+        "{:?}",
+        r.notes
+    );
     let no = live_buys(&st, Leg::No);
     assert_eq!(no.len(), 1, "{:?}", r.notes);
     assert!(no[0].limit <= cap, "limit {} cap {cap}", no[0].limit);
     assert!(no[0].original_shares <= d("100"));
-    assert!(st.orders.iter().all(|o| o.side == OrderSide::Buy), "no sale");
-    assert_eq!(st.unpaired_report["c1"].status, super::super::positions::CompletionStatus::PassiveCompletionAvailable);
+    assert!(
+        st.orders.iter().all(|o| o.side == OrderSide::Buy),
+        "no sale"
+    );
+    assert_eq!(
+        st.unpaired_report["c1"].status,
+        super::super::positions::CompletionStatus::PassiveCompletionAvailable
+    );
 }
 
 /// D: the missing side moves away after entry. The report marks the adverse move and the
@@ -478,18 +680,48 @@ fn d_adverse_move_is_reassessed_without_a_forced_trade() {
     let cap = max_second_leg_price(&c, d("0.50")).unwrap();
     let inside = floor_to_tick(cap, d("0.01"));
     let mut st = one_sided_yes(T0);
-    run(&mut st, &c, QuoteMode::Hybrid, T0, mk(T0, bk("0.47", "0.48", "0.01"), bk(&inside.to_string(), &(inside + d("0.04")).to_string(), "0.01")));
+    run(
+        &mut st,
+        &c,
+        QuoteMode::Hybrid,
+        T0,
+        mk(
+            T0,
+            bk("0.47", "0.48", "0.01"),
+            bk(
+                &inside.to_string(),
+                &(inside + d("0.04")).to_string(),
+                "0.01",
+            ),
+        ),
+    );
     let first_gap = st.unpaired_report["c1"].completion_gap_ticks;
     assert_eq!(first_gap, Some(zero()));
-    let away = mk(T0 + 900, bk("0.38", "0.40", "0.01"), bk("0.60", "0.62", "0.01"));
+    let away = mk(
+        T0 + 900,
+        bk("0.38", "0.40", "0.01"),
+        bk("0.60", "0.62", "0.01"),
+    );
     run(&mut st, &c, QuoteMode::Hybrid, T0 + 900, away);
     let row = &st.unpaired_report["c1"];
     assert!(row.adverse_move);
-    assert_eq!(row.status, super::super::positions::CompletionStatus::WaitingForMissingSide);
-    assert!(row.unrealized_mid.unwrap() < zero(), "marked loss is visible");
+    assert_eq!(
+        row.status,
+        super::super::positions::CompletionStatus::WaitingForMissingSide
+    );
+    assert!(
+        row.unrealized_mid.unwrap() < zero(),
+        "marked loss is visible"
+    );
     assert_eq!(row.age_secs, Some(3_600 + 900));
-    assert!(st.orders.iter().all(|o| o.side == OrderSide::Buy), "no forced sale");
-    assert!(live_buys(&st, Leg::No).iter().all(|o| o.limit <= cap), "never above the cap");
+    assert!(
+        st.orders.iter().all(|o| o.side == OrderSide::Buy),
+        "no forced sale"
+    );
+    assert!(
+        live_buys(&st, Leg::No).iter().all(|o| o.limit <= cap),
+        "never above the cap"
+    );
     // Drawdown follows the marks although nothing was realised.
     assert_eq!(st.capital.realized, zero());
     assert!(st.max_drawdown > zero());
@@ -515,13 +747,23 @@ fn e2_owner_wide_cap_also_covers_paired_hybrid_and_simultaneous_entries() {
         let mut st = EngineState::new(d("10000"));
         st.shared_exposure = super::super::exposure::contribution([&held], [], |_| None);
         let r = run(&mut st, &c, mode, T0, frame());
-        assert!(st.orders.iter().all(|o| !o.live()), "{mode:?}: {:?}", r.notes);
-        assert!(r.audits.iter().any(|a| a.action == "REJECT_QUOTE_SHARED_EXPOSURE"));
+        assert!(
+            st.orders.iter().all(|o| !o.live()),
+            "{mode:?}: {:?}",
+            r.notes
+        );
+        assert!(r
+            .audits
+            .iter()
+            .any(|a| a.action == "REJECT_QUOTE_SHARED_EXPOSURE"));
 
         let mut st = EngineState::new(d("10000"));
         st.shared_exposure.unreadable = 1;
         run(&mut st, &c, mode, T0, frame());
-        assert!(st.orders.iter().all(|o| !o.live()), "{mode:?}: unreadable sibling");
+        assert!(
+            st.orders.iter().all(|o| !o.live()),
+            "{mode:?}: unreadable sibling"
+        );
     }
 }
 
@@ -545,8 +787,15 @@ fn e_owner_wide_concentration_blocks_a_new_first_leg() {
     st.shared_exposure = sibling.clone();
     let r = run(&mut st, &c, QuoteMode::Asymmetric, T0, frame());
     assert!(st.orders.iter().all(|o| !o.live()), "{:?}", r.notes);
-    assert!(r.audits.iter().any(|a| a.action == "REJECT_QUOTE_SHARED_EXPOSURE"));
-    assert_eq!(st.capital.available, d("10000"), "this strategy's ledger is unchanged");
+    assert!(r
+        .audits
+        .iter()
+        .any(|a| a.action == "REJECT_QUOTE_SHARED_EXPOSURE"));
+    assert_eq!(
+        st.capital.available,
+        d("10000"),
+        "this strategy's ledger is unchanged"
+    );
 
     // Same exposure on the *other* outcome of another market in the event: event cap 3000.
     let mut other = Inventory::new("c9", "g1", "Same event, other market");
@@ -556,8 +805,13 @@ fn e_owner_wide_concentration_blocks_a_new_first_leg() {
     st.shared_exposure = super::super::exposure::contribution([&other], [], |_| None);
     let r = run(&mut st, &c, QuoteMode::Asymmetric, T0, frame());
     assert!(st.orders.iter().all(|o| !o.live()));
-    assert!(r.audits.iter().any(|a| a.action == "REJECT_QUOTE_SHARED_EXPOSURE"
-        && a.checks.iter().any(|k| k.name == "shared_event_exposure_usd")));
+    assert!(r
+        .audits
+        .iter()
+        .any(|a| a.action == "REJECT_QUOTE_SHARED_EXPOSURE"
+            && a.checks
+                .iter()
+                .any(|k| k.name == "shared_event_exposure_usd")));
 
     // A sibling whose state could not be read blocks new first legs (unknown is not zero).
     let mut st = EngineState::new(d("10000"));
@@ -584,7 +838,13 @@ fn e_owner_wide_concentration_blocks_a_new_first_leg() {
 /// and the walk stopped one tick lower, at 0.46.
 fn opened_first_leg(c: &GdsmConfig) -> EngineState {
     let mut st = EngineState::new(d("10000"));
-    run(&mut st, c, QuoteMode::Asymmetric, T0, mk(T0, bk("0.48", "0.50", "0.01"), bk("0.51", "0.53", "0.01")));
+    run(
+        &mut st,
+        c,
+        QuoteMode::Asymmetric,
+        T0,
+        mk(T0, bk("0.48", "0.50", "0.01"), bk("0.51", "0.53", "0.01")),
+    );
     let yes = live_buys(&st, Leg::Yes);
     assert_eq!(yes.len(), 1);
     assert_eq!(yes[0].limit, d("0.47"));
@@ -602,11 +862,20 @@ fn h1_no_target_outside_the_band_is_confirmed_then_cancelled_once() {
     let mut st = opened_first_leg(&c);
     let id = live_buys(&st, Leg::Yes)[0].id.clone();
     let r = run(&mut st, &c, QuoteMode::Asymmetric, T0 + 10, moved(T0 + 10));
-    assert!(order(&st, &id).live() && order(&st, &id).status != OrderStatus::CancelPending, "{:?}", r.notes);
+    assert!(
+        order(&st, &id).live() && order(&st, &id).status != OrderStatus::CancelPending,
+        "{:?}",
+        r.notes
+    );
     assert_eq!(st.no_target_since.get(&id), Some(&(T0 + 10)));
     let at = T0 + 10 + c.order_replacement_confirm_secs;
     let r = run(&mut st, &c, QuoteMode::Asymmetric, at, moved(at));
-    assert_eq!(order(&st, &id).status, OrderStatus::CancelPending, "{:?}", r.notes);
+    assert_eq!(
+        order(&st, &id).status,
+        OrderStatus::CancelPending,
+        "{:?}",
+        r.notes
+    );
     // Idempotent: the same observation again changes nothing and cancels nothing twice.
     let before = (st.capital.clone(), st.orders.clone());
     let r = run(&mut st, &c, QuoteMode::Asymmetric, at, moved(at));
@@ -628,7 +897,11 @@ fn h2_a_target_that_returns_resets_the_clock_and_keeps_the_bid() {
     let id = live_buys(&st, Leg::Yes)[0].id.clone();
     run(&mut st, &c, QuoteMode::Asymmetric, T0 + 10, moved(T0 + 10));
     assert!(st.no_target_since.contains_key(&id));
-    let back = mk(T0 + 20, bk("0.48", "0.50", "0.01"), bk("0.51", "0.53", "0.01"));
+    let back = mk(
+        T0 + 20,
+        bk("0.48", "0.50", "0.01"),
+        bk("0.51", "0.53", "0.01"),
+    );
     run(&mut st, &c, QuoteMode::Asymmetric, T0 + 20, back);
     assert!(!st.no_target_since.contains_key(&id));
     assert!(order(&st, &id).live());
@@ -641,7 +914,11 @@ fn h3_restart_keeps_the_no_target_clock_and_cancels_on_schedule() {
     let id = live_buys(&st, Leg::Yes)[0].id.clone();
     run(&mut st, &c, QuoteMode::Asymmetric, T0 + 10, moved(T0 + 10));
     let mut st = reload(&st);
-    assert_eq!(st.no_target_since.get(&id), Some(&(T0 + 10)), "the clock survives a restart");
+    assert_eq!(
+        st.no_target_since.get(&id),
+        Some(&(T0 + 10)),
+        "the clock survives a restart"
+    );
     let at = T0 + 10 + c.order_replacement_confirm_secs;
     run(&mut st, &c, QuoteMode::Asymmetric, at, moved(at));
     assert_eq!(order(&st, &id).status, OrderStatus::CancelPending);
@@ -652,7 +929,11 @@ fn h4_partial_fill_then_cancel_keeps_the_shares_and_releases_the_rest() {
     let c = cfg();
     let mut st = opened_first_leg(&c);
     let id = live_buys(&st, Leg::Yes)[0].id.clone();
-    let mut f = mk(T0 + 5, bk("0.48", "0.50", "0.01"), bk("0.51", "0.53", "0.01"));
+    let mut f = mk(
+        T0 + 5,
+        bk("0.48", "0.50", "0.01"),
+        bk("0.51", "0.53", "0.01"),
+    );
     f.trades = vec![sell_print("p", Leg::Yes, "0.45", "10", T0 + 4)];
     run(&mut st, &c, QuoteMode::Asymmetric, T0 + 5, f);
     assert_eq!(order(&st, &id).filled_shares, d("10"));
@@ -674,7 +955,11 @@ fn h5_invalid_tick_metadata_cancels_the_resting_bid() {
     let c = cfg();
     let mut st = opened_first_leg(&c);
     let id = live_buys(&st, Leg::Yes)[0].id.clone();
-    let mut bad = mk(T0 + 10, bk("0.48", "0.50", "0.01"), bk("0.51", "0.53", "0.01"));
+    let mut bad = mk(
+        T0 + 10,
+        bk("0.48", "0.50", "0.01"),
+        bk("0.51", "0.53", "0.01"),
+    );
     bad.yes.tick_size = zero();
     let mut cancelled_at = None;
     for k in 0..=(c.book_stale_secs / 5 + 2) {
@@ -687,8 +972,13 @@ fn h5_invalid_tick_metadata_cancels_the_resting_bid() {
             break;
         }
     }
-    assert!(cancelled_at.is_some(), "a bid on a book without tick metadata must be cancelled");
-    assert!(live_buys(&st, Leg::Yes).iter().all(|o| o.status == OrderStatus::CancelPending));
+    assert!(
+        cancelled_at.is_some(),
+        "a bid on a book without tick metadata must be cancelled"
+    );
+    assert!(live_buys(&st, Leg::Yes)
+        .iter()
+        .all(|o| o.status == OrderStatus::CancelPending));
 }
 
 #[test]
@@ -709,7 +999,11 @@ fn h6_ineligible_market_and_stopped_strategy_release_their_bids() {
             mode: QuoteMode::Asymmetric,
             sim: SimMode::Conservative,
             config: &c,
-            snaps: &[mk(T0 + 10, bk("0.48", "0.50", "0.01"), bk("0.51", "0.53", "0.01"))],
+            snaps: &[mk(
+                T0 + 10,
+                bk("0.48", "0.50", "0.01"),
+                bk("0.51", "0.53", "0.01"),
+            )],
         },
         AccountControl::Emergency,
     );
@@ -733,6 +1027,11 @@ fn h7_a_rolled_back_step_retried_gives_the_same_result() {
     let mut retry = reload(&saved);
     run(&mut retry, &c, QuoteMode::Asymmetric, at, moved(at));
     assert_eq!(first.capital, retry.capital);
-    let statuses = |s: &EngineState| s.orders.iter().map(|o| (o.id.clone(), o.status)).collect::<Vec<_>>();
+    let statuses = |s: &EngineState| {
+        s.orders
+            .iter()
+            .map(|o| (o.id.clone(), o.status))
+            .collect::<Vec<_>>()
+    };
     assert_eq!(statuses(&first), statuses(&retry));
 }

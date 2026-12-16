@@ -280,7 +280,10 @@ pub fn book_served_at_secs(
 ) -> Option<i64> {
     if let Some(status) = cache_status {
         let status = status.trim().to_ascii_uppercase();
-        if matches!(status.as_str(), "HIT" | "STALE" | "UPDATING" | "REVALIDATED") {
+        if matches!(
+            status.as_str(),
+            "HIT" | "STALE" | "UPDATING" | "REVALIDATED"
+        ) {
             return None;
         }
     }
@@ -539,9 +542,18 @@ mod tests {
     #[test]
     fn book_served_at_reads_an_uncached_venue_date_only() {
         let date = Some("Tue, 08 Dec 2026 23:16:28 GMT");
-        let expected = Utc.with_ymd_and_hms(2026, 12, 8, 23, 16, 28).unwrap().timestamp();
-        assert_eq!(book_served_at_secs(date, Some("DYNAMIC"), None), Some(expected));
-        assert_eq!(book_served_at_secs(date, Some("miss"), Some("0")), Some(expected));
+        let expected = Utc
+            .with_ymd_and_hms(2026, 12, 8, 23, 16, 28)
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            book_served_at_secs(date, Some("DYNAMIC"), None),
+            Some(expected)
+        );
+        assert_eq!(
+            book_served_at_secs(date, Some("miss"), Some("0")),
+            Some(expected)
+        );
         assert_eq!(book_served_at_secs(date, None, None), Some(expected));
         // A cached copy says nothing about the book now.
         assert_eq!(book_served_at_secs(date, Some("HIT"), None), None);

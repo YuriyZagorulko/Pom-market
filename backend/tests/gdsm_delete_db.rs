@@ -9,8 +9,8 @@ use pommarket::db::{connect, migrate};
 use pommarket::gdsm::fixtures::rich_snap;
 use pommarket::gdsm::{
     add_market, apply_snaps, create_strategy, delete_strategy, get_archived_strategy,
-    list_archived_strategies, list_strategies, set_status, CreateGdsm, EngineState, Inventory,
-    Leg, ListedMarket, OrderStatus, Persisted, QuoteMode, RestingOrder, SimMode,
+    list_archived_strategies, list_strategies, set_status, CreateGdsm, EngineState, Inventory, Leg,
+    ListedMarket, OrderStatus, Persisted, QuoteMode, RestingOrder, SimMode,
 };
 use rust_decimal::Decimal;
 use test_support::assert_all_test_database_urls;
@@ -164,8 +164,8 @@ async fn delete_running_releases_reserved_capital() {
         cancel_effective_ts: None,
         queue_ahead: None,
         queue_estimated: false,
-                                        ..Default::default()
-                                    });
+        ..Default::default()
+    });
     engine.capital.reserved = Decimal::ONE;
     engine.capital.available = Decimal::from(9_999);
     let persisted = Persisted {

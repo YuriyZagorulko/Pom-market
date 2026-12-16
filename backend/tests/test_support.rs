@@ -50,24 +50,36 @@ pub fn assert_test_database_url(url: &str) {
 }
 
 pub fn assert_local_test_postgres_host(url: &str) {
+    let expected_port = configured_test_postgres_port();
+    let authority = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .and_then(|rest| rest.rsplit_once('@').map(|(_, host)| host))
+        .and_then(|host| host.split('/').next())
+        .unwrap_or("");
+    let (host, port) = authority.rsplit_once(':').unwrap_or((authority, ""));
     assert!(
-        url.contains("@127.0.0.1:") || url.contains("@localhost:"),
-        "refusing non-local database url {url}"
+        host == "127.0.0.1" || host == "localhost",
+        "refusing non-loopback test database host"
     );
-    let port = if url.contains("@127.0.0.1:") {
-        url.split('@')
-            .nth(1)
-            .and_then(|rest| rest.split('/').next())
-    } else {
-        url.split('@')
-            .nth(1)
-            .and_then(|rest| rest.split('/').next())
-    }
-    .unwrap_or("");
-    assert!(
-        port == "127.0.0.1:5440" || port == "localhost:5440",
-        "refusing test database not on port 5440: {url}"
+    let actual_port = port
+        .parse::<u16>()
+        .expect("test database URL must include a numeric port");
+    assert_ne!(actual_port, 5432, "refusing the default PostgreSQL service port");
+    assert_eq!(
+        actual_port, expected_port,
+        "test database URL port must match POSTGRES_PORT"
     );
+}
+
+fn configured_test_postgres_port() -> u16 {
+    let raw = std::env::var("POSTGRES_PORT").unwrap_or_else(|_| "5440".into());
+    let port = raw
+        .parse::<u16>()
+        .expect("POSTGRES_PORT must be a valid TCP port");
+    assert!(port > 0, "POSTGRES_PORT must be nonzero");
+    assert_ne!(port, 5432, "refusing the default PostgreSQL service port");
+    port
 }
 
 #[derive(Clone, Debug)]
@@ -77,10 +89,11 @@ pub struct LocalTestDatabaseUrls {
     pub worker: String,
 }
 
-/// Build URLs for **`pommarket_test` on 127.0.0.1:5440** only (never reads `MIGRATION_DATABASE_URL` from `.env`).
+/// Build URLs for **`pommarket_test` on the configured loopback test port** only.
+/// The database name is fixed and the default PostgreSQL port is explicitly refused;
+/// this helper never falls back to application or production database configuration.
 pub fn local_pommarket_test_urls() -> LocalTestDatabaseUrls {
-    let port = std::env::var("POSTGRES_PORT").unwrap_or_else(|_| "5440".into());
-    assert_eq!(port, "5440", "integration tests require POSTGRES_PORT=5440");
+    let port = configured_test_postgres_port().to_string();
     let host = "127.0.0.1";
     let postgres_password =
         std::env::var("POSTGRES_PASSWORD").unwrap_or_else(|_| "pommarket_dev_password".into());

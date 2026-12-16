@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use pommarket::config::Config;
 use pommarket::db::{
-    connect_with_retry, embedded_migration_head_version, migrate_with_retry, verify_migration_ledger,
+    connect_with_retry, embedded_migration_head_version, migrate_with_retry,
+    verify_migration_ledger,
 };
 use pommarket::db_resilience::{PoolConnectOptions, ResilientDbPool};
 
@@ -29,8 +30,8 @@ async fn main() -> anyhow::Result<()> {
     })?;
     let worker_password = std::env::var("WORKER_DB_PASSWORD")
         .map_err(|_| anyhow::anyhow!("missing WORKER_DB_PASSWORD"))?;
-    let app_password = std::env::var("APP_DB_PASSWORD")
-        .map_err(|_| anyhow::anyhow!("missing APP_DB_PASSWORD"))?;
+    let app_password =
+        std::env::var("APP_DB_PASSWORD").map_err(|_| anyhow::anyhow!("missing APP_DB_PASSWORD"))?;
     pommarket::ensure_login_roles(&migration, &app_password, &worker_password).await?;
     drop(migration);
 

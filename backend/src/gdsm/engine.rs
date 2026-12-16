@@ -326,6 +326,10 @@ pub struct GdsmConfig {
     /// 0 means no cap. A market we already hold does not consume a new slot.
     #[serde(default)]
     pub max_concurrent_markets: u32,
+    /// Per-strategy upper bound for discovery admission to the monitored set.
+    /// Older saved profiles keep their explicit market slot limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub technical_max_markets: Option<u32>,
     /// 0 disables the daily stop. New quotes stop once today's realized loss reaches this.
     #[serde(default)]
     pub max_daily_loss_usd: Decimal,
@@ -595,6 +599,12 @@ fn default_late_print_grace_secs() -> i64 {
 /// edge outside a price, a negative limit. Called on create and patch, next to the other
 /// validators. It loosens nothing: every value `paper_10k` and stored strategies use passes.
 pub fn validate_settings(cfg: &GdsmConfig) -> Result<(), String> {
+    if cfg
+        .technical_max_markets
+        .is_some_and(|n| !(1..=1_000).contains(&n))
+    {
+        return Err("technical_max_markets must be in 1..=1000".into());
+    }
     let fail = |msg: String| Err(msg);
     if !(MIN_SELECTION_SCAN_INTERVAL_SECS..=MAX_SELECTION_SCAN_INTERVAL_SECS)
         .contains(&cfg.selection_scan_interval_secs)
@@ -618,14 +628,23 @@ pub fn validate_settings(cfg: &GdsmConfig) -> Result<(), String> {
     let non_negative = [
         ("max_deployed_usd", cfg.max_deployed_usd),
         ("merge_fee_per_share", cfg.merge_fee_per_share),
-        ("max_unpaired_per_market_usd", cfg.max_unpaired_per_market_usd),
+        (
+            "max_unpaired_per_market_usd",
+            cfg.max_unpaired_per_market_usd,
+        ),
         ("max_unpaired_total_usd", cfg.max_unpaired_total_usd),
-        ("max_event_group_unpaired_usd", cfg.max_event_group_unpaired_usd),
+        (
+            "max_event_group_unpaired_usd",
+            cfg.max_event_group_unpaired_usd,
+        ),
         ("min_liquidity_usd", cfg.min_liquidity_usd),
         ("min_depth_usd", cfg.min_depth_usd),
         ("max_daily_loss_usd", cfg.max_daily_loss_usd),
         ("unwind_max_loss_usd", cfg.unwind_max_loss_usd),
-        ("min_meaningful_improve_ticks", cfg.min_meaningful_improve_ticks),
+        (
+            "min_meaningful_improve_ticks",
+            cfg.min_meaningful_improve_ticks,
+        ),
         ("reprice_hysteresis_ticks", cfg.reprice_hysteresis_ticks),
     ];
     for (name, value) in non_negative {
@@ -700,7 +719,7 @@ mod settings_tests {
     }
 
     #[test]
-    fn creation_defaults_change_only_the_market_selection_settings() {
+    fn creation_defaults_enable_selection_and_use_a_technical_market_limit() {
         let base = serde_json::to_value(paper_10k()).unwrap();
         let new = serde_json::to_value(paper_strategy_defaults()).unwrap();
         let mut changed: Vec<&str> = base
@@ -710,15 +729,32 @@ mod settings_tests {
             .filter(|(k, v)| new.get(k.as_str()) != Some(v))
             .map(|(k, _)| k.as_str())
             .collect();
+        changed.extend(
+            new.as_object()
+                .unwrap()
+                .keys()
+                .filter(|k| base.get(k.as_str()).is_none())
+                .map(String::as_str),
+        );
         changed.sort_unstable();
         assert_eq!(
             changed,
-            ["market_rotation", "selection_mode", "selection_scan_interval_secs"],
-            "trading economics, filters and limits must stay paper_10k"
+            [
+                "market_rotation",
+                "max_concurrent_markets",
+                "max_open_orders",
+                "selection_mode",
+                "selection_scan_interval_secs",
+                "technical_max_markets"
+            ],
+            "trade economics and filters stay paper_10k"
         );
         let cfg = paper_strategy_defaults();
         assert_eq!(cfg.selection_mode, SelectionMode::Automatic);
-        assert_eq!(cfg.selection_scan_interval_secs, RECOMMENDED_SELECTION_SCAN_INTERVAL_SECS);
+        assert_eq!(
+            cfg.selection_scan_interval_secs,
+            RECOMMENDED_SELECTION_SCAN_INTERVAL_SECS
+        );
         assert!(cfg.market_rotation.enabled);
         assert!(cfg.hold_first && cfg.first_leg_passive_entry);
         assert_eq!(cfg.max_pair_cost, dec("0.98"));
@@ -743,7 +779,12 @@ mod settings_tests {
     #[test]
     fn scan_interval_bounds_match_what_the_worker_can_honour() {
         let mut cfg = paper_strategy_defaults();
-        for ok in [MIN_SELECTION_SCAN_INTERVAL_SECS, 300, 900, MAX_SELECTION_SCAN_INTERVAL_SECS] {
+        for ok in [
+            MIN_SELECTION_SCAN_INTERVAL_SECS,
+            300,
+            900,
+            MAX_SELECTION_SCAN_INTERVAL_SECS,
+        ] {
             cfg.selection_scan_interval_secs = ok;
             assert_eq!(validate_settings(&cfg), Ok(()), "{ok}");
         }
@@ -758,18 +799,33 @@ mod settings_tests {
         let cases: Vec<(&str, Box<dyn Fn(&mut GdsmConfig)>)> = vec![
             ("inverted clip", Box::new(|c| c.max_clip_usd = dec("10"))),
             ("zero clip", Box::new(|c| c.min_clip_usd = zero())),
-            ("pair ceiling above $1", Box::new(|c| c.max_pair_cost = dec("1.01"))),
+            (
+                "pair ceiling above $1",
+                Box::new(|c| c.max_pair_cost = dec("1.01")),
+            ),
             ("zero pair ceiling", Box::new(|c| c.max_pair_cost = zero())),
             ("negative edge", Box::new(|c| c.min_net_edge = dec("-0.01"))),
             ("reserve 100 %", Box::new(|c| c.reserve_ratio = one())),
             ("inverted horizon", Box::new(|c| c.horizon_min_days = 120)),
             ("negative depth", Box::new(|c| c.min_depth_usd = dec("-1"))),
-            ("negative unpaired cap", Box::new(|c| c.max_unpaired_total_usd = dec("-5"))),
+            (
+                "negative unpaired cap",
+                Box::new(|c| c.max_unpaired_total_usd = dec("-5")),
+            ),
             ("spread above $1", Box::new(|c| c.max_spread = dec("1.5"))),
-            ("zero unwind fraction", Box::new(|c| c.unwind_max_fraction = zero())),
+            (
+                "zero unwind fraction",
+                Box::new(|c| c.unwind_max_fraction = zero()),
+            ),
             ("fee above 100 %", Box::new(|c| c.fee_bps = 10_001)),
-            ("too many adds", Box::new(|c| c.selection_auto_max_adds_per_scan = 51)),
-            ("too many candidates", Box::new(|c| c.selection_max_candidates = 121)),
+            (
+                "too many adds",
+                Box::new(|c| c.selection_auto_max_adds_per_scan = 51),
+            ),
+            (
+                "too many candidates",
+                Box::new(|c| c.selection_max_candidates = 121),
+            ),
         ];
         for (name, mutate) in cases {
             let mut cfg = paper_strategy_defaults();
@@ -878,6 +934,9 @@ pub fn paper_strategy_defaults() -> GdsmConfig {
     cfg.selection_mode = SelectionMode::Automatic;
     cfg.selection_scan_interval_secs = RECOMMENDED_SELECTION_SCAN_INTERVAL_SECS;
     cfg.market_rotation = super::rotation::MarketRotationConfig::recommended();
+    cfg.max_concurrent_markets = 0;
+    cfg.technical_max_markets = Some(super::event_runtime::DEFAULT_TECHNICAL_MAX_MARKETS as u32);
+    cfg.max_open_orders = 2 * super::event_runtime::DEFAULT_TECHNICAL_MAX_MARKETS as u32;
     cfg
 }
 
@@ -924,6 +983,7 @@ pub fn paper_10k() -> GdsmConfig {
         all_binary: false,
         max_open_orders: 40,
         max_concurrent_markets: 20,
+        technical_max_markets: None,
         max_daily_loss_usd: dec("500"),
         selection_mode: SelectionMode::Manual,
         selection_scan_interval_secs: default_selection_scan_interval(),
@@ -1109,10 +1169,7 @@ impl BookState {
         // An incomplete one-sided book is still a live observation (holding / residual
         // logic must not mistake it for a stale-data halt), but it is never active and
         // selection explicitly rejects it before admission.
-        matches!(
-            self,
-            Self::Active | Self::QuietConfirmed | Self::Incomplete
-        )
+        matches!(self, Self::Active | Self::QuietConfirmed | Self::Incomplete)
     }
     pub fn is_stale(self) -> bool {
         matches!(self, Self::StaleUnconfirmed | Self::VenueEvidenceExpired)
@@ -1626,7 +1683,9 @@ pub struct EngineState {
     pub capital: Capital,
     pub markets: BTreeMap<String, Inventory>,
     pub orders: Vec<RestingOrder>,
+    #[serde(default)]
     pub fills: Vec<FillRecord>,
+    #[serde(default)]
     pub merges: Vec<MergeRecord>,
     pub fill_keys: BTreeSet<String>,
     pub merge_keys: BTreeSet<String>,
@@ -1712,9 +1771,29 @@ pub struct EngineState {
     /// owner-wide advisory lock for the step in progress. Never persisted.
     #[serde(skip)]
     pub shared_exposure: super::exposure::SharedExposure,
+    #[serde(skip)]
+    pub(super) technical_reduce_only: bool,
+    #[serde(skip)]
+    scoped_execution: bool,
+    /// Last listed metadata for markets with obligations, also usable after restart.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) obligation_routes: BTreeMap<String, super::store::ListedMarket>,
+    #[serde(skip)]
+    pub(super) event_group_markets: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) event_group_holds: BTreeMap<String, i64>,
     /// Hold-first decision records, bounded change log and counters (`gdsm/hold_first.rs`).
     #[serde(default)]
     pub hold_first: super::hold_first::HoldFirstState,
+}
+
+pub(super) fn event_group_market_map(
+    markets: impl IntoIterator<Item = (String, String)>,
+) -> BTreeMap<String, String> {
+    markets
+        .into_iter()
+        .filter(|(_, event_group)| !event_group.is_empty())
+        .collect()
 }
 
 /// A material proposed move awaiting `order_replacement_confirm_secs` of persistence.
@@ -1787,6 +1866,11 @@ impl EngineState {
             unpaired_report: BTreeMap::new(),
             equity: Default::default(),
             shared_exposure: Default::default(),
+            technical_reduce_only: false,
+            scoped_execution: false,
+            obligation_routes: BTreeMap::new(),
+            event_group_markets: BTreeMap::new(),
+            event_group_holds: BTreeMap::new(),
             hold_first: Default::default(),
         }
     }
@@ -2175,7 +2259,11 @@ pub const MAX_FIRST_LEG_PASSIVE_TICKS: u32 = 20;
 /// first leg (and therefore governed by the passive entry policy).
 /// Average cost of unpaired inventory held on `leg`, when there is any. A first-leg order on
 /// that leg adds to it, so its completion path is judged against this average too.
-pub(crate) fn held_unpaired_avg(state: &EngineState, condition_id: &str, leg: Leg) -> Option<Decimal> {
+pub(crate) fn held_unpaired_avg(
+    state: &EngineState,
+    condition_id: &str,
+    leg: Leg,
+) -> Option<Decimal> {
     state
         .markets
         .get(condition_id)
@@ -2831,7 +2919,11 @@ fn guard_book_regressions<'a>(
     let mut owned = snaps.to_vec();
     for index in regressed {
         let snap = &mut owned[index];
-        let last = state.last_book_ts.get(&snap.condition_id).copied().unwrap_or(0);
+        let last = state
+            .last_book_ts
+            .get(&snap.condition_id)
+            .copied()
+            .unwrap_or(0);
         notes.push(format!(
             "BOOK_TS_REGRESSION {}: book_ts={} < last_book_ts={}; observation not used",
             snap.condition_id, snap.book_ts, last
@@ -2975,7 +3067,9 @@ fn enforce_rotation_drain(
     for req in pending {
         let allowed = match rotation_buy_cap(state, &req.condition_id, req.leg) {
             Ok(None) => true,
-            Ok(Some(cap)) => req.target_shares.is_some_and(|s| s <= cap + dec("0.0000001")),
+            Ok(Some(cap)) => req
+                .target_shares
+                .is_some_and(|s| s <= cap + dec("0.0000001")),
             Err(_) => false,
         };
         if !allowed {
@@ -3094,7 +3188,9 @@ fn enforce_account_control(
     for req in pending {
         let allowed = match account_buy_cap(state, &req.condition_id, req.leg) {
             Ok(None) => true,
-            Ok(Some(cap)) => req.target_shares.is_some_and(|s| s <= cap + dec("0.0000001")),
+            Ok(Some(cap)) => req
+                .target_shares
+                .is_some_and(|s| s <= cap + dec("0.0000001")),
             Err(_) => false,
         };
         if !allowed {
@@ -3143,6 +3239,33 @@ fn enforce_account_control(
 }
 
 pub fn step(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
+    step_scoped(state, input, None)
+}
+
+/// Live observations are partial. Only markets whose tape was read successfully
+/// may release orders still accepting late prints.
+pub(super) fn step_market_events(
+    state: &mut EngineState,
+    input: StepInput<'_>,
+    control: AccountControl,
+    complete_tapes: &BTreeMap<String, i64>,
+    technical_reduce_only: bool,
+) -> StepReport {
+    state.account_control = control;
+    state.scoped_execution = true;
+    state.technical_reduce_only = technical_reduce_only;
+    let result = step_scoped(state, input, Some(complete_tapes));
+    state.technical_reduce_only = false;
+    state.scoped_execution = false;
+    state.account_control = AccountControl::Run;
+    result
+}
+
+fn step_scoped(
+    state: &mut EngineState,
+    input: StepInput<'_>,
+    complete_tapes: Option<&BTreeMap<String, i64>>,
+) -> StepReport {
     let mut regression_notes = Vec::new();
     // Dynamic exposure limits: derive the dollar caps from the configured bankroll before any
     // check reads them (`gdsm/exposure_limits.rs`). An invalid bankroll closes the caps.
@@ -3166,7 +3289,17 @@ pub fn step(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
         ..input
     };
     let now = input.now;
-    let mut report = step_guarded(state, input);
+    let complete_tapes = complete_tapes.map(|ids| {
+        guarded
+            .iter()
+            .filter(|snap| !book_unusable(snap, input.config, now))
+            .filter_map(|snap| {
+                ids.get(&snap.condition_id)
+                    .map(|ts| (snap.condition_id.clone(), *ts))
+            })
+            .collect::<BTreeMap<_, _>>()
+    });
+    let mut report = step_guarded(state, input, complete_tapes.as_ref());
     remember_book_ts(state, &guarded, now);
     if !regression_notes.is_empty() {
         report.notes.splice(0..0, regression_notes);
@@ -3174,7 +3307,11 @@ pub fn step(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
     report
 }
 
-fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
+fn step_guarded(
+    state: &mut EngineState,
+    input: StepInput<'_>,
+    complete_tapes: Option<&BTreeMap<String, i64>>,
+) -> StepReport {
     let mut report = StepReport {
         funnel: Default::default(),
         regime: Regime::Quiet,
@@ -3220,7 +3357,14 @@ fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
             input.snaps,
             &mut report,
         );
-        apply_cancels(state, input.now, input.config, &mut report, regime);
+        apply_cancels_scoped(
+            state,
+            input.now,
+            input.config,
+            &mut report,
+            regime,
+            complete_tapes,
+        );
         state.pending_replaces.clear();
         super::inventory_lifecycle::sync_inventory_phases(state, input.config, input.now);
         report.notes.push(format!(
@@ -3228,7 +3372,13 @@ fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
             control.label()
         ));
         remember_mids(state, input.snaps);
-        refresh_marks(state, input.config, input.snaps, input.now);
+        refresh_marks(
+            state,
+            input.config,
+            input.snaps,
+            input.now,
+            complete_tapes.is_some(),
+        );
         record_stats(state, &report, input.now);
         state.note_equity();
         debug_assert!(state.capital.identity_ok());
@@ -3260,16 +3410,47 @@ fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
             Some(&unusable),
         );
     }
-    if matches!(regime, Regime::Event) {
-        let triggered: BTreeSet<String> = input
-            .snaps
-            .iter()
-            .filter(|snap| {
-                !book_unusable(snap, input.config, input.now)
-                    && market_tripped_regime(regime, input.config, input.now, snap)
-            })
-            .map(|snap| snap.condition_id.clone())
-            .collect();
+    let mut event_groups: BTreeSet<_> = input
+        .snaps
+        .iter()
+        .filter(|snap| {
+            !book_unusable(snap, input.config, input.now)
+                && snap.jump.abs() >= input.config.event_jump
+        })
+        .filter(|snap| !snap.event_group.is_empty())
+        .map(|snap| snap.event_group.clone())
+        .collect();
+    if complete_tapes.is_some() {
+        state
+            .event_group_holds
+            .retain(|_, until| *until > input.now);
+        for group in &event_groups {
+            state.event_group_holds.insert(
+                group.clone(),
+                input.now.saturating_add(input.config.book_stale_secs),
+            );
+        }
+        event_groups.extend(state.event_group_holds.keys().cloned());
+    }
+    let event_affected = |snap: &MarketSnap| {
+        event_groups.contains(snap.event_group.as_str())
+            || (!book_unusable(snap, input.config, input.now)
+                && snap.jump.abs() >= input.config.event_jump)
+    };
+    let triggered: BTreeSet<_> = input
+        .snaps
+        .iter()
+        .filter(|snap| event_affected(snap))
+        .map(|snap| snap.condition_id.clone())
+        .chain(
+            state
+                .event_group_markets
+                .iter()
+                .filter(|(_, group)| event_groups.contains(group.as_str()))
+                .map(|(market, _)| market.clone()),
+        )
+        .collect();
+    if !triggered.is_empty() {
         cancel_all(
             state,
             input.now,
@@ -3293,14 +3474,33 @@ fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
         input.snaps,
         &mut report,
     );
-    apply_cancels(state, input.now, input.config, &mut report, regime);
+    apply_cancels_scoped(
+        state,
+        input.now,
+        input.config,
+        &mut report,
+        regime,
+        complete_tapes,
+    );
+    let unaffected;
+    let replace_snaps = if !triggered.is_empty() {
+        unaffected = input
+            .snaps
+            .iter()
+            .filter(|snap| !event_affected(snap))
+            .cloned()
+            .collect::<Vec<_>>();
+        &unaffected
+    } else {
+        input.snaps
+    };
     apply_pending_replaces(
         state,
         input.config,
         input.mode,
         input.now,
         regime,
-        input.snaps,
+        replace_snaps,
         &mut report,
     );
     merge_ready(state, input.config, input.now, &mut report);
@@ -3321,7 +3521,7 @@ fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
         report.notes.push("daily loss limit: no new quotes".into());
     }
 
-    if matches!(regime, Regime::Halted | Regime::Event) || daily_stop {
+    if matches!(regime, Regime::Halted) || daily_stop {
         let action = if daily_stop {
             "REGIME_DAILY_LOSS_HALT"
         } else if matches!(regime, Regime::Halted) {
@@ -3336,7 +3536,9 @@ fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
         } else {
             "regime event jump: no new quotes this tick"
         };
-        if super::hold_first::adaptive_selling_enabled(input.config) && matches!(regime, Regime::Halted) {
+        if super::hold_first::adaptive_selling_enabled(input.config)
+            && matches!(regime, Regime::Halted)
+        {
             for snap in input.snaps {
                 if !market_tripped_regime(regime, input.config, input.now, snap) {
                     continue;
@@ -3354,10 +3556,9 @@ fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
                     input.now,
                     reason,
                 );
-                report.notes.push(format!(
-                    "{} decision hold: {reason}",
-                    snap.condition_id
-                ));
+                report
+                    .notes
+                    .push(format!("{} decision hold: {reason}", snap.condition_id));
             }
         }
         for snap in input.snaps {
@@ -3387,7 +3588,13 @@ fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
             );
         }
         remember_mids(state, input.snaps);
-        refresh_marks(state, input.config, input.snaps, input.now);
+        refresh_marks(
+            state,
+            input.config,
+            input.snaps,
+            input.now,
+            complete_tapes.is_some(),
+        );
         purge_satisfied_pending_replaces(state);
         record_stats(state, &report, input.now);
         state.note_equity();
@@ -3395,7 +3602,43 @@ fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
         return report;
     }
 
+    let portfolio_limited =
+        state.unpaired_total() >= input.config.max_unpaired_total_usd - dec("0.01");
     for snap in input.snaps {
+        if event_affected(snap) {
+            let before = state.state_slice(&snap.condition_id, input.config);
+            push_audit(
+                &mut report,
+                state,
+                input.config,
+                &snap.condition_id,
+                input.now,
+                Regime::Event,
+                "REGIME_EVENT_HALT",
+                "affected market or event group held",
+                vec![],
+                Some(super::audit::MarketContext::from_snap(snap)),
+                None,
+                before,
+                vec![],
+                None,
+                None,
+                None,
+            );
+            continue;
+        }
+        let regime = if portfolio_limited {
+            Regime::ReduceOnly
+        } else if regime == Regime::Event {
+            if snap.volatility >= input.config.trend_volatility {
+                Regime::Trending
+            } else {
+                Regime::Quiet
+            }
+        } else {
+            regime
+        };
+        state.regime = regime;
         if book_unusable(snap, input.config, input.now) {
             let state_code = book_state(snap, input.config, input.now).code();
             let reason = if !snap.data_ok {
@@ -3414,10 +3657,9 @@ fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
                     input.now,
                     reason,
                 );
-                report.notes.push(format!(
-                    "{} decision hold: {reason}",
-                    snap.condition_id
-                ));
+                report
+                    .notes
+                    .push(format!("{} decision hold: {reason}", snap.condition_id));
             }
             push_audit(
                 &mut report,
@@ -3432,10 +3674,7 @@ fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
                     name: "book_freshness".into(),
                     passed: false,
                     explanation: reason.into(),
-                    observed: Some(format!(
-                        "book_ts={} data_ok={}",
-                        snap.book_ts, snap.data_ok
-                    )),
+                    observed: Some(format!("book_ts={} data_ok={}", snap.book_ts, snap.data_ok)),
                     limit: Some(format!("book_stale_secs={}", input.config.book_stale_secs)),
                 }],
                 Some(super::audit::MarketContext::from_snap(snap)),
@@ -3452,7 +3691,8 @@ fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
             // Quiet, not stale: the venue served this unchanged book within
             // `book_stale_secs`. Resting bids stay. New bids and reprices wait for
             // the book to move.
-            let reason = "book is quiet; venue confirmed it current: resting bids kept, no new quotes";
+            let reason =
+                "book is quiet; venue confirmed it current: resting bids kept, no new quotes";
             if super::hold_first::adaptive_selling_enabled(input.config) {
                 super::residual::record_untradable_hold(
                     state,
@@ -3631,11 +3871,14 @@ fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
                     );
                     let changed = prev
                         .as_ref()
-                        .map(|p| p.action != eval.action || p.rejection_reason != eval.rejection_reason)
+                        .map(|p| {
+                            p.action != eval.action || p.rejection_reason != eval.rejection_reason
+                        })
                         .unwrap_or(true);
                     let sell = super::hold_first::adaptive_selling_enabled(input.config)
                         && eval.action == super::residual::ResidualAction::SellFirstLeg;
-                    let hold = super::hold_first::adaptive_selling_enabled(input.config) && eval.decision == "hold";
+                    let hold = super::hold_first::adaptive_selling_enabled(input.config)
+                        && eval.decision == "hold";
                     if super::hold_first::adaptive_selling_enabled(input.config) && !sell {
                         // SELL -> HOLD (or any non-sell decision): a resting exit ask from an
                         // earlier SELL must not outlive the decision that placed it.
@@ -3711,8 +3954,15 @@ fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
             );
         }
     }
+    state.regime = report.regime;
     remember_mids(state, input.snaps);
-    refresh_marks(state, input.config, input.snaps, input.now);
+    refresh_marks(
+        state,
+        input.config,
+        input.snaps,
+        input.now,
+        complete_tapes.is_some(),
+    );
     purge_satisfied_pending_replaces(state);
     super::hold_first::record_step(state, input.config, input.snaps, input.now, &mut report);
     record_stats(state, &report, input.now);
@@ -3721,12 +3971,21 @@ fn step_guarded(state: &mut EngineState, input: StepInput<'_>) -> StepReport {
     report
 }
 
-fn refresh_marks(state: &mut EngineState, cfg: &GdsmConfig, snaps: &[MarketSnap], now: i64) {
+fn refresh_marks(
+    state: &mut EngineState,
+    cfg: &GdsmConfig,
+    snaps: &[MarketSnap],
+    now: i64,
+    partial: bool,
+) {
     let by: std::collections::BTreeMap<&str, &MarketSnap> =
         snaps.iter().map(|s| (s.condition_id.as_str(), s)).collect();
     let ids: Vec<String> = state.markets.keys().cloned().collect();
     for id in ids {
         let snap = by.get(id.as_str()).copied();
+        if partial && snap.is_none() && !state.resolved_markets.contains_key(&id) {
+            continue;
+        }
         if let Some(inv) = state.markets.get(&id) {
             // A confirmed resolution values the position at redemption (no book exists).
             let mark = match state.resolved_markets.get(&id) {
@@ -3737,8 +3996,12 @@ fn refresh_marks(state: &mut EngineState, cfg: &GdsmConfig, snaps: &[MarketSnap]
         }
     }
     // A no-target clock belongs to a resting order; drop clocks of orders that stopped resting.
-    let live: BTreeSet<&str> =
-        state.orders.iter().filter(|o| o.live()).map(|o| o.id.as_str()).collect();
+    let live: BTreeSet<&str> = state
+        .orders
+        .iter()
+        .filter(|o| o.live())
+        .map(|o| o.id.as_str())
+        .collect();
     let stale: Vec<String> = state
         .no_target_since
         .keys()
@@ -3749,7 +4012,7 @@ fn refresh_marks(state: &mut EngineState, cfg: &GdsmConfig, snaps: &[MarketSnap]
         state.no_target_since.remove(&id);
     }
     // Same books, same clock: the unpaired lifecycle report and the marked equity curve.
-    super::positions::refresh(state, cfg, snaps, now);
+    super::positions::refresh_observations(state, cfg, snaps, now, partial);
     super::metrics::note_marked_equity(state, now);
 }
 
@@ -3848,9 +4111,14 @@ fn reconcile_engine_state(state: &mut EngineState) {
     {
         backfill_legacy_pending_replaces(state);
     }
-    for pending in &mut state.pending_replaces {
-        if let Some(ref oid) = pending.replaces_order_id {
-            if let Some(order) = state.orders.iter().find(|o| o.id == *oid) {
+    if !state.pending_replaces.is_empty() {
+        let orders: BTreeMap<_, _> = state.orders.iter().map(|o| (o.id.as_str(), o)).collect();
+        for pending in &mut state.pending_replaces {
+            if let Some(order) = pending
+                .replaces_order_id
+                .as_deref()
+                .and_then(|id| orders.get(id))
+            {
                 pending.target_shares = Some(order.remaining());
             }
         }
@@ -3860,7 +4128,9 @@ fn reconcile_engine_state(state: &mut EngineState) {
         .retain(|p| p.target_shares.is_none_or(|s| s > dec("0.0000001")));
 
     let reserve_sum = state.order_reserved_total();
-    if (reserve_sum - state.capital.reserved).abs() > dec("0.02") {
+    // Scoped execution may only see hot orders. Let reconciliation flag missing
+    // accounting evidence rather than converting unexplained reserves to cash.
+    if !state.scoped_execution && (reserve_sum - state.capital.reserved).abs() > dec("0.02") {
         let before = state.capital.clone();
         let delta = reserve_sum - state.capital.reserved;
         state.capital.reserved = reserve_sum;
@@ -3875,8 +4145,7 @@ fn reconcile_engine_state(state: &mut EngineState) {
         }
     }
     debug_assert!(
-        state.capital.identity_ok()
-            || (reserve_sum - state.capital.reserved).abs() > dec("0.02")
+        state.capital.identity_ok() || (reserve_sum - state.capital.reserved).abs() > dec("0.02")
     );
 }
 
@@ -3924,20 +4193,26 @@ pub fn reconcile_duplicates_after_load(state: &mut EngineState) {
 }
 
 fn purge_satisfied_pending_replaces(state: &mut EngineState) {
-    state.pending_replaces.retain(|p| {
-        let cancel_pending = state.orders.iter().any(|o| {
-            o.condition_id == p.condition_id
-                && o.leg == p.leg
-                && o.status == OrderStatus::CancelPending
-        });
-        if cancel_pending {
-            return true;
+    if state.pending_replaces.is_empty() {
+        return;
+    }
+    let mut live = BTreeSet::new();
+    let mut cancelling = BTreeSet::new();
+    for order in &state.orders {
+        let key = (order.condition_id.as_str(), order.leg);
+        match order.status {
+            OrderStatus::CancelPending => {
+                cancelling.insert(key);
+            }
+            OrderStatus::Open | OrderStatus::Partial => {
+                live.insert(key);
+            }
+            _ => {}
         }
-        !state.orders.iter().any(|o| {
-            o.condition_id == p.condition_id
-                && o.leg == p.leg
-                && matches!(o.status, OrderStatus::Open | OrderStatus::Partial)
-        })
+    }
+    state.pending_replaces.retain(|p| {
+        let key = (p.condition_id.as_str(), p.leg);
+        cancelling.contains(&key) || !live.contains(&key)
     });
 }
 
@@ -4008,6 +4283,9 @@ fn bucket_note(note: &str) -> String {
     if lower.contains("reprice cooldown") {
         return "reprice_cooldown".into();
     }
+    if lower.contains("technical_capacity") {
+        return "technical_capacity".into();
+    }
     if lower.contains("capital")
         || lower.contains("collateral")
         || lower.contains("insufficient collateral")
@@ -4022,16 +4300,16 @@ fn bucket_note(note: &str) -> String {
         return "market_not_eligible".into();
     }
     if lower.contains("unpaired") {
-        return "insufficient_capital".into();
+        return "exposure_limit".into();
     }
     if lower.contains("daily loss") {
-        return "insufficient_capital".into();
+        return "daily_loss_limit".into();
     }
     if lower.contains("max open orders") {
-        return "insufficient_capital".into();
+        return "order_slots".into();
     }
     if lower.contains("max concurrent") {
-        return "market_not_eligible".into();
+        return "market_slots".into();
     }
     "other".into()
 }
@@ -4046,24 +4324,26 @@ fn refusal_bucket(audit: &super::audit::DecisionAudit) -> Option<String> {
         "REJECT_QUOTE_SECOND_LEG_ABOVE_CAP" => Some("second_leg_above_cap".into()),
         "REJECT_QUOTE_SECOND_LEG_ECONOMICS" => Some("second_leg_economics".into()),
         "REJECT_QUOTE_SECOND_LEG_NO_CAP" => Some("second_leg_no_cap".into()),
-        "REJECT_QUOTE_POST_ONLY_CROSS"
-        | "REJECT_QUOTE_NOT_ON_TICK" => Some("post_only_price".into()),
-        "REJECT_QUOTE_BOOK_MISSING" | "REJECT_QUOTE_BOOK_INVALID" => {
-            Some("book_invalid".into())
+        "REJECT_QUOTE_POST_ONLY_CROSS" | "REJECT_QUOTE_NOT_ON_TICK" => {
+            Some("post_only_price".into())
         }
+        "REJECT_QUOTE_BOOK_MISSING" | "REJECT_QUOTE_BOOK_INVALID" => Some("book_invalid".into()),
         "REJECT_QUOTE_ASK_DEPTH" => Some("insufficient_depth".into()),
-        "REJECT_QUOTE_CAPITAL_LIMIT"
-        | "REJECT_QUOTE_INSUFFICIENT_COLLATERAL"
-        | "REJECT_QUOTE_CLIP_ZERO" => Some("insufficient_capital".into()),
+        "REJECT_QUOTE_CAPITAL_LIMIT" | "REJECT_QUOTE_INSUFFICIENT_COLLATERAL" => {
+            Some("insufficient_capital".into())
+        }
+        "REJECT_QUOTE_CLIP_ZERO" => Some("clip_below_minimum".into()),
         "REJECT_QUOTE_DUST_RESIDUAL" => Some("dust_residual".into()),
         "REJECT_MARKET_CLOSED" => Some("market_not_eligible".into()),
         "REJECT_QUOTE_UNPAIRED_MARKET"
         | "REJECT_QUOTE_UNPAIRED_TOTAL"
         | "REJECT_QUOTE_EVENT_GROUP"
-        | "REJECT_QUOTE_SHARED_EXPOSURE" => Some("insufficient_capital".into()),
-        "REJECT_QUOTE_MAX_CONCURRENT" => Some("market_not_eligible".into()),
+        | "REJECT_QUOTE_SHARED_EXPOSURE" => Some("exposure_limit".into()),
+        "REJECT_QUOTE_MAX_CONCURRENT" => Some("market_slots".into()),
         "REJECT" => {
-            if audit.checks.iter().any(|c| c.name.contains("depth")) {
+            if audit.checks.iter().any(|c| c.name == "max_open_orders") {
+                Some("order_slots".into())
+            } else if audit.checks.iter().any(|c| c.name.contains("depth")) {
                 Some("insufficient_depth".into())
             } else if audit.checks.iter().any(|c| c.name.contains("spread")) {
                 Some("spread_too_wide".into())
@@ -4345,12 +4625,32 @@ fn apply_cancels(
     report: &mut StepReport,
     regime: Regime,
 ) {
+    apply_cancels_scoped(state, now, cfg, report, regime, None);
+}
+
+fn apply_cancels_scoped(
+    state: &mut EngineState,
+    now: i64,
+    cfg: &GdsmConfig,
+    report: &mut StepReport,
+    regime: Regime,
+    complete_tapes: Option<&BTreeMap<String, i64>>,
+) {
     let mut release = zero();
     for index in 0..state.orders.len() {
-        if state.orders[index].status != OrderStatus::CancelPending {
+        let pending = &state.orders[index];
+        if pending.status != OrderStatus::CancelPending {
             continue;
         }
-        let effective = state.orders[index].cancel_effective_ts.unwrap_or(i64::MAX);
+        let effective = pending.cancel_effective_ts.unwrap_or(i64::MAX);
+        if complete_tapes.is_some_and(|tapes| {
+            tapes.get(&pending.condition_id).is_none_or(|watermark| {
+                *watermark < effective.saturating_add(cfg.late_print_grace_secs.max(0))
+                    || watermark.saturating_sub(effective) >= super::runtime::TRADE_LOOKBACK_SECS
+            })
+        }) {
+            continue;
+        }
         if effective > now {
             continue;
         }
@@ -4475,7 +4775,7 @@ fn apply_sell_print(
     left: &mut Decimal,
     produced: &mut Vec<(Decimal, FillRecord, String, String, OrderSide)>,
 ) -> bool {
-    let key = format!("{}:{}", print.id, order.id);
+    let key = fill_match_key(print, &order);
     if seen.contains(&key) {
         return true;
     }
@@ -4770,6 +5070,10 @@ fn expire_due_orders(state: &mut EngineState, cfg: &GdsmConfig, now: i64, report
     }
 }
 
+pub(super) fn fill_match_key(print: &Print, order: &RestingOrder) -> String {
+    format!("{}:{}", print.id, order.id)
+}
+
 fn apply_trades(
     state: &mut EngineState,
     cfg: &GdsmConfig,
@@ -4779,7 +5083,21 @@ fn apply_trades(
     snaps: &[MarketSnap],
     report: &mut StepReport,
 ) {
-    let mut seen = state.fill_keys.clone();
+    let mut seen = std::mem::take(&mut state.fill_keys);
+    let mut active: BTreeMap<String, BTreeMap<Leg, Vec<usize>>> = BTreeMap::new();
+    for (index, order) in state
+        .orders
+        .iter()
+        .enumerate()
+        .filter(|(_, order)| order.live())
+    {
+        active
+            .entry(order.condition_id.clone())
+            .or_default()
+            .entry(order.leg)
+            .or_default()
+            .push(index);
+    }
     let mut produced: Vec<(Decimal, FillRecord, String, String, OrderSide)> = Vec::new();
     for snap in snaps {
         // A quiet book confirmed current by the venue still matches prints against
@@ -4787,19 +5105,23 @@ fn apply_trades(
         if book_unusable(snap, cfg, now) {
             continue;
         }
+        let Some(by_leg) = active.get(&snap.condition_id) else {
+            continue;
+        };
         for print in &snap.trades {
+            let Some(indices) = by_leg.get(&print.leg) else {
+                continue;
+            };
             // One print is a single traded size. Later orders on the same leg
             // only see what earlier live orders have not already taken.
             let mut left = print.size;
-            for order_index in 0..state.orders.len() {
-                let order = state.orders[order_index].clone();
-                if !order.live()
-                    || order.condition_id != snap.condition_id
-                    || order.leg != print.leg
-                {
+            for &order_index in indices {
+                let order = &state.orders[order_index];
+                if !order.live() {
                     continue;
                 }
-                let key = format!("{}:{}", print.id, order.id);
+                let order = order.clone();
+                let key = fill_match_key(print, &order);
                 if seen.contains(&key) {
                     continue;
                 }
@@ -5147,7 +5469,8 @@ fn apply_trades(
             }
         }
     }
-    for (leftover, rec, group, key, side) in produced {
+    state.fill_keys = seen;
+    for (leftover, rec, group, _key, side) in produced {
         let before = state.state_slice(&rec.condition_id, cfg);
         let title = snaps
             .iter()
@@ -5204,7 +5527,6 @@ fn apply_trades(
                 }
             }
         }
-        state.fill_keys.insert(key);
         report.new_fills.push(rec.clone());
         state.fills.push(rec.clone());
         let fill_action = if side == OrderSide::Sell {
@@ -5242,7 +5564,6 @@ fn apply_trades(
             Some(rec.order_id.clone()),
         );
     }
-    state.fill_keys.extend(seen);
 }
 
 enum MergePlan {
@@ -5569,20 +5890,38 @@ fn reprice_resting_for_market(
                     legacy_no_target(state, cfg, now, snap, leg, index, regime, report);
                 }
                 super::replacement::ReplacementPolicy::Shadow => {
-                    let mut decision =
-                        smart_decision(state, cfg, now, snap, leg, index, None, Some(missing), other);
+                    let mut decision = smart_decision(
+                        state,
+                        cfg,
+                        now,
+                        snap,
+                        leg,
+                        index,
+                        None,
+                        Some(missing),
+                        other,
+                    );
                     let shadow_order = state.orders[index].clone();
                     record_replacement_candidate(state, snap, leg, &shadow_order, &decision, now);
                     let order_id = state.orders[index].id.clone();
                     legacy_no_target(state, cfg, now, snap, leg, index, regime, report);
                     decision.shadow = true;
-        decision.policy = super::replacement::ReplacementPolicy::Shadow;
+                    decision.policy = super::replacement::ReplacementPolicy::Shadow;
                     decision.counterfactual = Some(observed_outcome(state, &order_id));
                     report.replacement_decisions.push(decision);
                 }
                 super::replacement::ReplacementPolicy::Smart => {
                     smart_manage_resting_leg(
-                        state, cfg, now, snap, leg, index, None, Some(missing), other, regime,
+                        state,
+                        cfg,
+                        now,
+                        snap,
+                        leg,
+                        index,
+                        None,
+                        Some(missing),
+                        other,
+                        regime,
                         report,
                     );
                 }
@@ -5696,7 +6035,10 @@ fn existing_bid_economics(
     if capped_second {
         return (
             pair,
-            format!("second-leg pair check yes={yes} no={no} max={}", cfg.max_pair_cost),
+            format!(
+                "second-leg pair check yes={yes} no={no} max={}",
+                cfg.max_pair_cost
+            ),
         );
     }
     if cfg.first_leg_passive_entry && is_first_leg(state, snap, leg) {
@@ -5710,7 +6052,10 @@ fn existing_bid_economics(
         let path = super::feasibility::assess_passive_completion_path(snap, cfg, leg, avg, band);
         return (
             path.feasible,
-            format!("passive first leg completion path: {} ({})", path.code, path.detail),
+            format!(
+                "passive first leg completion path: {} ({})",
+                path.code, path.detail
+            ),
         );
     }
     (
@@ -5816,7 +6161,11 @@ fn smart_decision(
             best_ask,
         ),
     };
-    let token = if leg == Leg::Yes { &snap.yes_token } else { &snap.no_token };
+    let token = if leg == Leg::Yes {
+        &snap.yes_token
+    } else {
+        &snap.no_token
+    };
     super::replacement::decide(
         &input,
         &super::replacement::ReplacementSettings::from_config(cfg),
@@ -5857,7 +6206,15 @@ fn legacy_counterfactual(
     match target {
         Some(px) => {
             legacy_manage_resting_leg(
-                &mut scratch, cfg, now, snap, leg, px, other_leg_limit, regime, &mut sink,
+                &mut scratch,
+                cfg,
+                now,
+                snap,
+                leg,
+                px,
+                other_leg_limit,
+                regime,
+                &mut sink,
             );
         }
         None => legacy_no_target(&mut scratch, cfg, now, snap, leg, index, regime, &mut sink),
@@ -5891,8 +6248,17 @@ fn smart_manage_resting_leg(
         return false;
     }
     let before = state.state_slice(&snap.condition_id, cfg);
-    let counterfactual =
-        legacy_counterfactual(state, cfg, now, snap, leg, index, target, other_leg_limit, regime);
+    let counterfactual = legacy_counterfactual(
+        state,
+        cfg,
+        now,
+        snap,
+        leg,
+        index,
+        target,
+        other_leg_limit,
+        regime,
+    );
     let mut decision = smart_decision(
         state,
         cfg,
@@ -5955,7 +6321,10 @@ fn smart_manage_resting_leg(
         decision.queue_priority = "lost".into();
         decision.cooldown_applies = false;
         decision.cooldown_remaining_secs = 0;
-        smart_cancel(state, cfg, now, snap, leg, index, regime, report, trigger, reason, audit_text, &order, before);
+        smart_cancel(
+            state, cfg, now, snap, leg, index, regime, report, trigger, reason, audit_text, &order,
+            before,
+        );
         report.replacement_decisions.push(decision);
         return true;
     }
@@ -6005,8 +6374,19 @@ fn smart_manage_resting_leg(
             };
             let reason = decision.reason.clone();
             smart_cancel(
-                state, cfg, now, snap, leg, index, regime, report, trigger, &reason,
-                "smart replacement: safety cancel", &order, before,
+                state,
+                cfg,
+                now,
+                snap,
+                leg,
+                index,
+                regime,
+                report,
+                trigger,
+                &reason,
+                "smart replacement: safety cancel",
+                &order,
+                before,
             );
             true
         }
@@ -6843,8 +7223,13 @@ fn skew(state: &EngineState, snap: &MarketSnap, leg: Leg, cfg: &GdsmConfig) -> D
 /// shade became one more tick). Before 2026-12-10 the cents were subtracted as prices, so a
 /// 0.001 book was shaded ten times as many ticks as a 0.01 book.
 pub fn shade_ticks(regime: Regime, skew_penalty: Decimal, flow_shade: Decimal) -> Decimal {
-    let trending = if regime == Regime::Trending { one() } else { zero() };
-    let continuous = (skew_penalty.max(zero()) * dec("0.02") + flow_shade.max(zero())) / dec("0.01");
+    let trending = if regime == Regime::Trending {
+        one()
+    } else {
+        zero()
+    };
+    let continuous =
+        (skew_penalty.max(zero()) * dec("0.02") + flow_shade.max(zero())) / dec("0.01");
     trending + continuous.ceil()
 }
 
@@ -7037,9 +7422,23 @@ fn manage_resting_leg(
     report: &mut StepReport,
 ) -> bool {
     use super::replacement::ReplacementPolicy;
+    // A technical pressure signal freezes ordinary first-leg reprice/cancel
+    // cycles. Safety cancels have already run earlier in the step; reservations
+    // and late-fill grace therefore remain attached to any resting bid.
+    if state.technical_reduce_only && is_first_leg(state, snap, leg) {
+        return false;
+    }
     if cfg.order_replacement_policy == ReplacementPolicy::Legacy {
         return legacy_manage_resting_leg(
-            state, cfg, now, snap, leg, target, other_leg_limit, regime, report,
+            state,
+            cfg,
+            now,
+            snap,
+            leg,
+            target,
+            other_leg_limit,
+            regime,
+            report,
         );
     }
     let Some(index) = state.orders.iter().position(|o| {
@@ -7074,7 +7473,15 @@ fn manage_resting_leg(
         let shadow_order = state.orders[index].clone();
         record_replacement_candidate(state, snap, leg, &shadow_order, &decision, now);
         let handled = legacy_manage_resting_leg(
-            state, cfg, now, snap, leg, target, other_leg_limit, regime, report,
+            state,
+            cfg,
+            now,
+            snap,
+            leg,
+            target,
+            other_leg_limit,
+            regime,
+            report,
         );
         decision.shadow = true;
         decision.policy = super::replacement::ReplacementPolicy::Shadow;
@@ -7351,16 +7758,15 @@ fn legacy_manage_resting_leg(
     ) {
         return false;
     }
-    let verdict =
-        execution::execution_reprice(
-            distance,
-            cfg,
-            tracker_target,
-            target,
-            tracker_dir,
-            new_dir,
-            snap_tick(snap, leg),
-        );
+    let verdict = execution::execution_reprice(
+        distance,
+        cfg,
+        tracker_target,
+        target,
+        tracker_dir,
+        new_dir,
+        snap_tick(snap, leg),
+    );
     let needs_move = verdict.decision == execution::RepriceDecision::Replace;
     if needs_move && !in_cooldown && !reprices_capped {
         schedule_order_cancel(
@@ -7506,6 +7912,9 @@ fn apply_pending_replaces(
         let Some(snap) = snaps.iter().find(|s| s.condition_id == req.condition_id) else {
             continue;
         };
+        if state.technical_reduce_only && is_first_leg(state, snap, req.leg) {
+            continue;
+        }
         if !book_active(snap, cfg, now) {
             // A replacement is a new bid. It waits for an active book.
             continue;
@@ -7563,9 +7972,10 @@ fn apply_pending_replaces(
             } else {
                 state.hold_first.stats.held_leg_add_refusals += 1;
             }
-            report
-                .notes
-                .push(format!("{} pending replace dropped: {code}: {why}", req.condition_id));
+            report.notes.push(format!(
+                "{} pending replace dropped: {code}: {why}",
+                req.condition_id
+            ));
             *state
                 .stats
                 .replacements_failed
@@ -7715,11 +8125,7 @@ fn displayed_queue_ahead(book: &Book, limit: Decimal) -> Option<Decimal> {
     (ahead > zero()).then_some(ahead)
 }
 
-fn note_fill_quality_stats(
-    state: &mut EngineState,
-    quality: FillQuality,
-    order: &RestingOrder,
-) {
+fn note_fill_quality_stats(state: &mut EngineState, quality: FillQuality, order: &RestingOrder) {
     match quality {
         FillQuality::ConfirmedThrough => state.stats.fills_confirmed += 1,
         FillQuality::EstimatedQueue => {
@@ -7783,6 +8189,13 @@ fn place_leg_internal(
         }) {
             return;
         }
+    }
+    if state.technical_reduce_only && is_first_leg(state, snap, leg) {
+        report.notes.push(format!(
+            "{} REJECT_QUOTE_TECHNICAL_CAPACITY",
+            snap.condition_id
+        ));
+        return;
     }
     let before = state.state_slice(&snap.condition_id, cfg);
     if state.live_leg_count(&snap.condition_id, leg, OrderSide::Buy) > 0 {
@@ -7884,9 +8297,12 @@ fn place_leg_internal(
     }
     // Hold-first: the held leg is never bought again while it is unpaired (no averaging
     // down, no add). The missing leg is the second leg and stays allowed.
-    if let Some((code, why)) =
-        super::hold_first::held_leg_buy_refusal(cfg, state.markets.get(&snap.condition_id), leg, limit)
-    {
+    if let Some((code, why)) = super::hold_first::held_leg_buy_refusal(
+        cfg,
+        state.markets.get(&snap.condition_id),
+        leg,
+        limit,
+    ) {
         if code == super::hold_first::REJECT_QUOTE_AVERAGE_DOWN {
             state.hold_first.stats.average_down_refusals += 1;
         } else {
@@ -8116,7 +8532,11 @@ fn place_leg_internal(
         );
         return;
     }
-    if cfg.max_open_orders > 0
+    // A completing bid uses the market's own reserved completion slot. It
+    // still passes the cash, exposure, price and duplicate-order checks.
+    let uses_completion_slot = state.scoped_execution && !is_first_leg(state, snap, leg);
+    if !uses_completion_slot
+        && cfg.max_open_orders > 0
         && state.orders.iter().filter(|o| o.live()).count() >= cfg.max_open_orders as usize
     {
         let reason = format!("{} max open orders", snap.condition_id);
@@ -8150,9 +8570,15 @@ fn place_leg_internal(
     // One slot definition for the engine, the universe check and discovery admission
     // (`gdsm::slots`, 2026-12-12): closed/resolved markets and dust residuals take no slot.
     let already_here = super::slots::occupies_slot(state, &snap.condition_id);
-    if cfg.max_concurrent_markets > 0 && !already_here {
+    if !uses_completion_slot && !already_here {
         let active = super::slots::occupied_count(state);
-        if active >= cfg.max_concurrent_markets as usize {
+        let technical_cap = super::selection::technical_market_cap(cfg);
+        let configured_cap = if cfg.max_concurrent_markets == 0 {
+            technical_cap
+        } else {
+            (cfg.max_concurrent_markets as usize).min(technical_cap)
+        };
+        if active >= configured_cap {
             place_reject(
                 state,
                 cfg,
@@ -8164,11 +8590,11 @@ fn place_leg_internal(
                 "REJECT_QUOTE_MAX_CONCURRENT",
                 "max concurrent markets",
                 super::audit::AuditCheck {
-                    name: "max_concurrent_markets".into(),
+                    name: "technical_market_capacity".into(),
                     passed: false,
                     explanation: "active market cap reached".into(),
                     observed: Some(format!("{active}")),
-                    limit: Some(format!("{}", cfg.max_concurrent_markets)),
+                    limit: Some(format!("{configured_cap}")),
                 },
             );
             return;
@@ -8386,7 +8812,9 @@ fn place_leg_internal(
         return;
     }
     if legacy_caps
-        && state.group_unpaired(&snap.event_group) + state.group_pending(&snap.event_group) + reserve
+        && state.group_unpaired(&snap.event_group)
+            + state.group_pending(&snap.event_group)
+            + reserve
             > cfg.max_event_group_unpaired_usd
     {
         place_reject(
@@ -8730,9 +9158,7 @@ pub fn release_orders_for_market(
         .map(|order| order.reserved_usd)
         .sum();
     if state.capital.reserved < release {
-        return Err(
-            "reserved cash is below the orders being released for this market".into(),
-        );
+        return Err("reserved cash is below the orders being released for this market".into());
     }
     let projected = Capital {
         reserved: state.capital.reserved - release,
@@ -9452,16 +9878,14 @@ mod tests {
                 order.leg = leg;
                 state.orders.push(order);
             }
-            state
-                .pending_replaces
-                .push(PendingReplace {
-                    condition_id: (*condition).into(),
-                    leg: Leg::Yes,
-                    limit: dec("0.40"),
-                    queued_ts: now,
-                    target_shares: None,
-                    replaces_order_id: Some(format!("ord-{condition}-Yes")),
-                });
+            state.pending_replaces.push(PendingReplace {
+                condition_id: (*condition).into(),
+                leg: Leg::Yes,
+                limit: dec("0.40"),
+                queued_ts: now,
+                target_shares: None,
+                replaces_order_id: Some(format!("ord-{condition}-Yes")),
+            });
             state.reprice_trackers.insert(
                 format!("{condition}:yes"),
                 RepriceTracker {
@@ -9556,14 +9980,21 @@ mod tests {
         assert!(live > 0);
         release_orders(&mut state);
         assert!(state.orders.iter().all(|o| !o.live()));
-        assert!(state.orders.iter().filter(|o| o.status == OrderStatus::Cancelled).all(
-            |o| {
+        assert!(state
+            .orders
+            .iter()
+            .filter(|o| o.status == OrderStatus::Cancelled)
+            .all(|o| {
                 o.cancellation_reason.as_deref()
                     == Some("strategy_stop: resting paper orders released")
-            }
-        ));
+            }));
         assert_eq!(
-            state.stats.cancel_reasons.get("lifecycle").copied().unwrap_or(0),
+            state
+                .stats
+                .cancel_reasons
+                .get("lifecycle")
+                .copied()
+                .unwrap_or(0),
             live as u64
         );
         assert_eq!(state.capital.reserved, zero());
@@ -13905,7 +14336,8 @@ mod tests {
         // at which the NO touch completes the pair: 0.47 + 0.51 = 0.98, edge 0.02 (the cap
         // no longer subtracts the edge a second time, which stopped the walk at 0.46).
         assert_eq!(
-            order.limit, dec("0.47"),
+            order.limit,
+            dec("0.47"),
             "the first leg is priced so the opposite touch can complete it"
         );
         assert!(pair_ok(&cfg, order.limit, dec("0.51")));
@@ -14150,7 +14582,11 @@ mod tests {
                 panic!(
                     "second-leg order must exist after a first-leg fill: {:?} {:?}",
                     step4.notes,
-                    step4.audits.iter().map(|a| (&a.action, &a.decision_reason)).collect::<Vec<_>>()
+                    step4
+                        .audits
+                        .iter()
+                        .map(|a| (&a.action, &a.decision_reason))
+                        .collect::<Vec<_>>()
                 )
             })
             .clone();
@@ -14218,7 +14654,12 @@ mod tests {
         assert!(state.capital.identity_ok());
     }
 
-    fn step_at(state: &mut EngineState, cfg: &GdsmConfig, now: i64, snap: MarketSnap) -> StepReport {
+    fn step_at(
+        state: &mut EngineState,
+        cfg: &GdsmConfig,
+        now: i64,
+        snap: MarketSnap,
+    ) -> StepReport {
         step(
             state,
             StepInput {
@@ -14268,7 +14709,10 @@ mod tests {
         frame.book_ts = now + 1;
         frame.trades = vec![sell_at("q1", Leg::Yes, dec("0.40"), dec("40"), now + 1)];
         let report = step_at(&mut state, &cfg, now + 1, frame);
-        assert!(report.new_fills.is_empty(), "40 shares do not clear a queue of 100");
+        assert!(
+            report.new_fills.is_empty(),
+            "40 shares do not clear a queue of 100"
+        );
         assert_eq!(state.orders[0].queue_ahead, Some(dec("60")));
         assert_eq!(state.orders[0].filled_shares, zero());
 
@@ -14305,8 +14749,16 @@ mod tests {
         // moved against the position after entry, which must not force or stop anything.
         let completable = |now: i64| {
             let mut frame = cheap_first_frame(now);
-            let cap = floor_to_tick(max_second_leg_price(&cfg, dec("0.40")).unwrap(), dec("0.01"));
-            frame.no = book(&cap.to_string(), "500", &(cap + dec("0.03")).to_string(), "500");
+            let cap = floor_to_tick(
+                max_second_leg_price(&cfg, dec("0.40")).unwrap(),
+                dec("0.01"),
+            );
+            frame.no = book(
+                &cap.to_string(),
+                "500",
+                &(cap + dec("0.03")).to_string(),
+                "500",
+            );
             frame
         };
         let opened = step_at(&mut state, &cfg, t0, completable(t0));
@@ -14319,7 +14771,14 @@ mod tests {
         assert!(bid.post_only);
         assert!(bid.limit < dec("0.43"), "buy must not cross the ask");
         assert_eq!(bid.limit, dec("0.40"));
-        assert!(state.markets.get("c1").map(|m| m.yes_shares).unwrap_or(zero()) <= zero());
+        assert!(
+            state
+                .markets
+                .get("c1")
+                .map(|m| m.yes_shares)
+                .unwrap_or(zero())
+                <= zero()
+        );
 
         let mut fill = completable(t0 + 2);
         fill.trades = vec![sell_at("f1", Leg::Yes, dec("0.39"), dec("200"), t0 + 1)];
@@ -14406,7 +14865,10 @@ mod tests {
         state.capital.invested = dec("9");
         state.capital.available = dec("991");
         let report = step_at(&mut state, &cfg, now, snap(now));
-        assert!(!state.merges.is_empty(), "merge is not blocked by the window");
+        assert!(
+            !state.merges.is_empty(),
+            "merge is not blocked by the window"
+        );
         assert!(state.orders.iter().all(|o| o.side != OrderSide::Sell));
         assert!(report.new_fills.is_empty());
         assert!(state.capital.identity_ok());
@@ -14480,14 +14942,14 @@ mod tests {
 mod fill_scenarios;
 
 #[cfg(test)]
+#[path = "dust_closure_scenarios.rs"]
+mod dust_closure_scenarios;
+#[cfg(test)]
 #[path = "late_print_scenarios.rs"]
 mod late_print_scenarios;
 #[cfg(test)]
 #[path = "rotation_drain_scenarios.rs"]
 mod rotation_drain_scenarios;
-#[cfg(test)]
-#[path = "dust_closure_scenarios.rs"]
-mod dust_closure_scenarios;
 
 #[cfg(test)]
 #[path = "replacement_scenarios.rs"]

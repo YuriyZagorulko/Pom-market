@@ -19,7 +19,9 @@ fn worker_binary() -> std::path::PathBuf {
     // when the test binary runs somewhere else (e.g. an isolated container).
     std::env::var("POM_HISTORICAL_REPLAY_WORKER_BIN")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_BIN_EXE_pom-historical-replay-worker")))
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(env!("CARGO_BIN_EXE_pom-historical-replay-worker"))
+        })
 }
 
 fn worker_env(
@@ -157,9 +159,7 @@ async fn assert_no_duplicate_journal_steps(pool: &sqlx::PgPool, run_id: uuid::Uu
     assert_eq!(dup, 0, "duplicate journal step_index rows");
 }
 
-fn decision_signature(
-    rows: &[(String, String, i64, i64, serde_json::Value)],
-) -> BTreeSet<String> {
+fn decision_signature(rows: &[(String, String, i64, i64, serde_json::Value)]) -> BTreeSet<String> {
     rows.iter()
         .map(|row| format!("{}:{}:{}:{}", row.0, row.1, row.2, row.3))
         .collect()
@@ -186,7 +186,10 @@ async fn replay_worker_recovers_after_sigkill() {
             "INSERT INTO users (email, password_hash, role, display_name, status)
              VALUES ($1, 'x', 'user', 'replay-sigkill', 'active') RETURNING id",
         )
-        .bind(format!("replay-sigkill-{}@test.local", uuid::Uuid::new_v4()))
+        .bind(format!(
+            "replay-sigkill-{}@test.local",
+            uuid::Uuid::new_v4()
+        ))
         .fetch_one(&mut *tx)
         .await
         .unwrap();
@@ -227,9 +230,10 @@ async fn replay_worker_recovers_after_sigkill() {
         .unwrap()
         .expect("baseline row");
     let baseline_fp = baseline.fingerprint.clone().unwrap_or_default();
-    let baseline_decisions = list_decisions(&pool, user, baseline_run, None, None, None, -1, 50_000)
-        .await
-        .unwrap();
+    let baseline_decisions =
+        list_decisions(&pool, user, baseline_run, None, None, None, -1, 50_000)
+            .await
+            .unwrap();
     let _ = baseline_worker.kill();
 
     let run_id = create_run(&pool, user, &config).await.unwrap();
@@ -250,7 +254,10 @@ async fn replay_worker_recovers_after_sigkill() {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        let status = get_run(&pool, user, run_id).await.unwrap().map(|row| row.status);
+        let status = get_run(&pool, user, run_id)
+            .await
+            .unwrap()
+            .map(|row| row.status);
         if owned.is_some() || status.as_deref() == Some("completed") {
             break;
         }
@@ -277,10 +284,9 @@ async fn replay_worker_recovers_after_sigkill() {
         baseline_fp.as_str()
     );
     assert_no_duplicate_journal_steps(&pool, run_id).await;
-    let recovered_decisions =
-        list_decisions(&pool, user, run_id, None, None, None, -1, 50_000)
-            .await
-            .unwrap();
+    let recovered_decisions = list_decisions(&pool, user, run_id, None, None, None, -1, 50_000)
+        .await
+        .unwrap();
     assert_eq!(
         decision_signature(&baseline_decisions),
         decision_signature(&recovered_decisions),

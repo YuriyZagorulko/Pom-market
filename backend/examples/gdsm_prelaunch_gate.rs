@@ -55,14 +55,24 @@ struct Row {
 }
 
 fn level(book: &pommarket::gdsm::Book, bid: bool) -> (Option<String>, Option<String>) {
-    let level = if bid { book.best_bid() } else { book.best_ask() };
+    let level = if bid {
+        book.best_bid()
+    } else {
+        book.best_ask()
+    };
     match level {
         Some(l) => (Some(l.price.to_string()), Some(l.size.to_string())),
         None => (None, None),
     }
 }
 
-fn row_from(market: &ListedMarket, snap: Option<&MarketSnap>, now: i64, state: &EngineState, cfg: &pommarket::gdsm::GdsmConfig) -> Row {
+fn row_from(
+    market: &ListedMarket,
+    snap: Option<&MarketSnap>,
+    now: i64,
+    state: &EngineState,
+    cfg: &pommarket::gdsm::GdsmConfig,
+) -> Row {
     let ev = evaluate_candidate(EvaluateInput {
         market,
         snap,
@@ -72,16 +82,25 @@ fn row_from(market: &ListedMarket, snap: Option<&MarketSnap>, now: i64, state: &
         universe: &[],
         now,
     });
-    let (yes_bid, yes_bid_size, yes_ask, yes_ask_size, no_bid, no_bid_size, no_ask, no_ask_size, book_ts) =
-        if let Some(snap) = snap {
-            let (yb, ybs) = level(&snap.yes, true);
-            let (ya, yas) = level(&snap.yes, false);
-            let (nb, nbs) = level(&snap.no, true);
-            let (na, nas) = level(&snap.no, false);
-            (yb, ybs, ya, yas, nb, nbs, na, nas, Some(snap.book_ts))
-        } else {
-            (None, None, None, None, None, None, None, None, None)
-        };
+    let (
+        yes_bid,
+        yes_bid_size,
+        yes_ask,
+        yes_ask_size,
+        no_bid,
+        no_bid_size,
+        no_ask,
+        no_ask_size,
+        book_ts,
+    ) = if let Some(snap) = snap {
+        let (yb, ybs) = level(&snap.yes, true);
+        let (ya, yas) = level(&snap.yes, false);
+        let (nb, nbs) = level(&snap.no, true);
+        let (na, nas) = level(&snap.no, false);
+        (yb, ybs, ya, yas, nb, nbs, na, nas, Some(snap.book_ts))
+    } else {
+        (None, None, None, None, None, None, None, None, None)
+    };
     let skip = if snap.is_none() {
         Some("clob_miss".to_string())
     } else {
@@ -138,9 +157,8 @@ async fn main() {
     let clob = std::env::var("POLYMARKET_CLOB_HOST")
         .unwrap_or_else(|_| "https://clob.polymarket.com".into());
     let client = PublicClient::new(data.clone(), clob, gamma.clone());
-    let out_dir = std::env::var("GATE_OUT").unwrap_or_else(|_| {
-        "/home/yuri/Desktop/my/projects/te0n2-research/gdsm-prelaunch".into()
-    });
+    let out_dir = std::env::var("GATE_OUT")
+        .unwrap_or_else(|_| "/home/yuri/Desktop/my/projects/te0n2-research/gdsm-prelaunch".into());
     fs::create_dir_all(&out_dir).expect("out dir");
 
     let scan = scan_gamma_detail(&gamma, &cfg).await.expect("gamma scan");
@@ -165,7 +183,8 @@ async fn main() {
         tasks.spawn(async move {
             let _permit = sem.acquire().await.expect("sem");
             let now = Utc::now().timestamp();
-            let collected = collect_snaps(&client, &data, &[market.clone()], now, &state.last_yes_mid).await;
+            let collected =
+                collect_snaps(&client, &data, &[market.clone()], now, &state.last_yes_mid).await;
             let snap = collected.snaps.into_iter().next();
             let row = row_from(&market, snap.as_ref(), now, &state, &cfg);
             (market, row)
@@ -207,13 +226,23 @@ async fn main() {
             eprintln!("dropped {id}: absent from the immediate gamma rescan");
             continue;
         };
-        if seen_tokens.values().any(|t| t == &market.yes_token || t == &market.no_token) {
+        if seen_tokens
+            .values()
+            .any(|t| t == &market.yes_token || t == &market.no_token)
+        {
             eprintln!("dropped {id}: token already used by another qualified market");
             continue;
         }
         let fresh_now = Utc::now().timestamp();
         let verdict = revalidate_auto_add(&client, &data, market, &cfg, &state, fresh_now).await;
-        let collected = collect_snaps(&client, &data, &[market.clone()], fresh_now, &state.last_yes_mid).await;
+        let collected = collect_snaps(
+            &client,
+            &data,
+            &[market.clone()],
+            fresh_now,
+            &state.last_yes_mid,
+        )
+        .await;
         let snap = collected.snaps.into_iter().next();
         let mut fresh = row_from(market, snap.as_ref(), fresh_now, &state, &cfg);
         if !verdict.passed {
@@ -224,7 +253,10 @@ async fn main() {
         }
         if fresh.skip_reason.is_none() && verdict.passed {
             seen_tokens.insert(market.condition_id.clone(), market.yes_token.clone());
-            seen_tokens.insert(format!("{}:no", market.condition_id), market.no_token.clone());
+            seen_tokens.insert(
+                format!("{}:no", market.condition_id),
+                market.no_token.clone(),
+            );
             final_rows.push(json!({
                 "market": fresh,
                 "revalidate": verdict,
@@ -265,6 +297,13 @@ async fn main() {
     fs::write(
         format!("{out_dir}/evaluations.json"),
         serde_json::to_string_pretty(&rows).unwrap(),
-    ).unwrap();
-    eprintln!("wrote {path} qualified={}", payload["qualified"].as_array().map(|a| a.len()).unwrap_or(0));
+    )
+    .unwrap();
+    eprintln!(
+        "wrote {path} qualified={}",
+        payload["qualified"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+    );
 }

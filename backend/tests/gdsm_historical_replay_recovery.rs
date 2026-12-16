@@ -63,6 +63,7 @@ fn ev(ts_ms: i64, ordinal: i64, token: &str, kind: ReplayKind) -> ReplayEvent {
     ReplayEvent {
         ts_ms,
         ordinal,
+        event_id: format!("{ordinal}"),
         segment_sha: "seg-script".into(),
         row_index: ordinal as u32,
         condition_id: "cond-script".into(),

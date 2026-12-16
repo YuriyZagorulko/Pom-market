@@ -98,6 +98,7 @@ impl MergedReplayEvents {
         prep: &mut Option<FanInPrepListener>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Self, String> {
+        budget.check_process()?;
         let paths = list_sorted_parquet_paths_for_filter(root, filter)?;
         let fingerprint = super::segment_stream::tape_fingerprint(&paths, filter);
         if let Some(cursor) = cursor {
@@ -113,7 +114,6 @@ impl MergedReplayEvents {
         }
         let fan_in = budget.max_merge_fan_in;
         let backend = if paths.len() <= fan_in {
-            budget.check_segment_open(paths.len())?;
             MergeBackend::Direct(DirectMergedReplay::open_paths(
                 paths, filter, budget, max_events, cursor,
             )?)
@@ -175,7 +175,9 @@ impl MergedReplayEvents {
             let rewound = cursor
                 .segment_positions
                 .iter_mut()
-                .find(|pos| !pending.segment_sha.is_empty() && pos.segment_sha == pending.segment_sha)
+                .find(|pos| {
+                    !pending.segment_sha.is_empty() && pos.segment_sha == pending.segment_sha
+                })
                 .map(|pos| {
                     pos.next_row_index = pending.row_index;
                     pos.exhausted = false;
@@ -316,10 +318,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::super::merge_fanin::DirectMergedReplay;
+    use super::super::replay::ReplayEvent;
     use super::*;
     use crate::historical_backtest::merge_stats::{reset_merge_stats, snapshot_merge_stats};
     use crate::historical_replay::ReplayLimits;
-    use super::super::replay::ReplayEvent;
 
     #[test]
     fn capture_v2_store_streams_through_the_merge() {

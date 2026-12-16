@@ -50,7 +50,7 @@ pub async fn create_items(
 ) -> Result<usize, String> {
     #[allow(clippy::type_complexity)]
     let rows: Vec<(Uuid, String, Value, Value, Option<chrono::DateTime<Utc>>)> = sqlx::query_as(
-        "SELECT id, status, config, engine_state, deleted_at FROM gdsm_strategies
+        "SELECT id, status, config, gdsm_read_engine(id, engine_state) AS engine_state, deleted_at FROM gdsm_strategies
          WHERE trading_account_id = $1 AND user_id = $2 ORDER BY id FOR UPDATE",
     )
     .bind(account_id)
@@ -214,12 +214,13 @@ async fn process_strategy(
         let mut tx = begin_as(pool, None, "worker")
             .await
             .map_err(|e| e.to_string())?;
-        let state: Value =
-            sqlx::query_scalar("SELECT engine_state FROM gdsm_strategies WHERE id = $1")
-                .bind(sid)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
+        let state: Value = sqlx::query_scalar(
+            "SELECT gdsm_read_engine(id, engine_state) FROM gdsm_strategies WHERE id = $1",
+        )
+        .bind(sid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
         let cids: Vec<String> = sqlx::query_scalar(
             "SELECT condition_id FROM gdsm_liquidation_items
              WHERE operation_id = $1 AND strategy_id = $2 AND status IN ('pending', 'cancelling', 'liquidating')",
@@ -756,7 +757,7 @@ pub async fn preview_account(
         Value,
         Option<chrono::DateTime<Utc>>,
     )> = sqlx::query_as(
-        "SELECT g.id, g.name, g.status, g.config, g.engine_state, g.deleted_at
+        "SELECT g.id, g.name, g.status, g.config, gdsm_read_engine(g.id, g.engine_state) AS engine_state, g.deleted_at
          FROM gdsm_strategies g
          WHERE g.trading_account_id = $1 AND g.user_id = $2
          ORDER BY g.created_at",

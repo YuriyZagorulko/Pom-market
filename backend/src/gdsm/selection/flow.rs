@@ -81,7 +81,7 @@ async fn fetch_tape(
     let mut prints = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_PAGES {
-        super::super::runtime::trades_rate_slot().await;
+        super::super::runtime::discovery_trades_rate_slot().await;
         let mut query: Vec<(&str, String)> = vec![
             ("conditionId", condition_id.to_string()),
             ("limit", PAGE.to_string()),

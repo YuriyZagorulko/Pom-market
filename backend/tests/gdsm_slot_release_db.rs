@@ -32,8 +32,12 @@ async fn boot() -> (sqlx::PgPool, sqlx::PgPool, sqlx::PgPool) {
     )
     .await
     .unwrap();
-    let app = connect(&env::var("APP_DATABASE_URL").unwrap()).await.unwrap();
-    let worker = connect(&env::var("WORKER_DATABASE_URL").unwrap()).await.unwrap();
+    let app = connect(&env::var("APP_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let worker = connect(&env::var("WORKER_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
     (migration, app, worker)
 }
 
@@ -127,7 +131,9 @@ async fn idle_entries_are_released_once_and_positions_and_orders_are_kept() {
     snap.condition_id = "busy".into();
     snap.yes_token = "busy-yes".into();
     snap.no_token = "busy-no".into();
-    apply_snaps(&app, Some(user), "user", id, &[snap], now).await.unwrap();
+    apply_snaps(&app, Some(user), "user", id, &[snap], now)
+        .await
+        .unwrap();
 
     // `dust` holds a 0.01 YES residual after a 100-share merge.
     let mut p = load(&migration, id).await;
@@ -140,7 +146,10 @@ async fn idle_entries_are_released_once_and_positions_and_orders_are_kept() {
     p.engine.capital.invested += Decimal::from_str("0.0006").unwrap();
     store_engine(&migration, id, &p).await;
     let before = load(&migration, id).await;
-    assert!(occupies_slot(&before.engine, "busy"), "busy has a live order");
+    assert!(
+        occupies_slot(&before.engine, "busy"),
+        "busy has a live order"
+    );
     assert!(!occupies_slot(&before.engine, "dust"), "dust takes no slot");
     assert!(!occupies_slot(&before.engine, "idle"));
 
@@ -159,7 +168,10 @@ async fn idle_entries_are_released_once_and_positions_and_orders_are_kept() {
             .unwrap_err();
         assert!(err.contains("not an idle empty entry"), "{cid}: {err}");
     }
-    assert_eq!(universe_ids(&load(&migration, id).await), ["idle", "dust", "busy"]);
+    assert_eq!(
+        universe_ids(&load(&migration, id).await),
+        ["idle", "dust", "busy"]
+    );
 
     // Past the grace: the empty entry goes, exactly once.
     remove_idle_market_worker(&worker, id, "idle", admitted, later)
@@ -197,9 +209,18 @@ async fn a_manual_strategy_never_releases_its_markets() {
         .await
         .unwrap();
     let _ = user;
-    let err = remove_idle_market_worker(&worker, id, "idle", Some(now), now + 10 * IDLE_SLOT_RELEASE_SECS)
-        .await
-        .unwrap_err();
+    let err = remove_idle_market_worker(
+        &worker,
+        id,
+        "idle",
+        Some(now),
+        now + 10 * IDLE_SLOT_RELEASE_SECS,
+    )
+    .await
+    .unwrap_err();
     assert!(err.contains("not automatic"), "{err}");
-    assert_eq!(universe_ids(&load(&migration, id).await), ["idle", "dust", "busy"]);
+    assert_eq!(
+        universe_ids(&load(&migration, id).await),
+        ["idle", "dust", "busy"]
+    );
 }

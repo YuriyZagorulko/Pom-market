@@ -56,11 +56,13 @@ async fn main() {
         .fetch_one(&pool)
         .await
         .expect("current database");
-    assert_eq!(current, LOCAL_DB, "refusing to run outside the local database");
+    assert_eq!(
+        current, LOCAL_DB,
+        "refusing to run outside the local database"
+    );
 
-    let out_dir = std::env::var("DISCOVERY_OUT").unwrap_or_else(|_| {
-        "/home/yuri/Desktop/my/projects/te0n2-research/gdsm-continuous".into()
-    });
+    let out_dir = std::env::var("DISCOVERY_OUT")
+        .unwrap_or_else(|_| "/home/yuri/Desktop/my/projects/te0n2-research/gdsm-continuous".into());
     fs::create_dir_all(&out_dir).expect("discovery directory");
 
     let gamma = std::env::var("POLYMARKET_GAMMA_HOST")
@@ -80,7 +82,16 @@ async fn main() {
         let target = match load_target(&pool).await {
             Ok(target) => target,
             Err(err) => {
-                write_progress(&out_dir, &progress(pass, started.elapsed(), "infrastructure_blocked", &err, json!({})));
+                write_progress(
+                    &out_dir,
+                    &progress(
+                        pass,
+                        started.elapsed(),
+                        "infrastructure_blocked",
+                        &err,
+                        json!({}),
+                    ),
+                );
                 eprintln!("pass {pass}: {err}");
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 continue;
@@ -91,7 +102,13 @@ async fn main() {
             Err(err) => {
                 write_progress(
                     &out_dir,
-                    &progress(pass, started.elapsed(), "infrastructure_blocked", &err, json!({})),
+                    &progress(
+                        pass,
+                        started.elapsed(),
+                        "infrastructure_blocked",
+                        &err,
+                        json!({}),
+                    ),
                 );
                 eprintln!("pass {pass}: gamma {err}");
                 tokio::time::sleep(Duration::from_secs(30)).await;
@@ -111,7 +128,8 @@ async fn main() {
         for market in &scan.listed {
             let gamma_fp = format!("{}:{}", market.end_ts, market.title);
             if let Some(cached) = cache.get(&market.condition_id) {
-                if now - cached.fetched_at < BOOK_REUSE_SECS && cached.fingerprint.starts_with(&gamma_fp)
+                if now - cached.fetched_at < BOOK_REUSE_SECS
+                    && cached.fingerprint.starts_with(&gamma_fp)
                 {
                     reused += 1;
                     continue;
@@ -131,9 +149,14 @@ async fn main() {
             tasks.spawn(async move {
                 let _permit = sem.acquire().await.expect("semaphore");
                 let fetched_at = Utc::now().timestamp();
-                let collected =
-                    collect_snaps(&client, &data, &[market.clone()], fetched_at, &state.last_yes_mid)
-                        .await;
+                let collected = collect_snaps(
+                    &client,
+                    &data,
+                    &[market.clone()],
+                    fetched_at,
+                    &state.last_yes_mid,
+                )
+                .await;
                 let snap = collected.snaps.into_iter().next();
                 let miss = collected.misses.into_iter().next().map(|m| m.error);
                 (market, gamma_fp, fetched_at, snap, miss)
@@ -159,7 +182,9 @@ async fn main() {
                     unchanged += 1;
                 }
             }
-            *reasons.entry(skip.clone().unwrap_or_else(|| "eligible".into())).or_insert(0) += 1;
+            *reasons
+                .entry(skip.clone().unwrap_or_else(|| "eligible".into()))
+                .or_insert(0) += 1;
             cache.insert(
                 market.condition_id.clone(),
                 CachedBook {
@@ -182,7 +207,9 @@ async fn main() {
             if cached.fetched_at > now || now - cached.fetched_at >= BOOK_REUSE_SECS {
                 continue;
             }
-            let fresh = cached.data_ok && cached.book_ts > 0 && now - cached.book_ts <= target.cfg.book_stale_secs;
+            let fresh = cached.data_ok
+                && cached.book_ts > 0
+                && now - cached.book_ts <= target.cfg.book_stale_secs;
             let key = if fresh {
                 cached.skip.clone().unwrap_or_else(|| "eligible".into())
             } else {
@@ -191,14 +218,18 @@ async fn main() {
             *reasons.entry(key).or_insert(0) += 1;
         }
         let fresh_now = Utc::now().timestamp();
-        let still_fresh = scan.listed.iter().filter(|m| {
-            cache.get(&m.condition_id).is_some_and(|c| {
-                c.skip.is_none()
-                    && c.data_ok
-                    && c.book_ts > 0
-                    && fresh_now - c.book_ts <= target.cfg.book_stale_secs
+        let still_fresh = scan
+            .listed
+            .iter()
+            .filter(|m| {
+                cache.get(&m.condition_id).is_some_and(|c| {
+                    c.skip.is_none()
+                        && c.data_ok
+                        && c.book_ts > 0
+                        && fresh_now - c.book_ts <= target.cfg.book_stale_secs
+                })
             })
-        }).count();
+            .count();
         // Books fetched early in a long pass age out before the pass ends.
         // Keep every market that passed on its own fresh book, then revalidate
         // that set together before anything can count toward the gate.
@@ -208,9 +239,16 @@ async fn main() {
             .filter(|m| cache.get(&m.condition_id).is_some_and(|c| c.skip.is_none()))
             .collect();
         qualifying.sort_by(|a, b| {
-            let sa = cache.get(&a.condition_id).and_then(|c| c.score).unwrap_or(0);
-            let sb = cache.get(&b.condition_id).and_then(|c| c.score).unwrap_or(0);
-            sb.cmp(&sa).then_with(|| a.condition_id.cmp(&b.condition_id))
+            let sa = cache
+                .get(&a.condition_id)
+                .and_then(|c| c.score)
+                .unwrap_or(0);
+            let sb = cache
+                .get(&b.condition_id)
+                .and_then(|c| c.score)
+                .unwrap_or(0);
+            sb.cmp(&sa)
+                .then_with(|| a.condition_id.cmp(&b.condition_id))
         });
         let qualifying_view: Vec<Value> = qualifying
             .iter()
@@ -247,14 +285,23 @@ async fn main() {
             scan.listed.len()
         );
         if qualifying.len() < REQUIRED {
-            write_progress(&out_dir, &progress(pass, started.elapsed(), "search_continues", "", body));
+            write_progress(
+                &out_dir,
+                &progress(pass, started.elapsed(), "search_continues", "", body),
+            );
             tokio::time::sleep(Duration::from_secs(20)).await;
             continue;
         }
         if launch_blocked.is_some() {
             write_progress(
                 &out_dir,
-                &progress(pass, started.elapsed(), "infrastructure_blocked", launch_blocked.as_deref().unwrap_or(""), body),
+                &progress(
+                    pass,
+                    started.elapsed(),
+                    "infrastructure_blocked",
+                    launch_blocked.as_deref().unwrap_or(""),
+                    body,
+                ),
             );
             tokio::time::sleep(Duration::from_secs(20)).await;
             continue;
@@ -264,20 +311,47 @@ async fn main() {
             eprintln!("pass {pass}: revalidation left {}", confirmed.len());
             let mut body = body;
             body["revalidated"] = json!(confirmed.len());
-            write_progress(&out_dir, &progress(pass, started.elapsed(), "search_continues", "revalidation dropped the set", body));
+            write_progress(
+                &out_dir,
+                &progress(
+                    pass,
+                    started.elapsed(),
+                    "search_continues",
+                    "revalidation dropped the set",
+                    body,
+                ),
+            );
             tokio::time::sleep(Duration::from_secs(20)).await;
             continue;
         }
         if let Err(err) = worker_is_paper_only() {
             launch_blocked = Some(err.clone());
-            write_progress(&out_dir, &progress(pass, started.elapsed(), "infrastructure_blocked", &err, body));
+            write_progress(
+                &out_dir,
+                &progress(
+                    pass,
+                    started.elapsed(),
+                    "infrastructure_blocked",
+                    &err,
+                    body,
+                ),
+            );
             eprintln!("pass {pass}: {err}");
             tokio::time::sleep(Duration::from_secs(20)).await;
             continue;
         }
         if let Err(err) = strategy_is_single_stopped_paper(&pool, &target).await {
             launch_blocked = Some(err.clone());
-            write_progress(&out_dir, &progress(pass, started.elapsed(), "infrastructure_blocked", &err, body));
+            write_progress(
+                &out_dir,
+                &progress(
+                    pass,
+                    started.elapsed(),
+                    "infrastructure_blocked",
+                    &err,
+                    body,
+                ),
+            );
             eprintln!("pass {pass}: {err}");
             tokio::time::sleep(Duration::from_secs(20)).await;
             continue;
@@ -292,18 +366,36 @@ async fn main() {
                     "markets": confirmed.iter().map(|m| json!({"condition_id": m.condition_id, "title": m.title})).collect::<Vec<_>>(),
                     "first_tick": observed,
                 });
-                fs::write(format!("{out_dir}/launch.json"), serde_json::to_string_pretty(&launched).unwrap())
-                    .expect("launch record");
+                fs::write(
+                    format!("{out_dir}/launch.json"),
+                    serde_json::to_string_pretty(&launched).unwrap(),
+                )
+                .expect("launch record");
                 write_progress(
                     &out_dir,
-                    &progress(pass, started.elapsed(), "paper_launch", "", json!({ "launch": launched, "search": body })),
+                    &progress(
+                        pass,
+                        started.elapsed(),
+                        "paper_launch",
+                        "",
+                        json!({ "launch": launched, "search": body }),
+                    ),
                 );
                 eprintln!("paper launch recorded");
                 return;
             }
             Err(err) => {
                 launch_blocked = Some(err.clone());
-                write_progress(&out_dir, &progress(pass, started.elapsed(), "infrastructure_blocked", &err, body));
+                write_progress(
+                    &out_dir,
+                    &progress(
+                        pass,
+                        started.elapsed(),
+                        "infrastructure_blocked",
+                        &err,
+                        body,
+                    ),
+                );
                 eprintln!("launch refused: {err}");
             }
         }
@@ -336,7 +428,8 @@ fn judge(
         top_price(&snap.yes),
         top_price(&snap.no)
     );
-    let fresh = snap.data_ok && snap.book_ts > 0 && now.saturating_sub(snap.book_ts) <= cfg.book_stale_secs;
+    let fresh =
+        snap.data_ok && snap.book_ts > 0 && now.saturating_sub(snap.book_ts) <= cfg.book_stale_secs;
     let ev = evaluate_candidate(EvaluateInput {
         market,
         snap: Some(snap),
@@ -429,7 +522,10 @@ async fn fresh_pass(
             passed.push(row);
         }
     }
-    passed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.condition_id.cmp(&b.0.condition_id)));
+    passed.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.condition_id.cmp(&b.0.condition_id))
+    });
     passed
 }
 
@@ -461,7 +557,10 @@ async fn load_target(pool: &sqlx::PgPool) -> Result<Target, String> {
     .await
     .map_err(|e| e.to_string())?;
     if rows.len() != 1 {
-        return Err(format!("expected one {STRATEGY_PREFIX} strategy, found {}", rows.len()));
+        return Err(format!(
+            "expected one {STRATEGY_PREFIX} strategy, found {}",
+            rows.len()
+        ));
     }
     let row = &rows[0];
     let cfg: GdsmConfig = serde_json::from_value(row.get("config")).map_err(|e| e.to_string())?;
@@ -499,7 +598,10 @@ async fn strategy_status(pool: &sqlx::PgPool, id: Uuid) -> Value {
     })
 }
 
-async fn strategy_is_single_stopped_paper(pool: &sqlx::PgPool, target: &Target) -> Result<(), String> {
+async fn strategy_is_single_stopped_paper(
+    pool: &sqlx::PgPool,
+    target: &Target,
+) -> Result<(), String> {
     let running_same_name: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM gdsm_strategies
          WHERE name = $1 AND status = 'running' AND deleted_at IS NULL AND id <> $2",
@@ -528,7 +630,9 @@ async fn strategy_is_single_stopped_paper(pool: &sqlx::PgPool, target: &Target) 
     let account_type: String = row.get("account_type");
     let operating_mode: String = row.get("operating_mode");
     if status != "stopped" || account_type != "paper" || operating_mode != "paper_trading" {
-        return Err(format!("strategy is {status}, account {account_type}, mode {operating_mode}"));
+        return Err(format!(
+            "strategy is {status}, account {account_type}, mode {operating_mode}"
+        ));
     }
     if !archived {
         return Err("strategy is not the archived paper row".into());
@@ -538,7 +642,13 @@ async fn strategy_is_single_stopped_paper(pool: &sqlx::PgPool, target: &Target) 
 
 fn worker_is_paper_only() -> Result<(), String> {
     let names = Command::new("docker")
-        .args(["ps", "--filter", "name=pom-market-worker", "--format", "{{.Names}}"])
+        .args([
+            "ps",
+            "--filter",
+            "name=pom-market-worker",
+            "--format",
+            "{{.Names}}",
+        ])
         .output()
         .map_err(|_| "worker inspection failed".to_string())?;
     if !names.status.success() {
@@ -566,7 +676,9 @@ fn worker_is_paper_only() -> Result<(), String> {
         return Err("worker inspection failed".into());
     }
     let text = String::from_utf8_lossy(&env.stdout);
-    let flag = text.lines().find_map(|line| line.strip_prefix("CONFIRM_LIVE_TRADING="));
+    let flag = text
+        .lines()
+        .find_map(|line| line.strip_prefix("CONFIRM_LIVE_TRADING="));
     match flag {
         Some("false") => Ok(()),
         Some(_) => Err("CONFIRM_LIVE_TRADING is not false".into()),
@@ -575,13 +687,15 @@ fn worker_is_paper_only() -> Result<(), String> {
 }
 
 async fn engine_seq(pool: &sqlx::PgPool, id: Uuid) -> i64 {
-    sqlx::query_scalar("SELECT COALESCE((engine_state->>'seq')::bigint, 0) FROM gdsm_strategies WHERE id = $1")
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0)
+    sqlx::query_scalar(
+        "SELECT COALESCE((engine_state->>'seq')::bigint, 0) FROM gdsm_strategies WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(0)
 }
 
 async fn observe_tick(pool: &sqlx::PgPool, id: Uuid, before_seq: i64) -> Value {
@@ -637,7 +751,12 @@ fn local_database_only(url: &str) -> Result<(), String> {
     if !host.starts_with("127.0.0.1:") {
         return Err("database host is not the local port".into());
     }
-    if !after_user.split('?').next().unwrap_or("").ends_with(&format!("/{LOCAL_DB}")) {
+    if !after_user
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .ends_with(&format!("/{LOCAL_DB}"))
+    {
         return Err("database is not the local market database".into());
     }
     Ok(())
@@ -656,7 +775,10 @@ fn progress(pass: u64, elapsed: Duration, state: &str, note: &str, body: Value) 
 
 fn write_progress(dir: &str, value: &Value) {
     let path = format!("{dir}/progress.json");
-    let _ = fs::write(&path, serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into()));
+    let _ = fs::write(
+        &path,
+        serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into()),
+    );
     let log = format!("{dir}/progress.jsonl");
     if let Ok(line) = serde_json::to_string(value) {
         let _ = std::fs::OpenOptions::new()

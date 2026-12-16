@@ -8,8 +8,9 @@ use chrono::Utc;
 use pommarket::db::{connect, migrate};
 use pommarket::gdsm::fixtures::rich_snap;
 use pommarket::gdsm::{
-    add_market, apply_snaps, create_strategy, set_status, Aggressor, CreateGdsm, Leg, ListedMarket,
-    MarketSnap, Persisted, Print, QuoteMode, SimMode,
+    add_market, apply_snaps, capital_summary, create_strategy, load_engine_view, order_rows,
+    set_status, Aggressor, CreateGdsm, Leg, ListedMarket, MarketSnap, Persisted, Print, QuoteMode,
+    SimMode,
 };
 use rust_decimal::Decimal;
 use sqlx::PgPool;
@@ -37,12 +38,13 @@ fn print(id: &str, price: Decimal, size: Decimal, ts: i64, aggressor: Aggressor)
 }
 
 async fn load(pool: &PgPool, id: Uuid) -> Persisted {
-    let raw: serde_json::Value =
-        sqlx::query_scalar("SELECT engine_state FROM gdsm_strategies WHERE id = $1")
-            .bind(id)
-            .fetch_one(pool)
-            .await
-            .unwrap();
+    let raw: serde_json::Value = sqlx::query_scalar(
+        "SELECT gdsm_read_engine(id, engine_state) FROM gdsm_strategies WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
     serde_json::from_value(raw).unwrap()
 }
 
@@ -231,6 +233,55 @@ async fn placement_queue_fill_persist_and_recover_through_the_store() {
     assert!(state.engine.capital.identity_ok());
     let fills_after = journal_fills(&migration, id).await;
     assert!(fills_after >= 1);
+
+    let (order_view, universe) = load_engine_view(&app, user, id).await.unwrap();
+    assert_eq!(capital_summary(&order_view), capital_summary(&state.engine));
+    assert_eq!(
+        order_rows(&order_view, &universe, t0 + 5, &Default::default()),
+        order_rows(&state.engine, &state.universe, t0 + 5, &Default::default())
+    );
+    assert!(order_view.fills.is_empty());
+    assert!(load_engine_view(&app, Uuid::new_v4(), id).await.is_err());
+
+    // The first event transaction converts the old row before matching. Exercise
+    // that conversion here with an already partially filled resting bid.
+    sqlx::query(
+        "UPDATE gdsm_strategies SET engine_state=gdsm_archive_engine(id,user_id,engine_state,false)
+         WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&migration)
+    .await
+    .unwrap();
+    let hot: serde_json::Value =
+        sqlx::query_scalar("SELECT engine_state FROM gdsm_strategies WHERE id=$1")
+            .bind(id)
+            .fetch_one(&migration)
+            .await
+            .unwrap();
+    assert!(hot["engine"]["fills"].is_null());
+    assert_eq!(hot["engine"]["fill_keys"], serde_json::json!([]));
+    let cold_keys: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM gdsm_engine_history WHERE strategy_id=$1 AND kind='fill_keys'",
+    )
+    .bind(id)
+    .fetch_one(&migration)
+    .await
+    .unwrap();
+    assert_eq!(cold_keys as usize, state.engine.fill_keys.len());
+    let restored = load(&migration, id).await;
+    assert_eq!(restored.engine.fills, state.engine.fills);
+    assert_eq!(restored.engine.fill_keys, state.engine.fill_keys);
+    assert_eq!(restored.engine.stats, state.engine.stats);
+    let (restored_orders, markets) = load_engine_view(&app, user, id).await.unwrap();
+    assert_eq!(
+        capital_summary(&restored_orders),
+        capital_summary(&order_view)
+    );
+    assert_eq!(
+        order_rows(&restored_orders, &markets, t0 + 5, &Default::default()),
+        order_rows(&order_view, &universe, t0 + 5, &Default::default())
+    );
 
     // 5. Restart: a fresh pool reloads the row; the venue redelivers every print.
     drop(app);

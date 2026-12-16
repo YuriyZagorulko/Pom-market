@@ -28,8 +28,8 @@ impl Default for ReplayLimits {
             max_batch_steps: 120,
             max_tape_cache_runs: 2,
             memory_budget_bytes: 512 * 1024 * 1024,
-            max_parquet_batch_rows: 4096,
-            max_merge_fan_in: 64,
+            max_parquet_batch_rows: 8,
+            max_merge_fan_in: 4,
             max_merge_temp_disk_bytes: 16 * 1024 * 1024 * 1024,
         }
     }
@@ -69,12 +69,12 @@ impl ReplayLimits {
         self.memory_budget_bytes / self.max_concurrent_jobs.max(1) as u64
     }
 
-    pub fn memory_ok(&self) -> Result<(), String> {
+    pub fn process_memory_ok(&self) -> Result<(), String> {
         if let Some(rss) = crate::historical_replay::progress::process_rss_bytes() {
-            if rss > self.per_job_memory_budget() {
+            if rss > self.memory_budget_bytes {
                 return Err(format!(
-                    "replay worker RSS {rss} bytes exceeds per-job memory budget {}",
-                    self.per_job_memory_budget()
+                    "replay worker RSS {rss} bytes exceeds process memory budget {}",
+                    self.memory_budget_bytes
                 ));
             }
         }

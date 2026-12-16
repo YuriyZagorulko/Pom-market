@@ -115,6 +115,8 @@ pub struct RecorderStatus {
     #[serde(default)]
     pub wal_outstanding_bytes: u64,
     #[serde(default)]
+    pub durability_latency: crate::durability::DurabilityLatency,
+    #[serde(default)]
     pub dedup_pending: u64,
     #[serde(default)]
     pub free_bytes: u64,
@@ -157,6 +159,7 @@ impl RecorderStatus {
             events_today: 0,
             events_day: String::new(),
             wal_outstanding_bytes: 0,
+            durability_latency: crate::durability::DurabilityLatency::default(),
             dedup_pending: 0,
             free_bytes: 0,
             storage_bytes: 0,
@@ -275,7 +278,10 @@ pub fn assess(
                     age / 1000,
                     status.phase.label()
                 ),
-                None => format!("recorder heartbeat missing (phase {})", status.phase.label()),
+                None => format!(
+                    "recorder heartbeat missing (phase {})",
+                    status.phase.label()
+                ),
             },
         );
     }
@@ -291,9 +297,7 @@ pub fn assess(
             format!("{}: {}", status.phase.label(), status.detail),
         ),
         Phase::Running => match message_age_ms {
-            Some(age) if age <= MESSAGE_STALE_MS => {
-                result(RecordingState::Running, String::new())
-            }
+            Some(age) if age <= MESSAGE_STALE_MS => result(RecordingState::Running, String::new()),
             Some(age) => result(
                 RecordingState::Degraded,
                 format!("no market frame for {}s", age / 1000),
@@ -346,13 +350,22 @@ mod tests {
 
     #[test]
     fn running_needs_a_fresh_heartbeat_and_fresh_market_frames() {
-        assert_eq!(assess(Some(&running()), NOW, Some(true), None).state, RecordingState::Running);
+        assert_eq!(
+            assess(Some(&running()), NOW, Some(true), None).state,
+            RecordingState::Running
+        );
         let mut quiet = running();
         quiet.last_message_ms = Some(NOW - MESSAGE_STALE_MS - 1);
-        assert_eq!(assess(Some(&quiet), NOW, Some(true), None).state, RecordingState::Degraded);
+        assert_eq!(
+            assess(Some(&quiet), NOW, Some(true), None).state,
+            RecordingState::Degraded
+        );
         let mut never = running();
         never.last_message_ms = None;
-        assert_eq!(assess(Some(&never), NOW, Some(true), None).state, RecordingState::Degraded);
+        assert_eq!(
+            assess(Some(&never), NOW, Some(true), None).state,
+            RecordingState::Degraded
+        );
     }
 
     #[test]
@@ -360,7 +373,11 @@ mod tests {
         let mut stale = running();
         stale.updated_ms = Some(NOW - HEARTBEAT_STALE_MS - 1);
         let by_heartbeat = assess(Some(&stale), NOW, None, None);
-        assert_eq!(by_heartbeat.state, RecordingState::Error, "{by_heartbeat:?}");
+        assert_eq!(
+            by_heartbeat.state,
+            RecordingState::Error,
+            "{by_heartbeat:?}"
+        );
         let by_process = assess(Some(&running()), NOW, Some(false), None);
         assert_eq!(by_process.state, RecordingState::Error, "{by_process:?}");
         let mut stopping = running();
@@ -397,15 +414,27 @@ mod tests {
         let mut stopped = running();
         stopped.phase = Phase::Stopped;
         stopped.updated_ms = Some(NOW - 86_400_000);
-        assert_eq!(assess(Some(&stopped), NOW, Some(false), None).state, RecordingState::Stopped);
+        assert_eq!(
+            assess(Some(&stopped), NOW, Some(false), None).state,
+            RecordingState::Stopped
+        );
         stopped.phase = Phase::Failed;
-        assert_eq!(assess(Some(&stopped), NOW, Some(false), None).state, RecordingState::Error);
+        assert_eq!(
+            assess(Some(&stopped), NOW, Some(false), None).state,
+            RecordingState::Error
+        );
     }
 
     #[test]
     fn no_file_follows_the_process() {
-        assert_eq!(assess(None, NOW, Some(true), None).state, RecordingState::Starting);
-        assert_eq!(assess(None, NOW, Some(false), None).state, RecordingState::Stopped);
+        assert_eq!(
+            assess(None, NOW, Some(true), None).state,
+            RecordingState::Starting
+        );
+        assert_eq!(
+            assess(None, NOW, Some(false), None).state,
+            RecordingState::Stopped
+        );
         assert_eq!(assess(None, NOW, None, None).state, RecordingState::Stopped);
     }
 }

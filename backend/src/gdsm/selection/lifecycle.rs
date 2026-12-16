@@ -87,7 +87,11 @@ fn partial_tape_first_leg_admissible(ev: &CandidateEvaluation) -> bool {
     if !ev.execution_qualified || !ev.first_leg_only_executable {
         return false;
     }
-    if ev.reason_codes.iter().any(|c| c == codes::DATA_TAPE_MISSING) {
+    if ev
+        .reason_codes
+        .iter()
+        .any(|c| c == codes::DATA_TAPE_MISSING)
+    {
         return false;
     }
     if ev.score.unwrap_or(0) < super::score::default_thresholds().good {
@@ -372,16 +376,17 @@ mod tests {
         assert!(ev.score.unwrap_or(0) >= 65, "score {:?}", ev.score);
         assert!(ev.execution_qualified, "{}", ev.execution_detail);
         assert!(ev.first_leg_only_executable);
-        assert!(ev.universe_add.can_add, "{:?}", ev.universe_add.reason_codes);
+        assert!(
+            ev.universe_add.can_add,
+            "{:?}",
+            ev.universe_add.reason_codes
+        );
         assert_eq!(auto_add_eligible(&ev), Some("tier_not_auto"));
         assert!(auto_add_eligible_for(&ev, true).is_none());
 
         let mut cheap = ev.clone();
         cheap.score = Some(64);
-        assert_eq!(
-            auto_add_eligible_for(&cheap, true),
-            Some("tier_not_auto")
-        );
+        assert_eq!(auto_add_eligible_for(&cheap, true), Some("tier_not_auto"));
 
         let mut absent = eval(&rich_snap_no_tape(now), now);
         absent.score = Some(80);
@@ -472,14 +477,7 @@ mod tests {
         for condition in executing {
             release_orders_for_market(&mut state, &condition).unwrap();
         }
-        assert_eq!(
-            state
-                .orders
-                .iter()
-                .filter(|order| order.live())
-                .count(),
-            6
-        );
+        assert_eq!(state.orders.iter().filter(|order| order.live()).count(), 6);
         assert!(state.capital.identity_ok());
     }
 }

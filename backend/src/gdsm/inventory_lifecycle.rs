@@ -3,9 +3,9 @@
 use rust_decimal::Decimal;
 
 use super::engine::{
-    dec, has_inventory, inventory_excess_leg, one_sided_missing_leg, sell_on_tick,
-    EngineState, GdsmConfig, Inventory, InventoryPhase, Leg, MarketSnap, OrderSide, OrderStatus,
-    Regime, RestingOrder, StepReport,
+    dec, has_inventory, inventory_excess_leg, one_sided_missing_leg, sell_on_tick, EngineState,
+    GdsmConfig, Inventory, InventoryPhase, Leg, MarketSnap, OrderSide, OrderStatus, Regime,
+    RestingOrder, StepReport,
 };
 
 fn zero() -> Decimal {
@@ -20,9 +20,8 @@ pub fn sync_inventory_phases(state: &mut EngineState, cfg: &GdsmConfig, now: i64
         };
         let started = inv.first_fill_ts.or(inv.unpaired_since);
         let age = started.map(|t| (now - t).max(0));
-        let review = age.is_some_and(|a| {
-            a >= cfg.second_leg_review_secs && a < cfg.second_leg_window_secs
-        });
+        let review =
+            age.is_some_and(|a| a >= cfg.second_leg_review_secs && a < cfg.second_leg_window_secs);
         let next = derive_phase(inv, cfg, now, state);
         if let Some(inv) = state.markets.get_mut(&cid) {
             inv.phase = next;
@@ -162,7 +161,7 @@ pub fn market_blocks_heavy_leg_buy(phase: InventoryPhase, leg: Leg, inv: &Invent
         InventoryPhase::UnwindRequired
             | InventoryPhase::UnwindInProgress
             | InventoryPhase::ManualResidual
-            |         InventoryPhase::ResidualClosed
+            | InventoryPhase::ResidualClosed
             | InventoryPhase::ResidualWaiting
             | InventoryPhase::ResidualReview
     ) {
@@ -351,7 +350,10 @@ pub fn quote_adaptive_exit(
         return;
     };
     if state.orders.iter().any(|o| {
-        o.condition_id == inv.condition_id && o.leg == heavy && o.side == OrderSide::Sell && o.live()
+        o.condition_id == inv.condition_id
+            && o.leg == heavy
+            && o.side == OrderSide::Sell
+            && o.live()
     }) {
         return;
     }
@@ -360,7 +362,11 @@ pub fn quote_adaptive_exit(
         return;
     }
     cancel_buys_for_market(state, cfg, now, snap, regime, report, &inv.condition_id);
-    let book = if heavy == Leg::Yes { &snap.yes } else { &snap.no };
+    let book = if heavy == Leg::Yes {
+        &snap.yes
+    } else {
+        &snap.no
+    };
     let Some(bid) = book.best_bid().map(|l| l.price) else {
         return;
     };
@@ -397,7 +403,9 @@ pub fn shares_committed_to_sells(state: &EngineState, condition_id: &str, leg: L
     state
         .orders
         .iter()
-        .filter(|o| o.condition_id == condition_id && o.leg == leg && o.side == OrderSide::Sell && o.live())
+        .filter(|o| {
+            o.condition_id == condition_id && o.leg == leg && o.side == OrderSide::Sell && o.live()
+        })
         .map(|o| o.remaining())
         .fold(zero(), |a, b| a + b)
 }
@@ -419,7 +427,8 @@ pub fn cancel_adaptive_exit_asks(
     decision: &str,
     report: &mut StepReport,
 ) -> Vec<String> {
-    let reason = format!("adaptive decision changed to {decision}: exit ask withdrawn, no replacement sale");
+    let reason =
+        format!("adaptive decision changed to {decision}: exit ask withdrawn, no replacement sale");
     let mut cancelled = Vec::new();
     for index in 0..state.orders.len() {
         let order = &state.orders[index];
@@ -450,10 +459,9 @@ pub fn cancel_adaptive_exit_asks(
         cancelled.push(id);
     }
     if !cancelled.is_empty() {
-        report.notes.push(format!(
-            "{condition_id} {reason}: {}",
-            cancelled.join(", ")
-        ));
+        report
+            .notes
+            .push(format!("{condition_id} {reason}: {}", cancelled.join(", ")));
     }
     cancelled
 }
@@ -521,12 +529,19 @@ fn try_place_residual_sell(
         return;
     }
     if state.orders.iter().any(|o| {
-        o.condition_id == inv.condition_id && o.leg == heavy && o.side == OrderSide::Sell && o.live()
+        o.condition_id == inv.condition_id
+            && o.leg == heavy
+            && o.side == OrderSide::Sell
+            && o.live()
     }) {
         return;
     }
     let floor = inv.avg(heavy);
-    let book = if heavy == Leg::Yes { &snap.yes } else { &snap.no };
+    let book = if heavy == Leg::Yes {
+        &snap.yes
+    } else {
+        &snap.no
+    };
     let Some(limit) = passive_exit_ask(book, floor) else {
         report.notes.push(format!(
             "{} residual review holds inventory; no post-only ask at or above cost {}",
@@ -867,13 +882,25 @@ mod tests {
             no_token: "n".into(),
             liquidity_usd: dec("5000"),
             yes: Book {
-                bids: vec![Level { price: dec("0.55"), size: dec("40") }],
-                asks: vec![Level { price: dec("0.56"), size: dec("40") }],
+                bids: vec![Level {
+                    price: dec("0.55"),
+                    size: dec("40"),
+                }],
+                asks: vec![Level {
+                    price: dec("0.56"),
+                    size: dec("40"),
+                }],
                 tick_size: dec("0.01"),
             },
             no: Book {
-                bids: vec![Level { price: dec("0.40"), size: dec("40") }],
-                asks: vec![Level { price: dec("0.70"), size: dec("40") }],
+                bids: vec![Level {
+                    price: dec("0.40"),
+                    size: dec("40"),
+                }],
+                asks: vec![Level {
+                    price: dec("0.70"),
+                    size: dec("40"),
+                }],
                 tick_size: dec("0.01"),
             },
             book_ts: now,
@@ -897,7 +924,10 @@ mod tests {
             Some(&snap),
             now,
         );
-        assert_eq!(eval.action, super::super::residual::ResidualAction::SellFirstLeg);
+        assert_eq!(
+            eval.action,
+            super::super::residual::ResidualAction::SellFirstLeg
+        );
         super::super::residual::record_evaluation(&mut state, eval);
         let mut report = super::super::engine::StepReport {
             funnel: Default::default(),
@@ -924,15 +954,32 @@ mod tests {
         assert_eq!(sells[0].original_shares, dec("40"));
         assert_eq!(sells[0].limit, dec("0.56"));
         assert_eq!(
-            state.orders.iter().find(|o| o.id == "buy-yes").unwrap().status,
+            state
+                .orders
+                .iter()
+                .find(|o| o.id == "buy-yes")
+                .unwrap()
+                .status,
             crate::gdsm::engine::OrderStatus::CancelPending
         );
         let raw = serde_json::to_value(&state).unwrap();
         let back: EngineState = serde_json::from_value(raw).unwrap();
         assert_eq!(
-            back.markets.get("c1").unwrap().last_residual.as_ref().unwrap().decision,
+            back.markets
+                .get("c1")
+                .unwrap()
+                .last_residual
+                .as_ref()
+                .unwrap()
+                .decision,
             "sell"
         );
-        assert_eq!(back.orders.iter().filter(|o| o.side == OrderSide::Sell && o.live()).count(), 1);
+        assert_eq!(
+            back.orders
+                .iter()
+                .filter(|o| o.side == OrderSide::Sell && o.live())
+                .count(),
+            1
+        );
     }
 }

@@ -55,6 +55,8 @@ Geopolitical Dual-Sided + Merge (GDSM) is documented in the project skill:
 
 Before any change touching GDSM (backend `gdsm/`, `gdsm_http.rs`, worker paper loop, GDSM UI, or GDSM-related tests/backtests), **read that skill end-to-end** and update the skill when business rules or parameters change.
 
+PAPER worker event execution, technical limits and local verification are documented in [GDSM event execution](docs/GDSM-EVENT-EXECUTION.md). Preserve per-market progress when another market's data request stalls.
+
 ## Historical Data Recording
 
 CLOB capture, Parquet archive, Capture Supervisor, gaps, retention, and Historical Replay are documented in the project skill:

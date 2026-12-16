@@ -480,7 +480,10 @@ mod tests {
     fn bearer_requires_the_exact_token() {
         assert!(bearer_matches("Bearer s3cret-token", "s3cret-token"));
         assert!(!bearer_matches("Bearer s3cret-tokeN", "s3cret-token"));
-        assert!(!bearer_matches("Bearer s3cret-token-longer", "s3cret-token"));
+        assert!(!bearer_matches(
+            "Bearer s3cret-token-longer",
+            "s3cret-token"
+        ));
         assert!(!bearer_matches("Bearer s3cret", "s3cret-token"));
         assert!(!bearer_matches("s3cret-token", "s3cret-token"));
         assert!(!bearer_matches("Basic s3cret-token", "s3cret-token"));
@@ -495,7 +498,10 @@ mod tests {
             vec!["127.0.0.1:9471".to_string(), "172.17.0.1:9471".to_string()]
         );
         assert!(bind_addresses(" , ").is_err());
-        assert_eq!(bind_addresses("localhost:9471").unwrap(), vec!["localhost:9471".to_string()]);
+        assert_eq!(
+            bind_addresses("localhost:9471").unwrap(),
+            vec!["localhost:9471".to_string()]
+        );
         assert!(is_wildcard_bind("0.0.0.0:9471"));
         assert!(is_wildcard_bind("[::]:9471"));
         assert!(!is_wildcard_bind("127.0.0.1:9471"));

@@ -9,9 +9,9 @@
 //! archive, or load events. Proving that the bytes still match their seal is the
 //! separate, explicit integrity check (`historical_data::integrity`).
 
+use std::cell::Cell;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::cell::Cell;
 use std::time::Instant;
 
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;

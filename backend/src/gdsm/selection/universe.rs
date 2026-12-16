@@ -19,6 +19,12 @@ pub struct UniverseRemoveVerdict {
     pub explanations: Vec<String>,
 }
 
+pub fn technical_market_cap(cfg: &GdsmConfig) -> usize {
+    let hard_cap = crate::gdsm::DEFAULT_TECHNICAL_MAX_MARKETS;
+    cfg.technical_max_markets
+        .map_or(hard_cap, |value| (value as usize).min(hard_cap))
+}
+
 pub fn check_universe_add(
     market: &ListedMarket,
     snap: &MarketSnap,
@@ -70,6 +76,14 @@ fn check_universe_add_inner(
 
     // Same slot definition as the engine (`gdsm::slots`).
     let already_here = crate::gdsm::slots::occupies_slot(state, &market.condition_id);
+
+    if !already_here && universe.len() >= technical_market_cap(cfg) {
+        reason_codes.push(codes::UNIVERSE_MAX_CONCURRENT.into());
+        explanations.push(format!(
+            "Technical market cap {} reached",
+            technical_market_cap(cfg)
+        ));
+    }
 
     if cfg.max_concurrent_markets > 0 && !already_here {
         let active = crate::gdsm::slots::occupied_count(state);
@@ -137,10 +151,26 @@ pub fn check_universe_remove_safe(
     if let Some(inv) = state.markets.get(condition_id) {
         let yes = inv.yes_shares;
         let no = inv.no_shares;
-        if (yes > Decimal::ZERO || no > Decimal::ZERO) && yes != no {
+        if yes > Decimal::ZERO || no > Decimal::ZERO {
             reason_codes.push(codes::REMOVE_UNPAIRED_INVENTORY.into());
-            explanations.push("Unpaired inventory present".into());
+            explanations.push("Inventory or an unresolved merge obligation is present".into());
         }
+    }
+    if state
+        .pending_replaces
+        .iter()
+        .any(|replace| replace.condition_id == condition_id)
+    {
+        reason_codes.push(codes::REMOVE_OPEN_ORDERS.into());
+        explanations.push("Pending replacement on this market".into());
+    }
+    if state
+        .orders
+        .iter()
+        .any(|order| order.condition_id == condition_id && order.reserved_usd > Decimal::ZERO)
+    {
+        reason_codes.push(codes::REMOVE_OPEN_ORDERS.into());
+        explanations.push("Unreleased order reservation on this market".into());
     }
 
     UniverseRemoveVerdict {
@@ -149,7 +179,6 @@ pub fn check_universe_remove_safe(
         explanations,
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -169,6 +198,15 @@ mod tests {
             neg_risk: false,
             closed: false,
         }
+    }
+
+    #[test]
+    fn older_configuration_cannot_raise_the_technical_hard_cap() {
+        let mut cfg = crate::gdsm::paper_10k();
+        cfg.technical_max_markets = Some(1_000);
+        assert_eq!(technical_market_cap(&cfg), 200);
+        cfg.technical_max_markets = Some(30);
+        assert_eq!(technical_market_cap(&cfg), 30);
     }
 
     #[test]
@@ -203,6 +241,47 @@ mod tests {
             .reason_codes
             .iter()
             .any(|c| c == codes::UNIVERSE_MAX_CONCURRENT));
+    }
+
+    #[test]
+    fn technical_cap_applies_when_configured_market_cap_is_zero() {
+        let mut cfg = paper_10k();
+        cfg.max_concurrent_markets = 0;
+        cfg.technical_max_markets = Some(1);
+        let mut state = EngineState::new(Decimal::from(10_000));
+        state.markets.insert(
+            "other".into(),
+            crate::gdsm::engine::Inventory::new("other", "eg", "other"),
+        );
+        state.markets.get_mut("other").unwrap().yes_shares = Decimal::ONE;
+        let snap = crate::gdsm::selection::fixtures::rich_snap(1000);
+        let universe = vec![market("other")];
+        let verdict = check_universe_add(&market("new"), &snap, &cfg, &state, &universe);
+        assert!(!verdict.can_add);
+        assert!(verdict
+            .reason_codes
+            .iter()
+            .any(|code| code == codes::UNIVERSE_MAX_CONCURRENT));
+    }
+
+    #[test]
+    fn remove_rejects_inventory_pending_replace_and_unreleased_reservation() {
+        let mut state = EngineState::new(Decimal::from(10_000));
+        let inventory = crate::gdsm::engine::Inventory::new("c1", "eg", "c1");
+        state.markets.insert("c1".into(), inventory);
+        state.markets.get_mut("c1").unwrap().yes_shares = Decimal::ONE;
+        state
+            .pending_replaces
+            .push(crate::gdsm::engine::PendingReplace {
+                condition_id: "c1".into(),
+                leg: crate::gdsm::Leg::Yes,
+                limit: Decimal::ONE,
+                queued_ts: 1,
+                target_shares: Some(Decimal::ONE),
+                replaces_order_id: Some("o1".into()),
+            });
+        let verdict = check_universe_remove_safe("c1", &state);
+        assert!(!verdict.safe_to_remove);
     }
 
     #[test]

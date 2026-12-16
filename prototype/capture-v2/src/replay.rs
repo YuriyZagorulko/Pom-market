@@ -88,7 +88,12 @@ pub fn part_summary(path: &Path) -> Result<Vec<PartSummary>, String> {
     use std::collections::BTreeMap;
     let file = File::open(path).map_err(|err| err.to_string())?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|err| err.to_string())?;
-    let wanted = ["condition_id", "token_id", "timestamp_received_us", "event_type"];
+    let wanted = [
+        "condition_id",
+        "token_id",
+        "timestamp_received_us",
+        "event_type",
+    ];
     let leaves: Vec<usize> = builder
         .parquet_schema()
         .columns()
@@ -104,7 +109,10 @@ pub fn part_summary(path: &Path) -> Result<Vec<PartSummary>, String> {
         ));
     }
     let mask = parquet::arrow::ProjectionMask::leaves(builder.parquet_schema(), leaves);
-    let reader = builder.with_projection(mask).build().map_err(|err| err.to_string())?;
+    let reader = builder
+        .with_projection(mask)
+        .build()
+        .map_err(|err| err.to_string())?;
     let mut out: BTreeMap<(String, String), PartSummary> = BTreeMap::new();
     for batch in reader {
         let batch = batch.map_err(|err| err.to_string())?;
@@ -182,7 +190,10 @@ pub fn ids_and_seqs(path: &Path) -> Result<Vec<(String, i64)>, String> {
         .map(|(index, _)| index)
         .collect();
     let mask = parquet::arrow::ProjectionMask::leaves(builder.parquet_schema(), leaves);
-    let reader = builder.with_projection(mask).build().map_err(|err| err.to_string())?;
+    let reader = builder
+        .with_projection(mask)
+        .build()
+        .map_err(|err| err.to_string())?;
     let mut out = Vec::new();
     for batch in reader {
         let batch = batch.map_err(|err| err.to_string())?;
@@ -387,7 +398,13 @@ mod tests {
     use crate::event::CaptureEvent;
     use crate::store::{Config, Store};
 
-    fn event(id: &str, kind: &str, condition: Option<&str>, token: Option<&str>, us: i64) -> CaptureEvent {
+    fn event(
+        id: &str,
+        kind: &str,
+        condition: Option<&str>,
+        token: Option<&str>,
+        us: i64,
+    ) -> CaptureEvent {
         let raw = format!(r#"{{"id":"{id}"}}"#);
         let mut event = CaptureEvent::skeleton("test", kind, &raw, us);
         event.event_id = id.into();
@@ -424,7 +441,13 @@ mod tests {
             ))
             .unwrap();
         store
-            .push(event("b3", "book", Some("cond-a"), Some("no"), base + 2_000))
+            .push(event(
+                "b3",
+                "book",
+                Some("cond-a"),
+                Some("no"),
+                base + 2_000,
+            ))
             .unwrap();
         // A `gap` row carries no condition id in V2; it must not create a market entry.
         store

@@ -214,7 +214,10 @@ pub fn assess_passive_completion_path(
         book.best_bid().map(|l| l.price),
         book.best_ask().map(|l| l.price),
     ) else {
-        return SecondLegFeasibility::reject("opposite_book_invalid", "opposite leg has no bid/ask");
+        return SecondLegFeasibility::reject(
+            "opposite_book_invalid",
+            "opposite leg has no bid/ask",
+        );
     };
     let Some(cap) = max_second_leg_price(cfg, first_avg) else {
         return SecondLegFeasibility::reject(
@@ -329,7 +332,10 @@ pub fn assess_passive_first_leg_entry(
     if depth < cfg.min_depth_usd {
         return SecondLegFeasibility::reject(
             "insufficient_own_depth",
-            format!("own bid depth {depth} below min_depth_usd={}", cfg.min_depth_usd),
+            format!(
+                "own bid depth {depth} below min_depth_usd={}",
+                cfg.min_depth_usd
+            ),
         );
     }
     let _ = clip_shares;
@@ -403,7 +409,9 @@ pub fn assess_first_leg_only_entry(
     let second_leg = if cfg.first_leg_passive_entry {
         assess_passive_first_leg_entry(snap, cfg, first, first_limit, clip_shares, risk.held_avg)
     } else {
-        let avg = risk.held_avg.map_or(first_limit, |held| held.max(first_limit));
+        let avg = risk
+            .held_avg
+            .map_or(first_limit, |held| held.max(first_limit));
         assess_second_leg_completion(snap, cfg, first, avg, clip_shares)
     };
     let code = if !second_leg.feasible {
@@ -670,7 +678,11 @@ mod tests {
             "a cheap leg whose other side cannot be completed inside the cap is not a first leg: {}",
             out.detail
         );
-        assert!(out.detail.contains("above the second-leg cap"), "{}", out.detail);
+        assert!(
+            out.detail.contains("above the second-leg cap"),
+            "{}",
+            out.detail
+        );
         let mut legacy = cfg.clone();
         legacy.first_leg_passive_entry = false;
         let denied = assess_first_leg_only_entry(
@@ -790,21 +802,16 @@ mod tests {
         assert!(!strict.feasible, "legacy entry must still refuse this book");
         assert_eq!(strict.code, "opposite_ask_above_cap");
         // Passive gate admits the same first leg even though the opposite ask is not cheap.
-        let passive = assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, dec("0.48"), dec("20"), None);
+        let passive =
+            assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, dec("0.48"), dec("20"), None);
         assert!(
             passive.feasible,
             "passive entry must admit: {}",
             passive.detail
         );
         assert_eq!(passive.code, "passive_first_leg_ok");
-        let routed = assess_first_leg_only_entry(
-            &snap,
-            &cfg,
-            Leg::Yes,
-            dec("0.48"),
-            dec("20"),
-            &risk_ok(),
-        );
+        let routed =
+            assess_first_leg_only_entry(&snap, &cfg, Leg::Yes, dec("0.48"), dec("20"), &risk_ok());
         assert!(
             routed.allowed,
             "paper_10k routes to passive entry: {}",
@@ -834,11 +841,15 @@ mod tests {
             book("0.40", "200", "0.42", "200"),
             book("0.70", "200", "0.73", "200"),
         );
-        let out = assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, dec("0.40"), dec("20"), None);
+        let out =
+            assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, dec("0.40"), dec("20"), None);
         assert!(!out.feasible, "{}", out.detail);
         assert_eq!(out.code, "completion_path_unrealistic");
         // Walking the first-leg price down cannot fix it inside the passive band.
-        assert_eq!(passive_first_leg_limit(&snap, &cfg, Leg::Yes, dec("0.40"), 10, None), None);
+        assert_eq!(
+            passive_first_leg_limit(&snap, &cfg, Leg::Yes, dec("0.40"), 10, None),
+            None
+        );
     }
 
     #[test]
@@ -850,17 +861,29 @@ mod tests {
         let snap = snap(
             now,
             book("0.40", "200", "0.42", "200"),
-            book(&no_bid.to_string(), "200", &(no_bid + dec("0.03")).to_string(), "200"),
+            book(
+                &no_bid.to_string(),
+                "200",
+                &(no_bid + dec("0.03")).to_string(),
+                "200",
+            ),
         );
-        let out = assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, dec("0.40"), dec("20"), None);
+        let out =
+            assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, dec("0.40"), dec("20"), None);
         assert!(out.feasible, "{}", out.detail);
         // One tick higher and the path is gone (default gap 0 ticks).
         let snap_up = super::tests::snap(
             now,
             book("0.40", "200", "0.42", "200"),
-            book(&(no_bid + dec("0.01")).to_string(), "200", &(no_bid + dec("0.04")).to_string(), "200"),
+            book(
+                &(no_bid + dec("0.01")).to_string(),
+                "200",
+                &(no_bid + dec("0.04")).to_string(),
+                "200",
+            ),
         );
-        let up = assess_passive_first_leg_entry(&snap_up, &cfg, Leg::Yes, dec("0.40"), dec("20"), None);
+        let up =
+            assess_passive_first_leg_entry(&snap_up, &cfg, Leg::Yes, dec("0.40"), dec("20"), None);
         assert!(!up.feasible);
         assert_eq!(up.code, "completion_path_unrealistic");
     }
@@ -875,13 +898,16 @@ mod tests {
             book("0.98", "200", "0.99", "200"),
             book("0.02", "200", "0.04", "200"),
         );
-        let out = assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, dec("0.98"), dec("20"), None);
+        let out =
+            assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, dec("0.98"), dec("20"), None);
         assert!(!out.feasible);
         assert_eq!(out.code, "no_second_leg_cap");
         let limit = passive_first_leg_limit(&snap, &cfg, Leg::Yes, dec("0.98"), 10, None)
             .expect("shading the touch restores room for a later second leg");
         assert!(limit < dec("0.98"));
-        assert!(assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, limit, zero(), None).feasible);
+        assert!(
+            assess_passive_first_leg_entry(&snap, &cfg, Leg::Yes, limit, zero(), None).feasible
+        );
     }
 
     #[test]

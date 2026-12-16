@@ -4,8 +4,8 @@
 
 use super::*;
 use crate::gdsm::engine::{
-    mark_market_closed, paper_10k, step, Book, GdsmConfig, Level, MarketSnap, QuoteMode,
-    SimMode, StepInput,
+    mark_market_closed, paper_10k, step, Book, GdsmConfig, Level, MarketSnap, QuoteMode, SimMode,
+    StepInput,
 };
 use crate::gdsm::market_closure::{classify_clob_market, classify_fetch, MarketClosure};
 use serde_json::json;
@@ -50,8 +50,14 @@ fn ceasefire() -> EngineState {
 
 fn bk(bid: &str, ask: &str) -> Book {
     Book {
-        bids: vec![Level { price: d(bid), size: d("5000") }],
-        asks: vec![Level { price: d(ask), size: d("5000") }],
+        bids: vec![Level {
+            price: d(bid),
+            size: d("5000"),
+        }],
+        asks: vec![Level {
+            price: d(ask),
+            size: d("5000"),
+        }],
         tick_size: d("0.01"),
     }
 }
@@ -121,7 +127,11 @@ fn r01_resolved_yes_values_losing_no_shares_at_zero() {
     assert_eq!(v.redemption_value, Decimal::ZERO);
     assert_eq!(v.cost, d("18.15"));
     assert_eq!(v.valuation_pnl, d("-18.15"));
-    assert_eq!(v.no_cost, d("18.15"), "acquisition cost preserved in the record");
+    assert_eq!(
+        v.no_cost,
+        d("18.15"),
+        "acquisition cost preserved in the record"
+    );
 }
 
 #[test]
@@ -156,8 +166,15 @@ fn r04_unresolved_markets_keep_book_marks() {
     run(&mut st, &c, T0, &[snap("open", T0)]);
     run(&mut reference, &c, T0, &[snap("open", T0)]);
     assert_eq!(st.marks["open"], reference.marks["open"]);
-    assert_eq!(st.marks["open"].mid_value, Some(d("41")), "mid 0.41 x 100 from the book");
-    assert!(st.marks["cf"].unavailable, "no resolution recorded: closed book stays unmarked");
+    assert_eq!(
+        st.marks["open"].mid_value,
+        Some(d("41")),
+        "mid 0.41 x 100 from the book"
+    );
+    assert!(
+        st.marks["cf"].unavailable,
+        "no resolution recorded: closed book stays unmarked"
+    );
     assert_eq!(summary(&st), ResolutionSummary::default());
 }
 
@@ -167,10 +184,16 @@ fn r05_temporary_failures_and_missing_metadata_never_resolve() {
         classify_fetch("cf", Err("order book HTTP 404 Not Found".into())),
         classify_fetch("cf", Err("HTTP 503 Service Unavailable".into())),
         classify_fetch("cf", Err("timed out after 15s".into())),
-        classify_clob_market("cf", &json!({"condition_id": "cf", "closed": true, "accepting_orders": false})),
+        classify_clob_market(
+            "cf",
+            &json!({"condition_id": "cf", "closed": true, "accepting_orders": false}),
+        ),
         classify_clob_market("cf", &clob("cf", false, false)),
         classify_clob_market("cf", &clob("cf", true, true)),
-        classify_clob_market("cf", &json!({"condition_id": "cf", "closed": true, "accepting_orders": true, "tokens": [{"outcome":"Yes","winner":true}]})),
+        classify_clob_market(
+            "cf",
+            &json!({"condition_id": "cf", "closed": true, "accepting_orders": true, "tokens": [{"outcome":"Yes","winner":true}]}),
+        ),
         classify_clob_market("cf", &clob("other", true, false)),
         classify_clob_market("cf", &json!({"condition_id": "cf", "closed": false})),
     ] {
@@ -199,10 +222,23 @@ fn r06_engine_marks_the_resolved_position_and_leaves_the_cash_ledger_alone() {
     assert!(!mark.unavailable);
     assert_eq!(mark.mid_value, Some(Decimal::ZERO));
     assert_eq!(mark.executable_bid_value, Some(Decimal::ZERO));
-    assert_eq!(st.capital, capital_before, "no cash moved, nothing realized");
-    assert_eq!(st.markets["cf"].no_shares, inv_before.no_shares, "position not deleted");
-    assert_eq!(st.markets["cf"].no_cost, inv_before.no_cost, "acquisition cost preserved");
-    assert_eq!(st.markets["cf"].merged_shares, d("145"), "merge history intact");
+    assert_eq!(
+        st.capital, capital_before,
+        "no cash moved, nothing realized"
+    );
+    assert_eq!(
+        st.markets["cf"].no_shares, inv_before.no_shares,
+        "position not deleted"
+    );
+    assert_eq!(
+        st.markets["cf"].no_cost, inv_before.no_cost,
+        "acquisition cost preserved"
+    );
+    assert_eq!(
+        st.markets["cf"].merged_shares,
+        d("145"),
+        "merge history intact"
+    );
     assert!(st.settle_keys.is_empty(), "no settlement");
 }
 
@@ -215,7 +251,13 @@ fn r07_repeated_runs_recognise_the_loss_exactly_once() {
     let first = st.resolved_markets["cf"].clone();
     for i in 0..5 {
         assert!(!record_resolution(&mut st, "cf", Leg::Yes, "again", T0 + i));
-        assert!(!record_resolution(&mut st, "cf", Leg::No, "conflicting", T0 + i));
+        assert!(!record_resolution(
+            &mut st,
+            "cf",
+            Leg::No,
+            "conflicting",
+            T0 + i
+        ));
         run(&mut st, &c, T0 + 10 + i, &[]);
     }
     assert_eq!(st.resolved_markets["cf"], first, "first recognition stands");
@@ -224,7 +266,11 @@ fn r07_repeated_runs_recognise_the_loss_exactly_once() {
     assert_eq!(m.financial.resolved_positions, 1);
     assert_eq!(summary(&st).valuation_pnl, d("-18.15"));
     let back: EngineState = serde_json::from_value(serde_json::to_value(&st).unwrap()).unwrap();
-    assert_eq!(summary(&back).valuation_pnl, d("-18.15"), "same after a restart");
+    assert_eq!(
+        summary(&back).valuation_pnl,
+        d("-18.15"),
+        "same after a restart"
+    );
 }
 
 #[test]
@@ -236,7 +282,10 @@ fn r08_capital_reconciles_exactly() {
     record_resolution(&mut st, "cf", Leg::Yes, "test", T0);
     run(&mut st, &c, T0 + 1, &[snap("open", T0 + 1)]);
     let cap = &st.capital;
-    assert_eq!(cap.available + cap.reserved + cap.invested, cap.bankroll + cap.realized);
+    assert_eq!(
+        cap.available + cap.reserved + cap.invested,
+        cap.bankroll + cap.realized
+    );
     assert_eq!(cap.invested, d("58.15"), "invested stays at cost");
     let f = crate::gdsm::metrics::compute(&st, &c, T0 + 1).financial;
     assert_eq!(f.equity_at_cost, cap.equity());
@@ -253,7 +302,10 @@ fn r08_capital_reconciles_exactly() {
         "the open market's unrealized is unchanged by the resolution line"
     );
     let perf = crate::gdsm::analytics::operator_view(&st, &c, T0 + 1);
-    assert_eq!(perf["performance"]["resolution_valuation_pnl"], json!("-18.15"));
+    assert_eq!(
+        perf["performance"]["resolution_valuation_pnl"],
+        json!("-18.15")
+    );
 }
 
 #[test]

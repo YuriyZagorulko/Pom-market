@@ -484,7 +484,11 @@ fn adaptive_limits(sim: SimMode) -> AdaptiveLimits {
 }
 
 /// Shares the book can actually take, and the volume-weighted price.
-fn take_levels(levels: &[super::engine::Level], shares: Decimal, bids: bool) -> Option<(Decimal, Decimal)> {
+fn take_levels(
+    levels: &[super::engine::Level],
+    shares: Decimal,
+    bids: bool,
+) -> Option<(Decimal, Decimal)> {
     if shares <= zero() {
         return None;
     }
@@ -547,10 +551,7 @@ fn apply_adaptive(
     if snap.book_ts + cfg.book_stale_secs < now {
         ev.action = ResidualAction::ContinueWaiting;
         ev.rejection_reason = "quotes are stale; hold until the book is fresh".into();
-        ev.rejected = vec![
-            "sell: stale bid".into(),
-            "buy_second_leg: stale ask".into(),
-        ];
+        ev.rejected = vec!["sell: stale bid".into(), "buy_second_leg: stale ask".into()];
         ev.decision = "hold".into();
         return;
     }
@@ -624,7 +625,13 @@ fn apply_adaptive(
         }
     }
 
-    let sell_per = sell_pnl.map(|pnl| if sell_shares > zero() { pnl / sell_shares } else { zero() });
+    let sell_per = sell_pnl.map(|pnl| {
+        if sell_shares > zero() {
+            pnl / sell_shares
+        } else {
+            zero()
+        }
+    });
     let choose_sell =
         sell_ok && (!buy_ok || sell_per.unwrap_or(zero()) > buy_profit_per.unwrap_or(zero()));
     // A profitable pair beats a profitable sale when the locked merge edge per share
@@ -635,12 +642,18 @@ fn apply_adaptive(
         ev.action = ResidualAction::QuoteSecondLeg;
         ev.decision = "buy_second_leg".into();
         ev.rejection_reason = buy_reject.clone();
-        ev.rejected = vec![sell_reject, "hold rejected: second leg is the better locked edge".into()];
+        ev.rejected = vec![
+            sell_reject,
+            "hold rejected: second leg is the better locked edge".into(),
+        ];
     } else if choose_sell {
         ev.action = ResidualAction::SellFirstLeg;
         ev.decision = "sell".into();
         ev.rejection_reason = sell_reject.clone();
-        ev.rejected = vec![buy_reject, "hold rejected: exit is the better use of the position".into()];
+        ev.rejected = vec![
+            buy_reject,
+            "hold rejected: exit is the better use of the position".into(),
+        ];
     } else {
         // Neither lifting the ask nor selling clears the rules. A passive completion bid can
         // still rest at the opposite touch when the touch is inside the completion cap
@@ -656,10 +669,7 @@ fn apply_adaptive(
         if path.feasible {
             ev.action = ResidualAction::QuoteSecondLeg;
             ev.decision = "rest_second_leg".into();
-            ev.rejection_reason = format!(
-                "passive completion: {}; {buy_reject}",
-                path.detail
-            );
+            ev.rejection_reason = format!("passive completion: {}; {buy_reject}", path.detail);
             ev.rejected = vec![
                 sell_reject,
                 buy_reject,
@@ -982,7 +992,11 @@ mod tests {
         let cfg = legacy_policy_paper_10k();
         assert!(!cfg.adaptive_unpaired);
         let inv = inv_yes("100", "50", 1_000);
-        let s = fresh(snap("0.55", "0.56", "0.40", "0.70"), 2_000, 2_000 + 60 * 86_400);
+        let s = fresh(
+            snap("0.55", "0.56", "0.40", "0.70"),
+            2_000,
+            2_000 + 60 * 86_400,
+        );
         let ev = evaluate_for(&cfg, SimMode::Optimistic, &inv, Some(&s), 2_000);
         assert_ne!(ev.action, ResidualAction::SellFirstLeg);
         assert_eq!(ev.decision, "buy_second_leg");
@@ -997,11 +1011,21 @@ mod tests {
         let s = fresh(snap("0.55", "0.56", "0.40", "0.70"), now, now + 60 * 86_400);
         let opt = evaluate_for(&cfg, SimMode::Optimistic, &inv, Some(&s), now);
         let con = evaluate_for(&cfg, SimMode::Conservative, &inv, Some(&s), now);
-        assert_eq!(opt.action, ResidualAction::SellFirstLeg, "{}", opt.rejection_reason);
+        assert_eq!(
+            opt.action,
+            ResidualAction::SellFirstLeg,
+            "{}",
+            opt.rejection_reason
+        );
         assert_eq!(opt.decision, "sell");
         // Conservative does not sell. The NO bid (0.40) is inside the completion cap, so it
         // rests a passive second-leg bid instead of doing nothing (2026-12-10).
-        assert_eq!(con.action, ResidualAction::QuoteSecondLeg, "{}", con.rejection_reason);
+        assert_eq!(
+            con.action,
+            ResidualAction::QuoteSecondLeg,
+            "{}",
+            con.rejection_reason
+        );
         assert_eq!(con.decision, "rest_second_leg");
         assert!(con.rejected.iter().any(|r| r.starts_with("sell rejected")));
     }
@@ -1015,7 +1039,13 @@ mod tests {
         let s = fresh(snap("0.52", "0.53", "0.40", "0.44"), now, now + 60 * 86_400);
         for sim in [SimMode::Optimistic, SimMode::Conservative] {
             let ev = evaluate_for(&cfg, sim, &inv, Some(&s), now);
-            assert_eq!(ev.action, ResidualAction::QuoteSecondLeg, "{:?} {}", sim, ev.rejection_reason);
+            assert_eq!(
+                ev.action,
+                ResidualAction::QuoteSecondLeg,
+                "{:?} {}",
+                sim,
+                ev.rejection_reason
+            );
             assert_eq!(ev.decision, "buy_second_leg");
             assert!(ev.estimated_pair_cost.unwrap() <= cfg.max_pair_cost);
         }
@@ -1029,7 +1059,12 @@ mod tests {
         let now = 2_000;
         let s = fresh(snap("0.70", "0.71", "0.20", "0.44"), now, now + 60 * 86_400);
         let ev = evaluate_for(&cfg, SimMode::Conservative, &inv, Some(&s), now);
-        assert_eq!(ev.action, ResidualAction::SellFirstLeg, "{}", ev.rejection_reason);
+        assert_eq!(
+            ev.action,
+            ResidualAction::SellFirstLeg,
+            "{}",
+            ev.rejection_reason
+        );
     }
 
     #[test]
@@ -1082,13 +1117,26 @@ mod tests {
         cfg.adaptive_unpaired = true;
         let inv = inv_yes("100", "50", 1_000);
         let now = 5_000;
-        for (bid, ask, life) in [("0.30", "0.31", 10 * 86_400), ("0.05", "0.06", 86_400), ("0.01", "0.02", 3_600)] {
+        for (bid, ask, life) in [
+            ("0.30", "0.31", 10 * 86_400),
+            ("0.05", "0.06", 86_400),
+            ("0.01", "0.02", 3_600),
+        ] {
             let s = fresh(snap(bid, ask, "0.65", "0.80"), now, now + life);
             for sim in [SimMode::Optimistic, SimMode::Conservative] {
                 let ev = evaluate_for(&cfg, sim, &inv, Some(&s), now);
-                assert_ne!(ev.action, ResidualAction::SellFirstLeg, "{sim:?} bid {bid}: {}", ev.rejection_reason);
+                assert_ne!(
+                    ev.action,
+                    ResidualAction::SellFirstLeg,
+                    "{sim:?} bid {bid}: {}",
+                    ev.rejection_reason
+                );
                 assert_ne!(ev.decision, "sell");
-                assert!(ev.rejection_reason.contains("not sell reasons"), "{}", ev.rejection_reason);
+                assert!(
+                    ev.rejection_reason.contains("not sell reasons"),
+                    "{}",
+                    ev.rejection_reason
+                );
             }
         }
     }
@@ -1103,7 +1151,12 @@ mod tests {
         let now = 2_000;
         let s = fresh(snap("0.60", "0.61", "0.45", "0.70"), now, now + 60 * 86_400);
         let opt = evaluate_for(&cfg, SimMode::Optimistic, &inv, Some(&s), now);
-        assert_eq!(opt.action, ResidualAction::SellFirstLeg, "{}", opt.rejection_reason);
+        assert_eq!(
+            opt.action,
+            ResidualAction::SellFirstLeg,
+            "{}",
+            opt.rejection_reason
+        );
     }
 
     #[test]
@@ -1124,7 +1177,11 @@ mod tests {
         let s = fresh(snap("0.50", "0.51", "0.45", "0.55"), now, now + 50 * 86_400);
         for sim in [SimMode::Optimistic, SimMode::Conservative] {
             let ev = evaluate_for(&cfg, sim, &inv, Some(&s), now);
-            assert_eq!(ev.decision, "rest_second_leg", "{:?} {}", sim, ev.rejection_reason);
+            assert_eq!(
+                ev.decision, "rest_second_leg",
+                "{:?} {}",
+                sim, ev.rejection_reason
+            );
             assert_ne!(ev.action, ResidualAction::SellFirstLeg);
         }
     }
@@ -1139,13 +1196,23 @@ mod tests {
         let inv = inv_yes("100", "50", 1_000);
         let now = 2_000;
         let away = fresh(snap("0.47", "0.48", "0.56", "0.60"), now, now + 60 * 86_400);
-        let back = fresh(snap("0.47", "0.48", "0.46", "0.52"), now + 600, now + 60 * 86_400);
+        let back = fresh(
+            snap("0.47", "0.48", "0.46", "0.52"),
+            now + 600,
+            now + 60 * 86_400,
+        );
         for sim in [SimMode::Optimistic, SimMode::Conservative] {
             let held = evaluate_for(&cfg, sim, &inv, Some(&away), now);
             assert_eq!(held.decision, "hold", "{:?} {}", sim, held.rejection_reason);
-            assert!(held.rejection_reason.contains("completion_path_unrealistic"));
+            assert!(held
+                .rejection_reason
+                .contains("completion_path_unrealistic"));
             let resumed = evaluate_for(&cfg, sim, &inv, Some(&back), now + 600);
-            assert_eq!(resumed.decision, "rest_second_leg", "{:?} {}", sim, resumed.rejection_reason);
+            assert_eq!(
+                resumed.decision, "rest_second_leg",
+                "{:?} {}",
+                sim, resumed.rejection_reason
+            );
             assert_eq!(resumed.action, ResidualAction::QuoteSecondLeg);
         }
     }
@@ -1155,8 +1222,14 @@ mod tests {
     fn adaptive_mode_limits_are_explicit() {
         let o = adaptive_limits(SimMode::Optimistic);
         let c = adaptive_limits(SimMode::Conservative);
-        assert_eq!((o.min_roi, o.min_pnl, o.next_review_secs), (dec("0.04"), dec("0.50"), 300));
-        assert_eq!((c.min_roi, c.min_pnl, c.next_review_secs), (dec("0.12"), dec("2"), 900));
+        assert_eq!(
+            (o.min_roi, o.min_pnl, o.next_review_secs),
+            (dec("0.04"), dec("0.50"), 300)
+        );
+        assert_eq!(
+            (c.min_roi, c.min_pnl, c.next_review_secs),
+            (dec("0.12"), dec("2"), 900)
+        );
         // Optimistic takes smaller profits sooner. Neither mode has a loss exit.
         assert!(o.min_roi < c.min_roi && o.min_pnl < c.min_pnl);
     }

@@ -686,7 +686,11 @@ fn unknown_queue_never_fills_at_touch_but_confirmed_through_still_fills_with_tim
         .iter()
         .any(|a| a.action == "REJECT_FILL_QUEUE_UNKNOWN"));
     assert_eq!(state.stats.fills_rejected_conservative, 1);
-    assert_eq!(order(&state, "o1").queue_ahead, None, "unknown stays unknown");
+    assert_eq!(
+        order(&state, "o1").queue_ahead,
+        None,
+        "unknown stays unknown"
+    );
 
     // A print strictly through the limit is confirmed regardless of queue.
     state.orders[0].status = OrderStatus::CancelPending;
@@ -700,10 +704,7 @@ fn unknown_queue_never_fills_at_touch_but_confirmed_through_still_fills_with_tim
     assert_eq!(filled.new_fills.len(), 1);
     assert_eq!(filled.new_fills[0].quality, FillQuality::ConfirmedThrough);
     assert_eq!(filled.new_fills[0].observed_ts, Some(T0 + 31));
-    assert_eq!(
-        filled.new_fills[0].cancel_effective_ts,
-        Some(T0 + 20)
-    );
+    assert_eq!(filled.new_fills[0].cancel_effective_ts, Some(T0 + 20));
     assert_eq!(filled.new_fills[0].cancel_requested_ts, Some(T0 + 18));
     assert_eq!(state.stats.fills_before_effective_cancel, 1);
     assert!(state.stats.late_arriving_trade_events >= 1);
@@ -714,10 +715,19 @@ fn unknown_queue_never_fills_at_touch_but_confirmed_through_still_fills_with_tim
 fn displayed_queue_ahead_sums_levels_and_is_unknown_when_improving() {
     let book = Book {
         bids: vec![
-            Level { price: d("0.39"), size: d("100") },
-            Level { price: d("0.38"), size: d("50") },
+            Level {
+                price: d("0.39"),
+                size: d("100"),
+            },
+            Level {
+                price: d("0.38"),
+                size: d("50"),
+            },
         ],
-        asks: vec![Level { price: d("0.41"), size: d("100") }],
+        asks: vec![Level {
+            price: d("0.41"),
+            size: d("100"),
+        }],
         tick_size: d("0.01"),
     };
     assert_eq!(displayed_queue_ahead(&book, d("0.39")), Some(d("100")));

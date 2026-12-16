@@ -194,9 +194,7 @@ pub async fn reconcile_once(
         let recorder = recorder_assessment(cfg, true).await;
         if recorder.state == capture_v2::status::RecordingState::Error {
             let backoff = state.supervisor_last_restart_at.and_then(|last| {
-                let elapsed = chrono::Utc::now()
-                    .signed_duration_since(last)
-                    .num_seconds();
+                let elapsed = chrono::Utc::now().signed_duration_since(last).num_seconds();
                 (elapsed < RECORDER_RESTART_BACKOFF_SECS).then_some(elapsed)
             });
             if backoff.is_some() {

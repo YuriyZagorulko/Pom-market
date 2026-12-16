@@ -48,8 +48,8 @@ fn check(checks: &mut Vec<ReconcileCheck>, name: &str, passed: bool, detail: Str
     });
 }
 
-/// Reconcile `state` as it stands under `control`.
-pub fn reconcile(state: &EngineState, control: AccountControl, now: i64) -> ReconcileReport {
+/// The four pre-trade checks depend only on balances, inventory and live orders.
+pub(super) fn live_checks(state: &EngineState) -> Vec<ReconcileCheck> {
     let mut checks = Vec::new();
     let cap = &state.capital;
     check(
@@ -98,6 +98,35 @@ pub fn reconcile(state: &EngineState, control: AccountControl, now: i64) -> Reco
         },
     );
 
+    let mut legs: BTreeMap<(&str, Leg, OrderSide), usize> = BTreeMap::new();
+    for order in state.orders.iter().filter(|o| o.live()) {
+        *legs
+            .entry((order.condition_id.as_str(), order.leg, order.side))
+            .or_default() += 1;
+    }
+    let duplicates: Vec<String> = legs
+        .iter()
+        .filter(|(_, n)| **n > 1)
+        .map(|((c, l, s), n)| format!("{c} {l:?} {s:?} x{n}"))
+        .collect();
+    check(
+        &mut checks,
+        "no_duplicate_live_orders",
+        duplicates.is_empty(),
+        if duplicates.is_empty() {
+            "at most one live order per market, leg and side".into()
+        } else {
+            duplicates.join("; ")
+        },
+    );
+
+    checks
+}
+
+/// Reconcile `state` as it stands under `control`, including the full execution history.
+pub fn reconcile(state: &EngineState, control: AccountControl, now: i64) -> ReconcileReport {
+    let mut checks = live_checks(state);
+    let duplicate_check = checks.pop().expect("live checks include duplicate orders");
     // Shares from the full history: buys - sells - merged, per market and leg.
     let side_of: BTreeMap<&str, OrderSide> = state
         .orders
@@ -183,27 +212,7 @@ pub fn reconcile(state: &EngineState, control: AccountControl, now: i64) -> Reco
         },
     );
 
-    let mut legs: BTreeMap<(&str, Leg, OrderSide), usize> = BTreeMap::new();
-    for order in state.orders.iter().filter(|o| o.live()) {
-        *legs
-            .entry((order.condition_id.as_str(), order.leg, order.side))
-            .or_default() += 1;
-    }
-    let duplicates: Vec<String> = legs
-        .iter()
-        .filter(|(_, n)| **n > 1)
-        .map(|((c, l, s), n)| format!("{c} {l:?} {s:?} x{n}"))
-        .collect();
-    check(
-        &mut checks,
-        "no_duplicate_live_orders",
-        duplicates.is_empty(),
-        if duplicates.is_empty() {
-            "at most one live order per market, leg and side".into()
-        } else {
-            duplicates.join("; ")
-        },
-    );
+    checks.push(duplicate_check);
 
     let live_orders = state.orders.iter().filter(|o| o.live()).count();
     let live_buy_orders = state

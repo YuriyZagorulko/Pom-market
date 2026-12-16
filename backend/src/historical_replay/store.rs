@@ -885,25 +885,38 @@ pub async fn append_decisions(
     run_id: Uuid,
     rows: &[(String, i64, i64, String, String, Value)],
 ) -> Result<(), String> {
-    if rows.is_empty() {
-        return Ok(());
-    }
+    append_decision_rows(pool, run_id, rows.iter().map(|row| {
+        let (id, step, timestamp, condition, action, payload) = row;
+        Ok((id.as_str(), *step, *timestamp, condition.as_str(), action.as_str(), payload))
+    })).await
+}
+
+pub(crate) async fn append_decision_rows<'a, I, P>(
+    pool: &PgPool,
+    run_id: Uuid,
+    rows: impl Iterator<Item = Result<(I, i64, i64, &'a str, &'a str, P), String>>,
+) -> Result<(), String>
+where
+    I: AsRef<str>,
+    P: std::borrow::Borrow<Value>,
+{
     let mut tx = begin_as(pool, None, "worker")
         .await
         .map_err(|err| err.to_string())?;
-    for (decision_id, step_index, historical_ts, condition_id, action, payload) in rows {
+    for row in rows {
+        let (decision_id, step_index, historical_ts, condition_id, action, payload) = row?;
         sqlx::query(
             "INSERT INTO gdsm_replay_decisions (run_id, decision_id, step_index, historical_ts, condition_id, action, payload)
              VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (run_id, decision_id) DO NOTHING",
         )
         .bind(run_id)
-        .bind(decision_id)
+        .bind(decision_id.as_ref())
         .bind(step_index)
         .bind(historical_ts)
         .bind(condition_id)
         .bind(action)
-        .bind(payload)
+        .bind(payload.borrow())
         .execute(&mut *tx)
         .await
         .map_err(|err| err.to_string())?;

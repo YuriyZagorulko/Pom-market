@@ -3,11 +3,10 @@
 pub mod codes;
 pub mod fixtures;
 
+mod closure_sweep;
 mod evaluate;
 mod execution;
-mod closure_sweep;
 pub(crate) mod flow;
-mod rotation_cycle;
 mod idle_release;
 mod incremental;
 mod lifecycle;
@@ -15,6 +14,7 @@ mod metadata;
 mod rank;
 pub mod retention;
 mod revalidate;
+mod rotation_cycle;
 mod score;
 mod status;
 mod tick;
@@ -27,6 +27,9 @@ pub use status::{
 
 pub use evaluate::{evaluate_candidate, CandidateEvaluation, EvaluateInput};
 pub use execution::{assess_execution_suitability, ExecutionSuitability};
+pub(crate) use incremental::{
+    admission_action, claim_admission, AdmissionAction, AdmissionState, PreEntry,
+};
 pub use lifecycle::{auto_add_eligible, plan_lifecycle, LifecyclePlan};
 pub use metadata::merge_listing_metadata;
 pub use revalidate::{revalidate_auto_add, revalidate_snap, ApplyRevalidation};
@@ -34,9 +37,7 @@ pub use score::{
     assign_tier, cap_tier_for_tape, classify_tape, tier_from_score, TapeQuality, Tier,
 };
 pub use tick::{tick_selection, SELECTION_SCAN_STALE_SECS};
-pub(crate) use incremental::{
-    admission_action, claim_admission, AdmissionAction, AdmissionState, PreEntry,
-};
+pub(crate) use universe::technical_market_cap;
 pub use universe::{check_universe_add, check_universe_add_listed, check_universe_remove_safe};
 
 use chrono::Utc;
@@ -44,7 +45,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 
 use super::engine::{EngineState, GdsmConfig};
-use super::runtime::{collect_snaps, scan_gamma_detail, CollectedSnaps, GammaScan};
+use super::runtime::{collect_discovery_snaps, scan_gamma_detail, CollectedSnaps, GammaScan};
 use super::store::{ListedMarket, Persisted};
 use crate::polymarket::http::PublicClient;
 use rank::select_analysis_batch;
@@ -168,7 +169,7 @@ pub async fn run_strategy_selection_scan(
     );
 
     let collected = if gamma_error.is_none() && !batch.is_empty() {
-        collect_snaps(client, data_api, &batch, now, &ctx.engine.last_yes_mid).await
+        collect_discovery_snaps(client, data_api, &batch, now, &ctx.engine.last_yes_mid).await
     } else {
         CollectedSnaps {
             snaps: vec![],

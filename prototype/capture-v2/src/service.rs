@@ -122,6 +122,9 @@ impl StatusWriter {
 
     fn sync_store(&mut self, stats: &crate::store::StoreStats) {
         self.status.wal_outstanding_bytes = stats.wal_outstanding_bytes;
+        self.status
+            .durability_latency
+            .clone_from(&stats.durability_latency);
         self.status.dedup_pending = stats.dedup_pending;
     }
 
@@ -199,7 +202,14 @@ pub fn run_socket(
     tokens: &[String],
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    run_socket_with(capture_dir, url, tokens, stop, RECONNECT_BATCH, Duration::from_millis(50))
+    run_socket_with(
+        capture_dir,
+        url,
+        tokens,
+        stop,
+        RECONNECT_BATCH,
+        Duration::from_millis(50),
+    )
 }
 
 fn run_socket_with(
@@ -411,7 +421,8 @@ impl ReplayGuard {
                 .map(|elapsed| elapsed.as_nanos())
                 .unwrap_or(0)
         ));
-        std::fs::write(&path, format!("{}\n", std::process::id())).map_err(|err| err.to_string())?;
+        std::fs::write(&path, format!("{}\n", std::process::id()))
+            .map_err(|err| err.to_string())?;
         Ok(Self { path })
     }
 }
@@ -548,7 +559,11 @@ mod tests {
                     continue;
                 }
                 let step = progress_server.load(std::sync::atomic::Ordering::SeqCst);
-                let payload = if step == 0 { first.clone() } else { second.clone() };
+                let payload = if step == 0 {
+                    first.clone()
+                } else {
+                    second.clone()
+                };
                 if socket.send(Message::Text(payload.into())).is_err() {
                     continue;
                 }
@@ -595,9 +610,9 @@ mod tests {
         for _ in 0..250 {
             status = fs::read_to_string(v2_dir(&dir).join("status.json")).unwrap_or_default();
             let parsed: Option<crate::status::RecorderStatus> = serde_json::from_str(&status).ok();
-            if parsed.is_some_and(|s| {
-                s.phase == crate::status::Phase::Reconnecting && s.reconnects >= 2
-            }) {
+            if parsed
+                .is_some_and(|s| s.phase == crate::status::Phase::Reconnecting && s.reconnects >= 2)
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -636,10 +651,15 @@ mod tests {
         // Each drop after a book is its own outage: two gap markers with distinct ids,
         // each after the book of its connection. The second outage is the last durable
         // event (before the gap-id fix it was rejected as a duplicate of the first).
-        let gaps: Vec<_> = events.iter().filter(|event| event.event_type == "gap").collect();
+        let gaps: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_type == "gap")
+            .collect();
         assert_eq!(gaps.len(), 2, "one gap per outage: {events:?}");
         assert_ne!(gaps[0].event_id, gaps[1].event_id);
-        assert!(gaps[0].ingest_seq > books[0].ingest_seq && gaps[0].ingest_seq < books[1].ingest_seq);
+        assert!(
+            gaps[0].ingest_seq > books[0].ingest_seq && gaps[0].ingest_seq < books[1].ingest_seq
+        );
         assert!(gaps[1].ingest_seq > books[1].ingest_seq);
         assert!(
             stopped.contains(&format!("\"last_event_id\":\"{}\"", gaps[1].event_id)),
@@ -681,8 +701,12 @@ mod tests {
             if gate.recv().is_err() {
                 return;
             }
-            let Ok((stream, _)) = listener.accept() else { return };
-            let Ok(mut socket) = accept(stream) else { return };
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let Ok(mut socket) = accept(stream) else {
+                return;
+            };
             let _ = socket.read();
             for frame in frames {
                 if socket.send(Message::Text(frame.into())).is_err() {
@@ -706,7 +730,10 @@ mod tests {
         crate::status::read(&v2_dir(dir).join("status.json")).ok()
     }
 
-    fn wait_for(dir: &Path, what: impl Fn(&crate::status::RecorderStatus) -> bool) -> crate::status::RecorderStatus {
+    fn wait_for(
+        dir: &Path,
+        what: impl Fn(&crate::status::RecorderStatus) -> bool,
+    ) -> crate::status::RecorderStatus {
         for _ in 0..500 {
             if let Some(status) = read_status(dir) {
                 if what(&status) {
@@ -715,7 +742,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        panic!("status never reached the expected state: {:?}", read_status(dir));
+        panic!(
+            "status never reached the expected state: {:?}",
+            read_status(dir)
+        );
     }
 
     #[test]
@@ -746,7 +776,11 @@ mod tests {
             )
         });
         let first = wait_for(&dir, |s| s.pid == std::process::id());
-        assert_ne!(first.phase, Phase::Running, "a new process must not inherit running");
+        assert_ne!(
+            first.phase,
+            Phase::Running,
+            "a new process must not inherit running"
+        );
         // Only now can the socket deliver anything.
         open.send(()).unwrap();
         let running = wait_for(&dir, |s| s.phase == Phase::Running);
@@ -768,16 +802,25 @@ mod tests {
         let result = handle.join().unwrap();
         let took = asked.elapsed();
         assert!(result.is_ok(), "{result:?}");
-        assert!(took < Duration::from_secs(5), "stop took {took:?} on a quiet socket");
+        assert!(
+            took < Duration::from_secs(5),
+            "stop took {took:?} on a quiet socket"
+        );
         let done = read_status(&dir).unwrap();
         assert_eq!(done.phase, Phase::Stopped, "{done:?}");
         assert!(done.stop_requested_ms.is_some() && done.stopped_ms.is_some());
         assert!(done.shutdown_flush_ms.is_some());
         assert!(done.last_durable_seq >= 1, "{done:?}");
-        assert_eq!(assess(Some(&done), now_ms(), Some(false), None).state, RecordingState::Stopped);
+        assert_eq!(
+            assess(Some(&done), now_ms(), Some(false), None).state,
+            RecordingState::Stopped
+        );
         let events = crate::catalog::load_events(&v2_dir(&dir)).unwrap();
         let kinds: Vec<_> = events.iter().map(|e| e.event_type.as_str()).collect();
-        assert!(kinds.contains(&"book") && kinds.contains(&"price_change"), "{kinds:?}");
+        assert!(
+            kinds.contains(&"book") && kinds.contains(&"price_change"),
+            "{kinds:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -794,7 +837,8 @@ mod tests {
             config.manual_clock = true;
             let mut store = Store::open(config).unwrap();
             store.set_now_us(1_700_000_000_000_000);
-            let mut event = CaptureEvent::skeleton("test", "gap", r#"{"id":"x"}"#, 1_700_000_000_000_000);
+            let mut event =
+                CaptureEvent::skeleton("test", "gap", r#"{"id":"x"}"#, 1_700_000_000_000_000);
             event.event_id = "x".into();
             store.push(event).unwrap();
             store.shutdown().unwrap();
@@ -809,7 +853,12 @@ mod tests {
         let middle = bytes.len() / 2;
         bytes[middle] ^= 0xff;
         fs::write(&part, bytes).unwrap();
-        let result = run_socket(&dir, "ws://127.0.0.1:1", &["t".into()], Arc::new(AtomicBool::new(false)));
+        let result = run_socket(
+            &dir,
+            "ws://127.0.0.1:1",
+            &["t".into()],
+            Arc::new(AtomicBool::new(false)),
+        );
         assert!(result.is_err(), "a corrupt seal was accepted");
         let status = read_status(&dir).unwrap();
         assert_eq!(status.phase, Phase::Failed, "{status:?}");
@@ -899,7 +948,8 @@ mod tests {
         {
             let mut store = Store::open(config).unwrap();
             store.set_now_us(1_700_000_000_000_000);
-            let mut event = CaptureEvent::skeleton("test", "gap", r#"{"id":"life"}"#, 1_700_000_000_000_000);
+            let mut event =
+                CaptureEvent::skeleton("test", "gap", r#"{"id":"life"}"#, 1_700_000_000_000_000);
             event.event_id = "life".into();
             event.token_id = None;
             assert!(store.push(event).unwrap().durable);

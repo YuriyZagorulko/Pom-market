@@ -17,7 +17,10 @@ struct Lcg(u64);
 
 impl Lcg {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.0 >> 33
     }
     /// Uniform integer in `[0, n)`.
@@ -46,15 +49,31 @@ fn book_for(m: &Market, yes: bool, rng: &mut Lcg) -> Book {
     let px = |t: i64| Decimal::from(t) * m.tick;
     Book {
         bids: vec![
-            Level { price: px(bid), size: Decimal::from(200 + rng.below(800)) },
-            Level { price: px((bid - 1).max(1)), size: Decimal::from(500) },
+            Level {
+                price: px(bid),
+                size: Decimal::from(200 + rng.below(800)),
+            },
+            Level {
+                price: px((bid - 1).max(1)),
+                size: Decimal::from(500),
+            },
         ],
-        asks: vec![Level { price: px(ask), size: Decimal::from(200 + rng.below(800)) }],
+        asks: vec![Level {
+            price: px(ask),
+            size: Decimal::from(200 + rng.below(800)),
+        }],
         tick_size: m.tick,
     }
 }
 
-fn prints_for(m: &Market, yes_book: &Book, no_book: &Book, now: i64, seq: &mut u64, rng: &mut Lcg) -> Vec<Print> {
+fn prints_for(
+    m: &Market,
+    yes_book: &Book,
+    no_book: &Book,
+    now: i64,
+    seq: &mut u64,
+    rng: &mut Lcg,
+) -> Vec<Print> {
     let mut out = vec![];
     for (leg, book) in [(Leg::Yes, yes_book), (Leg::No, no_book)] {
         if rng.below(3) != 0 {
@@ -75,14 +94,21 @@ fn prints_for(m: &Market, yes_book: &Book, no_book: &Book, now: i64, seq: &mut u
             price,
             size: Decimal::from(20 + rng.below(400)),
             ts: now - 1,
-            aggressor: if sell { Aggressor::Sell } else { Aggressor::Buy },
+            aggressor: if sell {
+                Aggressor::Sell
+            } else {
+                Aggressor::Buy
+            },
         });
     }
     out
 }
 
 fn groups_final(markets: &[Market]) -> BTreeMap<String, String> {
-    markets.iter().map(|m| (m.id.to_string(), m.group.to_string())).collect()
+    markets
+        .iter()
+        .map(|m| (m.id.to_string(), m.group.to_string()))
+        .collect()
 }
 
 #[test]
@@ -90,12 +116,48 @@ fn groups_final(markets: &[Market]) -> BTreeMap<String, String> {
 fn corrections_validation_run() {
     let mut rng = Lcg(20_261_210);
     let mut markets = vec![
-        Market { id: "m1-netanyahu-a", group: "netanyahu", tick: dec("0.01"), fair: 22, pair_skew: 1 },
-        Market { id: "m2-netanyahu-b", group: "netanyahu", tick: dec("0.01"), fair: 30, pair_skew: 1 },
-        Market { id: "m3-ceasefire", group: "ceasefire", tick: dec("0.01"), fair: 45, pair_skew: -2 },
-        Market { id: "m4-fine-a", group: "fine", tick: dec("0.001"), fair: 452, pair_skew: -30 },
-        Market { id: "m5-fine-b", group: "fine2", tick: dec("0.001"), fair: 610, pair_skew: 12 },
-        Market { id: "m6-wide", group: "wide", tick: dec("0.01"), fair: 70, pair_skew: 4 },
+        Market {
+            id: "m1-netanyahu-a",
+            group: "netanyahu",
+            tick: dec("0.01"),
+            fair: 22,
+            pair_skew: 1,
+        },
+        Market {
+            id: "m2-netanyahu-b",
+            group: "netanyahu",
+            tick: dec("0.01"),
+            fair: 30,
+            pair_skew: 1,
+        },
+        Market {
+            id: "m3-ceasefire",
+            group: "ceasefire",
+            tick: dec("0.01"),
+            fair: 45,
+            pair_skew: -2,
+        },
+        Market {
+            id: "m4-fine-a",
+            group: "fine",
+            tick: dec("0.001"),
+            fair: 452,
+            pair_skew: -30,
+        },
+        Market {
+            id: "m5-fine-b",
+            group: "fine2",
+            tick: dec("0.001"),
+            fair: 610,
+            pair_skew: 12,
+        },
+        Market {
+            id: "m6-wide",
+            group: "wide",
+            tick: dec("0.01"),
+            fair: 70,
+            pair_skew: 4,
+        },
     ];
     // `GDSM_VALIDATION_CONFIGS`: optional JSON file `[{"name", "config"}]` with the existing
     // strategies' configs (run as Hybrid / Conservative, as they are configured). Without it,
@@ -173,8 +235,10 @@ fn corrections_validation_run() {
                 }
             })
             .collect();
-        let groups: BTreeMap<String, String> =
-            markets.iter().map(|m| (m.id.to_string(), m.group.to_string())).collect();
+        let groups: BTreeMap<String, String> = markets
+            .iter()
+            .map(|m| (m.id.to_string(), m.group.to_string()))
+            .collect();
         for i in 0..strategies.len() {
             // What the store loads: every *other* strategy's committed state.
             let mut shared = exposure::SharedExposure::default();
@@ -187,10 +251,20 @@ fn corrections_validation_run() {
             state.shared_exposure = shared;
             let report = step(
                 state,
-                StepInput { now, mode: *mode, sim: SimMode::Conservative, config: cfg, snaps: &snaps },
+                StepInput {
+                    now,
+                    mode: *mode,
+                    sim: SimMode::Conservative,
+                    config: cfg,
+                    snaps: &snaps,
+                },
             );
             placed_total += report.placed.len() as u64;
-            for a in report.audits.iter().filter(|a| a.action.starts_with("REJECT")) {
+            for a in report
+                .audits
+                .iter()
+                .filter(|a| a.action.starts_with("REJECT"))
+            {
                 *rejects[i].entry(a.action.clone()).or_default() += 1;
             }
             shared_rejects += report
@@ -213,9 +287,16 @@ fn corrections_validation_run() {
                 }
             }
             for o in state.orders.iter().filter(|o| o.live()) {
-                let tick = snaps.iter().find(|s| s.condition_id == o.condition_id).map(|s| {
-                    if o.leg == Leg::Yes { s.yes.tick_size } else { s.no.tick_size }
-                });
+                let tick = snaps
+                    .iter()
+                    .find(|s| s.condition_id == o.condition_id)
+                    .map(|s| {
+                        if o.leg == Leg::Yes {
+                            s.yes.tick_size
+                        } else {
+                            s.no.tick_size
+                        }
+                    });
                 if let Some(t) = tick {
                     if (o.limit / t).fract() != zero() {
                         violations.push(format!("{name}: off-grid limit {} on tick {t}", o.limit));
@@ -226,7 +307,8 @@ fn corrections_validation_run() {
                 if let Some(pc) = m.pair_cost() {
                     // Paired cost may only exceed the ceiling through an exit, never by a buy.
                     if pc > cfg.max_pair_cost + dec("0.0000001") && m.paired() > dec("0.0000001") {
-                        violations.push(format!("{name}: held pair cost {pc} on {}", m.condition_id));
+                        violations
+                            .push(format!("{name}: held pair cost {pc} on {}", m.condition_id));
                     }
                 }
             }
@@ -236,8 +318,10 @@ fn corrections_validation_run() {
         for s in &strategies {
             owner.merge(&exposure::own_exposure(&s.3, &groups));
         }
-        max_owner_event = max_owner_event.max(owner.by_event.values().copied().max().unwrap_or_default());
-        max_owner_outcome = max_owner_outcome.max(owner.by_outcome.values().copied().max().unwrap_or_default());
+        max_owner_event =
+            max_owner_event.max(owner.by_event.values().copied().max().unwrap_or_default());
+        max_owner_outcome =
+            max_owner_outcome.max(owner.by_outcome.values().copied().max().unwrap_or_default());
     }
 
     let end = start + steps * 10;
@@ -285,9 +369,18 @@ fn corrections_validation_run() {
         "final_owner_event_share": final_owner.by_event.iter().map(|(k, v)| (k.clone(), if owner_total > zero() { (*v / owner_total).round_dp(4) } else { zero() })).collect::<BTreeMap<_, _>>(),
         "strategies": per_strategy,
     });
-    println!("VALIDATION_SUMMARY {}", serde_json::to_string_pretty(&summary).unwrap());
+    println!(
+        "VALIDATION_SUMMARY {}",
+        serde_json::to_string_pretty(&summary).unwrap()
+    );
     assert!(violations.is_empty(), "{violations:?}");
     // Owner-wide caps hold up to one clip of slack (a fill can land after the check).
-    assert!(max_owner_event <= dec("3000") + dec("80"), "event exposure {max_owner_event}");
-    assert!(max_owner_outcome <= dec("2000") + dec("80"), "outcome exposure {max_owner_outcome}");
+    assert!(
+        max_owner_event <= dec("3000") + dec("80"),
+        "event exposure {max_owner_event}"
+    );
+    assert!(
+        max_owner_outcome <= dec("2000") + dec("80"),
+        "outcome exposure {max_owner_outcome}"
+    );
 }

@@ -246,7 +246,11 @@ mod tests {
         let cfg = RetentionConfig::from_values(Some(" 14 "), Some("500"), Some("59"));
         assert_eq!(cfg.retention_days, 14);
         assert_eq!(cfg.batch_rows, 500);
-        assert_eq!(cfg.interval, Duration::from_secs(600), "below 60 s is refused");
+        assert_eq!(
+            cfg.interval,
+            Duration::from_secs(600),
+            "below 60 s is refused"
+        );
         assert_eq!(
             RetentionConfig::from_values(None, Some("10001"), None).batch_rows,
             DEFAULT_BATCH_ROWS

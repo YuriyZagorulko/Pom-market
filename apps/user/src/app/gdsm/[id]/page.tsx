@@ -168,7 +168,9 @@ function Detail() {
   const searchParams = useSearchParams();
   const archivedView = searchParams.get("archived") === "1";
   const id = params.id;
-  const detailPath = archivedView ? `/api/v1/gdsm/archived/${id}` : `/api/v1/gdsm/${id}`;
+  const detailPath = archivedView
+    ? `/api/v1/gdsm/archived/${id}`
+    : `/api/v1/gdsm/${id}?live=true`;
   const { data, error, reload } = useResource<Detail>(detailPath, { refreshMs: archivedView ? 0 : 8000 });
   const selectionMode = parseSelectionMode(data?.strategy.config);
   const { data: selectionStatus, reload: reloadSelection } = useResource<SelectionStatus>(
@@ -585,15 +587,15 @@ function Detail() {
         <div className="card"><b>Capital utilization</b><div>{String(data.diagnostics?.performance?.capital_utilization ?? "—")}</div></div>
       </div>
       <div className="grid">
-        <div className="card"><b>Fills</b><div>{(engine.fills ?? []).length}</div></div>
-        <div className="card"><b>Confirmed</b><div>{(engine.fills ?? []).filter((f) => f.quality === "confirmed_through").length}</div></div>
-        <div className="card"><b>Estimated</b><div>{(engine.fills ?? []).filter((f) => f.quality !== "confirmed_through").length}</div></div>
+        <div className="card"><b>Recent fills</b><div>{(engine.fills ?? []).length}</div></div>
+        <div className="card"><b>Recent confirmed</b><div>{(engine.fills ?? []).filter((f) => f.quality === "confirmed_through").length}</div></div>
+        <div className="card"><b>Recent estimated</b><div>{(engine.fills ?? []).filter((f) => f.quality !== "confirmed_through").length}</div></div>
         <div className="card"><b>One-sided markets</b><div>{unpaired.length}</div></div>
-        <div className="card"><b>Merges</b><div>{(engine.merges ?? []).length}</div></div>
+        <div className="card"><b>Recent merges</b><div>{(engine.merges ?? []).length}</div></div>
         <div className="card"><b>Open orders</b><div>{(engine.orders ?? []).filter((o) => o.status === "open" || o.status === "partial" || o.status === "cancel_pending").length}</div></div>
       </div>
 
-      <h2>Merges</h2>
+      <h2>Recent merges</h2>
       <div className="gdsm-stack">
         {(engine.merges ?? []).slice(-20).reverse().map((m) => (
           <div key={m.id}>{m.shares} shares · collateral {m.collateral} · pnl {m.pnl}</div>

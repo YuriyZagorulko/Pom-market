@@ -2,7 +2,7 @@
 
 use pommarket::gdsm::fixtures::rich_snap;
 use pommarket::gdsm::{
-    event_group_exposure, evaluate_residual, mark_inventory, paper_10k, performance_snapshot,
+    evaluate_residual, event_group_exposure, mark_inventory, paper_10k, performance_snapshot,
     remaining_second_leg_shares, step, EngineState, Inventory, InventoryPhase, Leg, QuoteMode,
     ResidualAction, ResidualPolicy, SimMode, StepInput,
 };
@@ -80,7 +80,10 @@ fn timeout_wait_policy_is_not_liquidation() {
         state.markets["c1"].phase,
         InventoryPhase::SecondLegCompletion
     );
-    assert!(state.orders.iter().all(|o| o.side != pommarket::gdsm::OrderSide::Sell));
+    assert!(state
+        .orders
+        .iter()
+        .all(|o| o.side != pommarket::gdsm::OrderSide::Sell));
 }
 
 #[test]
@@ -105,7 +108,10 @@ fn timeout_manual_review_holds() {
         },
     );
     assert_eq!(state.markets["c1"].phase, InventoryPhase::ManualResidual);
-    assert!(state.orders.iter().all(|o| o.side != pommarket::gdsm::OrderSide::Sell));
+    assert!(state
+        .orders
+        .iter()
+        .all(|o| o.side != pommarket::gdsm::OrderSide::Sell));
 }
 
 #[test]
@@ -149,8 +155,18 @@ fn controlled_unwind_places_sell_within_budget() {
         .iter()
         .filter(|o| o.side == pommarket::gdsm::OrderSide::Sell)
         .collect();
-    assert!(!sells.is_empty(), "expected unwind sell, orders={:?}", state.orders.iter().map(|o| format!("{:?} {:?}", o.side, o.status)).collect::<Vec<_>>());
-    assert!(sells.iter().all(|o| o.original_shares <= dec("10") + dec("0.0001")));
+    assert!(
+        !sells.is_empty(),
+        "expected unwind sell, orders={:?}",
+        state
+            .orders
+            .iter()
+            .map(|o| format!("{:?} {:?}", o.side, o.status))
+            .collect::<Vec<_>>()
+    );
+    assert!(sells
+        .iter()
+        .all(|o| o.original_shares <= dec("10") + dec("0.0001")));
 }
 
 #[test]

@@ -50,24 +50,22 @@ async fn main() -> anyhow::Result<()> {
     {
         let shutdown_tx = shutdown_tx.clone();
         tokio::spawn(async move {
-            let mut terminate = match tokio::signal::unix::signal(
-                tokio::signal::unix::SignalKind::terminate(),
-            ) {
-                Ok(signal) => signal,
-                Err(err) => {
-                    tracing::warn!(error = %err, "SIGTERM handler was not installed");
-                    return;
-                }
-            };
-            let mut interrupt = match tokio::signal::unix::signal(
-                tokio::signal::unix::SignalKind::interrupt(),
-            ) {
-                Ok(signal) => signal,
-                Err(err) => {
-                    tracing::warn!(error = %err, "SIGINT handler was not installed");
-                    return;
-                }
-            };
+            let mut terminate =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(signal) => signal,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "SIGTERM handler was not installed");
+                        return;
+                    }
+                };
+            let mut interrupt =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
+                    Ok(signal) => signal,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "SIGINT handler was not installed");
+                        return;
+                    }
+                };
             tokio::select! {
                 _ = terminate.recv() => {}
                 _ = interrupt.recv() => {}
@@ -144,7 +142,12 @@ async fn main() -> anyhow::Result<()> {
             match pommarket::gdsm::control::startup_reconcile_all(&pool).await {
                 Ok(detail) => {
                     tracing::info!(summary = %detail, "startup reconciliation finished");
-                    pommarket::worker_lease::record_startup_reconciliation(&pool, lease_identity, detail).await;
+                    pommarket::worker_lease::record_startup_reconciliation(
+                        &pool,
+                        lease_identity,
+                        detail,
+                    )
+                    .await;
                     break;
                 }
                 Err(err) => {
@@ -268,6 +271,17 @@ async fn main() -> anyhow::Result<()> {
             sleep(Duration::from_secs(2)).await;
         }
     });
+    let event_execution = pommarket::gdsm::EventExecutionSettings::from_env();
+    let event_execution_enabled = event_execution.is_some();
+    let event_loop = event_execution.map(|settings| {
+        tokio::spawn(pommarket::gdsm::run_event_execution(
+            pommarket::db_resilience::LivePool::resilient(db.clone()),
+            client.clone(),
+            cfg.data_api_host.clone(),
+            settings,
+            shutdown_rx.clone(),
+        ))
+    });
     let mut paper_stop = shutdown_rx.clone();
     let paper_loop = tokio::spawn(async move {
         let mut last_log = Instant::now() - Duration::from_secs(60);
@@ -284,7 +298,11 @@ async fn main() -> anyhow::Result<()> {
             }
             let pool = gdsm_db.pool().await;
             let started = Instant::now();
-            let result = pommarket::gdsm::tick_running(&pool, &gdsm_client, &gdsm_data_api).await;
+            let result = if event_execution_enabled {
+                Ok(())
+            } else {
+                pommarket::gdsm::tick_running(&pool, &gdsm_client, &gdsm_data_api).await
+            };
             if let Err(err) =
                 pommarket::gdsm::liquidation_ops::process_operations(&pool, &gdsm_client).await
             {
@@ -551,14 +569,27 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let _ = paper_loop.await;
+    if let Some(event_loop) = event_loop {
+        let _ = event_loop.await;
+    }
     let _ = selection_loop.await;
     // Graceful stop: every loop has finished its tick, so release the lease and let the
     // next instance take over immediately.
     {
         let pool = db.pool().await;
-        match pommarket::worker_lease::release(&pool, lease_identity, pommarket::worker_lease::TRADING_LEASE).await {
-            Ok(_) => tracing::info!(instance = %lease_identity.instance_id, "worker trading lease released"),
-            Err(err) => tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "worker lease release failed; it expires on its own"),
+        match pommarket::worker_lease::release(
+            &pool,
+            lease_identity,
+            pommarket::worker_lease::TRADING_LEASE,
+        )
+        .await
+        {
+            Ok(_) => {
+                tracing::info!(instance = %lease_identity.instance_id, "worker trading lease released")
+            }
+            Err(err) => {
+                tracing::warn!(error = %pommarket::security::redact(&err.to_string()), "worker lease release failed; it expires on its own")
+            }
         }
     }
     tracing::info!(

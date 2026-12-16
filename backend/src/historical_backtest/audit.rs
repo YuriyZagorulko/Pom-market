@@ -67,6 +67,7 @@ fn ev(ts_ms: i64, ordinal: i64, sha: &str, row: u32, token: &str, kind: ReplayKi
     ReplayEvent {
         ts_ms,
         ordinal,
+        event_id: format!("{sha}:{row}"),
         segment_sha: sha.into(),
         row_index: row,
         condition_id: "cond".into(),
@@ -293,7 +294,12 @@ fn manual_fill_merge_and_residual_match_the_hand_calculation() {
     // Hold-first (`paper_10k`): the 20 residual YES are held, the missing NO is still
     // sought with a resting bid, and YES is not bid again (no add to the held leg). The
     // legacy policy kept quoting both legs here (two live orders).
-    let live: Vec<_> = output.state.orders.iter().filter(|order| order.live()).collect();
+    let live: Vec<_> = output
+        .state
+        .orders
+        .iter()
+        .filter(|order| order.live())
+        .collect();
     assert!(
         live.iter().any(|o| o.leg == crate::gdsm::Leg::No),
         "second leg must still be sought: {live:?}"
@@ -355,8 +361,14 @@ fn equal_timestamps_keep_every_row_and_the_later_ordinal_wins_the_book() {
     assert_eq!(fill.shares, dec("100"));
     // The 0.30 bid fills at its limit; the 0.29 print is kept beside it (2026-12-10).
     assert_eq!(fill.price, dec("0.30"));
-    assert!(later.state.fills.iter().all(|fill| fill.print_price == Some(dec("0.29"))
-        || fill.print_price == Some(dec("0.49"))));
+    assert!(
+        later
+            .state
+            .fills
+            .iter()
+            .all(|fill| fill.print_price == Some(dec("0.29"))
+                || fill.print_price == Some(dec("0.49")))
+    );
 }
 
 #[test]
@@ -999,14 +1011,40 @@ fn preflight_refuses_the_retired_v1_catalog_for_every_window() {
     let mut gappy = catalog.clone();
     gappy.markets.get_mut("cond").unwrap().gaps = 2;
     for (cat, coverage) in [
-        (&catalog, Coverage { from_ms: Some(BASE_MS), to_ms: Some(BASE_MS + 4_000) }),
-        (&catalog, Coverage { from_ms: Some(BASE_MS - 1), to_ms: None }),
-        (&catalog, Coverage { from_ms: None, to_ms: Some(BASE_MS + 5_000) }),
+        (
+            &catalog,
+            Coverage {
+                from_ms: Some(BASE_MS),
+                to_ms: Some(BASE_MS + 4_000),
+            },
+        ),
+        (
+            &catalog,
+            Coverage {
+                from_ms: Some(BASE_MS - 1),
+                to_ms: None,
+            },
+        ),
+        (
+            &catalog,
+            Coverage {
+                from_ms: None,
+                to_ms: Some(BASE_MS + 5_000),
+            },
+        ),
         (&gappy, Coverage::default()),
     ] {
-        let gate = preflight(cat, &markets, &["polymarket_clob/l2_capture".into()], &coverage);
+        let gate = preflight(
+            cat,
+            &markets,
+            &["polymarket_clob/l2_capture".into()],
+            &coverage,
+        );
         assert!(!gate.ready);
-        assert_eq!(gate.reasons, vec![crate::historical_backtest::V1_RETIRED.to_string()]);
+        assert_eq!(
+            gate.reasons,
+            vec![crate::historical_backtest::V1_RETIRED.to_string()]
+        );
     }
 }
 

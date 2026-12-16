@@ -32,7 +32,9 @@ async fn db() -> Db {
     let urls = local_pommarket_test_urls();
     assert!(urls.migration.contains("/pommarket_test"));
     assert!(!urls.migration.contains("pommarket_freshness"));
-    migrate(&urls.migration).await.expect("migrate pommarket_test");
+    migrate(&urls.migration)
+        .await
+        .expect("migrate pommarket_test");
     let migration = connect(&urls.migration).await.unwrap();
     ensure_local_test_login_roles(&migration).await;
     let app = connect(&urls.app).await.unwrap();
@@ -162,7 +164,11 @@ fn bid(id: &str, condition: &str, role: OrderLegRole, reserved: i64) -> RestingO
     }
 }
 
-async fn exposure_seen_by(pool: &PgPool, owner: Uuid, id: Uuid) -> pommarket::gdsm::exposure::SharedExposure {
+async fn exposure_seen_by(
+    pool: &PgPool,
+    owner: Uuid,
+    id: Uuid,
+) -> pommarket::gdsm::exposure::SharedExposure {
     let mut tx = pool.begin().await.unwrap();
     let seen = load_shared_exposure(&mut tx, owner, id).await.unwrap();
     tx.commit().await.unwrap();
@@ -232,18 +238,31 @@ async fn four_running_strategies_aggregate_and_others_are_excluded() {
     let foreign = strategy(&db, other_owner, "foreign", cfg.clone(), &[&x], true).await;
 
     edit_state(&db, b, |p| {
-        p.engine.markets.insert(x.condition_id.clone(), unpaired(&x.condition_id, Leg::Yes, 100, 50));
+        p.engine.markets.insert(
+            x.condition_id.clone(),
+            unpaired(&x.condition_id, Leg::Yes, 100, 50),
+        );
     })
     .await;
     edit_state(&db, c, |p| {
-        p.engine.markets.insert(y.condition_id.clone(), unpaired(&y.condition_id, Leg::No, 200, 80));
+        p.engine.markets.insert(
+            y.condition_id.clone(),
+            unpaired(&y.condition_id, Leg::No, 200, 80),
+        );
     })
     .await;
     edit_state(&db, d, |p| {
         // A live first-leg bid on a market without inventory (group from the universe),
         // a hedged pair and a second-leg bid: only the first-leg bid counts.
-        p.engine.orders.push(bid("d-first", &x.condition_id, OrderLegRole::FirstLeg, 30));
-        p.engine.orders.push(bid("d-second", "cond-shared-z", OrderLegRole::SecondLeg, 20));
+        p.engine
+            .orders
+            .push(bid("d-first", &x.condition_id, OrderLegRole::FirstLeg, 30));
+        p.engine.orders.push(bid(
+            "d-second",
+            "cond-shared-z",
+            OrderLegRole::SecondLeg,
+            20,
+        ));
         let mut paired = unpaired("cond-shared-z", Leg::Yes, 50, 20);
         paired.no_shares = Decimal::from(50);
         paired.no_cost = Decimal::from(25);
@@ -255,7 +274,10 @@ async fn four_running_strategies_aggregate_and_others_are_excluded() {
     .await;
     for excluded in [stopped, deleted, foreign] {
         edit_state(&db, excluded, |p| {
-            p.engine.markets.insert(x.condition_id.clone(), unpaired(&x.condition_id, Leg::Yes, 1000, 999));
+            p.engine.markets.insert(
+                x.condition_id.clone(),
+                unpaired(&x.condition_id, Leg::Yes, 1000, 999),
+            );
         })
         .await;
     }
@@ -277,7 +299,11 @@ async fn four_running_strategies_aggregate_and_others_are_excluded() {
     let report = apply_snaps(&db.app, Some(me.0), "user", a_tight, &[x.clone()], now)
         .await
         .unwrap();
-    assert!(shared_rejects(&report) > 0, "{:?}", report.audits.iter().map(|a| &a.action).collect::<Vec<_>>());
+    assert!(
+        shared_rejects(&report) > 0,
+        "{:?}",
+        report.audits.iter().map(|a| &a.action).collect::<Vec<_>>()
+    );
     assert_eq!(first_leg_reserved(&load(&db, a_tight).await), Decimal::ZERO);
 
     // The same market under the default caps ($3,000 event / $2,000 outcome) is entered.
@@ -286,7 +312,11 @@ async fn four_running_strategies_aggregate_and_others_are_excluded() {
         .unwrap();
     assert_eq!(shared_rejects(&report), 0);
     let loose_reserved = first_leg_reserved(&load(&db, a_loose).await);
-    assert!(loose_reserved > Decimal::ZERO, "control strategy placed nothing: {:?}", report.notes);
+    assert!(
+        loose_reserved > Decimal::ZERO,
+        "control strategy placed nothing: {:?}",
+        report.notes
+    );
 
     // A committed step is visible to the next reader.
     let after = exposure_seen_by(&db.migration, me.0, a_tight).await;
@@ -342,7 +372,10 @@ async fn the_owner_lock_serialises_readers_and_is_released_on_rollback() {
     let owner_id = me.0;
     let waiter = tokio::spawn(async move { exposure_seen_by(&pool, owner_id, b).await });
     tokio::time::sleep(Duration::from_millis(700)).await;
-    assert!(!waiter.is_finished(), "second reader did not wait for the owner lock");
+    assert!(
+        !waiter.is_finished(),
+        "second reader did not wait for the owner lock"
+    );
     holder.commit().await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), waiter)
         .await
@@ -353,27 +386,33 @@ async fn the_owner_lock_serialises_readers_and_is_released_on_rollback() {
     let mut holder = db.migration.begin().await.unwrap();
     load_shared_exposure(&mut holder, me.0, a).await.unwrap();
     holder.rollback().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), exposure_seen_by(&db.migration, me.0, b))
-        .await
-        .expect("lock released by rollback");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        exposure_seen_by(&db.migration, me.0, b),
+    )
+    .await
+    .expect("lock released by rollback");
 
     // A different owner is never blocked by this owner's lock.
     let them = owner(&db, "lock-other").await;
     let c = strategy(&db, them, "c", pommarket::gdsm::paper_10k(), &[&x], true).await;
     let mut holder = db.migration.begin().await.unwrap();
     load_shared_exposure(&mut holder, me.0, a).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), exposure_seen_by(&db.migration, them.0, c))
-        .await
-        .expect("another owner is independent");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        exposure_seen_by(&db.migration, them.0, c),
+    )
+    .await
+    .expect("another owner is independent");
     holder.rollback().await.unwrap();
 
     // Uncommitted sibling state is never counted.
     let mut writer = db.migration.begin().await.unwrap();
     let mut persisted = load(&db, b).await;
-    persisted
-        .engine
-        .markets
-        .insert(x.condition_id.clone(), unpaired(&x.condition_id, Leg::Yes, 1000, 500));
+    persisted.engine.markets.insert(
+        x.condition_id.clone(),
+        unpaired(&x.condition_id, Leg::Yes, 1000, 500),
+    );
     sqlx::query("UPDATE gdsm_strategies SET engine_state = $2 WHERE id = $1")
         .bind(b)
         .bind(serde_json::to_value(&persisted).unwrap())
@@ -381,7 +420,11 @@ async fn the_owner_lock_serialises_readers_and_is_released_on_rollback() {
         .await
         .unwrap();
     let seen = exposure_seen_by(&db.migration, me.0, a).await;
-    assert_eq!(seen.event(GROUP), Decimal::ZERO, "read uncommitted sibling state: {seen:?}");
+    assert_eq!(
+        seen.event(GROUP),
+        Decimal::ZERO,
+        "read uncommitted sibling state: {seen:?}"
+    );
     writer.rollback().await.unwrap();
 
     for user in [me.0, them.0] {
@@ -397,10 +440,25 @@ async fn concurrent_steps_of_one_owner_never_exceed_the_shared_cap() {
 
     // What one step enters on this market when nothing else is held.
     let probe_owner = owner(&db, "race-probe").await;
-    let probe = strategy(&db, probe_owner, "probe", pommarket::gdsm::paper_10k(), &[&x], true).await;
-    apply_snaps(&db.app, Some(probe_owner.0), "user", probe, &[x.clone()], now)
-        .await
-        .unwrap();
+    let probe = strategy(
+        &db,
+        probe_owner,
+        "probe",
+        pommarket::gdsm::paper_10k(),
+        &[&x],
+        true,
+    )
+    .await;
+    apply_snaps(
+        &db.app,
+        Some(probe_owner.0),
+        "user",
+        probe,
+        &[x.clone()],
+        now,
+    )
+    .await
+    .unwrap();
     let one_step = first_leg_reserved(&load(&db, probe).await);
     assert!(one_step > Decimal::ZERO, "probe placed nothing");
 
@@ -414,14 +472,32 @@ async fn concurrent_steps_of_one_owner_never_exceed_the_shared_cap() {
         let p = strategy(&db, me, "p", cfg.clone(), &[&x], true).await;
         let q = strategy(&db, me, "q", cfg, &[&x], true).await;
         let (left, right) = tokio::join!(
-            apply_snaps(&db.app, Some(me.0), "user", p, std::slice::from_ref(&x), now),
-            apply_snaps(&db.app, Some(me.0), "user", q, std::slice::from_ref(&x), now),
+            apply_snaps(
+                &db.app,
+                Some(me.0),
+                "user",
+                p,
+                std::slice::from_ref(&x),
+                now
+            ),
+            apply_snaps(
+                &db.app,
+                Some(me.0),
+                "user",
+                q,
+                std::slice::from_ref(&x),
+                now
+            ),
         );
         left.unwrap();
         right.unwrap();
-        let total = first_leg_reserved(&load(&db, p).await) + first_leg_reserved(&load(&db, q).await);
+        let total =
+            first_leg_reserved(&load(&db, p).await) + first_leg_reserved(&load(&db, q).await);
         assert!(total > Decimal::ZERO, "round {round}: nobody entered");
-        assert!(total <= cap, "round {round}: owner exposure {total} above cap {cap}");
+        assert!(
+            total <= cap,
+            "round {round}: owner exposure {total} above cap {cap}"
+        );
         drop_owner(&db, me.0).await;
     }
     drop_owner(&db, probe_owner.0).await;
@@ -440,7 +516,9 @@ async fn a_failed_step_changes_nothing() {
             .fetch_one(&db.migration)
             .await
             .unwrap();
-    let err = apply_snaps(&db.app, Some(me.0), "user", a, &[x], now).await.unwrap_err();
+    let err = apply_snaps(&db.app, Some(me.0), "user", a, &[x], now)
+        .await
+        .unwrap_err();
     assert!(err.contains("not running"), "{err}");
     let after: serde_json::Value =
         sqlx::query_scalar("SELECT engine_state FROM gdsm_strategies WHERE id = $1")
@@ -512,12 +590,15 @@ async fn dynamic_limits_are_stored_derived_and_hold_under_concurrent_steps() {
     let x = snap_for("cond-shared-dynamic", now);
 
     let me = owner(&db, "dyn-store").await;
-    let id = strategy_with_bankroll(&db, me, "dyn", Decimal::from(2_500), &[&x]).await.unwrap();
-    let cfg: serde_json::Value = sqlx::query_scalar("SELECT config FROM gdsm_strategies WHERE id = $1")
-        .bind(id)
-        .fetch_one(&db.migration)
+    let id = strategy_with_bankroll(&db, me, "dyn", Decimal::from(2_500), &[&x])
         .await
         .unwrap();
+    let cfg: serde_json::Value =
+        sqlx::query_scalar("SELECT config FROM gdsm_strategies WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db.migration)
+            .await
+            .unwrap();
     let cfg: GdsmConfig = serde_json::from_value(cfg).unwrap();
     assert!(cfg.exposure_limits_pct.is_some());
     assert_eq!(cfg.max_unpaired_per_market_usd, Decimal::from(125));
@@ -525,7 +606,9 @@ async fn dynamic_limits_are_stored_derived_and_hold_under_concurrent_steps() {
     assert_eq!(cfg.shared_event_exposure_usd, Some(Decimal::from(125)));
     assert_eq!(cfg.max_unpaired_total_usd, Decimal::from(525));
     for bad in [Decimal::ZERO, Decimal::from(-100)] {
-        assert!(strategy_with_bankroll(&db, me, "bad", bad, &[]).await.is_err());
+        assert!(strategy_with_bankroll(&db, me, "bad", bad, &[])
+            .await
+            .is_err());
     }
     drop_owner(&db, me.0).await;
 
@@ -534,9 +617,16 @@ async fn dynamic_limits_are_stored_derived_and_hold_under_concurrent_steps() {
     let probe = strategy_with_bankroll(&db, probe_owner, "probe", Decimal::from(10_000), &[&x])
         .await
         .unwrap();
-    apply_snaps(&db.app, Some(probe_owner.0), "user", probe, &[x.clone()], now)
-        .await
-        .unwrap();
+    apply_snaps(
+        &db.app,
+        Some(probe_owner.0),
+        "user",
+        probe,
+        &[x.clone()],
+        now,
+    )
+    .await
+    .unwrap();
     let one_step = first_leg_reserved(&load(&db, probe).await);
     assert!(one_step > Decimal::ZERO, "probe placed nothing");
     drop_owner(&db, probe_owner.0).await;
@@ -546,17 +636,39 @@ async fn dynamic_limits_are_stored_derived_and_hold_under_concurrent_steps() {
     let cap = (bankroll * Decimal::from(5) / Decimal::from(100)).round_dp(2);
     for round in 0..5 {
         let me = owner(&db, &format!("dyn-race-{round}")).await;
-        let p = strategy_with_bankroll(&db, me, "p", bankroll, &[&x]).await.unwrap();
-        let q = strategy_with_bankroll(&db, me, "q", bankroll, &[&x]).await.unwrap();
+        let p = strategy_with_bankroll(&db, me, "p", bankroll, &[&x])
+            .await
+            .unwrap();
+        let q = strategy_with_bankroll(&db, me, "q", bankroll, &[&x])
+            .await
+            .unwrap();
         let (left, right) = tokio::join!(
-            apply_snaps(&db.app, Some(me.0), "user", p, std::slice::from_ref(&x), now),
-            apply_snaps(&db.app, Some(me.0), "user", q, std::slice::from_ref(&x), now),
+            apply_snaps(
+                &db.app,
+                Some(me.0),
+                "user",
+                p,
+                std::slice::from_ref(&x),
+                now
+            ),
+            apply_snaps(
+                &db.app,
+                Some(me.0),
+                "user",
+                q,
+                std::slice::from_ref(&x),
+                now
+            ),
         );
         left.unwrap();
         right.unwrap();
-        let total = first_leg_reserved(&load(&db, p).await) + first_leg_reserved(&load(&db, q).await);
+        let total =
+            first_leg_reserved(&load(&db, p).await) + first_leg_reserved(&load(&db, q).await);
         assert!(total > Decimal::ZERO, "round {round}: nobody entered");
-        assert!(total <= cap, "round {round}: owner exposure {total} above the 5 % cap {cap}");
+        assert!(
+            total <= cap,
+            "round {round}: owner exposure {total} above the 5 % cap {cap}"
+        );
         drop_owner(&db, me.0).await;
     }
 }

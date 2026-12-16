@@ -1,15 +1,10 @@
-//! Streaming memory behavior (deterministic synthetic Parquet stress).
-//!
-//! These harnesses measure the merge/scan machinery over a directory of parts, so they opt
-//! into `GDSM_REPLAY_ALLOW_FULL_CAPTURE_WALK=1`: the V1 writer that produces the stress parts
-//! no longer feeds a replay catalog (Capture V2 is the only tape). Catalog-first behaviour is
-//! covered by `gdsm_replay_catalog_first` and the `historical_backtest::catalog` tests.
+//! Streaming memory behavior over deterministic sealed Capture V2 stores.
 
 use std::time::Instant;
 
 use pommarket::historical_backtest::{
-    load_segment_events, refresh_catalog, reset_merge_stats, scan_tape_metrics,
-    snapshot_merge_stats, write_stress_tape, EventFilter, MergedReplayEvents, StreamBudget,
+    load_segment_events, reset_merge_stats, scan_tape_metrics, snapshot_merge_stats, EventFilter,
+    MergedReplayEvents, StreamBudget,
 };
 use pommarket::historical_replay::{process_rss_bytes, ReplayLimits};
 
@@ -44,33 +39,55 @@ struct MemSample {
     events_per_sec: f64,
 }
 
-fn allow_full_capture_walk() {
-    // Documented production escape hatch for a directory that is not a catalog store.
-    std::env::set_var("GDSM_REPLAY_ALLOW_FULL_CAPTURE_WALK", "1");
+fn write_stress_tape(root: &std::path::Path, rows: usize, segments: usize) {
+    use capture_v2::{event::CaptureEvent, Config, Store};
+
+    let mut config = Config::new(root);
+    config.shards = 1;
+    config.manual_clock = true;
+    config.max_age_us = 0;
+    config.target_bytes = u64::MAX;
+    // WAL space for the deliberately single-part million-row fixture.
+    config.wal_max_bytes = 1024 * 1024 * 1024;
+    config.wal_sync_every = 4096;
+    config.dedup_batch_max = 4096;
+    for part in 0..segments {
+        let mut store = Store::open(config.clone()).expect("open Capture V2 fixture");
+        for i in (part..rows).step_by(segments) {
+            let ts = 1_700_000_000_000 + i as i64;
+            let mut event = CaptureEvent::skeleton(
+                "polymarket_clob_ws",
+                "book",
+                &format!(r#"{{"row":{i}}}"#),
+                ts * 1000,
+            );
+            event.timestamp_exchange_ms = Some(ts);
+            event.condition_id = Some("cond-stress".into());
+            event.token_id = Some("yes-tok".into());
+            event.bids_json = Some(r#"[["0.40","100"]]"#.into());
+            event.asks_json = Some(r#"[["0.42","100"]]"#.into());
+            event.tick_size = Some("0.01".into());
+            store.push(event).expect("append Capture V2 row");
+        }
+        store.shutdown().expect("seal Capture V2 fixture");
+    }
+    assert_eq!(capture_v2::catalog::load(root).unwrap().len(), segments);
 }
 
 fn scan_stress(rows: usize, segments: usize, fan_in: usize) -> MemSample {
-    allow_full_capture_walk();
     reset_merge_stats();
-    let dir = std::env::temp_dir().join(format!("replay-mem-{rows}-s{segments}-{}", uuid::Uuid::new_v4()));
-    if segments <= 1 {
-        write_stress_tape(&dir, rows).expect("stress part");
-    } else {
-        let per = rows.div_ceil(segments);
-        for index in 0..segments {
-            let part_dir = dir.join(format!("part-{index:03}"));
-            std::fs::create_dir_all(&part_dir).unwrap();
-            let chunk = if index + 1 == segments {
-                rows - per * index
-            } else {
-                per
-            };
-            if chunk > 0 {
-                write_stress_tape(&part_dir, chunk).unwrap();
-            }
-        }
-    }
-    refresh_catalog(&dir).expect("stress catalog");
+    let profile_fixture = (rows == 1_000_000)
+        .then(|| std::env::var_os("GDSM_REPLAY_PROFILE_FIXTURE"))
+        .flatten()
+        .map(std::path::PathBuf::from);
+    let dir = profile_fixture.clone().unwrap_or_else(|| {
+        std::env::temp_dir().join(format!(
+            "replay-mem-{rows}-s{segments}-{}",
+            uuid::Uuid::new_v4()
+        ))
+    });
+    assert!(!dir.exists(), "Capture V2 fixture must use a new directory");
+    write_stress_tape(&dir, rows, segments);
     let filter = EventFilter::default();
     let limits = ReplayLimits {
         memory_budget_bytes: 2 * 1024 * 1024 * 1024,
@@ -102,15 +119,20 @@ fn scan_stress(rows: usize, segments: usize, fan_in: usize) -> MemSample {
             metrics.events_total as f64 / (elapsed_ms as f64 / 1000.0)
         },
     };
-    let _ = std::fs::remove_dir_all(dir);
+    if profile_fixture.is_none() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
     sample
 }
 
 fn log_sample(sample: &MemSample) {
     eprintln!(
-        "mem rows={} segments={} rss_delta={} peak_readers={} peak_heap={} eps={:.0} elapsed_ms={}",
+        "mem mode={} rows={} segments={} rss_before={} rss_after={} rss_delta={} peak_readers={} peak_heap={} eps={:.0} elapsed_ms={}",
+        sample.label,
         sample.events,
         sample.segments,
+        sample.rss_before,
+        sample.rss_after,
         sample.delta,
         sample.peak_readers,
         sample.peak_heap,
@@ -122,7 +144,7 @@ fn log_sample(sample: &MemSample) {
 #[test]
 fn streaming_scan_does_not_materialize_full_segment_vec() {
     let dir = std::env::temp_dir().join(format!("replay-mem-{}", uuid::Uuid::new_v4()));
-    write_stress_tape(&dir, 20_000).expect("stress part");
+    write_stress_tape(&dir, 20_000, 1);
 
     let path = find_parquet(&dir).expect("parquet file");
     let filter = EventFilter::default();
@@ -166,8 +188,7 @@ fn memory_stress_1m_single_segment() {
     log_sample(&sample);
     eprintln!(
         "1M peak_rss={} rss_after_scan={}",
-        peak_rss,
-        sample.rss_after
+        peak_rss, sample.rss_after
     );
     assert_eq!(sample.events, 1_000_000);
     assert_eq!(sample.segments, 1);
@@ -225,7 +246,6 @@ fn memory_stress_20k_many_segments_bounded_readers() {
 
 #[test]
 fn streaming_events_grow_without_segment_vec_materialization() {
-    allow_full_capture_walk();
     let limits = ReplayLimits {
         memory_budget_bytes: 2 * 1024 * 1024 * 1024,
         max_parquet_batch_rows: 512,
@@ -235,11 +255,11 @@ fn streaming_events_grow_without_segment_vec_materialization() {
     };
     for rows in [5_000usize, 20_000] {
         let dir = std::env::temp_dir().join(format!("replay-rows-{rows}-{}", uuid::Uuid::new_v4()));
-        write_stress_tape(&dir, rows).unwrap();
-        refresh_catalog(&dir).expect("catalog");
+        write_stress_tape(&dir, rows, 1);
         let budget = StreamBudget::from_limits(&limits);
         let before = rss_bytes();
-        let mut stream = MergedReplayEvents::open(&dir, &EventFilter::default(), None, budget).unwrap();
+        let mut stream =
+            MergedReplayEvents::open(&dir, &EventFilter::default(), None, budget).unwrap();
         let mut count = 0u64;
         while let Some(item) = stream.next() {
             item.unwrap();
@@ -262,7 +282,17 @@ fn rejects_open_when_per_job_budget_too_small() {
         max_concurrent_jobs: 1,
         ..ReplayLimits::default()
     };
-    let budget = StreamBudget::from_limits(&limits);
-    let err = budget.check_segment_open(32).unwrap_err();
-    assert!(err.contains("memory budget"));
+    let dir = std::env::temp_dir().join(format!("replay-budget-{}", uuid::Uuid::new_v4()));
+    write_stress_tape(&dir, 5_000, 1);
+    // Keep the 4 KiB job budget while providing normal process headroom.
+    let budget = StreamBudget::from_limits(&ReplayLimits {
+        memory_budget_bytes: 512 * 1024 * 1024,
+        max_concurrent_jobs: 512 * 1024 * 1024 / 4096,
+        ..limits
+    });
+    let err = MergedReplayEvents::open(&dir, &EventFilter::default(), None, budget)
+        .err()
+        .expect("reject oversized Capture V2 batch");
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(err.contains("per-job memory budget"), "{err}");
 }

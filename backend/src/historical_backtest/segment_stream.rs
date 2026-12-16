@@ -3,13 +3,14 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::{Deserialize, Serialize};
 
 use super::replay::{
     cmp_events, events_from_archive_batch, events_from_clob_batch, events_from_v2_batch,
-    keep_event, parquet_segment_format, ParquetSegmentFormat, EventFilter, ReplayEvent,
+    keep_event, parquet_segment_format, EventFilter, ParquetSegmentFormat, ReplayEvent,
 };
 use crate::historical_replay::process_rss_bytes;
 
@@ -55,6 +56,35 @@ pub struct StreamBudget {
     pub max_batch_rows: usize,
     pub per_job_bytes: u64,
     pub max_merge_fan_in: usize,
+    process_bytes: u64,
+    memory: Arc<Mutex<StreamMemory>>,
+}
+
+#[derive(Debug, Default)]
+struct StreamMemory {
+    reserved: usize,
+    peak_owned: usize,
+    peak_arrow: usize,
+    peak_job: usize,
+    executor_buffers: usize,
+}
+
+pub(crate) fn event_heap_bytes(event: &ReplayEvent) -> usize {
+    let strings = event.event_id.capacity()
+        + event.segment_sha.capacity()
+        + event.condition_id.capacity()
+        + event.token_id.capacity()
+        + event.provider.capacity()
+        + event.dataset.capacity();
+    strings + match &event.kind {
+        super::replay::ReplayKind::Book { bids, asks, .. } => {
+            (bids.capacity() + asks.capacity())
+                * std::mem::size_of::<(rust_decimal::Decimal, rust_decimal::Decimal)>()
+        }
+        super::replay::ReplayKind::Trade { id, .. } => id.capacity(),
+        super::replay::ReplayKind::Gap { reason } => reason.capacity(),
+        _ => 0,
+    }
 }
 
 impl StreamBudget {
@@ -64,6 +94,8 @@ impl StreamBudget {
             max_batch_rows: limits.max_parquet_batch_rows,
             per_job_bytes: limits.memory_budget_bytes / jobs,
             max_merge_fan_in: limits.max_merge_fan_in.max(2),
+            process_bytes: limits.memory_budget_bytes,
+            memory: Arc::default(),
         }
     }
 
@@ -77,27 +109,58 @@ impl StreamBudget {
         Ok(())
     }
 
-    pub fn check_before_batch(&self, batch_rows: usize) -> Result<(), String> {
-        let estimate = batch_rows.saturating_mul(512) as u64;
-        let rss = process_rss_bytes().unwrap_or(0);
-        if rss.saturating_add(estimate) > self.per_job_bytes {
-            return Err(format!(
-                "replay memory budget would be exceeded (rss {rss} + batch ~{estimate} > {} per job)",
-                self.per_job_bytes
-            ));
+    pub(crate) fn check_process(&self) -> Result<(), String> {
+        if let Some(rss) = process_rss_bytes() {
+            if rss > self.process_bytes {
+                return Err(format!(
+                    "replay process RSS {rss} exceeds process memory budget {}",
+                    self.process_bytes,
+                ));
+            }
         }
         Ok(())
     }
 
-    pub fn check_segment_open(&self, segment_count: usize) -> Result<(), String> {
-        let estimate = segment_count.saturating_mul(self.max_batch_rows).saturating_mul(512) as u64;
-        let rss = process_rss_bytes().unwrap_or(0);
-        if rss.saturating_add(estimate) > self.per_job_bytes {
+    pub(crate) fn memory_peaks(&self) -> (usize, usize, usize) {
+        let memory = self.memory.lock().expect("stream memory lock");
+        (memory.peak_arrow, memory.peak_owned, memory.peak_job)
+    }
+
+    pub(crate) fn account_executor(&self, bytes: usize) -> Result<(), String> {
+        let mut memory = self.memory.lock().expect("stream memory lock");
+        let owned = bytes.saturating_add(memory.reserved);
+        self.check_job_bytes(&mut memory, owned)?;
+        memory.executor_buffers = bytes;
+        Ok(())
+    }
+
+    fn check_job_bytes(&self, memory: &mut StreamMemory, bytes: usize) -> Result<(), String> {
+        if bytes as u64 > self.per_job_bytes {
             return Err(format!(
-                "replay cannot open {segment_count} streaming segments within per-job memory budget {} (rss {rss}, need ~{estimate})",
-                self.per_job_bytes
+                "replay buffers need {bytes} bytes; per-job memory budget is {}",
+                self.per_job_bytes,
             ));
         }
+        memory.peak_job = memory.peak_job.max(bytes);
+        Ok(())
+    }
+
+    fn account(
+        &self,
+        reservation: &mut usize,
+        retained: usize,
+        arrow: usize,
+        transient: usize,
+    ) -> Result<(), String> {
+        let mut memory = self.memory.lock().expect("stream memory lock");
+        let reserved = memory.reserved - *reservation + retained;
+        let owned = reserved.saturating_add(arrow).saturating_add(transient);
+        let job_owned = owned.saturating_add(memory.executor_buffers);
+        self.check_job_bytes(&mut memory, job_owned)?;
+        memory.peak_arrow = memory.peak_arrow.max(arrow);
+        memory.peak_owned = memory.peak_owned.max(owned);
+        memory.reserved = reserved;
+        *reservation = retained;
         Ok(())
     }
 }
@@ -151,6 +214,7 @@ pub struct StreamingSegmentReader {
     holdback: Option<ReplayEvent>,
     exhausted: bool,
     budget: StreamBudget,
+    reserved_bytes: usize,
 }
 
 impl StreamingSegmentReader {
@@ -186,6 +250,7 @@ impl StreamingSegmentReader {
             holdback: None,
             exhausted: false,
             budget,
+            reserved_bytes: 0,
         })
     }
 
@@ -263,16 +328,15 @@ impl StreamingSegmentReader {
     }
 
     fn load_next_batch(&mut self) -> Result<bool, String> {
+        self.budget.check_process()?;
         let Some(batch) = self.batches.next() else {
             return Ok(false);
         };
-        let batch = batch.map_err(|err| {
-            format!(
-                "corrupt parquet row group in {}: {err}",
-                self.describe()
-            )
-        })?;
-        self.budget.check_before_batch(batch.num_rows())?;
+        let batch = batch
+            .map_err(|err| format!("corrupt parquet row group in {}: {err}", self.describe()))?;
+        let arrow_bytes = batch.get_array_memory_size();
+        let pending_bytes = self.pending.capacity() * std::mem::size_of::<ReplayEvent>();
+        self.budget.account(&mut self.reserved_bytes, pending_bytes, arrow_bytes, 0)?;
         let row_start = self.row_in_file;
         let context = self.describe();
         let mut decoded = match self.format {
@@ -280,16 +344,24 @@ impl StreamingSegmentReader {
             ParquetSegmentFormat::Archive => {
                 events_from_archive_batch(&batch, &self.sha, &mut self.row_in_file)
             }
-            ParquetSegmentFormat::CaptureV2 => {
-                events_from_v2_batch(&batch, &self.sha, row_start)
-            }
+            ParquetSegmentFormat::CaptureV2 => events_from_v2_batch(&batch, &self.sha, row_start),
         }
         .map_err(|err| format!("unreadable parquet rows in {context}: {err}"))?;
         if !matches!(self.format, ParquetSegmentFormat::Archive) {
             self.row_in_file += batch.num_rows() as u32;
         }
-        decoded.sort_by(cmp_events);
+        let decoded_storage = decoded.capacity() * std::mem::size_of::<ReplayEvent>();
+        let decoded_heap = decoded.iter().map(event_heap_bytes).sum::<usize>();
+        self.budget.account(
+            &mut self.reserved_bytes, pending_bytes, arrow_bytes, decoded_storage + decoded_heap,
+        )?;
+        decoded.sort_unstable_by(cmp_events);
         decoded.retain(|event| keep_event(event, &self.filter));
+        self.pending.reserve(decoded.len());
+        let pending_bytes = self.pending.capacity() * std::mem::size_of::<ReplayEvent>();
+        self.budget.account(
+            &mut self.reserved_bytes, pending_bytes + decoded_heap, arrow_bytes, decoded_storage,
+        )?;
         for event in decoded {
             self.pending.push_back(event);
         }
@@ -336,6 +408,7 @@ fn event_key_cmp(event: &ReplayEvent, key: &EventOrderKey) -> std::cmp::Ordering
 
 impl Drop for StreamingSegmentReader {
     fn drop(&mut self) {
+        self.budget.memory.lock().expect("stream memory lock").reserved -= self.reserved_bytes;
         record_reader_closed();
     }
 }

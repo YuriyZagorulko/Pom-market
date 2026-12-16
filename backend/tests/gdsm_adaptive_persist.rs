@@ -5,8 +5,8 @@ mod test_support;
 use chrono::Utc;
 use pommarket::db::{connect, migrate};
 use pommarket::gdsm::{
-    add_market, apply_snaps, create_strategy, set_status, CreateGdsm, Inventory,
-    InventoryPhase, ListedMarket, MarketSnap, Persisted, QuoteMode, SimMode,
+    add_market, apply_snaps, create_strategy, set_status, CreateGdsm, Inventory, InventoryPhase,
+    ListedMarket, MarketSnap, Persisted, QuoteMode, SimMode,
 };
 use rust_decimal::Decimal;
 use test_support::local_pommarket_test_urls;
@@ -36,7 +36,9 @@ async fn adaptive_hold_round_trips_through_save_locked() {
         "refusing persistence test outside pommarket_test"
     );
     assert!(!urls.migration.contains("pommarket_freshness"));
-    migrate(&urls.migration).await.expect("migrate pommarket_test");
+    migrate(&urls.migration)
+        .await
+        .expect("migrate pommarket_test");
     let migration = connect(&urls.migration).await.unwrap();
     let app = connect(&urls.app).await.unwrap();
 
@@ -99,13 +101,12 @@ async fn adaptive_hold_round_trips_through_save_locked() {
     .unwrap();
     set_status(&app, user, id, true).await.unwrap();
 
-    let raw: serde_json::Value = sqlx::query_scalar(
-        "SELECT engine_state FROM gdsm_strategies WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_one(&migration)
-    .await
-    .unwrap();
+    let raw: serde_json::Value =
+        sqlx::query_scalar("SELECT engine_state FROM gdsm_strategies WHERE id = $1")
+            .bind(id)
+            .fetch_one(&migration)
+            .await
+            .unwrap();
     let mut persisted: Persisted = serde_json::from_value(raw).unwrap();
     let mut inv = Inventory::new(&snap.condition_id, &snap.event_group, &snap.title);
     inv.yes_shares = Decimal::from(100);
@@ -114,7 +115,10 @@ async fn adaptive_hold_round_trips_through_save_locked() {
     inv.unpaired_since = Some(now - 86_400);
     inv.last_fill_ts = Some(now - 86_400);
     inv.phase = InventoryPhase::SecondLegCompletion;
-    persisted.engine.markets.insert(snap.condition_id.clone(), inv);
+    persisted
+        .engine
+        .markets
+        .insert(snap.condition_id.clone(), inv);
     persisted.engine.capital.invested = Decimal::from(50);
     persisted.engine.capital.available = Decimal::from(9950);
     let seeded = serde_json::to_value(&persisted).unwrap();
@@ -134,13 +138,12 @@ async fn adaptive_hold_round_trips_through_save_locked() {
         report.placed
     );
 
-    let stored: serde_json::Value = sqlx::query_scalar(
-        "SELECT engine_state FROM gdsm_strategies WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_one(&migration)
-    .await
-    .unwrap();
+    let stored: serde_json::Value =
+        sqlx::query_scalar("SELECT engine_state FROM gdsm_strategies WHERE id = $1")
+            .bind(id)
+            .fetch_one(&migration)
+            .await
+            .unwrap();
     let loaded: Persisted = serde_json::from_value(stored).unwrap();
     let decision = loaded.engine.markets[&snap.condition_id]
         .last_residual
@@ -162,13 +165,12 @@ async fn adaptive_hold_round_trips_through_save_locked() {
         .await
         .unwrap();
     assert!(second.placed.is_empty(), "{:?}", second.placed);
-    let stored: serde_json::Value = sqlx::query_scalar(
-        "SELECT engine_state FROM gdsm_strategies WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_one(&migration)
-    .await
-    .unwrap();
+    let stored: serde_json::Value =
+        sqlx::query_scalar("SELECT engine_state FROM gdsm_strategies WHERE id = $1")
+            .bind(id)
+            .fetch_one(&migration)
+            .await
+            .unwrap();
     let loaded: Persisted = serde_json::from_value(stored).unwrap();
     assert_eq!(
         loaded.engine.markets[&snap.condition_id]

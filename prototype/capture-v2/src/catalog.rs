@@ -247,15 +247,24 @@ fn file_went_away(err: &str) -> bool {
 /// snapshot, the attempt is discarded and the catalog is loaded again. The
 /// two snapshots are never merged.
 pub fn read_range(root: &Path, query: &Query) -> Result<Loaded, String> {
+    read_range_for_markets(root, query, None, None)
+}
+
+/// Read one replay window and retain only events belonging to the selected markets.
+/// Unscoped gap markers are retained because they may describe a feed-wide discontinuity.
+pub fn read_range_for_markets(
+    root: &Path,
+    query: &Query,
+    condition_ids: Option<&std::collections::BTreeSet<String>>,
+    token_ids: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Loaded, String> {
     let text = root.to_string_lossy();
     if text.contains("l2_capture") || text.contains("dataset=l2") {
         return Err("refusing to read a V1 l2_capture path for a V2 replay".into());
     }
     if let (Some(from), Some(to)) = (query.from_us, query.to_us) {
         if from > to {
-            return Err(format!(
-                "time range is empty: {from} is after {to}"
-            ));
+            return Err(format!("time range is empty: {from} is after {to}"));
         }
     }
     if !catalog_path(root).is_file() {
@@ -266,7 +275,7 @@ pub fn read_range(root: &Path, query: &Query) -> Result<Loaded, String> {
     }
     let mut last = String::from("published shard is missing");
     for _ in 0..8 {
-        match read_snapshot(root, query) {
+        match read_snapshot(root, query, condition_ids, token_ids) {
             Ok(loaded) => return Ok(loaded),
             Err(SnapError::Retired(path)) => {
                 last = format!("published shard is missing: {path}");
@@ -277,7 +286,78 @@ pub fn read_range(root: &Path, query: &Query) -> Result<Loaded, String> {
     Err(last)
 }
 
-fn read_snapshot(root: &Path, query: &Query) -> Result<Loaded, SnapError> {
+/// Verify every published seal overlapping a replay window without materializing rows.
+/// Replay uses this before its bounded Parquet stream so it keeps the same catalog and
+/// content-hash guarantees as `read_range` without building an archive-sized event vector.
+pub fn verify_range(root: &Path, query: &Query) -> Result<usize, String> {
+    let root_text = root.to_string_lossy();
+    if root_text.contains("l2_capture") || root_text.contains("dataset=l2") {
+        return Err("refusing to read a V1 l2_capture path for a V2 replay".into());
+    }
+    if let (Some(from), Some(to)) = (query.from_us, query.to_us) {
+        if from > to {
+            return Err(format!("time range is empty: {from} is after {to}"));
+        }
+    }
+    if !catalog_path(root).is_file() {
+        return Err(format!(
+            "V2 catalog {} is not published and will not fall back to V1",
+            catalog_path(root).display()
+        ));
+    }
+    for _ in 0..8 {
+        match verify_snapshot(root, query) {
+            Ok(seals) => return Ok(seals),
+            Err(SnapError::Retired(_)) => continue,
+            Err(SnapError::Fatal(err)) => return Err(err),
+        }
+    }
+    Err("published shard kept changing during verification".into())
+}
+
+fn verify_snapshot(root: &Path, query: &Query) -> Result<usize, SnapError> {
+    let entries = load(root).map_err(SnapError::Fatal)?;
+    let mut seals = 0;
+    for entry in entries {
+        let meta = match seal_meta(root, &entry.path) {
+            Ok(meta) => meta,
+            Err(err) if err.contains("seal metadata is missing") => {
+                return Err(SnapError::Retired(entry.path));
+            }
+            Err(err) => return Err(SnapError::Fatal(err)),
+        };
+        if !overlaps(meta.from_us, meta.to_us, query.from_us, query.to_us) {
+            continue;
+        }
+        let path = root.join(&entry.path);
+        let (sha, size) = match hash_file(&path) {
+            Ok(hashed) => hashed,
+            Err(err) if file_went_away(&err) => return Err(SnapError::Retired(entry.path)),
+            Err(err) => return Err(SnapError::Fatal(err)),
+        };
+        if sha != entry.sha256 || size != entry.bytes {
+            return Err(SnapError::Fatal(format!(
+                "seal hash mismatch for {}: catalog {} bytes {} file {sha} bytes {size}",
+                entry.path, entry.sha256, entry.bytes
+            )));
+        }
+        if meta.sha256 != entry.sha256 {
+            return Err(SnapError::Fatal(format!(
+                "seal metadata disagrees with the catalog for {}",
+                entry.path
+            )));
+        }
+        seals += 1;
+    }
+    Ok(seals)
+}
+
+fn read_snapshot(
+    root: &Path,
+    query: &Query,
+    condition_ids: Option<&std::collections::BTreeSet<String>>,
+    token_ids: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Loaded, SnapError> {
     let entries = load(root).map_err(SnapError::Fatal)?;
     #[cfg(test)]
     take_catalog_load_hook();
@@ -348,6 +428,22 @@ fn read_snapshot(root: &Path, query: &Query) -> Result<Loaded, SnapError> {
                     continue;
                 }
             }
+            if let (Some(conditions), Some(tokens)) = (condition_ids, token_ids) {
+                let selected_market = event
+                    .condition_id
+                    .as_ref()
+                    .is_some_and(|condition| conditions.contains(condition))
+                    || event
+                        .token_id
+                        .as_ref()
+                        .is_some_and(|token| tokens.contains(token));
+                let unscoped_gap = event.event_type == "gap"
+                    && event.condition_id.is_none()
+                    && event.token_id.is_none();
+                if !selected_market && !unscoped_gap {
+                    continue;
+                }
+            }
             if let Some(previous) = seen.get(&event.event_id) {
                 if previous != &event.raw_payload {
                     return Err(SnapError::Fatal(format!(
@@ -368,7 +464,7 @@ fn read_snapshot(root: &Path, query: &Query) -> Result<Loaded, SnapError> {
             .then(left.ingest_seq.cmp(&right.ingest_seq))
             .then(left.event_id.cmp(&right.event_id))
     });
-    if query.contiguous && !events.is_empty() {
+    if query.contiguous && condition_ids.is_none() && token_ids.is_none() && !events.is_empty() {
         // Retention removes the oldest parts by `wal_seq_end`. Shards interleave, so
         // a kept part can still hold rows at or below the highest retired sequence
         // next to rows that went; continuity is checked above that floor.
@@ -453,7 +549,12 @@ pub fn describe(root: &Path) -> Result<Summary, String> {
         summary.rows += entry.rows;
         summary.bytes += entry.bytes;
         if let Some(start) = meta.from_us {
-            summary.from_us = Some(summary.from_us.map(|value| value.min(start)).unwrap_or(start));
+            summary.from_us = Some(
+                summary
+                    .from_us
+                    .map(|value| value.min(start))
+                    .unwrap_or(start),
+            );
         }
         if let Some(end) = meta.to_us {
             summary.to_us = Some(summary.to_us.map(|value| value.max(end)).unwrap_or(end));
@@ -464,7 +565,11 @@ pub fn describe(root: &Path) -> Result<Summary, String> {
 
 /// Replace catalog rows for `remove_paths` with `add`. The previous catalog
 /// file remains until the new file has been fsynced and renamed.
-pub fn publish_replacement(root: &Path, remove_paths: &[String], add: &Entry) -> Result<(), String> {
+pub fn publish_replacement(
+    root: &Path,
+    remove_paths: &[String],
+    add: &Entry,
+) -> Result<(), String> {
     rewrite(root, remove_paths, Some(add))
 }
 
@@ -488,8 +593,12 @@ fn rewrite(root: &Path, remove_paths: &[String], add: Option<&Entry>) -> Result<
     {
         let mut file = File::create(&tmp).map_err(|err| err.to_string())?;
         for row in &rows {
-            writeln!(file, "{}", serde_json::to_string(row).map_err(|err| err.to_string())?)
-                .map_err(|err| err.to_string())?;
+            writeln!(
+                file,
+                "{}",
+                serde_json::to_string(row).map_err(|err| err.to_string())?
+            )
+            .map_err(|err| err.to_string())?;
         }
         file.sync_all().map_err(|err| err.to_string())?;
     }
@@ -649,8 +758,8 @@ fn seal_meta(root: &Path, rel: &str) -> Result<SealMeta, String> {
         .to_os_string();
     name.push(".seal.json");
     let path = parquet.with_file_name(name);
-    let text = fs::read_to_string(&path)
-        .map_err(|_| format!("seal metadata is missing for {rel}"))?;
+    let text =
+        fs::read_to_string(&path).map_err(|_| format!("seal metadata is missing for {rel}"))?;
     let value: serde_json::Value = serde_json::from_str(&text)
         .map_err(|_| format!("seal metadata is unreadable for {rel}"))?;
     let sha256 = value
@@ -668,12 +777,7 @@ fn seal_meta(root: &Path, rel: &str) -> Result<SealMeta, String> {
     })
 }
 
-fn overlaps(
-    start: Option<i64>,
-    end: Option<i64>,
-    from: Option<i64>,
-    to: Option<i64>,
-) -> bool {
+fn overlaps(start: Option<i64>, end: Option<i64>, from: Option<i64>, to: Option<i64>) -> bool {
     let start = start.unwrap_or(i64::MIN);
     let end = end.unwrap_or(i64::MAX);
     let from = from.unwrap_or(i64::MIN);

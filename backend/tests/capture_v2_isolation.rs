@@ -63,18 +63,33 @@ fn production_capture_runs_only_capture_v2_and_follows_every_release() {
         "capture V2 is unconditional; a recorder switch would reintroduce V1"
     );
     for retired in ["\"rtds\"", "\"data-api\"", "\"polygon\""] {
-        assert!(!capture.contains(retired), "retired V1 collector {retired} is defined");
+        assert!(
+            !capture.contains(retired),
+            "retired V1 collector {retired} is defined"
+        );
     }
     let dev = std::fs::read_to_string(repo().join("docker-compose.capture.dev.yml")).unwrap();
     assert!(!dev.contains("CAPTURE_RECORDER"));
     assert!(!repo().join("deploy/capture-v2").exists());
-    let binary =
-        std::fs::read_to_string(repo().join("backend/src/bin/clob_capture.rs")).unwrap();
+    let binary = std::fs::read_to_string(repo().join("backend/src/bin/clob_capture.rs")).unwrap();
     assert!(binary.contains("run_capture_v2(cache, cfg).await"));
-    assert!(!binary.contains("run_drive"), "the V1 drive loop is back in pom-clob-capture");
+    assert!(
+        !binary.contains("run_drive"),
+        "the V1 drive loop is back in pom-clob-capture"
+    );
     assert!(!binary.contains("CAPTURE_RECORDER"));
-    for retired in ["\"probe\"", "\"rtds\"", "\"data-api\"", "\"polygon\"", "\"retain\"", "\"rollup\""] {
-        assert!(binary.contains(retired), "{retired} must be listed as retired");
+    for retired in [
+        "\"probe\"",
+        "\"rtds\"",
+        "\"data-api\"",
+        "\"polygon\"",
+        "\"retain\"",
+        "\"rollup\"",
+    ] {
+        assert!(
+            binary.contains(retired),
+            "{retired} must be listed as retired"
+        );
     }
     let workflow =
         std::fs::read_to_string(repo().join(".github/workflows/production-deploy.yml")).unwrap();

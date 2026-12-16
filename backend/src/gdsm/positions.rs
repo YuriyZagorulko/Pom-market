@@ -83,11 +83,27 @@ pub struct UnpairedPosition {
 
 /// Rebuilds `state.unpaired_report` from this step's books and marks.
 pub fn refresh(state: &mut EngineState, cfg: &GdsmConfig, snaps: &[MarketSnap], now: i64) {
+    refresh_observations(state, cfg, snaps, now, false);
+}
+
+pub(super) fn refresh_observations(
+    state: &mut EngineState,
+    cfg: &GdsmConfig,
+    snaps: &[MarketSnap],
+    now: i64,
+    partial: bool,
+) {
     let by: BTreeMap<&str, &MarketSnap> =
         snaps.iter().map(|s| (s.condition_id.as_str(), s)).collect();
-    let previous = std::mem::take(&mut state.unpaired_report);
+    let mut previous = std::mem::take(&mut state.unpaired_report);
     let mut next = BTreeMap::new();
     for (cid, inv) in &state.markets {
+        if partial && !by.contains_key(cid.as_str()) {
+            if let Some(saved) = previous.remove(cid) {
+                next.insert(cid.clone(), saved);
+            }
+            continue;
+        }
         let held_leg = if inv.unpaired(Leg::Yes) > dec_eps() {
             Leg::Yes
         } else if inv.unpaired(Leg::No) > dec_eps() {
@@ -100,7 +116,8 @@ pub fn refresh(state: &mut EngineState, cfg: &GdsmConfig, snaps: &[MarketSnap], 
         let avg = inv.avg(held_leg);
         let snap = by.get(cid.as_str()).copied();
         let usable = snap.is_some_and(|s| {
-            super::engine::book_active(s, cfg, now) || super::engine::book_quiet_confirmed(s, cfg, now)
+            super::engine::book_active(s, cfg, now)
+                || super::engine::book_quiet_confirmed(s, cfg, now)
         });
         let book = snap.map(|s| match missing_leg {
             Leg::Yes => &s.yes,
@@ -147,10 +164,7 @@ pub fn refresh(state: &mut EngineState, cfg: &GdsmConfig, snaps: &[MarketSnap], 
         let mark_bid = mark
             .filter(|m| one_sided && !m.unavailable)
             .and_then(|m| m.executable_bid_value);
-        let first_gap = previous
-            .get(cid)
-            .and_then(|p| p.first_gap_ticks)
-            .or(gap);
+        let first_gap = previous.get(cid).and_then(|p| p.first_gap_ticks).or(gap);
         let end_ts = snap.map(|s| s.end_ts).filter(|e| *e > 0);
         let to_resolution = end_ts.map(|e| e - now);
         next.insert(

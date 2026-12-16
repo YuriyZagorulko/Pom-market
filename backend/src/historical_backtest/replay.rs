@@ -27,6 +27,8 @@ pub(crate) const ARCHIVE_SCHEMA: &str = "capture-archive-1";
 pub struct ReplayEvent {
     pub ts_ms: i64,
     pub ordinal: i64,
+    #[serde(default)]
+    pub event_id: String,
     pub segment_sha: String,
     pub row_index: u32,
     pub condition_id: String,
@@ -195,6 +197,9 @@ fn keep(event: &ReplayEvent, filter: &EventFilter) -> bool {
     }
     if !filter.conditions.is_empty()
         && !filter.conditions.iter().any(|id| id == &event.condition_id)
+        && !(event.condition_id.is_empty()
+            && event.token_id.is_empty()
+            && matches!(event.kind, ReplayKind::Gap { .. }))
     {
         return false;
     }
@@ -202,6 +207,7 @@ fn keep(event: &ReplayEvent, filter: &EventFilter) -> bool {
         return false;
     }
     !event.condition_id.is_empty()
+        || event.token_id.is_empty() && matches!(event.kind, ReplayKind::Gap { .. })
 }
 
 fn read_parquet(path: &Path, sha: &str) -> Result<Vec<ReplayEvent>, String> {
@@ -290,6 +296,7 @@ pub(crate) fn clob_event(
     Some(ReplayEvent {
         ts_ms,
         ordinal,
+        event_id: format!("{sha}:{index}"),
         segment_sha: sha.into(),
         row_index: index,
         condition_id,
@@ -352,9 +359,7 @@ pub(crate) fn events_from_clob_batch(
         let mut events = Vec::new();
         for (offset, row) in rows.into_iter().enumerate() {
             let index = start_row_index + offset as u32;
-            if let Some(event) =
-                clob_event(sha, index, row.ordinal, row.received_at_us, row.row)
-            {
+            if let Some(event) = clob_event(sha, index, row.ordinal, row.received_at_us, row.row) {
                 events.push(event);
             }
         }
@@ -419,9 +424,8 @@ fn decode_clob_stored_batch(
     let tick = text("tick_size_raw")?;
     let detail = text("detail_raw")?;
     let raw = text("raw_payload")?;
-    let cell = |column: &StringArray, i: usize| {
-        (!column.is_null(i)).then(|| column.value(i).to_string())
-    };
+    let cell =
+        |column: &StringArray, i: usize| (!column.is_null(i)).then(|| column.value(i).to_string());
     let mut rows = Vec::with_capacity(batch.num_rows());
     for i in 0..batch.num_rows() {
         rows.push(crate::clob_capture::parquet::PartRow {
@@ -524,6 +528,7 @@ pub(crate) fn events_from_archive_batch(
             events.push(ReplayEvent {
                 ts_ms,
                 ordinal: cell_i64(&ordinal, row).unwrap_or(*row_in_file as i64),
+                event_id: format!("{sha}:{row_in_file}"),
                 segment_sha: sha.into(),
                 row_index: *row_in_file,
                 condition_id: cell(&condition, row).unwrap_or("").to_string(),
@@ -596,6 +601,7 @@ fn read_archive(path: &Path, sha: &str) -> Result<Vec<ReplayEvent>, String> {
                 events.push(ReplayEvent {
                     ts_ms,
                     ordinal: cell_i64(&ordinal, row).unwrap_or(index as i64),
+                    event_id: format!("{sha}:{index}"),
                     segment_sha: sha.into(),
                     row_index: index,
                     condition_id: cell(&condition, row).unwrap_or("").to_string(),
@@ -728,6 +734,7 @@ mod tests {
         ReplayEvent {
             ts_ms: ts,
             ordinal,
+            event_id: format!("{ordinal}"),
             segment_sha: "a".into(),
             row_index: ordinal as u32,
             condition_id: "c".into(),

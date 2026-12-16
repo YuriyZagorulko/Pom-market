@@ -522,7 +522,11 @@ exit 0
         let dir = std::env::temp_dir().join(format!("cap-dock-fresh-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(".env"), "POM_BACKEND_IMAGE=pom-market-backend:new\n").unwrap();
+        fs::write(
+            dir.join(".env"),
+            "POM_BACKEND_IMAGE=pom-market-backend:new\n",
+        )
+        .unwrap();
         let cfg = identity_cfg(&dir, "pom-market-backend:old");
         assert_eq!(
             lookup_backend_image(&cfg).as_deref(),
@@ -555,7 +559,11 @@ exit 0
         assert_eq!(first.config_digest.as_deref(), Some(config.as_str()));
         assert_eq!(first.manifest_digest.as_deref(), Some(manifest.as_str()));
         let next = format!("sha256:{}", "c".repeat(64));
-        fs::write(dir.join(".env"), format!("POM_BACKEND_IMAGE_DIGEST={next}\n")).unwrap();
+        fs::write(
+            dir.join(".env"),
+            format!("POM_BACKEND_IMAGE_DIGEST={next}\n"),
+        )
+        .unwrap();
         let second = expected_backend_identity(&cfg);
         assert_eq!(second.config_digest.as_deref(), Some(next.as_str()));
         assert_eq!(second.manifest_digest, None);
@@ -585,7 +593,10 @@ exit 0
             Some("pom-market-backend:new"),
             "capture runs the release, never the pin"
         );
-        assert_eq!(stale_capture_pin(&cfg).as_deref(), Some("pom-market-backend:old"));
+        assert_eq!(
+            stale_capture_pin(&cfg).as_deref(),
+            Some("pom-market-backend:old")
+        );
         let expected = expected_backend_identity(&cfg);
         assert_eq!(expected.source, "env_file");
         assert_eq!(expected.config_digest.as_deref(), Some(backend.as_str()));

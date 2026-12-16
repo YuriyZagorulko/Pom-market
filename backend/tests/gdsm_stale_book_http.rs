@@ -55,7 +55,11 @@ async fn serve(state: Arc<Mutex<Fixture>>) -> String {
                             (fixture.status, "{}".to_string())
                         } else {
                             let yes = path.contains(YES);
-                            let (bid, ask) = if yes { ("0.55", "0.61") } else { ("0.64", "0.70") };
+                            let (bid, ask) = if yes {
+                                ("0.55", "0.61")
+                            } else {
+                                ("0.64", "0.70")
+                            };
                             let stamp = if yes {
                                 fixture.yes_timestamp.clone()
                             } else {
@@ -97,7 +101,9 @@ async fn open_strategy(now: i64) -> (sqlx::PgPool, sqlx::PgPool, Uuid, Uuid) {
     let urls = local_pommarket_test_urls();
     assert!(urls.migration.contains("/pommarket_test"));
     assert!(!urls.migration.contains("pommarket_freshness"));
-    migrate(&urls.migration).await.expect("migrate pommarket_test");
+    migrate(&urls.migration)
+        .await
+        .expect("migrate pommarket_test");
     let migration = connect(&urls.migration).await.unwrap();
     let app = connect(&urls.app).await.unwrap();
     let tag = Uuid::new_v4();
@@ -232,14 +238,7 @@ async fn pull(
         closed: false,
     };
     let stored = load(migration, id).await;
-    let collected = collect_snaps(
-        &client,
-        base,
-        &[market],
-        now,
-        &stored.engine.last_yes_mid,
-    )
-    .await;
+    let collected = collect_snaps(&client, base, &[market], now, &stored.engine.last_yes_mid).await;
     assert!(
         collected.misses.is_empty(),
         "book fetch failed: {:?}",
@@ -297,7 +296,10 @@ async fn stale_and_invalid_books_hold_through_the_http_client() {
     assert_eq!(held.engine.capital.available, Decimal::from(9950));
     assert_eq!(held.engine.capital.reserved, Decimal::ZERO);
     assert_eq!(held.engine.capital.invested, Decimal::from(50));
-    assert_eq!(held.engine.markets[CONDITION].yes_shares, Decimal::from(100));
+    assert_eq!(
+        held.engine.markets[CONDITION].yes_shares,
+        Decimal::from(100)
+    );
     assert!(held.engine.capital.identity_ok());
 
     let (again, _) = pull(&base, &fixture, &app, &migration, user, id, now + 1).await;
@@ -330,7 +332,10 @@ async fn stale_and_invalid_books_hold_through_the_http_client() {
     assert_eq!(resting.engine.orders[0].reserved_usd, dec("4"));
     assert_eq!(resting.engine.capital.reserved, dec("4"));
     assert_eq!(resting.engine.capital.available, dec("9946"));
-    assert_eq!(resting.engine.markets[CONDITION].yes_shares, Decimal::from(100));
+    assert_eq!(
+        resting.engine.markets[CONDITION].yes_shares,
+        Decimal::from(100)
+    );
     assert!(resting.engine.capital.identity_ok());
     assert!(reason(&resting).contains("stale"), "{}", reason(&resting));
 

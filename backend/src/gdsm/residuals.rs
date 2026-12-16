@@ -129,105 +129,118 @@ pub(crate) async fn sync_from_engine(
     let tracked: BTreeMap<&str, &(Uuid, String, String, Decimal, Decimal)> =
         open.iter().map(|row| (row.1.as_str(), row)).collect();
 
-    for (cid, inv) in &engine.markets {
-        if tracked.contains_key(cid.as_str()) || !held(inv) || !residual_phase(inv.phase) {
-            continue;
-        }
-        let inserted: Option<Uuid> = sqlx::query_scalar(
+    let mut live_counts = BTreeMap::<&str, i32>::new();
+    for order in engine.orders.iter().filter(|order| order.live()) {
+        *live_counts.entry(&order.condition_id).or_default() += 1;
+    }
+    let live_for = |market: &str| live_counts.get(market).copied().unwrap_or_default();
+    let new = engine
+        .markets
+        .iter()
+        .filter(|(cid, inv)| {
+            !tracked.contains_key(cid.as_str()) && held(inv) && residual_phase(inv.phase)
+        })
+        .map(|(cid, inv)| {
+            json!({
+                "cid": cid, "title": inv.title, "phase": inv.phase.operator_label(),
+                "reason": phase_reason(inv), "yes": inv.yes_shares, "no": inv.no_shares,
+                "cost": inv.yes_cost + inv.no_cost, "live": live_for(cid),
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut actions = Vec::new();
+    if !new.is_empty() {
+        let inserted: Vec<(Uuid, String)> = sqlx::query_as(
             "INSERT INTO gdsm_residuals
                 (user_id, trading_account_id, strategy_id, condition_id, market_title, status, source,
                  engine_phase, reason, opened_at, initial_yes_shares, initial_no_shares, initial_cost_usd,
                  yes_shares, no_shares, cost_usd, live_orders, last_seen_at)
-             VALUES ($1, $2, $3, $4, $5, 'open', 'engine_phase', $6, $7, now(), $8, $9, $10, $8, $9, $10, $11, now())
+             SELECT $1, $2, $3, r.cid, r.title, 'open', 'engine_phase', r.phase, r.reason,
+                    now(), r.yes, r.no, r.cost, r.yes, r.no, r.cost, r.live, now()
+             FROM jsonb_to_recordset($4) r(cid text, title text, phase text, reason text,
+                                           yes numeric, no numeric, cost numeric, live integer)
              ON CONFLICT (strategy_id, condition_id) WHERE status <> 'resolved' DO NOTHING
-             RETURNING id",
-        )
-        .bind(user_id)
-        .bind(account_id)
-        .bind(strategy_id)
-        .bind(cid)
-        .bind(&inv.title)
-        .bind(inv.phase.operator_label())
-        .bind(phase_reason(inv))
-        .bind(inv.yes_shares)
-        .bind(inv.no_shares)
-        .bind(inv.yes_cost + inv.no_cost)
-        .bind(live_orders(engine, Some(cid)) as i32)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        if let Some(rid) = inserted {
-            record_action(
-                tx,
-                rid,
-                user_id,
-                None,
-                "opened",
-                &format!("auto-open:{rid}"),
-                "executed",
-                json!({ "engine_phase": inv.phase.operator_label(), "ts": now }),
-            )
-            .await?;
+             RETURNING id, engine_phase",
+        ).bind(user_id).bind(account_id).bind(strategy_id).bind(json!(new))
+            .fetch_all(&mut **tx).await.map_err(|err| err.to_string())?;
+        for (id, phase) in inserted {
+            actions.push(
+                json!({"id": id, "action": "opened", "key": format!("auto-open:{id}"),
+                               "result": {"engine_phase": phase, "ts": now}}),
+            );
         }
     }
-
+    let mut updates = Vec::with_capacity(open.len());
     for (rid, cid, status, initial_yes, initial_no) in &open {
         let inv = engine.markets.get(cid);
         let (yes, no, cost) = inv
             .map(|m| (m.yes_shares, m.no_shares, m.yes_cost + m.no_cost))
             .unwrap_or_default();
-        let live = live_orders(engine, Some(cid));
+        let live = live_for(cid);
         let flat = yes <= eps() && no <= eps();
+        let smaller = yes + no + eps() < *initial_yes + *initial_no;
         let next = if flat && live == 0 {
             "resolved"
         } else if status == "action_pending" && live == 0 {
-            if yes + no + eps() < *initial_yes + *initial_no {
+            if smaller {
                 "partially_resolved"
             } else {
                 "monitoring"
             }
-        } else if yes + no + eps() < *initial_yes + *initial_no
-            && matches!(status.as_str(), "open" | "acknowledged" | "monitoring")
-        {
+        } else if smaller && matches!(status.as_str(), "open" | "acknowledged" | "monitoring") {
             "partially_resolved"
         } else {
             status.as_str()
         };
+        updates.push(
+            json!({"id": rid, "yes": yes, "no": no, "cost": cost, "live": live,
+                            "phase": inv.map(|m| m.phase.operator_label()), "status": next}),
+        );
+        if next != status {
+            actions.push(json!({"id": rid, "action": "status_change",
+                "key": format!("auto:{rid}:{status}->{next}:{now}"),
+                "result": {"from": status, "to": next, "yes_shares": yes, "no_shares": no, "live_orders": live}}));
+        }
+    }
+    if !updates.is_empty() {
         sqlx::query(
-            "UPDATE gdsm_residuals SET
-                yes_shares = $2, no_shares = $3, cost_usd = $4, live_orders = $5,
-                engine_phase = COALESCE($6, engine_phase),
-                status = $7,
-                resolved_at = CASE WHEN $7 = 'resolved' THEN now() ELSE resolved_at END,
-                resolved_reason = CASE WHEN $7 = 'resolved'
+            "UPDATE gdsm_residuals g SET
+                yes_shares = r.yes, no_shares = r.no, cost_usd = r.cost, live_orders = r.live,
+                engine_phase = COALESCE(r.phase, g.engine_phase), status = r.status,
+                resolved_at = CASE WHEN r.status = 'resolved' THEN now() ELSE g.resolved_at END,
+                resolved_reason = CASE WHEN r.status = 'resolved'
                     THEN 'position verified flat in the engine inventory: 0 YES, 0 NO, no live orders'
-                    ELSE resolved_reason END,
+                    ELSE g.resolved_reason END,
                 last_seen_at = now(), updated_at = now()
-             WHERE id = $1",
+             FROM jsonb_to_recordset($1) r(id uuid, yes numeric, no numeric, cost numeric,
+                                          live integer, phase text, status text)
+             WHERE g.id = r.id AND
+              (g.yes_shares, g.no_shares, g.cost_usd, g.live_orders, g.engine_phase, g.status)
+                 IS DISTINCT FROM (r.yes, r.no, r.cost, r.live, COALESCE(r.phase, g.engine_phase), r.status)",
+        ).bind(json!(updates)).execute(&mut **tx).await.map_err(|err| err.to_string())?;
+        sqlx::query(
+            "UPDATE gdsm_residuals SET last_seen_at = now()
+             WHERE strategy_id = $1 AND status <> 'resolved'
+               AND last_seen_at < now() - interval '60 seconds'",
         )
-        .bind(rid)
-        .bind(yes)
-        .bind(no)
-        .bind(cost)
-        .bind(live as i32)
-        .bind(inv.map(|m| m.phase.operator_label()))
-        .bind(next)
+        .bind(strategy_id)
         .execute(&mut **tx)
         .await
-        .map_err(|e| e.to_string())?;
-        if next != status {
-            record_action(
-                tx,
-                *rid,
-                user_id,
-                None,
-                "status_change",
-                &format!("auto:{rid}:{status}->{next}:{now}"),
-                "executed",
-                json!({ "from": status, "to": next, "yes_shares": yes, "no_shares": no, "live_orders": live }),
-            )
-            .await?;
-        }
+        .map_err(|err| err.to_string())?;
+    }
+    if !actions.is_empty() {
+        sqlx::query(
+            "INSERT INTO gdsm_residual_actions
+                (residual_id, user_id, action, idempotency_key, status, result, completed_at)
+             SELECT r.id, $1, r.action, r.key, 'executed', r.result, now()
+             FROM jsonb_to_recordset($2) r(id uuid, action text, key text, result jsonb)
+             ON CONFLICT (residual_id, idempotency_key) DO NOTHING",
+        )
+        .bind(user_id)
+        .bind(json!(actions))
+        .execute(&mut **tx)
+        .await
+        .map_err(|err| err.to_string())?;
     }
     Ok(())
 }
@@ -518,7 +531,7 @@ async fn load(pool: &PgPool, user_id: Uuid, rid: Uuid) -> Result<Loaded, String>
         Value,
     )> = sqlx::query_as(
         "SELECT to_jsonb(r), r.strategy_id, r.trading_account_id, r.condition_id,
-                    g.name, g.status, a.name, a.trading_control_state, g.config, g.engine_state
+                    g.name, g.status, a.name, a.trading_control_state, g.config, gdsm_read_engine(g.id, g.engine_state) AS engine_state
              FROM gdsm_residuals r
              JOIN gdsm_strategies g ON g.id = r.strategy_id
              JOIN trading_accounts a ON a.id = r.trading_account_id

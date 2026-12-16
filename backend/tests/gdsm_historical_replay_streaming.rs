@@ -2,8 +2,8 @@
 
 use pommarket::historical_backtest::{
     group_seconds, load_events, refresh_catalog, run_gdsm, run_gdsm_streaming, scan_tape_metrics,
-    sort_events, write_synthetic_v2_tape, EventFilter, FallibleMerge, MergedReplayEvents,
-    StreamBudget, synthetic_spec,
+    sort_events, synthetic_spec, write_synthetic_v2_tape, EventFilter, FallibleMerge,
+    MergedReplayEvents, StreamBudget,
 };
 use pommarket::historical_replay::ReplayLimits;
 use rust_decimal::Decimal;

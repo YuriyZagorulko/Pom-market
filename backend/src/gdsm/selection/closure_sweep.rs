@@ -82,7 +82,13 @@ pub(crate) fn removal_plan(persisted: &store::Persisted) -> Vec<(String, Option<
     persisted
         .universe
         .iter()
-        .filter(|m| m.closed && persisted.engine.closed_markets.contains_key(&m.condition_id))
+        .filter(|m| {
+            m.closed
+                && persisted
+                    .engine
+                    .closed_markets
+                    .contains_key(&m.condition_id)
+        })
         .map(|m| {
             (
                 m.condition_id.clone(),
@@ -106,7 +112,12 @@ pub(super) async fn run(
     let mut resolved_new = Vec::new();
     let mut awaiting_resolution = Vec::new();
     for cid in &to_check {
-        let fetched = match tokio::time::timeout(METADATA_TIMEOUT, client.market_by_condition_id(cid)).await {
+        let fetched = match tokio::time::timeout(
+            METADATA_TIMEOUT,
+            client.market_by_condition_id(cid),
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => Err(format!("timed out after {}s", METADATA_TIMEOUT.as_secs())),
         };
@@ -238,7 +249,9 @@ pub(super) async fn run(
 mod tests {
     use super::*;
     use crate::gdsm::engine::{EngineState, Inventory};
-    use crate::gdsm::selection::incremental::{admission_action, AdmissionAction, AdmissionState, PreEntry};
+    use crate::gdsm::selection::incremental::{
+        admission_action, AdmissionAction, AdmissionState, PreEntry,
+    };
     use rust_decimal::Decimal;
     use std::str::FromStr;
 
@@ -268,7 +281,11 @@ mod tests {
     }
 
     fn close(p: &mut store::Persisted, cid: &str) {
-        p.universe.iter_mut().find(|m| m.condition_id == cid).unwrap().closed = true;
+        p.universe
+            .iter_mut()
+            .find(|m| m.condition_id == cid)
+            .unwrap()
+            .closed = true;
         crate::gdsm::engine::mark_market_closed(&mut p.engine, cid, 1_800_000_000);
     }
 
@@ -320,8 +337,16 @@ mod tests {
         let plan: std::collections::BTreeMap<_, _> = removal_plan(&p).into_iter().collect();
         assert_eq!(plan["m00"], None, "historical records do not block");
         assert_eq!(plan["m01"], Some("position_open"));
-        assert_eq!(plan["m02"], Some("order_live"), "a cancel in its grace is live");
-        assert_eq!(plan["m03"], Some("position_open"), "dust is kept, conservatively");
+        assert_eq!(
+            plan["m02"],
+            Some("order_live"),
+            "a cancel in its grace is live"
+        );
+        assert_eq!(
+            plan["m03"],
+            Some("position_open"),
+            "dust is kept, conservatively"
+        );
     }
 
     #[test]
@@ -333,7 +358,8 @@ mod tests {
         dust.no_shares = d("0.01");
         dust.no_cost = d("0.001");
         p.engine.markets.insert("m01".into(), dust);
-        let plan = super::super::lifecycle::plan_lifecycle_with(&[], &p.universe, &p.engine, 0, true);
+        let plan =
+            super::super::lifecycle::plan_lifecycle_with(&[], &p.universe, &p.engine, 0, true);
         let by: std::collections::BTreeMap<_, _> = plan
             .removes
             .iter()
@@ -348,7 +374,8 @@ mod tests {
         // Not flagged closed (metadata was Unknown or Open): not in the removal plan at all.
         let p = universe(3);
         assert!(removal_plan(&p).is_empty());
-        let plan = super::super::lifecycle::plan_lifecycle_with(&[], &p.universe, &p.engine, 0, true);
+        let plan =
+            super::super::lifecycle::plan_lifecycle_with(&[], &p.universe, &p.engine, 0, true);
         assert!(plan.removes.is_empty());
     }
 
@@ -368,6 +395,9 @@ mod tests {
             admission_action("new", PreEntry::Ready, &freed),
             AdmissionAction::Enter
         ));
-        assert!(p.engine.closed_markets.contains_key("m05"), "closure record kept for audit");
+        assert!(
+            p.engine.closed_markets.contains_key("m05"),
+            "closure record kept for audit"
+        );
     }
 }

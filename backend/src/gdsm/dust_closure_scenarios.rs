@@ -17,8 +17,14 @@ fn d(s: &str) -> Decimal {
 
 fn bk(bid: &str, ask: &str) -> Book {
     Book {
-        bids: vec![Level { price: d(bid), size: d("5000") }],
-        asks: vec![Level { price: d(ask), size: d("5000") }],
+        bids: vec![Level {
+            price: d(bid),
+            size: d("5000"),
+        }],
+        asks: vec![Level {
+            price: d(ask),
+            size: d("5000"),
+        }],
         tick_size: d("0.01"),
     }
 }
@@ -114,7 +120,10 @@ fn resting(st: &mut EngineState, id: &str, leg: Leg, limit: &str, shares: &str, 
 }
 
 fn live(st: &EngineState) -> Vec<&RestingOrder> {
-    st.orders.iter().filter(|o| o.condition_id == "c1" && o.live()).collect()
+    st.orders
+        .iter()
+        .filter(|o| o.condition_id == "c1" && o.live())
+        .collect()
 }
 
 /// A book where completing a YES-held position with NO is economic (YES 0.06 + NO 0.55).
@@ -156,7 +165,11 @@ fn d02_dust_closes_the_episode_once_and_stays_closed() {
     assert_eq!(st.hold_first.stats.dust_residual_episodes, 1);
     let m = crate::gdsm::hold_first::compute_metrics(&st, T0 + 60);
     assert_eq!(m.dust_residual_positions, 1);
-    assert_eq!(m.unpaired_capital_usd, d("0.0006"), "dust capital still reported");
+    assert_eq!(
+        m.unpaired_capital_usd,
+        d("0.0006"),
+        "dust capital still reported"
+    );
 }
 
 #[test]
@@ -168,9 +181,15 @@ fn d03_a_no_residual_below_the_venue_minimum_is_dust() {
     // Venue minimum is refreshed from the worker's reads; tests set the engine field directly.
     let snap = mk(T0, bk("0.40", "0.42"), bk("0.50", "0.52"));
     run(&mut st, &c, T0, &[snap]);
-    assert_eq!(st.unpaired_report["c1"].status, CompletionStatus::ResidualDust);
+    assert_eq!(
+        st.unpaired_report["c1"].status,
+        CompletionStatus::ResidualDust
+    );
     assert_eq!(st.unpaired_report["c1"].min_tradable_shares, Some(d("5")));
-    assert_eq!(st.hold_first.records["c1"].decision, HoldFirstDecision::ResidualDust);
+    assert_eq!(
+        st.hold_first.records["c1"].decision,
+        HoldFirstDecision::ResidualDust
+    );
 }
 
 #[test]
@@ -183,13 +202,19 @@ fn d04_a_meaningful_residual_is_not_dust_and_is_still_completed() {
     let row = &st.unpaired_report["c1"];
     assert!(!row.dust);
     assert_ne!(row.status, CompletionStatus::ResidualDust);
-    assert_ne!(st.hold_first.records["c1"].decision, HoldFirstDecision::ResidualDust);
+    assert_ne!(
+        st.hold_first.records["c1"].decision,
+        HoldFirstDecision::ResidualDust
+    );
     let second: Vec<_> = st
         .orders
         .iter()
         .filter(|o| o.leg == Leg::No && o.live())
         .collect();
-    assert!(!second.is_empty(), "the completing bid is placed for a real position");
+    assert!(
+        !second.is_empty(),
+        "the completing bid is placed for a real position"
+    );
     assert!(second.iter().all(|o| o.original_shares <= d("50")));
 }
 
@@ -219,7 +244,10 @@ fn d06_dust_after_a_merge_creates_no_pairs_and_reconciles() {
         "the residual cannot be merged again"
     );
     run(&mut st, &c, T0 + 10, &[cheap_no(T0 + 10)]);
-    assert_eq!(st.unpaired_report["c1"].status, CompletionStatus::ResidualDust);
+    assert_eq!(
+        st.unpaired_report["c1"].status,
+        CompletionStatus::ResidualDust
+    );
     // realized = merge proceeds - cost of the merged pairs; the dust's cost stays invested.
     let dust_cost = st.unpaired_report["c1"].unpaired_cost;
     assert_eq!(st.capital.invested, dust_cost);
@@ -257,7 +285,11 @@ fn d08_the_order_path_refuses_to_size_an_order_to_dust() {
             .iter()
             .any(|a| a.action == "REJECT_QUOTE_DUST_RESIDUAL" && a.condition_id == "c1"),
         "the refusal is audited: {:?}",
-        report.audits.iter().map(|a| a.action.as_str()).collect::<Vec<_>>()
+        report
+            .audits
+            .iter()
+            .map(|a| a.action.as_str())
+            .collect::<Vec<_>>()
     );
 }
 
@@ -276,12 +308,20 @@ fn k01_a_closed_market_withdraws_its_resting_order_through_delay_and_grace() {
     assert_eq!(o.status, OrderStatus::CancelPending);
     assert_eq!(o.cancel_effective_ts, Some(T0 + c.cancel_delay_secs));
     assert_eq!(st.cancel_meta["o1"].class, "lifecycle");
-    assert_eq!(crate::gdsm::rotation::removal_blocker(&st, "c1"), Some("order_live"));
+    assert_eq!(
+        crate::gdsm::rotation::removal_blocker(&st, "c1"),
+        Some("order_live")
+    );
     // Still live inside the late-print grace.
     run(&mut st, &c, T0 + c.cancel_delay_secs + 60, &[]);
     assert!(st.orders[0].live());
     // After the grace the reserve is released and nothing blocks removal.
-    run(&mut st, &c, T0 + c.cancel_delay_secs + c.late_print_grace_secs + 1, &[]);
+    run(
+        &mut st,
+        &c,
+        T0 + c.cancel_delay_secs + c.late_print_grace_secs + 1,
+        &[],
+    );
     assert_eq!(st.orders[0].status, OrderStatus::Cancelled);
     assert_eq!(st.capital.reserved, zero());
     assert_eq!(crate::gdsm::rotation::removal_blocker(&st, "c1"), None);
@@ -336,10 +376,25 @@ fn k03_a_print_from_before_the_close_still_fills_in_the_grace_and_then_blocks_re
     };
     let mut snap = mk(T0 + 200, bk("0.08", "0.10"), bk("0.88", "0.90"));
     snap.trades = vec![late];
-    apply_trades(&mut st, &c, SimMode::Conservative, T0 + 200, Regime::Quiet, &[snap], &mut report);
-    assert_eq!(st.markets["c1"].yes_shares, d("100"), "F1 grace still credits the earlier print");
+    apply_trades(
+        &mut st,
+        &c,
+        SimMode::Conservative,
+        T0 + 200,
+        Regime::Quiet,
+        &[snap],
+        &mut report,
+    );
+    assert_eq!(
+        st.markets["c1"].yes_shares,
+        d("100"),
+        "F1 grace still credits the earlier print"
+    );
     assert!(st.capital.identity_ok());
-    assert_eq!(crate::gdsm::rotation::removal_blocker(&st, "c1"), Some("position_open"));
+    assert_eq!(
+        crate::gdsm::rotation::removal_blocker(&st, "c1"),
+        Some("position_open")
+    );
 }
 
 #[test]
@@ -354,8 +409,15 @@ fn k04_a_closed_market_with_a_position_keeps_it_untouched() {
     assert_eq!(inv.yes_shares, d("120"));
     assert_eq!(inv.yes_cost, d("30"));
     assert_eq!(st.capital.invested, d("30"));
-    assert_eq!(st.capital.realized, zero(), "no settlement or write-off happens here");
-    assert_eq!(crate::gdsm::rotation::removal_blocker(&st, "c1"), Some("position_open"));
+    assert_eq!(
+        st.capital.realized,
+        zero(),
+        "no settlement or write-off happens here"
+    );
+    assert_eq!(
+        crate::gdsm::rotation::removal_blocker(&st, "c1"),
+        Some("position_open")
+    );
 }
 
 #[test]

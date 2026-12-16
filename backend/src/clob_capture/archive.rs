@@ -419,7 +419,6 @@ pub fn commit_confirmed_range(
     Ok(next)
 }
 
-
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub struct SealedSegment {
@@ -555,5 +554,4 @@ mod tests {
         assert_eq!(replay.duplicates, 2);
         assert_eq!(replay.cursor.status, "complete");
     }
-
 }

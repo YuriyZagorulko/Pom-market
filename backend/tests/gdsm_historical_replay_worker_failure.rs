@@ -49,7 +49,10 @@ async fn replay_worker_marks_failed_when_capture_dir_missing() {
         "batch_steps": 1
     });
     let prev = std::env::var("CLOB_CAPTURE_DATA_DIR").ok();
-    std::env::set_var("CLOB_CAPTURE_DATA_DIR", "/tmp/pom-replay-missing-capture-dir-never-exists");
+    std::env::set_var(
+        "CLOB_CAPTURE_DATA_DIR",
+        "/tmp/pom-replay-missing-capture-dir-never-exists",
+    );
     let run_id = create_run(&pool, user, &config).await.unwrap();
     set_user_status(&pool, user, run_id, &["draft"], "ready")
         .await

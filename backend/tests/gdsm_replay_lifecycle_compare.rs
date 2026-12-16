@@ -57,7 +57,10 @@ fn synthetic_tape_legacy_vs_redesign_defaults() {
     let baseline = run_gdsm(events.clone(), &spec_with(legacy_cfg()), None).unwrap();
     let improved = run_gdsm(events, &spec_with(paper_10k()), None).unwrap();
 
-    assert_eq!(baseline.report.initial_capital, improved.report.initial_capital);
+    assert_eq!(
+        baseline.report.initial_capital,
+        improved.report.initial_capital
+    );
     assert!(baseline.state.capital.identity_ok());
     assert!(improved.state.capital.identity_ok());
     // Improved defaults must not win by taking substantially more unpaired risk.

@@ -415,14 +415,8 @@ pub fn is_unfilled_positionless_with_orders(engine: &EngineState, condition_id: 
     if has_position(engine, condition_id) {
         return false;
     }
-    if engine
-        .fills
-        .iter()
-        .any(|f| f.condition_id == condition_id)
-        || engine
-            .merges
-            .iter()
-            .any(|m| m.condition_id == condition_id)
+    if engine.fills.iter().any(|f| f.condition_id == condition_id)
+        || engine.merges.iter().any(|m| m.condition_id == condition_id)
         || engine
             .markets
             .get(condition_id)
@@ -570,8 +564,7 @@ pub fn plan_rotation(
                     && !state.in_cooldown(cid, now)
                     && admission_check(m, cfg).is_ok()
                     && (unfilled_orders
-                        || m.best_est_days()
-                            .is_some_and(|d| d * factor <= market_days))
+                        || m.best_est_days().is_some_and(|d| d * factor <= market_days))
             })
             .min_by(|a, b| {
                 let da = a.1.best_est_days().unwrap_or(f64::INFINITY);

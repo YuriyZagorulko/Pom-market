@@ -20,13 +20,13 @@ pub use import::{
     apply_polymarket_import, backfill_watchlist_icons, preview_polymarket_import,
     resolve_polymarket_ref, ImportApplyResult, ImportPreview, OutcomeToken, ResolvedMarket,
 };
-pub use purge::{execute_archive_purge, plan_archive_purge};
 pub use integrity::{
     cancel_integrity_check, evaluate_scoped_files, integrity_summary, list_integrity_files,
     request_integrity_check, run_integrity_worker_loop, scoped_file_states, tick_integrity_runs,
     IntegrityBlocker, KnownFileState, KnownFileStatus, ScopedFileMeta, ScopedFileStates,
     ScopedIntegrityGate,
 };
+pub use purge::{execute_archive_purge, plan_archive_purge};
 pub use recording_events::{
     insert_recording_event, list_recording_events, recording_quality_summary, RecordingEventWrite,
 };

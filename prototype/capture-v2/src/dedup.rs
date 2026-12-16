@@ -299,10 +299,18 @@ impl IdIndex {
             self.write_manifest()?;
         }
         // Files the manifest does not name.
-        let listed: HashSet<String> = self.manifest.gens.iter().map(|meta| day_name(meta.day)).collect();
+        let listed: HashSet<String> = self
+            .manifest
+            .gens
+            .iter()
+            .map(|meta| day_name(meta.day))
+            .collect();
         for entry in fs::read_dir(&self.dir)?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(stem) = name.strip_prefix("gen-").and_then(|rest| rest.split('.').next()) else {
+            let Some(stem) = name
+                .strip_prefix("gen-")
+                .and_then(|rest| rest.split('.').next())
+            else {
                 continue;
             };
             if listed.contains(stem) {
@@ -315,7 +323,9 @@ impl IdIndex {
                 // A day whose manifest entry was never written; its ids, if any,
                 // move to the newest generation (conservative: kept longer).
                 let mut ids = Vec::new();
-                visit_frames(&entry.path(), |flag, id| ids.push((id.to_string(), flag == "S")))?;
+                visit_frames(&entry.path(), |flag, id| {
+                    ids.push((id.to_string(), flag == "S"))
+                })?;
                 for (id, sealed) in ids {
                     self.adopt(&id, sealed)?;
                 }
@@ -346,7 +356,11 @@ impl IdIndex {
             {
                 let mut file = File::create(&tmp)?;
                 for chunk in records.chunks(REWRITE_FRAME) {
-                    file.write_all(&frame(chunk.iter().map(|(sealed, id)| (if *sealed { b'S' } else { b'A' }, id.as_str())))?)?;
+                    file.write_all(&frame(
+                        chunk
+                            .iter()
+                            .map(|(sealed, id)| (if *sealed { b'S' } else { b'A' }, id.as_str())),
+                    )?)?;
                 }
                 file.sync_all()?;
             }
@@ -375,7 +389,8 @@ impl IdIndex {
         let tmp = self.dir.join(format!("{MANIFEST}.tmp"));
         {
             let mut file = File::create(&tmp)?;
-            let body = serde_json::to_vec_pretty(&self.manifest).map_err(|err| io_err(err.to_string()))?;
+            let body =
+                serde_json::to_vec_pretty(&self.manifest).map_err(|err| io_err(err.to_string()))?;
             file.write_all(&body)?;
             file.sync_all()?;
         }
@@ -395,7 +410,9 @@ impl IdIndex {
         }
         let mut ids: Vec<(String, bool)> = Vec::new();
         if legacy_log.exists() {
-            visit_frames(&legacy_log, |flag, id| ids.push((id.to_string(), flag == "S")))?;
+            visit_frames(&legacy_log, |flag, id| {
+                ids.push((id.to_string(), flag == "S"))
+            })?;
         }
         if committed.exists() {
             for id in complete_lines(&committed)? {
@@ -452,7 +469,11 @@ impl IdIndex {
         self.flush()?;
         // The log exists before the manifest names the day, so a listed day with
         // no log is damage, never a crash in between.
-        OpenOptions::new().create(true).append(true).open(self.log_of(day))?.sync_all()?;
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.log_of(day))?
+            .sync_all()?;
         fsync_dir(&self.dir)?;
         self.manifest.gens.push(GenMeta {
             day,
@@ -556,7 +577,11 @@ impl IdIndex {
             return Ok(true);
         }
         let key = id_key(id);
-        if self.days.values().any(|map| map.get(&key).copied().unwrap_or(false)) {
+        if self
+            .days
+            .values()
+            .any(|map| map.get(&key).copied().unwrap_or(false))
+        {
             return Ok(true);
         }
         // Frozen generations are HOT_DAYS old: their ids were sealed.
@@ -595,7 +620,12 @@ impl IdIndex {
 
     /// Remember an id. The bytes hit disk only when the batch fills, ages out,
     /// or `flush` runs. Until then the WAL is the durable copy.
-    pub fn insert_unsealed(&mut self, id: &str, seq: i64, now_us: i64) -> Result<(), std::io::Error> {
+    pub fn insert_unsealed(
+        &mut self,
+        id: &str,
+        seq: i64,
+        now_us: i64,
+    ) -> Result<(), std::io::Error> {
         if self.contains(id)? {
             return Ok(());
         }
@@ -615,7 +645,12 @@ impl IdIndex {
     /// Record a sealed id whose accept record may never have reached the index
     /// (a seal published before the id batch was flushed). Joins the generation of
     /// `seq`. Returns true when the id was new to the index.
-    pub fn ensure_sealed(&mut self, id: &str, seq: i64, now_us: i64) -> Result<bool, std::io::Error> {
+    pub fn ensure_sealed(
+        &mut self,
+        id: &str,
+        seq: i64,
+        now_us: i64,
+    ) -> Result<bool, std::io::Error> {
         if self.contains(id)? {
             return Ok(false);
         }
@@ -627,7 +662,9 @@ impl IdIndex {
                 self.start_generation(today, i64::MIN)?;
                 today
             }
-            Some(last) if last.frozen => return Err(io_err("the newest dedup generation is frozen")),
+            Some(last) if last.frozen => {
+                return Err(io_err("the newest dedup generation is frozen"))
+            }
             Some(last) => {
                 let position = self
                     .manifest
@@ -635,7 +672,11 @@ impl IdIndex {
                     .partition_point(|meta| meta.first_seq <= seq)
                     .saturating_sub(1);
                 let meta = &self.manifest.gens[position];
-                if meta.frozen { last.day } else { meta.day }
+                if meta.frozen {
+                    last.day
+                } else {
+                    meta.day
+                }
             }
         };
         self.days.entry(day).or_default().insert(id_key(id), true);
@@ -844,7 +885,11 @@ impl IdIndex {
         let mut out = Vec::new();
         for day in &self.rebuild {
             if let Some(position) = self.manifest.gens.iter().position(|meta| meta.day == *day) {
-                out.push((*day, self.manifest.gens[position].first_seq, self.end_of(position)));
+                out.push((
+                    *day,
+                    self.manifest.gens[position].first_seq,
+                    self.end_of(position),
+                ));
             }
         }
         out.sort();
@@ -870,7 +915,8 @@ impl IdIndex {
             self.manifest.gens[position].keys = keys.len() as u64;
             self.write_manifest()?;
             self.frozen.retain(|gen| gen.day != day);
-            self.frozen.push(Frozen::from_keys(day, File::open(&path)?, &keys));
+            self.frozen
+                .push(Frozen::from_keys(day, File::open(&path)?, &keys));
             self.frozen.sort_by_key(|gen| gen.day);
         } else {
             for id in ids {
@@ -895,7 +941,10 @@ impl Frozen {
         let mut bytes = Vec::new();
         File::open(path)?.read_to_end(&mut bytes)?;
         if bytes.len() < FROZEN_HEADER + 4 || &bytes[..8] != FROZEN_MAGIC {
-            return Err(io_err(format!("{}: not a frozen generation", path.display())));
+            return Err(io_err(format!(
+                "{}: not a frozen generation",
+                path.display()
+            )));
         }
         let body = &bytes[..bytes.len() - 4];
         let stored = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
@@ -910,7 +959,10 @@ impl Frozen {
             || read_i64(24) != end_seq
             || body.len() != FROZEN_HEADER + count * 16
         {
-            return Err(io_err(format!("{}: header does not match the manifest", path.display())));
+            return Err(io_err(format!(
+                "{}: header does not match the manifest",
+                path.display()
+            )));
         }
         let keys: Vec<Key> = body[FROZEN_HEADER..]
             .chunks_exact(16)
@@ -978,7 +1030,10 @@ fn bloom_bits(key: &Key, blocks: u64) -> (usize, impl Iterator<Item = u64>) {
     let base = (h1 % blocks) as usize * BLOCK_WORDS;
     let a = h2 & 0xFFFF_FFFF;
     let b = (h2 >> 32) | 1;
-    (base, (0..BLOOM_HASHES).map(move |i| a.wrapping_add(i.wrapping_mul(b)) % BLOCK_BITS as u64))
+    (
+        base,
+        (0..BLOOM_HASHES).map(move |i| a.wrapping_add(i.wrapping_mul(b)) % BLOCK_BITS as u64),
+    )
 }
 
 fn write_frozen(
@@ -1055,7 +1110,10 @@ struct FrameReport {
 /// Visits the records of every valid `V1` frame. A bad frame (short, or a wrong
 /// count, end marker or checksum) is skipped by resuming at the line after its
 /// header, so one damaged frame does not hide the frames after it.
-fn visit_frames(path: &Path, mut visit: impl FnMut(&str, &str)) -> Result<FrameReport, std::io::Error> {
+fn visit_frames(
+    path: &Path,
+    mut visit: impl FnMut(&str, &str),
+) -> Result<FrameReport, std::io::Error> {
     let bytes = fs::read(path)?;
     let total_len = bytes.len() as u64;
     // Complete lines (ending in '\n') with their end offsets.
@@ -1075,7 +1133,10 @@ fn visit_frames(path: &Path, mut visit: impl FnMut(&str, &str)) -> Result<FrameR
         let header = String::from_utf8_lossy(lines[index].0);
         let mut parts = header.split_whitespace();
         let parsed = match (parts.next(), parts.next(), parts.next()) {
-            (Some("V1"), Some(count), Some(crc)) => count.parse::<usize>().ok().map(|count| (count, crc.to_string())),
+            (Some("V1"), Some(count), Some(crc)) => count
+                .parse::<usize>()
+                .ok()
+                .map(|count| (count, crc.to_string())),
             _ => None,
         };
         let Some((count, expected)) = parsed else {
@@ -1152,7 +1213,11 @@ const fn crc_table() -> [u32; 256] {
         let mut crc = n as u32;
         let mut bit = 0;
         while bit < 8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
             bit += 1;
         }
         table[n] = crc;
@@ -1199,7 +1264,9 @@ mod tests {
         for day in 0..days {
             for n in 0..per_day {
                 let id = format!("d{day}-{n}");
-                index.insert_unsealed(&id, day * 1000 + n, T0 + day * DAY + n).unwrap();
+                index
+                    .insert_unsealed(&id, day * 1000 + n, T0 + day * DAY + n)
+                    .unwrap();
                 index.mark_sealed(&id).unwrap();
             }
         }
@@ -1249,7 +1316,10 @@ mod tests {
         let again = open_at(&dir);
         assert_eq!(again.hot_len(), 0);
         assert!(again.contains("id-1").unwrap());
-        assert!(again.is_sealed("id-1").unwrap(), "a sealed marker survives restart");
+        assert!(
+            again.is_sealed("id-1").unwrap(),
+            "a sealed marker survives restart"
+        );
         assert!(!again.contains("id-missing").unwrap());
         assert!(fsyncs < 700, "batched fsyncs={fsyncs}");
         let _ = fs::remove_dir_all(&dir);
@@ -1290,14 +1360,20 @@ mod tests {
         assert!(again.contains("kept").unwrap());
         assert!(!again.contains("torn-id").unwrap());
         assert!(again.stats().repaired_bytes > 0);
-        assert!(again.rebuild_ranges().is_empty(), "a torn tail is not damage");
+        assert!(
+            again.rebuild_ranges().is_empty(),
+            "a torn tail is not damage"
+        );
         // Before generations the torn frame stayed in the file and swallowed every
         // frame appended after it at the next open.
         again.insert_unsealed("after", 1, T0).unwrap();
         again.flush().unwrap();
         drop(again);
         let third = open_at(&dir);
-        assert!(third.contains("after").unwrap(), "a frame written after a torn one was lost");
+        assert!(
+            third.contains("after").unwrap(),
+            "a frame written after a torn one was lost"
+        );
         assert!(third.contains("kept").unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1323,7 +1399,10 @@ mod tests {
         index.insert_unsealed("b", 1, T0).unwrap();
         index.insert_unsealed("a", 2, T0).unwrap();
         let err = index.insert_unsealed("c", 3, T0).unwrap_err();
-        assert!(err.to_string().contains("dedup capacity 2 reached"), "{err}");
+        assert!(
+            err.to_string().contains("dedup capacity 2 reached"),
+            "{err}"
+        );
         drop(index);
         let again = IdIndex::open(&dir, 1, Duration::from_secs(30), 2).unwrap();
         assert!(again.contains("a").unwrap());
@@ -1368,23 +1447,38 @@ mod tests {
         let dir = scratch("boundary");
         let mut index = open_at(&dir);
         fill(&mut index, 7, 1000);
-        assert_eq!(index.stats().frozen_gens, 0, "day 0 is six days older than day 6");
+        assert_eq!(
+            index.stats().frozen_gens,
+            0,
+            "day 0 is six days older than day 6"
+        );
         assert_eq!(index.hot_ids(), 7000);
         // The first id of day 7 freezes day 0.
-        index.insert_unsealed("first-of-day-7", 7000, T0 + 7 * DAY).unwrap();
+        index
+            .insert_unsealed("first-of-day-7", 7000, T0 + 7 * DAY)
+            .unwrap();
         index.flush().unwrap();
         let stats = index.stats();
         assert_eq!(stats.frozen_gens, 1);
         assert_eq!(stats.frozen_ids, 1000);
         assert_eq!(index.hot_ids(), 6001);
-        assert!(!dir.join("dedup").join(format!("gen-{}.log", day_name(day_of(T0)))).exists());
+        assert!(!dir
+            .join("dedup")
+            .join(format!("gen-{}.log", day_name(day_of(T0))))
+            .exists());
         for n in 0..1000 {
-            assert!(index.contains(&format!("d0-{n}")).unwrap(), "d0-{n} lost at freeze");
+            assert!(
+                index.contains(&format!("d0-{n}")).unwrap(),
+                "d0-{n} lost at freeze"
+            );
         }
         drop(index);
         let again = open_at(&dir);
         for n in 0..1000 {
-            assert!(again.contains(&format!("d0-{n}")).unwrap(), "d0-{n} lost after reopen");
+            assert!(
+                again.contains(&format!("d0-{n}")).unwrap(),
+                "d0-{n} lost after reopen"
+            );
         }
         // Unknown ids: about 0.1 % of lookups read a block.
         let reads = again.stats().block_reads;
@@ -1411,7 +1505,11 @@ mod tests {
         assert!(!index.contains("d0-9").unwrap());
         assert!(index.contains("d1-0").unwrap());
         // Only frozen generations go, whatever retention says.
-        assert_eq!(index.retire_below(i64::MAX).unwrap(), 2, "days 1 and 2 were frozen");
+        assert_eq!(
+            index.retire_below(i64::MAX).unwrap(),
+            2,
+            "days 1 and 2 were frozen"
+        );
         assert!(index.contains("d3-0").unwrap(), "a hot day was retired");
         assert_eq!(index.stats().frozen_gens, 0);
         drop(index);
@@ -1428,8 +1526,12 @@ mod tests {
         let mut index = open_at(&dir);
         fill(&mut index, 9, 20);
         drop(index);
-        let frozen0 = dir.join("dedup").join(format!("gen-{}.frozen", day_name(day_of(T0))));
-        let frozen1 = dir.join("dedup").join(format!("gen-{}.frozen", day_name(day_of(T0 + DAY))));
+        let frozen0 = dir
+            .join("dedup")
+            .join(format!("gen-{}.frozen", day_name(day_of(T0))));
+        let frozen1 = dir
+            .join("dedup")
+            .join(format!("gen-{}.frozen", day_name(day_of(T0 + DAY))));
         // One flipped bit in a key of day 0; day 1's file is gone.
         let mut bytes = fs::read(&frozen0).unwrap();
         bytes[FROZEN_HEADER + 5] ^= 0x01;
@@ -1439,11 +1541,27 @@ mod tests {
         let ranges = again.rebuild_ranges();
         assert_eq!(ranges.len(), 2, "{ranges:?}");
         assert_eq!((ranges[0].0, ranges[0].2), (day_of(T0), 1000));
-        assert_eq!((ranges[1].0, ranges[1].1, ranges[1].2), (day_of(T0 + DAY), 1000, 2000));
-        assert!(!again.contains("d0-0").unwrap(), "a damaged file must not be trusted");
+        assert_eq!(
+            (ranges[1].0, ranges[1].1, ranges[1].2),
+            (day_of(T0 + DAY), 1000, 2000)
+        );
+        assert!(
+            !again.contains("d0-0").unwrap(),
+            "a damaged file must not be trusted"
+        );
         // The store rebuilds from its parts.
-        again.rebuild(day_of(T0), &(0..20).map(|n| format!("d0-{n}")).collect::<Vec<_>>()).unwrap();
-        again.rebuild(day_of(T0 + DAY), &(0..20).map(|n| format!("d1-{n}")).collect::<Vec<_>>()).unwrap();
+        again
+            .rebuild(
+                day_of(T0),
+                &(0..20).map(|n| format!("d0-{n}")).collect::<Vec<_>>(),
+            )
+            .unwrap();
+        again
+            .rebuild(
+                day_of(T0 + DAY),
+                &(0..20).map(|n| format!("d1-{n}")).collect::<Vec<_>>(),
+            )
+            .unwrap();
         assert!(again.rebuild_ranges().is_empty());
         drop(again);
         let third = open_at(&dir);
@@ -1461,8 +1579,12 @@ mod tests {
         let mut index = open_at(&dir);
         fill(&mut index, 3, 40);
         drop(index);
-        let log0 = dir.join("dedup").join(format!("gen-{}.log", day_name(day_of(T0))));
-        let log1 = dir.join("dedup").join(format!("gen-{}.log", day_name(day_of(T0 + DAY))));
+        let log0 = dir
+            .join("dedup")
+            .join(format!("gen-{}.log", day_name(day_of(T0))));
+        let log1 = dir
+            .join("dedup")
+            .join(format!("gen-{}.log", day_name(day_of(T0 + DAY))));
         // Damage the first frame of day 0 (its checksum no longer matches).
         let text = fs::read_to_string(&log0).unwrap();
         fs::write(&log0, text.replacen("A\td0-0\n", "A\tdX-0\n", 1)).unwrap();
@@ -1473,8 +1595,18 @@ mod tests {
         // Frames after the damaged one were kept.
         assert!(again.contains("d0-39").unwrap());
         assert!(!again.contains("d1-0").unwrap());
-        again.rebuild(day_of(T0), &(0..40).map(|n| format!("d0-{n}")).collect::<Vec<_>>()).unwrap();
-        again.rebuild(day_of(T0 + DAY), &(0..40).map(|n| format!("d1-{n}")).collect::<Vec<_>>()).unwrap();
+        again
+            .rebuild(
+                day_of(T0),
+                &(0..40).map(|n| format!("d0-{n}")).collect::<Vec<_>>(),
+            )
+            .unwrap();
+        again
+            .rebuild(
+                day_of(T0 + DAY),
+                &(0..40).map(|n| format!("d1-{n}")).collect::<Vec<_>>(),
+            )
+            .unwrap();
         drop(again);
         let third = open_at(&dir);
         assert!(third.rebuild_ranges().is_empty());
@@ -1516,13 +1648,20 @@ mod tests {
             return;
         };
         let dir = PathBuf::from(root);
-        let days: i64 = std::env::var("CAPTURE_V2_DEDUP_DAYS").unwrap().parse().unwrap();
-        let retire: Option<i64> = std::env::var("CAPTURE_V2_DEDUP_RETIRE").ok().map(|v| v.parse().unwrap());
+        let days: i64 = std::env::var("CAPTURE_V2_DEDUP_DAYS")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let retire: Option<i64> = std::env::var("CAPTURE_V2_DEDUP_RETIRE")
+            .ok()
+            .map(|v| v.parse().unwrap());
         let mut index = open_at(&dir);
         for day in 0..days {
             for n in 0..30 {
                 let id = format!("d{day}-{n}");
-                index.insert_unsealed(&id, day * 1000 + n, T0 + day * DAY + n).unwrap();
+                index
+                    .insert_unsealed(&id, day * 1000 + n, T0 + day * DAY + n)
+                    .unwrap();
                 index.mark_sealed(&id).unwrap();
             }
             index.flush().unwrap();
@@ -1537,7 +1676,11 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let mut command = std::process::Command::new(exe);
         command
-            .args(["--exact", "dedup::tests::dedup_fault_child", "--test-threads=1"])
+            .args([
+                "--exact",
+                "dedup::tests::dedup_fault_child",
+                "--test-threads=1",
+            ])
             .env("CAPTURE_V2_DEDUP_ROOT", dir)
             .env("CAPTURE_V2_DEDUP_DAYS", days.to_string())
             .env("CAPTURE_V2_DEDUP_FAULT", fault)
@@ -1552,7 +1695,11 @@ mod tests {
     /// Every id of days `0..days` is known, nothing else is, nothing needs a rebuild.
     fn assert_days_present(dir: &Path, days: i64) {
         let index = open_at(dir);
-        assert!(index.rebuild_ranges().is_empty(), "{:?}", index.rebuild_ranges());
+        assert!(
+            index.rebuild_ranges().is_empty(),
+            "{:?}",
+            index.rebuild_ranges()
+        );
         for day in 0..days {
             for n in 0..30 {
                 let id = format!("d{day}-{n}");
@@ -1571,21 +1718,43 @@ mod tests {
             "dedup_freeze_after_manifest",
         ] {
             let dir = scratch(stage);
-            assert_eq!(run_child(&dir, 9, None, stage), Some(99), "{stage}: the fault did not fire");
+            assert_eq!(
+                run_child(&dir, 9, None, stage),
+                Some(99),
+                "{stage}: the fault did not fire"
+            );
             // The crash happened at the start of the newest day; every earlier day
             // is complete and still a duplicate.
             let gens = open_at(&dir).generations();
             let complete = gens.len() as i64 - 1;
             assert_days_present(&dir, complete.max(0));
             // The next run finishes the rotation.
-            assert_eq!(run_child(&dir, 9, None, "none"), Some(0), "{stage}: resume failed");
+            assert_eq!(
+                run_child(&dir, 9, None, "none"),
+                Some(0),
+                "{stage}: resume failed"
+            );
             assert_days_present(&dir, 9);
             let index = open_at(&dir);
             assert_eq!(index.stats().frozen_gens, 2, "{stage}");
             let names = names(&dir);
-            assert!(!names.iter().any(|name| name.ends_with(".tmp")), "{stage}: {names:?}");
-            assert_eq!(names.iter().filter(|name| name.ends_with(".frozen")).count(), 2, "{stage}: {names:?}");
-            assert_eq!(names.iter().filter(|name| name.ends_with(".log")).count(), 7, "{stage}: {names:?}");
+            assert!(
+                !names.iter().any(|name| name.ends_with(".tmp")),
+                "{stage}: {names:?}"
+            );
+            assert_eq!(
+                names
+                    .iter()
+                    .filter(|name| name.ends_with(".frozen"))
+                    .count(),
+                2,
+                "{stage}: {names:?}"
+            );
+            assert_eq!(
+                names.iter().filter(|name| name.ends_with(".log")).count(),
+                7,
+                "{stage}: {names:?}"
+            );
             let _ = fs::remove_dir_all(&dir);
         }
     }
@@ -1597,12 +1766,25 @@ mod tests {
         // Days 0 and 1 are gone from the store (kept_from = first sequence of day 2).
         let kept_from = open_at(&dir).generations()[1].2;
         assert_eq!(kept_from, 2000);
-        assert_eq!(run_child(&dir, 10, Some(kept_from), "dedup_retire_after_manifest"), Some(99));
+        assert_eq!(
+            run_child(&dir, 10, Some(kept_from), "dedup_retire_after_manifest"),
+            Some(99)
+        );
         let index = open_at(&dir);
         assert!(!index.contains("d0-0").unwrap());
-        assert!(index.contains("d1-0").unwrap(), "day 1 went before its turn");
-        let frozen = names(&dir).iter().filter(|name| name.ends_with(".frozen")).count();
-        assert_eq!(frozen as u64, index.stats().frozen_gens, "an unlisted frozen file stayed");
+        assert!(
+            index.contains("d1-0").unwrap(),
+            "day 1 went before its turn"
+        );
+        let frozen = names(&dir)
+            .iter()
+            .filter(|name| name.ends_with(".frozen"))
+            .count();
+        assert_eq!(
+            frozen as u64,
+            index.stats().frozen_gens,
+            "an unlisted frozen file stayed"
+        );
         drop(index);
         assert_eq!(run_child(&dir, 10, Some(kept_from), "none"), Some(0));
         let index = open_at(&dir);
@@ -1615,7 +1797,10 @@ mod tests {
     fn a_crash_during_legacy_migration_moves_the_ids_again() {
         let dir = scratch("legacy-crash");
         fs::write(dir.join("committed.ids"), "keep-1\nkeep-2\n").unwrap();
-        assert_eq!(run_child(&dir, 1, None, "dedup_legacy_before_delete"), Some(99));
+        assert_eq!(
+            run_child(&dir, 1, None, "dedup_legacy_before_delete"),
+            Some(99)
+        );
         assert!(dir.join("committed.ids").exists());
         let index = open_at(&dir);
         assert!(index.contains("keep-1").unwrap());

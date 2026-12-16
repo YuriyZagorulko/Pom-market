@@ -215,7 +215,9 @@ impl Config {
             match raw.trim().to_ascii_lowercase().as_str() {
                 "off" | "0" | "false" | "no" | "disabled" => off = true,
                 "" | "on" | "1" | "true" | "yes" | "enabled" => {}
-                _ => warn(format!("CAPTURE_V2_COMPACT={raw:?} is not on/off; compaction keeps its default")),
+                _ => warn(format!(
+                    "CAPTURE_V2_COMPACT={raw:?} is not on/off; compaction keeps its default"
+                )),
             }
         }
         let mut number = |name: &str, range: std::ops::RangeInclusive<u64>| -> Option<u64> {
@@ -280,6 +282,8 @@ pub struct StoreStats {
     pub sealed_rows: u64,
     pub sealed_bytes: u64,
     pub wal_bytes_written: u64,
+    #[serde(default)]
+    pub durability_latency: crate::durability::DurabilityLatency,
     pub flush_us: Vec<u64>,
     pub rotate_us: Vec<u64>,
     pub recovered_events: u64,
@@ -707,7 +711,9 @@ impl Store {
             &crate::compact::Options::default(),
             move |shard, minimum| {
                 let mut cursor = lock_parts(&parts);
-                cursor.reserve(shard, minimum).map_err(|err| err.to_string())
+                cursor
+                    .reserve(shard, minimum)
+                    .map_err(|err| err.to_string())
             },
             Some(&self.catalog_lock),
         )
@@ -762,7 +768,16 @@ impl Store {
             .spawn(move || {
                 lower_thread_priority();
                 serve_compaction(
-                    root, compaction, schedule, retention, interval, parts, catalog_lock, maintenance, stop, stats,
+                    root,
+                    compaction,
+                    schedule,
+                    retention,
+                    interval,
+                    parts,
+                    catalog_lock,
+                    maintenance,
+                    stop,
+                    stats,
                 );
             })
             .map_err(|err| Error::Io(format!("compaction thread: {err}")))?;
@@ -819,6 +834,9 @@ impl Store {
         let durable = self.wal.append(&event, now, &self.cfg)?;
         self.stats.wal_bytes_written = self.wal.bytes_written;
         self.stats.wal_fsyncs = self.wal.fsyncs;
+        self.stats
+            .durability_latency
+            .clone_from(&self.wal.timing.latency);
         self.ids
             .insert_unsealed(&event.event_id, seq, now)
             .map_err(|err| Error::Io(err.to_string()))?;
@@ -849,6 +867,9 @@ impl Store {
     pub fn sync_durable(&mut self) -> Result<()> {
         self.wal.sync()?;
         self.stats.wal_fsyncs = self.wal.fsyncs;
+        self.stats
+            .durability_latency
+            .clone_from(&self.wal.timing.latency);
         self.ids.flush().map_err(|err| Error::Io(err.to_string()))?;
         self.stats.dedup_fsyncs = self.ids.fsyncs();
         self.stats.dedup_pending = self.ids.pending_len() as u64;
@@ -1015,6 +1036,10 @@ impl Store {
         self.lower_kept_from(rows.iter().map(|(_, seq)| *seq).min(), &seal.path)?;
         self.ids.flush().map_err(|err| Error::Io(err.to_string()))?;
         self.publish_catalog(&seal)?;
+        self.wal.timing.parquet_published(&rows, Instant::now());
+        self.stats
+            .durability_latency
+            .clone_from(&self.wal.timing.latency);
         self.note_sealed(seal.shard, seal.wal_seq_end);
         if (seal.shard as usize) < self.shards.len() {
             let shard = &mut self.shards[seal.shard as usize];
@@ -1155,7 +1180,10 @@ impl Store {
                 continue;
             }
             for (id, seq) in crate::replay::ids_and_seqs(&path).map_err(Error::Io)? {
-                if let Some(slot) = ranges.iter().position(|(_, first, end)| seq >= *first && seq < *end) {
+                if let Some(slot) = ranges
+                    .iter()
+                    .position(|(_, first, end)| seq >= *first && seq < *end)
+                {
                     found[slot].push(id);
                 }
             }
@@ -1401,7 +1429,8 @@ impl Store {
         crate::catalog::crash_point("before_seal_meta");
         write_seal(&self.cfg.root, &seal)?;
         crate::catalog::crash_point("after_seal_meta_sync");
-        let rows = crate::replay::ids_and_seqs(&self.cfg.root.join(&seal.path)).map_err(Error::Io)?;
+        let rows =
+            crate::replay::ids_and_seqs(&self.cfg.root.join(&seal.path)).map_err(Error::Io)?;
         for (id, _) in &rows {
             self.ids
                 .mark_sealed(id)
@@ -1410,6 +1439,10 @@ impl Store {
         self.lower_kept_from(rows.iter().map(|(_, seq)| *seq).min(), &seal.path)?;
         self.ids.flush().map_err(|err| Error::Io(err.to_string()))?;
         self.publish_catalog(&seal)?;
+        self.wal.timing.parquet_published(&rows, Instant::now());
+        self.stats
+            .durability_latency
+            .clone_from(&self.wal.timing.latency);
         crate::catalog::crash_point("before_watermark");
         self.note_sealed(shard, seal.wal_seq_end);
         crate::catalog::crash_point("after_watermark");
@@ -1446,6 +1479,9 @@ impl Store {
         atomic_write(&self.cfg.root.join("wal.ckpt"), ckpt.as_bytes())?;
         self.retire_dedup(false)?;
         self.wal.compact(&self.sealed_through)?;
+        self.stats
+            .durability_latency
+            .clone_from(&self.wal.timing.latency);
         self.stats.wal_bytes_written = self.wal.bytes_written;
         Ok(())
     }
@@ -1459,7 +1495,11 @@ impl Store {
             }
         }
         let pending = self.wal.durable_records()?;
-        let wal_high = pending.iter().map(|event| event.ingest_seq).max().unwrap_or(-1);
+        let wal_high = pending
+            .iter()
+            .map(|event| event.ingest_seq)
+            .max()
+            .unwrap_or(-1);
         self.ensure_sequence_sources(wal_high)?;
         let mut replayed = HashSet::new();
         for event in pending {
@@ -1477,7 +1517,11 @@ impl Store {
                 .map_err(|err| Error::Io(err.to_string()))?
             {
                 self.ids
-                    .insert_unsealed(&event.event_id, event.ingest_seq, event.timestamp_ingested_us)
+                    .insert_unsealed(
+                        &event.event_id,
+                        event.ingest_seq,
+                        event.timestamp_ingested_us,
+                    )
                     .map_err(|err| Error::Io(err.to_string()))?;
             }
             let key = shard_key(event.token_id.as_deref(), &event.event_id);
@@ -1493,9 +1537,9 @@ impl Store {
         }
         let seal_high = self.sealed_through.iter().copied().max().unwrap_or(-1);
         let floor = seal_high.max(wal_high);
-        self.wal.next_seq = floor.checked_add(1).ok_or_else(|| {
-            Error::Io("ingest sequence exhausted".into())
-        })?;
+        self.wal.next_seq = floor
+            .checked_add(1)
+            .ok_or_else(|| Error::Io("ingest sequence exhausted".into()))?;
         Ok(())
     }
 
@@ -1562,7 +1606,8 @@ impl Store {
         // `verified.jsonl` records hashes after they are checked. It is not a
         // reason to skip the hash: a same-length overwrite keeps `seal.bytes`
         // and would otherwise be accepted.
-        let mut verified_out = crate::catalog::VerifiedWriter::open(&self.cfg.root).map_err(Error::Io)?;
+        let mut verified_out =
+            crate::catalog::VerifiedWriter::open(&self.cfg.root).map_err(Error::Io)?;
         // A seal can be written before the dedup batch holding its ids reached
         // disk (the async sealer runs ahead of the writer's batch). Every id with
         // a sequence at or below `wal.ckpt` was flushed first (`persist_checkpoint`);
@@ -1687,7 +1732,9 @@ fn serve_compaction(
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            thread::sleep(Duration::from_millis(100).min(next.saturating_duration_since(Instant::now())));
+            thread::sleep(
+                Duration::from_millis(100).min(next.saturating_duration_since(Instant::now())),
+            );
         }
         if stop.load(Ordering::Relaxed) {
             return;
@@ -1700,7 +1747,11 @@ fn serve_compaction(
                 &root,
                 &schedule,
                 system_now_us(),
-                |shard, minimum| lock_parts(&parts).reserve(shard, minimum).map_err(|err| err.to_string()),
+                |shard, minimum| {
+                    lock_parts(&parts)
+                        .reserve(shard, minimum)
+                        .map_err(|err| err.to_string())
+                },
                 &catalog_lock,
                 &stop,
                 &mut snapshot,
@@ -1708,17 +1759,19 @@ fn serve_compaction(
         } else {
             None
         };
-        let kept = retention.filter(|_| !stop.load(Ordering::Relaxed)).map(|max_bytes| {
-            let _busy = lock_any(&maintenance);
-            crate::compact::retain_within(
-                &root,
-                max_bytes,
-                crate::service::replay_in_progress(&root),
-                &catalog_lock,
-                (schedule.retire_delay_secs as i64).saturating_mul(1000),
-                system_now_us() / 1000,
-            )
-        });
+        let kept = retention
+            .filter(|_| !stop.load(Ordering::Relaxed))
+            .map(|max_bytes| {
+                let _busy = lock_any(&maintenance);
+                crate::compact::retain_within(
+                    &root,
+                    max_bytes,
+                    crate::service::replay_in_progress(&root),
+                    &catalog_lock,
+                    (schedule.retire_delay_secs as i64).saturating_mul(1000),
+                    system_now_us() / 1000,
+                )
+            });
         let elapsed = started.elapsed().as_millis() as u64;
         {
             let mut shared = lock_any(&stats);
@@ -1742,7 +1795,10 @@ fn serve_compaction(
             shared.eligible_files = snapshot.eligible_files;
             shared.retired_pending = snapshot.retired_pending;
             shared.retired_deleted = snapshot.retired_deleted
-                + kept.as_ref().and_then(|pass| pass.as_ref().ok()).map_or(0, |pass| pass.swept as u64);
+                + kept
+                    .as_ref()
+                    .and_then(|pass| pass.as_ref().ok())
+                    .map_or(0, |pass| pass.swept as u64);
             shared.cycles += 1;
             shared.last_cycle_ms = elapsed;
             shared.max_cycle_ms = shared.max_cycle_ms.max(elapsed);
@@ -2072,6 +2128,7 @@ struct Wal {
     durable_end: u64,
     bytes_written: u64,
     fsyncs: u64,
+    timing: crate::durability::Meter,
 }
 
 impl Wal {
@@ -2115,6 +2172,7 @@ impl Wal {
             durable_end,
             bytes_written: 0,
             fsyncs: 0,
+            timing: crate::durability::Meter::default(),
         };
         if let Ok(records) = wal.durable_records() {
             if let Some(last) = records.last() {
@@ -2131,6 +2189,9 @@ impl Wal {
         self.file.write_all(&payload)?;
         self.bytes_written += 4 + payload.len() as u64;
         self.since_sync += 1;
+        let receive_us = now_us.saturating_sub(event.timestamp_received_us).max(0) as u64;
+        self.timing
+            .accepted(event.ingest_seq, receive_us, Instant::now());
         let aged = cfg.wal_sync_max_age_us > 0
             && now_us.saturating_sub(self.last_sync_us) >= cfg.wal_sync_max_age_us
             && self.last_sync_us != 0;
@@ -2151,6 +2212,7 @@ impl Wal {
         self.durable_end = end;
         self.since_sync = 0;
         self.fsyncs += 1;
+        self.timing.wal_synced(Instant::now());
         Ok(())
     }
 
@@ -2225,9 +2287,7 @@ fn json_seq_shard_key(payload: &[u8]) -> Result<(i64, String)> {
         .get("ingest_seq")
         .and_then(|seq| seq.as_i64())
         .unwrap_or(-1);
-    let token = value
-        .get("token_id")
-        .and_then(|token| token.as_str());
+    let token = value.get("token_id").and_then(|token| token.as_str());
     let event_id = value
         .get("event_id")
         .and_then(|event_id| event_id.as_str())
@@ -2496,7 +2556,11 @@ fn observe_part_file(floor: &mut [u64], path: &Path) {
     let Ok(number) = digits.parse::<u64>() else {
         return;
     };
-    let Some(parent) = path.parent().and_then(|dir| dir.file_name()).and_then(|name| name.to_str()) else {
+    let Some(parent) = path
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|name| name.to_str())
+    else {
         return;
     };
     let Some(shard_text) = parent.strip_prefix("shard=") else {
@@ -2562,6 +2626,44 @@ mod tests {
         event.token_id = Some(token.into());
         event.condition_id = Some("cond".into());
         event
+    }
+
+    #[test]
+    fn durability_samples_follow_the_wal_sync_and_catalog_publication() {
+        let dir = std::env::temp_dir().join(format!("capv2-durability-{}", uuid_ish()));
+        let mut config = cfg(&dir);
+        config.wal_sync_every = 32;
+        let mut store = Store::open(config).unwrap();
+        let outcome = store.push(sample("untimed", "yes", "trade", 1)).unwrap();
+        assert!(!outcome.durable);
+        assert_eq!(
+            store
+                .stats()
+                .durability_latency
+                .receive_to_durable
+                .samples(),
+            0
+        );
+        store.sync_durable().unwrap();
+        assert_eq!(
+            store
+                .stats()
+                .durability_latency
+                .receive_to_durable
+                .samples(),
+            1
+        );
+        assert_eq!(
+            store
+                .stats()
+                .durability_latency
+                .durable_to_parquet
+                .samples(),
+            0
+        );
+        let stats = store.shutdown().unwrap();
+        assert_eq!(stats.durability_latency.durable_to_parquet.samples(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3186,7 +3288,10 @@ mod tests {
             // The event is stored; the same id delivered again is a duplicate.
             store.set_now_us(1_700_000_100_000_000);
             let again = store.push(sample("kept", "yes", "gap", 1_700_000_100_000_000));
-            assert!(matches!(again, Err(Error::Duplicate(_))), "{point}: the id was accepted again: {again:?}");
+            assert!(
+                matches!(again, Err(Error::Duplicate(_))),
+                "{point}: the id was accepted again: {again:?}"
+            );
             let stats = store.shutdown().unwrap();
             assert_eq!(sealed_ids(&dir), vec!["kept".to_string()], "{point}");
             assert!(stats.sealed_rows >= 1, "{point}");
@@ -3358,10 +3463,7 @@ mod tests {
             Err(err) => err.to_string(),
             Ok(_) => panic!("open accepted a checkpoint ahead of seals and the wal"),
         };
-        assert!(
-            message.contains("sequence sources disagree"),
-            "{message}"
-        );
+        assert!(message.contains("sequence sources disagree"), "{message}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3405,10 +3507,20 @@ mod tests {
                 for n in 0..15i64 {
                     let at = start + day * DAY_US + n;
                     store.set_now_us(at);
-                    store.push(sample(&format!("r{day}-{n}"), &format!("t{}", n % 4), "gap", at)).unwrap();
+                    store
+                        .push(sample(
+                            &format!("r{day}-{n}"),
+                            &format!("t{}", n % 4),
+                            "gap",
+                            at,
+                        ))
+                        .unwrap();
                 }
             }
-            assert_eq!(store.dedup_generations().iter().filter(|gen| gen.3).count(), 2);
+            assert_eq!(
+                store.dedup_generations().iter().filter(|gen| gen.3).count(),
+                2
+            );
             store.shutdown().unwrap();
         }
         let dedup = dir.join("dedup");
@@ -3423,13 +3535,25 @@ mod tests {
         store.set_now_us(start + 9 * DAY_US);
         for day in 0..9i64 {
             for n in 0..15i64 {
-                let again = store.push(sample(&format!("r{day}-{n}"), "yes", "gap", start + 9 * DAY_US));
-                assert!(matches!(again, Err(Error::Duplicate(_))), "r{day}-{n} accepted again: {again:?}");
+                let again = store.push(sample(
+                    &format!("r{day}-{n}"),
+                    "yes",
+                    "gap",
+                    start + 9 * DAY_US,
+                ));
+                assert!(
+                    matches!(again, Err(Error::Duplicate(_))),
+                    "r{day}-{n} accepted again: {again:?}"
+                );
             }
         }
         store.shutdown().unwrap();
         let reopened = Store::open(cfg(&dir)).unwrap();
-        assert_eq!(reopened.stats().dedup_rebuilt_gens, 0, "the rebuild did not stick");
+        assert_eq!(
+            reopened.stats().dedup_rebuilt_gens,
+            0,
+            "the rebuild did not stick"
+        );
         reopened.shutdown().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3446,7 +3570,9 @@ mod tests {
         for n in 0..20i64 {
             let at = 1_700_006_400_000_000 + n;
             store.set_now_us(at);
-            store.push(sample(&format!("u-{n}"), &format!("t{}", n % 4), "gap", at)).unwrap();
+            store
+                .push(sample(&format!("u-{n}"), &format!("t{}", n % 4), "gap", at))
+                .unwrap();
         }
         store.sync_durable().unwrap();
         crate::catalog::write_kept_from(&dir, 1_000_000, "capture_v2/gone.parquet").unwrap();
@@ -3458,11 +3584,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("capv2-unsealed-{}", uuid_ish()));
         let _ = fs::remove_dir_all(&dir);
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "store::tests::unsealed_rows_child_exit", "--test-threads=1"])
+            .args([
+                "--exact",
+                "store::tests::unsealed_rows_child_exit",
+                "--test-threads=1",
+            ])
             .env("CAPTURE_V2_UNSEALED_ROOT", &dir)
             .output()
             .unwrap();
-        assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
         let mut store = Store::open(unsealed_days_config(&dir)).unwrap();
         // Recovery sealed the WAL rows and lowered kept_from to the oldest of them:
         // a generation holding them can no longer look retirable.
@@ -3470,8 +3604,16 @@ mod tests {
         assert_eq!(store.stats().recovered_events, 20);
         store.set_now_us(1_700_006_400_000_000 + 9 * DAY_US);
         for n in 0..20i64 {
-            let again = store.push(sample(&format!("u-{n}"), "yes", "gap", 1_700_006_400_000_000 + 9 * DAY_US));
-            assert!(matches!(again, Err(Error::Duplicate(_))), "u-{n} accepted again: {again:?}");
+            let again = store.push(sample(
+                &format!("u-{n}"),
+                "yes",
+                "gap",
+                1_700_006_400_000_000 + 9 * DAY_US,
+            ));
+            assert!(
+                matches!(again, Err(Error::Duplicate(_))),
+                "u-{n} accepted again: {again:?}"
+            );
         }
         store.shutdown().unwrap();
         let _ = fs::remove_dir_all(&dir);
@@ -3580,7 +3722,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("capv2-lock-kill-{}", uuid_ish()));
         let _ = fs::remove_dir_all(&dir);
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "store::tests::lock_child_hold", "--test-threads=1"])
+            .args([
+                "--exact",
+                "store::tests::lock_child_hold",
+                "--test-threads=1",
+            ])
             .env("CAPTURE_V2_LOCK_ROOT", &dir)
             .spawn()
             .unwrap();
@@ -3613,7 +3759,11 @@ mod tests {
         for id in 0..8 {
             children.push(
                 std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "store::tests::lock_child_race", "--test-threads=1"])
+                    .args([
+                        "--exact",
+                        "store::tests::lock_child_race",
+                        "--test-threads=1",
+                    ])
                     .env("CAPTURE_V2_LOCK_RACE", &race)
                     .env("CAPTURE_V2_LOCK_ID", id.to_string())
                     .spawn()
@@ -3626,22 +3776,12 @@ mod tests {
             won = fs::read_dir(&race)
                 .unwrap()
                 .filter_map(|entry| entry.ok())
-                .filter(|entry| {
-                    entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("won-")
-                })
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("won-"))
                 .count();
             lost = fs::read_dir(&race)
                 .unwrap()
                 .filter_map(|entry| entry.ok())
-                .filter(|entry| {
-                    entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("lost-")
-                })
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("lost-"))
                 .count();
             if won + lost == 8 {
                 break;
@@ -3776,7 +3916,11 @@ mod tests {
         seal_name.push(".seal.json");
         let seal_path = parquet.with_file_name(seal_name);
         let seal_text = fs::read_to_string(&seal_path).unwrap();
-        fs::write(&seal_path, seal_text.replace("\"sha256\": \"", "\"sha256\": \"00")).unwrap();
+        fs::write(
+            &seal_path,
+            seal_text.replace("\"sha256\": \"", "\"sha256\": \"00"),
+        )
+        .unwrap();
         let bad_seal = Store::open(cfg(&dir));
         let message = match bad_seal {
             Err(err) => err.to_string(),
@@ -3839,7 +3983,11 @@ mod tests {
             while !reader_stop.load(std::sync::atomic::Ordering::Relaxed) {
                 match crate::catalog::read_range(&reader_dir, &crate::catalog::Query::full()) {
                     Ok(loaded) => {
-                        let ids: Vec<_> = loaded.events.iter().map(|event| event.event_id.as_str()).collect::<Vec<_>>();
+                        let ids: Vec<_> = loaded
+                            .events
+                            .iter()
+                            .map(|event| event.event_id.as_str())
+                            .collect::<Vec<_>>();
                         if ids != ["e0", "e1", "e2", "e3"] {
                             reader_errors.lock().unwrap().push(format!("{ids:?}"));
                             break;
@@ -3856,7 +4004,11 @@ mod tests {
         assert!(report.batches >= 1, "{report:?}");
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         reader.join().unwrap();
-        assert!(errors.lock().unwrap().is_empty(), "{:?}", errors.lock().unwrap());
+        assert!(
+            errors.lock().unwrap().is_empty(),
+            "{:?}",
+            errors.lock().unwrap()
+        );
         let ids: Vec<_> = crate::catalog::load_events(&dir)
             .unwrap()
             .into_iter()
@@ -3879,7 +4031,8 @@ mod tests {
             return;
         };
         let dir = PathBuf::from(root);
-        let catalog_before = fs::read_to_string(crate::catalog::catalog_path(&dir)).unwrap_or_default();
+        let catalog_before =
+            fs::read_to_string(crate::catalog::catalog_path(&dir)).unwrap_or_default();
         let seals_before = walk(&dir.join("capture_v2"))
             .unwrap_or_default()
             .iter()
@@ -3973,7 +4126,12 @@ mod tests {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
                 continue;
             };
-            high = high.max(value.get("wal_seq_end").and_then(|v| v.as_i64()).unwrap_or(-1));
+            high = high.max(
+                value
+                    .get("wal_seq_end")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(-1),
+            );
         }
         high
     }
@@ -4015,9 +4173,7 @@ mod tests {
 
     fn part_files(dir: &Path) -> Vec<PathBuf> {
         let mut paths = walk(&dir.join("capture_v2")).unwrap_or_default();
-        paths.retain(|path| {
-            path.extension().and_then(|ext| ext.to_str()) == Some("parquet")
-        });
+        paths.retain(|path| path.extension().and_then(|ext| ext.to_str()) == Some("parquet"));
         paths.sort();
         paths
     }
@@ -4201,7 +4357,14 @@ mod tests {
         for outage in 0..3i64 {
             let at = base + outage * 10_000_000;
             for token in &tokens {
-                store.push(sample(&format!("book-{outage}-{token}"), token, "book", at - 1)).unwrap();
+                store
+                    .push(sample(
+                        &format!("book-{outage}-{token}"),
+                        token,
+                        "book",
+                        at - 1,
+                    ))
+                    .unwrap();
             }
             for marker in outage_markers(&tokens, at, outage as u64 + 1) {
                 stored.push(marker.event_id.clone());
@@ -4220,22 +4383,40 @@ mod tests {
         // still accepts a new one for the same token.
         let mut store = Store::open(tiny(&dir)).unwrap();
         store.set_now_us(base + 40_000_000);
-        assert!(matches!(store.push(gap_event("no", base + 10_000_000, 2)), Err(Error::Duplicate(_))));
+        assert!(matches!(
+            store.push(gap_event("no", base + 10_000_000, 2)),
+            Err(Error::Duplicate(_))
+        ));
         let fourth = gap_event("yes", base + 40_000_000, 4);
         stored.push(fourth.event_id.clone());
         assert!(store.push(fourth).unwrap().durable);
         store.shutdown().unwrap();
 
         let loaded = crate::catalog::read_range(&dir, &crate::catalog::Query::full()).unwrap();
-        let gaps: Vec<&CaptureEvent> = loaded.events.iter().filter(|e| e.event_type == "gap").collect();
+        let gaps: Vec<&CaptureEvent> = loaded
+            .events
+            .iter()
+            .filter(|e| e.event_type == "gap")
+            .collect();
         assert_eq!(gaps.len(), 7, "every distinct outage must be kept");
-        let ids: std::collections::BTreeSet<&str> = gaps.iter().map(|e| e.event_id.as_str()).collect();
+        let ids: std::collections::BTreeSet<&str> =
+            gaps.iter().map(|e| e.event_id.as_str()).collect();
         assert_eq!(ids.len(), 7);
         for id in &stored {
             assert!(ids.contains(id.as_str()), "lost gap {id}");
         }
-        assert_eq!(gaps.iter().filter(|e| e.token_id.as_deref() == Some("yes")).count(), 4);
-        assert_eq!(gaps.iter().filter(|e| e.token_id.as_deref() == Some("no")).count(), 3);
+        assert_eq!(
+            gaps.iter()
+                .filter(|e| e.token_id.as_deref() == Some("yes"))
+                .count(),
+            4
+        );
+        assert_eq!(
+            gaps.iter()
+                .filter(|e| e.token_id.as_deref() == Some("no"))
+                .count(),
+            3
+        );
         // Replay order: each outage's gaps come after the books before it.
         let order: Vec<(String, Option<String>)> = loaded
             .events
@@ -4244,8 +4425,16 @@ mod tests {
             .collect();
         for outage in 0..3i64 {
             let at = base + outage * 10_000_000;
-            let book = loaded.events.iter().position(|e| e.event_type == "book" && e.timestamp_received_us == at - 1).unwrap();
-            let gap = loaded.events.iter().position(|e| e.event_type == "gap" && e.timestamp_received_us == at).unwrap();
+            let book = loaded
+                .events
+                .iter()
+                .position(|e| e.event_type == "book" && e.timestamp_received_us == at - 1)
+                .unwrap();
+            let gap = loaded
+                .events
+                .iter()
+                .position(|e| e.event_type == "gap" && e.timestamp_received_us == at)
+                .unwrap();
             assert!(book < gap, "outage {outage}: {order:?}");
         }
         let _ = fs::remove_dir_all(&dir);
@@ -4275,11 +4464,21 @@ mod tests {
         drop(store); // crash: no shutdown, rows only in the WAL
         let mut store = Store::open(big).unwrap();
         store.set_now_us(base + 30_000_000);
-        assert!(matches!(store.push(gap_event("yes", base + 5_000_000, 2)), Err(Error::Duplicate(_))));
+        assert!(matches!(
+            store.push(gap_event("yes", base + 5_000_000, 2)),
+            Err(Error::Duplicate(_))
+        ));
         let stats = store.shutdown().unwrap();
-        assert!(stats.recovered_events >= 8, "the WAL rows were not recovered: {stats:?}");
+        assert!(
+            stats.recovered_events >= 8,
+            "the WAL rows were not recovered: {stats:?}"
+        );
         let loaded = crate::catalog::read_range(&dir, &crate::catalog::Query::full()).unwrap();
-        let gaps: Vec<&CaptureEvent> = loaded.events.iter().filter(|e| e.event_type == "gap").collect();
+        let gaps: Vec<&CaptureEvent> = loaded
+            .events
+            .iter()
+            .filter(|e| e.event_type == "gap")
+            .collect();
         assert_eq!(gaps.len(), 8, "4 outages x 2 tokens after recovery");
         for id in &ids {
             assert!(gaps.iter().any(|e| &e.event_id == id), "lost {id}");
@@ -4315,7 +4514,9 @@ mod tests {
         let store = Store::open(tiny(&dir)).unwrap();
         store.shutdown().unwrap();
         let restored = fs::read_to_string(crate::catalog::catalog_path(&dir)).unwrap();
-        assert!(restored.lines().any(|line| line.contains("hidden") || sealed_ids(&dir).iter().any(|id| id == "hidden")));
+        assert!(restored.lines().any(
+            |line| line.contains("hidden") || sealed_ids(&dir).iter().any(|id| id == "hidden")
+        ));
         assert!(sealed_ids(&dir).iter().any(|id| id == "hidden"));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4348,7 +4549,10 @@ mod tests {
                 "gap",
                 1_700_000_000_000_000 + n,
             ));
-            assert!(matches!(replay, Err(Error::Duplicate(_))), "tail-{n} was not durable");
+            assert!(
+                matches!(replay, Err(Error::Duplicate(_))),
+                "tail-{n} was not durable"
+            );
         }
         fs::write(dir.join("committed.ids"), "tail-1\ntrunca").unwrap();
         drop(store);

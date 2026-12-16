@@ -10,6 +10,7 @@ use pommarket::db::{begin_as, connect, migrate};
 use pommarket::ensure_login_roles;
 use sqlx::PgPool;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 fn admin_url() -> String {
@@ -61,8 +62,8 @@ async fn recreate(name: &str) {
 async fn ready(name: &str) -> PgPool {
     migrate(&db_url(name)).await.unwrap();
     let pool = connect(&db_url(name)).await.unwrap();
-    let app_password = std::env::var("DISPOSABLE_APP_PASSWORD")
-        .unwrap_or_else(|_| "app_dev_password".into());
+    let app_password =
+        std::env::var("DISPOSABLE_APP_PASSWORD").unwrap_or_else(|_| "app_dev_password".into());
     let worker_password = std::env::var("DISPOSABLE_WORKER_PASSWORD")
         .unwrap_or_else(|_| "worker_dev_password".into());
     ensure_login_roles(&pool, &app_password, &worker_password)
@@ -197,19 +198,6 @@ async fn capture_v2_tokens_follow_the_watchlist_and_survive_a_database_outage() 
     );
 }
 
-/// The documented rollback of migration 0072 (single source of truth for the runbook).
-const ROLLBACK_0072: &str =
-    include_str!("../../docs/deployment/0072_trading_lifecycle_rollback.sql");
-/// The documented rollback of migration 0073 (run before the 0072 rollback).
-const ROLLBACK_0073: &str =
-    include_str!("../../docs/deployment/0073_gdsm_selection_decisions_retention_rollback.sql");
-/// The documented rollback of migration 0074 (run before the 0073 rollback).
-const ROLLBACK_0074: &str =
-    include_str!("../../docs/deployment/0074_clob_capture_health_insert_rollback.sql");
-/// The documented rollback of migration 0075 (run first).
-const ROLLBACK_0075: &str =
-    include_str!("../../docs/deployment/0075_capture_supervisor_restart_rollback.sql");
-
 const CAPTURE_V2_TABLES: [&str; 6] = [
     "capture_v2_sessions",
     "capture_v2_tokens",
@@ -278,6 +266,49 @@ fn release_versions() -> Vec<i64> {
     v
 }
 
+fn pg_tool_password() -> String {
+    std::env::var("DISPOSABLE_PG_PASSWORD")
+        .unwrap_or_else(|_| "pommarket_dev_password".into())
+}
+
+fn pg_dump_database(database: &str, backup: &Path) {
+    let port = std::env::var("DISPOSABLE_PG_PORT").unwrap_or_else(|_| "5542".into());
+    let status = Command::new("pg_dump")
+        .args([
+            "--host=127.0.0.1",
+            "--username=pommarket",
+            "--format=custom",
+            "--no-owner",
+            "--no-acl",
+        ])
+        .arg(format!("--port={port}"))
+        .arg(format!("--file={}", backup.display()))
+        .arg(database)
+        .env("PGPASSWORD", pg_tool_password())
+        .status()
+        .expect("start disposable pg_dump");
+    assert!(status.success(), "disposable pg_dump failed");
+}
+
+fn pg_restore_database(database: &str, backup: &Path) {
+    let port = std::env::var("DISPOSABLE_PG_PORT").unwrap_or_else(|_| "5542".into());
+    let status = Command::new("pg_restore")
+        .args([
+            "--host=127.0.0.1",
+            "--username=pommarket",
+            "--no-owner",
+            "--no-acl",
+            "--exit-on-error",
+        ])
+        .arg(format!("--port={port}"))
+        .arg(format!("--dbname={database}"))
+        .arg(backup)
+        .env("PGPASSWORD", pg_tool_password())
+        .status()
+        .expect("start disposable pg_restore");
+    assert!(status.success(), "disposable pg_restore failed");
+}
+
 /// Applies the out-of-chain 0071 schema the way an earlier development database (or an earlier
 /// development build) did. Nothing in this release calls this.
 async fn apply_out_of_chain_0071(pool: &PgPool) {
@@ -314,7 +345,7 @@ async fn the_release_migration_never_creates_the_capture_v2_catalog() {
         .expect("second migrate is idempotent");
     assert_no_capture_v2_catalog(&fresh_pool).await;
     assert_eq!(ledger(&fresh_pool).await, release_versions());
-    assert_eq!(*release_versions().last().unwrap(), 75);
+    assert_eq!(*release_versions().last().unwrap(), 79);
     assert!(relation_exists(&fresh_pool, "clob_capture_segments").await);
     assert!(relation_exists(&fresh_pool, "worker_leases").await);
     pommarket::db::verify_migration_ledger(&fresh_pool)
@@ -348,7 +379,7 @@ async fn the_release_migration_never_creates_the_capture_v2_catalog() {
     assert_eq!(
         applied,
         release_versions(),
-        "0069, 0070, 0072, 0073, 0074 and 0075 applied; 0071 not"
+        "0069, 0070, 0072-0079 applied; 0071 not"
     );
     assert_no_capture_v2_catalog(&upgrade_pool).await;
     let kept: (i64, String) = sqlx::query_as(
@@ -362,78 +393,93 @@ async fn the_release_migration_never_creates_the_capture_v2_catalog() {
         .await
         .expect("ledger check");
 
-    // Image rollback: a binary that predates 0072 refuses to boot until the documented
-    // 0072 rollback runs; the release binary then re-applies 0072, still without 0071.
-    let pre_0072_dir = migrations_through(70);
-    let pre_0072 = sqlx::migrate::Migrator::new(Path::new(&pre_0072_dir))
+    // Image-only rollback is refused on a database with newer migrations. Restore the
+    // matching pre-release backup into a separate database and verify that its image head
+    // still boots and the archived data row survives.
+    let previous_dir = migrations_through(75);
+    let previous = sqlx::migrate::Migrator::new(Path::new(&previous_dir))
         .await
         .unwrap();
-    let refused = pre_0072
+    let refused = previous
         .run(&upgrade_pool)
         .await
-        .expect_err("pre-0072 migrator");
+        .expect_err("previous image must fail closed on migrations 0076-0079");
     assert!(
-        refused.to_string().contains("72")
-            || refused.to_string().contains("73")
-            || refused.to_string().contains("74")
-            || refused.to_string().contains("75"),
+        refused.to_string().contains("76")
+            || refused.to_string().contains("77")
+            || refused.to_string().contains("78")
+            || refused.to_string().contains("79"),
         "{refused}"
     );
-    // SQLx returns before pg_advisory_unlock when the ledger check fails.
     upgrade_pool.close().await;
-    let upgrade_pool = connect(&db_url(upgrade)).await.unwrap();
-    // Newest first: 0075, 0074, then 0073 (indexes and grant only), then 0072.
-    sqlx::raw_sql(ROLLBACK_0075)
-        .execute(&upgrade_pool)
-        .await
-        .expect("0075 rollback script");
-    assert!(
-        sqlx::query_scalar::<_, Option<String>>(
-            "SELECT to_regprocedure('public.capture_supervisor_note_restart()')::text"
-        )
-        .fetch_one(&upgrade_pool)
-        .await
-        .unwrap()
-        .is_none(),
-        "0075 rollback drops its function"
-    );
-    sqlx::raw_sql(ROLLBACK_0074)
-        .execute(&upgrade_pool)
-        .await
-        .expect("0074 rollback script");
-    sqlx::raw_sql(ROLLBACK_0073)
-        .execute(&upgrade_pool)
-        .await
-        .expect("0073 rollback script");
-    let index: Option<String> =
-        sqlx::query_scalar("SELECT to_regclass('public.gdsm_selection_decisions_created')::text")
-            .fetch_one(&upgrade_pool)
-            .await
-            .unwrap();
-    assert_eq!(index, None, "0073 rollback drops its indexes");
-    sqlx::raw_sql(ROLLBACK_0072)
-        .execute(&upgrade_pool)
-        .await
-        .expect("0072 rollback script");
-    assert!(!relation_exists(&upgrade_pool, "worker_leases").await);
-    pre_0072
-        .run(&upgrade_pool)
-        .await
-        .expect("pre-0072 binary boots after the rollback");
-    migrate(&db_url(upgrade))
-        .await
-        .expect("release binary re-applies 0072 and 0073");
-    assert_eq!(ledger(&upgrade_pool).await, release_versions());
-    assert_no_capture_v2_catalog(&upgrade_pool).await;
-    let still: i64 = sqlx::query_scalar(
+    let upgrade_after_refusal = connect(&db_url(upgrade)).await.unwrap();
+    assert_eq!(ledger(&upgrade_after_refusal).await, applied);
+    let unchanged: i64 = sqlx::query_scalar(
         "SELECT byte_size FROM clob_capture_segments WHERE token_id = 'tok-keep'",
     )
-    .fetch_one(&upgrade_pool)
+    .fetch_one(&upgrade_after_refusal)
     .await
     .unwrap();
-    assert_eq!(still, 42);
+    assert_eq!(unchanged, 42, "previous-image refusal changed database state");
+    upgrade_after_refusal.close().await;
+
+    let backup_source = "pommarket_rc_backup_source";
+    let restored_name = "pommarket_rc_backup_restored";
+    recreate(backup_source).await;
+    let backup_pool = connect(&db_url(backup_source)).await.unwrap();
+    prod.run(&backup_pool)
+        .await
+        .expect("prepare previous-release backup schema");
+    previous
+        .run(&backup_pool)
+        .await
+        .expect("apply previous image migrations through 0075");
+    sqlx::query(
+        "INSERT INTO clob_capture_segments (condition_id, token_id, capture_date, status, schema_version, path, byte_size)
+         VALUES ('0xbackup', 'tok-backup', '2026-01-02', 'complete', 'v1', '/data/market_capture/tok-backup.parquet', 84)",
+    )
+    .execute(&backup_pool)
+    .await
+    .unwrap();
+
+    let backup_dir = std::env::temp_dir().join(format!(
+        "pom-rc-matched-backup-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&backup_dir).unwrap();
+    let backup = backup_dir.join("pommarket_rc_backup.dump");
+    pg_dump_database(backup_source, &backup);
+    let backup_list = Command::new("pg_restore")
+        .arg("--list")
+        .arg(&backup)
+        .output()
+        .expect("list disposable backup archive");
+    assert!(backup_list.status.success(), "backup archive is unreadable");
+    assert!(String::from_utf8_lossy(&backup_list.stdout).contains("clob_capture_segments"));
+
+    recreate(restored_name).await;
+    pg_restore_database(restored_name, &backup);
+    let restored = connect(&db_url(restored_name)).await.unwrap();
+    previous
+        .run(&restored)
+        .await
+        .expect("the matched previous image starts on its restored database");
+    assert_eq!(ledger(&restored).await, ledger(&backup_pool).await);
+    let restored_row: (i64, String) = sqlx::query_as(
+        "SELECT byte_size, path FROM clob_capture_segments WHERE token_id = 'tok-backup'",
+    )
+    .fetch_one(&restored)
+    .await
+    .unwrap();
+    assert_eq!(
+        restored_row,
+        (84, "/data/market_capture/tok-backup.parquet".into())
+    );
+
+    let _ = std::fs::remove_dir_all(&backup_dir);
     let _ = std::fs::remove_dir_all(&prod_dir);
-    let _ = std::fs::remove_dir_all(&pre_0072_dir);
+    let _ = std::fs::remove_dir_all(&previous_dir);
 }
 
 #[tokio::test]

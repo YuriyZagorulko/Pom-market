@@ -191,7 +191,11 @@ pub fn order_shares(shares: Decimal) -> Decimal {
 /// Aggressive sell limit: `best_bid * (1 - bps/10_000)`, rounded down to the tick and never
 /// below one tick.
 /// `None` when the book has no valid tick: the limit is never priced on an assumed 0.01 tick.
-pub fn aggressive_limit(best_bid: Decimal, max_slippage_bps: u32, tick: Decimal) -> Option<Decimal> {
+pub fn aggressive_limit(
+    best_bid: Decimal,
+    max_slippage_bps: u32,
+    tick: Decimal,
+) -> Option<Decimal> {
     let tick = super::engine::valid_tick(tick)?;
     let raw = best_bid * (Decimal::ONE - Decimal::from(max_slippage_bps) / Decimal::from(10_000));
     let ticks = (raw / tick).floor();

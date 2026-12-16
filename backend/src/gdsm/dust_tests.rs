@@ -27,9 +27,18 @@ fn precision_boundaries() {
     assert!(is_dust(d("0.01"), one));
     assert!(is_dust(d("0.99"), one));
     assert!(!is_dust(d("1"), one), "a whole share is tradable");
-    assert!(!is_dust(d("1.000000"), one), "trailing zeros do not change the class");
-    assert!(!is_dust(d("0.99999995"), one), "within 1e-7 of the minimum counts as the minimum");
-    assert!(!is_dust(d("0.00000001"), one), "below 1e-7 is flat, not dust");
+    assert!(
+        !is_dust(d("1.000000"), one),
+        "trailing zeros do not change the class"
+    );
+    assert!(
+        !is_dust(d("0.99999995"), one),
+        "within 1e-7 of the minimum counts as the minimum"
+    );
+    assert!(
+        !is_dust(d("0.00000001"), one),
+        "below 1e-7 is flat, not dust"
+    );
     assert!(!is_dust(Decimal::ZERO, one));
     assert!(is_dust(d("4.99"), d("5")));
     assert!(!is_dust(d("5"), d("5")));
@@ -57,7 +66,10 @@ fn the_minimum_is_the_venue_minimum_when_known_and_never_below_one_share() {
 #[test]
 fn a_0_01_share_yes_residual_is_dust() {
     let st = state_with("c1", "100.01", "6.0006", "100", "59.50");
-    assert_eq!(residual_dust(&st, "c1"), Some((Leg::Yes, d("0.01"), d("1"))));
+    assert_eq!(
+        residual_dust(&st, "c1"),
+        Some((Leg::Yes, d("0.01"), d("1")))
+    );
     assert!(completes_only_dust(&st, "c1", Leg::No));
     assert!(!completes_only_dust(&st, "c1", Leg::Yes));
 }
@@ -71,12 +83,20 @@ fn a_no_residual_is_dust_the_same_way() {
 #[test]
 fn below_the_venue_minimum_is_dust_above_it_is_not() {
     let mut st = state_with("c1", "3", "0.75", "0", "0");
-    assert_eq!(residual_dust(&st, "c1"), None, "3 whole shares with no venue minimum: tradable");
+    assert_eq!(
+        residual_dust(&st, "c1"),
+        None,
+        "3 whole shares with no venue minimum: tradable"
+    );
     st.venue_min_order.insert(leg_key("c1", Leg::No), d("5"));
     assert_eq!(residual_dust(&st, "c1"), Some((Leg::Yes, d("3"), d("5"))));
     let mut big = state_with("c1", "12", "3", "0", "0");
     big.venue_min_order.insert(leg_key("c1", Leg::No), d("5"));
-    assert_eq!(residual_dust(&big, "c1"), None, "12 shares is a meaningful position");
+    assert_eq!(
+        residual_dust(&big, "c1"),
+        None,
+        "12 shares is a meaningful position"
+    );
 }
 
 #[test]

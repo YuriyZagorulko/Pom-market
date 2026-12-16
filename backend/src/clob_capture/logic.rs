@@ -202,7 +202,6 @@ fn exchange_millis(value: Option<&Value>) -> Option<i64> {
     }
 }
 
-
 fn side_bid(side: Option<&str>) -> Option<bool> {
     match side?.to_ascii_uppercase().as_str() {
         "BUY" | "BID" => Some(true),

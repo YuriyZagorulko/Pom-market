@@ -93,18 +93,20 @@ pub fn occupies_slot(state: &EngineState, condition_id: &str) -> bool {
 /// Every market that occupies a slot (inventory, live orders and queued replaces are all looked
 /// at, so a market missing from one of them is still counted).
 pub fn occupied_markets(state: &EngineState) -> BTreeSet<String> {
-    let mut ids: BTreeSet<&str> = state.markets.keys().map(String::as_str).collect();
-    ids.extend(
-        state
-            .orders
-            .iter()
-            .filter(|o| o.live())
-            .map(|o| o.condition_id.as_str()),
-    );
-    ids.extend(state.pending_replaces.iter().map(|p| p.condition_id.as_str()));
-    ids.into_iter()
-        .filter(|id| occupies_slot(state, id))
-        .map(str::to_string)
+    let ids = state
+        .markets
+        .keys()
+        .filter(|id| position_needs_trading(state, id))
+        .chain(
+            state
+                .orders
+                .iter()
+                .filter(|o| o.live())
+                .map(|o| &o.condition_id),
+        )
+        .chain(state.pending_replaces.iter().map(|p| &p.condition_id));
+    ids.filter(|id| !closed_or_resolved(state, id))
+        .cloned()
         .collect()
 }
 

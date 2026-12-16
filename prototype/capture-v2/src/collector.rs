@@ -222,7 +222,14 @@ where
     };
     let mut attempt = 0u32;
     while !limit.stop.load(Ordering::Relaxed) && health.messages < limit.max_messages {
-        match connect_and_read(url, &mut session, limit, &mut health, &mut on_event, &mut on_tick) {
+        match connect_and_read(
+            url,
+            &mut session,
+            limit,
+            &mut health,
+            &mut on_event,
+            &mut on_tick,
+        ) {
             Ok(done) if done => break,
             Ok(_) => {
                 attempt = 0;
@@ -246,9 +253,7 @@ where
                 }
                 let shift = backoff_shift(attempt);
                 attempt = attempt.saturating_add(1);
-                let backoff = limit
-                    .backoff_floor
-                    .saturating_mul(1u32 << shift);
+                let backoff = limit.backoff_floor.saturating_mul(1u32 << shift);
                 on_tick(&health);
                 sleep_unless_stopped(backoff, &limit.stop);
             }
@@ -498,15 +503,9 @@ mod tests {
             |_| {},
         )
         .unwrap_err();
-        assert!(
-            closed.contains("reconnect batch exhausted"),
-            "{closed}"
-        );
+        assert!(closed.contains("reconnect batch exhausted"), "{closed}");
         let refused = run("ws://127.0.0.1:1", &["yes".into()], &limit, |_| {}).unwrap_err();
-        assert!(
-            refused.contains("reconnect batch exhausted"),
-            "{refused}"
-        );
+        assert!(refused.contains("reconnect batch exhausted"), "{refused}");
     }
 
     // ---- Gap markers: one distinct, durable identity per token per outage ----
@@ -518,7 +517,9 @@ mod tests {
         assert_ne!(first.event_id, second.event_id);
         assert_eq!(first.timestamp_received_us, 1_700_000_000_000_000);
         assert_eq!(second.timestamp_received_us, 1_700_000_005_000_000);
-        assert!(first.raw_payload.contains(r#""received_us":1700000000000000"#));
+        assert!(first
+            .raw_payload
+            .contains(r#""received_us":1700000000000000"#));
         assert!(second.raw_payload.contains(r#""outage_seq":2"#));
         assert_eq!(first.token_id.as_deref(), Some("yes"));
         assert_eq!(first.provenance, "OBSERVED");
@@ -544,15 +545,23 @@ mod tests {
 
     #[test]
     fn an_outage_marks_every_token_with_its_own_id_and_one_shared_time() {
-        let tokens: BTreeSet<String> = ["yes", "no", "other"].iter().map(|t| t.to_string()).collect();
+        let tokens: BTreeSet<String> = ["yes", "no", "other"]
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
         let first = outage_markers(&tokens, 1_700_000_000_000_000, 1);
         let second = outage_markers(&tokens, 1_700_000_009_000_000, 2);
         assert_eq!(first.len(), 3);
         let first_ids: BTreeSet<&str> = first.iter().map(|e| e.event_id.as_str()).collect();
         let second_ids: BTreeSet<&str> = second.iter().map(|e| e.event_id.as_str()).collect();
         assert_eq!(first_ids.len(), 3, "tokens of one outage share an id");
-        assert!(first_ids.is_disjoint(&second_ids), "a later outage reused an id");
-        assert!(first.iter().all(|e| e.timestamp_received_us == 1_700_000_000_000_000));
+        assert!(
+            first_ids.is_disjoint(&second_ids),
+            "a later outage reused an id"
+        );
+        assert!(first
+            .iter()
+            .all(|e| e.timestamp_received_us == 1_700_000_000_000_000));
         let marked: BTreeSet<&str> = first.iter().filter_map(|e| e.token_id.as_deref()).collect();
         assert_eq!(marked, ["no", "other", "yes"].into_iter().collect());
     }
@@ -571,7 +580,9 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         thread::spawn(move || {
             for _ in 0..3 {
-                let Ok((stream, _)) = listener.accept() else { return };
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
                 let mut socket = accept(stream).unwrap();
                 let _subscribe = socket.read().unwrap();
                 for token in ["yes", "no"] {
@@ -620,7 +631,12 @@ mod tests {
         // Each outage's markers follow that connection's books, and the next
         // connection's books follow the markers.
         let kinds: Vec<&str> = rows.iter().map(|e| e.event_type.as_str()).collect();
-        assert_eq!(kinds, ["book", "book", "gap", "gap", "book", "book", "gap", "gap", "book", "book", "gap", "gap"]);
+        assert_eq!(
+            kinds,
+            [
+                "book", "book", "gap", "gap", "book", "book", "gap", "gap", "book", "book", "gap",
+                "gap"
+            ]
+        );
     }
-
 }

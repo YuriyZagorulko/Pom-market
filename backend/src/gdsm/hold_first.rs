@@ -25,9 +25,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use super::engine::{
-    dec, inventory_excess_leg, max_second_leg_price, zero, EngineState, GdsmConfig,
-    Inventory, InventoryPhase, Leg, MarketSnap, OrderLegRole, OrderSide, OrderStatus,
-    StepReport,
+    dec, inventory_excess_leg, max_second_leg_price, zero, EngineState, GdsmConfig, Inventory,
+    InventoryPhase, Leg, MarketSnap, OrderLegRole, OrderSide, OrderStatus, StepReport,
 };
 
 pub const DEFAULT_STALE_BID_CANCEL_TICKS: u32 = 2;
@@ -297,8 +296,7 @@ pub fn second_leg_touch_bid_detail(
     avg_other: Decimal,
 ) -> Result<Decimal, SecondLegBidRejection> {
     let b = book(snap, leg);
-    let Some(touch) =
-        super::engine::post_only_bid(b, super::engine::Regime::Quiet, zero(), zero())
+    let Some(touch) = super::engine::post_only_bid(b, super::engine::Regime::Quiet, zero(), zero())
     else {
         return Err(SecondLegBidRejection {
             block: SecondLegBidBlock::MissingBook,
@@ -361,7 +359,12 @@ pub fn second_leg_touch_bid(
 
 /// Reserve of live buys on `leg` that would *add* unpaired inventory: first-leg orders, plus
 /// any part of a second-leg order larger than the deficit it completes.
-fn adding_reserve(state: &EngineState, inv: Option<&Inventory>, condition_id: &str, leg: Leg) -> Decimal {
+fn adding_reserve(
+    state: &EngineState,
+    inv: Option<&Inventory>,
+    condition_id: &str,
+    leg: Leg,
+) -> Decimal {
     let deficit = inv.map(|m| m.unpaired(leg.other())).unwrap_or(zero());
     let mut second_shares = zero();
     let mut total = zero();
@@ -415,7 +418,11 @@ fn group_of(state: &EngineState, condition_id: &str, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
-pub fn event_commitment(state: &EngineState, group: &str, extra: Option<(&str, Leg, Decimal)>) -> Decimal {
+pub fn event_commitment(
+    state: &EngineState,
+    group: &str,
+    extra: Option<(&str, Leg, Decimal)>,
+) -> Decimal {
     let mut ids: Vec<&str> = state
         .markets
         .values()
@@ -461,7 +468,12 @@ pub struct ExposureRefusal {
 }
 
 /// True when this buy completes (part of) the missing leg and no more.
-pub fn is_completing_buy(state: &EngineState, condition_id: &str, leg: Leg, shares: Decimal) -> bool {
+pub fn is_completing_buy(
+    state: &EngineState,
+    condition_id: &str,
+    leg: Leg,
+    shares: Decimal,
+) -> bool {
     let Some(inv) = state.markets.get(condition_id) else {
         return false;
     };
@@ -504,7 +516,8 @@ pub fn check_unpaired_limits(
         return Err(ExposureRefusal {
             code: "REJECT_QUOTE_UNPAIRED_MARKET",
             name: "max_unpaired_per_market_usd",
-            explanation: "unpaired market limit: worst-case commitment of this market exceeds its cap",
+            explanation:
+                "unpaired market limit: worst-case commitment of this market exceeds its cap",
             observed: market,
             limit: cfg.max_unpaired_per_market_usd,
         });
@@ -525,7 +538,8 @@ pub fn check_unpaired_limits(
         return Err(ExposureRefusal {
             code: "REJECT_QUOTE_EVENT_GROUP",
             name: "max_event_group_unpaired_usd",
-            explanation: "event group limit: worst-case unpaired commitment of this event exceeds its cap",
+            explanation:
+                "event group limit: worst-case unpaired commitment of this event exceeds its cap",
             observed: event,
             limit: cfg.max_event_group_unpaired_usd,
         });
@@ -608,7 +622,9 @@ pub fn cancel_stale_bids(
         };
         let id = o.id.clone();
         let leg = o.leg;
-        super::engine::schedule_order_cancel(state, cfg, now, index, report, regime, trigger, &reason);
+        super::engine::schedule_order_cancel(
+            state, cfg, now, index, report, regime, trigger, &reason,
+        );
         state.orders[index].cancellation_reason = Some(reason.clone());
         state.orders[index].updated_at = now;
         // A queued replacement priced off the old book must not follow the cancel.
@@ -647,7 +663,10 @@ pub fn cancel_exit_asks(
         let o = &state.orders[index];
         if o.condition_id != condition_id
             || o.side != OrderSide::Sell
-            || !matches!(o.leg_role, OrderLegRole::Unwind | OrderLegRole::ResidualExit)
+            || !matches!(
+                o.leg_role,
+                OrderLegRole::Unwind | OrderLegRole::ResidualExit
+            )
             || !o.live()
             || o.status == OrderStatus::CancelPending
         {
@@ -682,7 +701,12 @@ pub fn cancel_exit_asks(
 
 /// Tail-release extension point. Always `None`: tail release is disabled. See the module
 /// docs for the rules an implementation must follow.
-pub fn tail_release_decision(_cfg: &GdsmConfig, _inv: &Inventory, _snap: &MarketSnap, _now: i64) -> Option<()> {
+pub fn tail_release_decision(
+    _cfg: &GdsmConfig,
+    _inv: &Inventory,
+    _snap: &MarketSnap,
+    _now: i64,
+) -> Option<()> {
     None
 }
 
@@ -795,7 +819,10 @@ pub fn record_step(
                 .cancel_meta
                 .get(id)
                 .is_some_and(|m| m.reason.starts_with(CANCEL_STALE_SECOND_LEG))
-                && state.orders.iter().any(|o| &o.id == id && o.condition_id == cid)
+                && state
+                    .orders
+                    .iter()
+                    .any(|o| &o.id == id && o.condition_id == cid)
         });
         let live_second = state.orders.iter().find(|o| {
             o.condition_id == cid
@@ -846,7 +873,10 @@ pub fn record_step(
                 "the touch moved below the resting second-leg bid; cancelled before re-quoting"
                     .to_string(),
             )
-        } else if let Some(o) = placed.iter().find(|o| o.leg_role == OrderLegRole::SecondLeg) {
+        } else if let Some(o) = placed
+            .iter()
+            .find(|o| o.leg_role == OrderLegRole::SecondLeg)
+        {
             action = format!("placed {}@{}", o.id, super::audit::dec_str(o.limit));
             if o.replaces_order_id.is_some() {
                 (
@@ -881,12 +911,23 @@ pub fn record_step(
                 "second-leg bid rests inside the cap".to_string(),
             )
         } else {
-            let reason = heavy.map(|h| hold_reason(cfg, &inv, h, snap)).unwrap_or_default();
+            let reason = heavy
+                .map(|h| hold_reason(cfg, &inv, h, snap))
+                .unwrap_or_default();
             (HoldFirstDecision::Hold, reason)
         };
 
         let rec = build_record(
-            state, cfg, &inv, heavy, snap, now, decision, reason, action, total,
+            state,
+            cfg,
+            &inv,
+            heavy,
+            snap,
+            now,
+            decision,
+            reason,
+            action,
+            total,
             live_second.map(|o| (o.id.clone(), o.limit)),
         );
         let changed = prev.as_ref().map(|p| p.key() != rec.key()).unwrap_or(true);
@@ -910,8 +951,10 @@ pub fn record_step(
         if heavy.is_some() && !was_unpaired {
             state.hold_first.stats.unpaired_episodes += 1;
         }
-        if matches!(decision, HoldFirstDecision::PlaceSecondLeg | HoldFirstDecision::RepriceSecondLeg)
-            && !rec.order_action.starts_with("cancel")
+        if matches!(
+            decision,
+            HoldFirstDecision::PlaceSecondLeg | HoldFirstDecision::RepriceSecondLeg
+        ) && !rec.order_action.starts_with("cancel")
         {
             state.hold_first.stats.second_leg_placements += 1;
         }
@@ -1003,7 +1046,9 @@ fn build_record(
     let position_id = format!(
         "{}:{}:{}",
         inv.condition_id,
-        heavy.map(|l| format!("{l:?}").to_ascii_lowercase()).unwrap_or_else(|| "paired".into()),
+        heavy
+            .map(|l| format!("{l:?}").to_ascii_lowercase())
+            .unwrap_or_else(|| "paired".into()),
         start.unwrap_or(0)
     );
     let entry = heavy.map(|l| inv.avg(l));
@@ -1098,7 +1143,11 @@ fn median(mut v: Vec<i64>) -> Option<i64> {
     }
     v.sort_unstable();
     let n = v.len();
-    Some(if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2 })
+    Some(if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2
+    })
 }
 
 pub fn compute_metrics(state: &EngineState, now: i64) -> HoldFirstMetrics {
@@ -1156,9 +1205,8 @@ pub fn compute_metrics(state: &EngineState, now: i64) -> HoldFirstMetrics {
             .keys()
             .filter(|cid| super::dust::residual_dust(state, cid).is_some())
             .count() as u64,
-        completion_rate: (st.unpaired_episodes > 0).then(|| {
-            Decimal::from(st.completed_episodes) / Decimal::from(st.unpaired_episodes)
-        }),
+        completion_rate: (st.unpaired_episodes > 0)
+            .then(|| Decimal::from(st.completed_episodes) / Decimal::from(st.unpaired_episodes)),
         median_completion_secs: median(st.completion_secs.clone()),
         pair_cost_buckets: buckets,
         avg_pair_cost: (cost_n > 0).then(|| cost_sum / Decimal::from(cost_n)),

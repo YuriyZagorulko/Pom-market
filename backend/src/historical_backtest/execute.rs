@@ -415,6 +415,7 @@ where
         step_records,
         audit_envelopes,
         None,
+        None,
     )
 }
 
@@ -443,7 +444,7 @@ pub fn run_gdsm_with_records(
     super::replay_integrity::assess_tape(&events, spec.integrity_mode)?;
     let mut events = events;
     sort_events(&mut events);
-    let total_seconds = group_seconds(events.clone()).len();
+    let total_seconds = count_event_seconds(&events);
     run_gdsm_sorted_iter(
         events.into_iter(),
         Some(total_seconds),
@@ -452,6 +453,7 @@ pub fn run_gdsm_with_records(
         step_records,
         audit_envelopes,
         Some(&mut integrity),
+        None,
     )
 }
 
@@ -465,7 +467,7 @@ fn replay_engine_config(config: &crate::gdsm::GdsmConfig) -> crate::gdsm::GdsmCo
     engine
 }
 
-fn run_gdsm_sorted_iter<I>(
+pub(crate) fn run_gdsm_sorted_iter<I>(
     sorted_events: I,
     total_seconds_hint: Option<usize>,
     spec: &RunSpec,
@@ -473,6 +475,7 @@ fn run_gdsm_sorted_iter<I>(
     step_records: &mut Option<Vec<StepRecord>>,
     audit_envelopes: &mut Option<Vec<StepAuditEnvelope>>,
     integrity_seed: Option<&mut super::replay_integrity::ReplayIntegrityReport>,
+    memory: Option<&super::segment_stream::StreamBudget>,
 ) -> Result<RunOutput, String>
 where
     I: Iterator<Item = ReplayEvent>,
@@ -574,6 +577,18 @@ where
         .as_ref()
         .map(|snap| restore_history(&snap.history))
         .unwrap_or_default();
+    // A run only uses the tokens in its own market specification. Keep all tape
+    // events and gap accounting, but do not retain unrelated markets' books in
+    // every latency-history snapshot.
+    let selected_tokens: BTreeSet<&str> = spec
+        .markets
+        .iter()
+        .flat_map(|market| [market.yes_token.as_str(), market.no_token.as_str()])
+        .collect();
+    books.retain(|token, book| selected_tokens.contains(token.as_str()) || book.gap);
+    for (_, snapshot) in &mut history {
+        snapshot.retain(|token, book| selected_tokens.contains(token.as_str()) || book.gap);
+    }
     let history_window_ms = book_history_window_ms(spec);
     let mut last_mid: BTreeMap<String, Decimal> = snapshot_mode
         .as_ref()
@@ -601,6 +616,7 @@ where
     // would make the engine skip that many real steps (and reuse audit step indices).
     let mut index = if stream_at_cursor { start } else { 0 };
     let mut processed_through: Option<EventOrderKey> = None;
+    let mut retained_payload_bytes = 0usize;
     while let Some((second, rows)) = grouper.next_group() {
         let skip_step = index < start;
         // Carried snapshot already reflects books through `start`; do not replay those seconds.
@@ -610,6 +626,25 @@ where
         }
         let mut prints: BTreeMap<String, Vec<crate::gdsm::Print>> = BTreeMap::new();
         for event in &rows {
+            if !selected_tokens.contains(event.token_id.as_str()) {
+                match &event.kind {
+                    ReplayKind::Gap { .. } => {
+                        books
+                            .entry(event.token_id.clone())
+                            .or_default()
+                            .invalidate();
+                        gaps += 1;
+                        super::replay_integrity::on_gap_event(&mut integrity, spec.integrity_mode);
+                    }
+                    ReplayKind::Book { .. } => {
+                        if books.remove(&event.token_id).is_some_and(|book| book.gap) {
+                            super::replay_integrity::on_snapshot_after_gap(&mut integrity);
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             let book = books.entry(event.token_id.clone()).or_default();
             match &event.kind {
                 ReplayKind::Gap { .. } => {
@@ -662,7 +697,9 @@ where
         }
         history.push_back((second * 1000, books.clone()));
         trim_book_history(&mut history, second * 1000 - history_window_ms);
-        let visible = books_at(&history, second * 1000 - spec.latency_ms.max(0));
+        let empty_books = BTreeMap::new();
+        let visible = books_at(&history, second * 1000 - spec.latency_ms.max(0))
+            .unwrap_or(&empty_books);
         let snaps = snaps_of(
             spec,
             second,
@@ -791,6 +828,37 @@ where
                 ts: second,
                 value: state.max_drawdown,
             });
+        }
+        if let Some(memory) = memory {
+            // Capacity of the vectors and owned strings we can measure directly.
+            // The process guard covers allocator overhead, engine maps and other
+            // allocations whose backing size these types do not expose.
+            let mut owned = vec_storage(&journal)
+                + vec_storage(&equity)
+                + vec_storage(&drawdown)
+                + vec_storage(&order_events);
+            if let Some(records) = step_records {
+                owned += vec_storage(records);
+                if let Some(record) = records.last() {
+                    retained_payload_bytes += string_vec_bytes(&record.notes) + string_vec_bytes(&record.placed);
+                }
+            }
+            if let Some(envelopes) = audit_envelopes {
+                owned += vec_storage(envelopes);
+                if let Some(envelope) = envelopes.last() {
+                    retained_payload_bytes += vec_storage(&envelope.triggers)
+                        + vec_storage(&envelope.decisions)
+                        + envelope.triggers.iter().map(|trigger| {
+                            trigger.segment_sha.capacity() + trigger.kind.capacity() + trigger.token_id.capacity()
+                        }).sum::<usize>();
+                }
+            }
+            if let Some(entry) = journal.last() {
+                retained_payload_bytes += string_vec_bytes(&entry.notes) + string_vec_bytes(&entry.placed);
+            }
+            let group = vec_storage(&rows)
+                + rows.iter().map(super::segment_stream::event_heap_bytes).sum::<usize>();
+            memory.account_executor(owned + group + retained_payload_bytes)?;
         }
         let day = second.div_euclid(86_400);
         *daily.entry(day).or_insert(Decimal::ZERO) += state.capital.realized - before_realized;
@@ -1153,11 +1221,14 @@ fn triggers_from_rows(rows: &[ReplayEvent]) -> Vec<EventTrigger> {
             segment_sha: event.segment_sha.clone(),
             row_index: event.row_index,
             ordinal: event.ordinal,
-            kind: format!("{:?}", event.kind)
-                .split('(')
-                .next()
-                .unwrap_or("event")
-                .to_string(),
+            kind: match &event.kind {
+                ReplayKind::Book { .. } => "Book",
+                ReplayKind::Level { .. } => "Level",
+                ReplayKind::Trade { .. } => "Trade",
+                ReplayKind::Gap { .. } => "Gap",
+                ReplayKind::TickSize { .. } => "TickSize",
+            }
+            .to_string(),
             token_id: event.token_id.clone(),
         })
         .collect()
@@ -1239,6 +1310,14 @@ fn trim_book_history(
     }
 }
 
+fn vec_storage<T>(items: &Vec<T>) -> usize {
+    items.capacity() * std::mem::size_of::<T>()
+}
+
+fn string_vec_bytes(items: &Vec<String>) -> usize {
+    vec_storage(items) + items.iter().map(String::capacity).sum::<usize>()
+}
+
 pub struct SecondGrouper<I>
 where
     I: Iterator<Item = ReplayEvent>,
@@ -1289,16 +1368,28 @@ pub fn group_seconds(events: Vec<ReplayEvent>) -> Vec<(i64, Vec<ReplayEvent>)> {
     groups
 }
 
+fn count_event_seconds(events: &[ReplayEvent]) -> usize {
+    let mut previous = None;
+    let mut count = 0;
+    for event in events {
+        let second = event.ts_ms.div_euclid(1000);
+        if previous != Some(second) {
+            count += 1;
+            previous = Some(second);
+        }
+    }
+    count
+}
+
 fn books_at(
     history: &VecDeque<(i64, BTreeMap<String, TokenBook>)>,
     at_ms: i64,
-) -> BTreeMap<String, TokenBook> {
+) -> Option<&BTreeMap<String, TokenBook>> {
     history
         .iter()
         .rev()
         .find(|(ts, _)| *ts <= at_ms)
-        .map(|(_, books)| books.clone())
-        .unwrap_or_default()
+        .map(|(_, books)| books)
 }
 
 fn snaps_of(
@@ -1788,6 +1879,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn books_at_borrows_the_selected_snapshot_without_cloning_book_levels() {
+        let mut history = VecDeque::new();
+        history.push_back((1_000, BTreeMap::new()));
+        let mut selected = BTreeMap::new();
+        selected.insert("yes".to_string(), TokenBook::default());
+        history.push_back((2_000, selected));
+        let selected_ptr = &history.back().unwrap().1 as *const BTreeMap<String, TokenBook>;
+
+        let visible = books_at(&history, 2_000).expect("snapshot at requested time");
+        assert_eq!(visible as *const _, selected_ptr);
+        assert!(books_at(&history, 999).is_none());
+    }
+
     /// 1 + 2: a snapshot establishes a valid, fresh book and a verified incremental update
     /// refreshes freshness (this is the defect the fix addresses).
     #[test]
@@ -1878,6 +1983,7 @@ mod tests {
         ReplayEvent {
             ts_ms,
             ordinal,
+            event_id: format!("{ordinal}"),
             segment_sha: "seg".into(),
             row_index: ordinal as u32,
             condition_id: "c1".into(),
@@ -1886,6 +1992,54 @@ mod tests {
             dataset: "l2_capture".into(),
             kind,
         }
+    }
+
+    #[test]
+    fn audit_trigger_kind_uses_the_event_tag_without_formatting_book_levels() {
+        let rows = vec![
+            replay_event(1_000, "yes", book_kind("0.4", "0.42"), 0),
+            replay_event(2_000, "yes", level_kind("0.41", "10"), 1),
+            replay_event(3_000, "yes", trade_kind(), 2),
+            replay_event(4_000, "yes", gap_kind(), 3),
+            replay_event(
+                5_000,
+                "yes",
+                ReplayKind::TickSize { tick: dec("0.01") },
+                4,
+            ),
+        ];
+        let kinds: Vec<_> = triggers_from_rows(&rows)
+            .into_iter()
+            .map(|trigger| trigger.kind)
+            .collect();
+        assert_eq!(kinds, ["Book", "Level", "Trade", "Gap", "TickSize"]);
+    }
+
+    #[test]
+    fn count_event_seconds_matches_grouping_without_copying_the_tape() {
+        let events: Vec<_> = [-1001, -1000, -1, 0, 999, 1000, 1000, 9000]
+            .into_iter()
+            .enumerate()
+            .map(|(i, ts_ms)| ReplayEvent {
+                ts_ms,
+                ordinal: i as i64,
+                event_id: format!("{i}"),
+                segment_sha: "synthetic".into(),
+                row_index: i as u32,
+                condition_id: "condition".into(),
+                token_id: "token".into(),
+                provider: "clob_ws".into(),
+                dataset: "capture_v2".into(),
+                kind: ReplayKind::Gap {
+                    reason: "synthetic".into(),
+                },
+            })
+            .collect();
+        assert_eq!(
+            count_event_seconds(&events),
+            group_seconds(events.clone()).len()
+        );
+        assert_eq!(count_event_seconds(&[]), 0);
     }
 
     fn freshness_spec(book_stale_secs: i64) -> RunSpec {
@@ -1910,6 +2064,48 @@ mod tests {
             max_steps: None,
             integrity_mode: super::super::replay_integrity::ReplayIntegrityMode::GapAware,
         }
+    }
+
+    #[test]
+    fn unrelated_books_are_not_retained_but_their_gaps_and_steps_are_counted() {
+        let mut events = vec![
+            replay_event(10_000, "yes", book_kind("0.40", "0.42"), 0),
+            replay_event(10_000, "no", book_kind("0.50", "0.52"), 1),
+            replay_event(10_000, "unrelated", book_kind("0.30", "0.32"), 2),
+            replay_event(
+                11_000,
+                "unrelated",
+                ReplayKind::Gap {
+                    reason: "synthetic".into(),
+                },
+                3,
+            ),
+            replay_event(12_000, "unrelated", book_kind("0.30", "0.32"), 4),
+        ];
+        for event in &mut events {
+            event.dataset = "capture_v2".into();
+        }
+        let output = run_gdsm(events.clone(), &freshness_spec(30), None).unwrap();
+        let snapshot = output.replay_snapshot.unwrap();
+        assert!(snapshot.books.contains_key("yes"));
+        assert!(snapshot.books.contains_key("no"));
+        assert!(!snapshot.books.contains_key("unrelated"));
+        assert!(snapshot.history.iter().all(|(_, books)| books
+            .get("unrelated")
+            .is_none_or(|book| { book.gap && book.bids.is_empty() && book.asks.is_empty() })));
+        assert_eq!(output.report.gaps, 1);
+        assert_eq!(output.report.integrity_snapshots_after_gap, 1);
+        assert_eq!(output.report.next_step, 3);
+        let mut limited = freshness_spec(30);
+        limited.max_steps = Some(2);
+        let partial = run_gdsm(events.clone(), &limited, None).unwrap();
+        assert!(partial.replay_snapshot.as_ref().unwrap().books["unrelated"].gap);
+        let resumed = run_gdsm(events, &freshness_spec(30), Some(Resume::carry(&partial))).unwrap();
+        assert_eq!(resumed.report.gaps, output.report.gaps);
+        assert_eq!(
+            resumed.report.integrity_snapshots_after_gap,
+            output.report.integrity_snapshots_after_gap
+        );
     }
 
     fn halt_count(audits: &[StepAuditEnvelope]) -> usize {
@@ -2212,7 +2408,10 @@ mod tests {
                 },
             );
             assert!(!gate.ready);
-            assert_eq!(gate.reasons, vec![crate::historical_backtest::V1_RETIRED.to_string()]);
+            assert_eq!(
+                gate.reasons,
+                vec![crate::historical_backtest::V1_RETIRED.to_string()]
+            );
         }
     }
 

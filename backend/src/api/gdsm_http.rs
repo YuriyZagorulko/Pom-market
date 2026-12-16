@@ -1,4 +1,4 @@
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -9,11 +9,12 @@ use uuid::Uuid;
 
 use crate::gdsm::{
     add_market, capital_summary, compare_modes, create_strategy, delete_strategy,
-    get_archived_strategy, get_selection_status, get_strategy, list_admin,
-    list_archived_strategies, list_strategies, load_engine_view, load_selection_context,
-    normalize_scan_limits, order_rows, paper_10k, patch_strategy, remove_market,
-    run_strategy_selection_scan, scan_gamma, selection_context_from_persisted, set_status,
-    CreateGdsm, GdsmConfig, ListedMarket, MarketSnap, PatchGdsm, SelectionScanReport,
+    get_archived_strategy, get_live_strategy, get_selection_status, get_strategy, list_admin,
+    list_archived_strategies, list_strategies, load_engine_order_page, load_engine_view,
+    load_selection_context, normalize_scan_limits, order_page, order_rows, paper_10k,
+    patch_strategy, remove_market, run_strategy_selection_scan, scan_gamma,
+    selection_context_from_persisted, set_status, CreateGdsm, GdsmConfig, ListedMarket, MarketSnap,
+    PatchGdsm, SelectionScanReport,
 };
 
 use super::{bad, internal, require_user, ApiError, AppState};
@@ -102,15 +103,25 @@ async fn create(
     ))
 }
 
+#[derive(Deserialize)]
+struct StrategyView {
+    live: Option<bool>,
+}
+
 async fn one(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    Query(view): Query<StrategyView>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let row = get_strategy(&state.pool.get(), user.id, id)
-        .await
-        .map_err(bad)?;
+    let pool = state.pool.get();
+    let row = if view.live == Some(true) {
+        get_live_strategy(&pool, user.id, id).await
+    } else {
+        get_strategy(&pool, user.id, id).await
+    }
+    .map_err(bad)?;
     Ok(Json(row))
 }
 
@@ -198,24 +209,55 @@ struct SelectionScanBody {
     max_candidates: Option<usize>,
 }
 
-/// Persistent order book of one strategy: every order with its full lifecycle plus the capital
-/// and exposure summary the dashboard shows next to it.
+#[derive(Deserialize)]
+struct OrderPage {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+/// Persistent order book and capital summary for one strategy.
 async fn orders(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    Query(page): Query<OrderPage>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_user(&state, &headers, Some("user"))?;
-    let (engine, universe) = load_engine_view(&state.pool.get(), user.id, id)
-        .await
-        .map_err(bad)?;
     let now = chrono::Utc::now().timestamp();
-    let rows = order_rows(&engine, &universe, now, &Default::default());
-    Ok(Json(json!({
+    let books = Default::default();
+    let paginated = page.limit.is_some() || page.offset.is_some();
+    let offset = page.offset.unwrap_or(0);
+    let limit = page.limit.unwrap_or(100).clamp(1, 500);
+    let (mut engine, universe, total) = if paginated {
+        let (engine, universe, total) =
+            load_engine_order_page(&state.pool.get(), user.id, id, offset, limit)
+                .await
+                .map_err(bad)?;
+        (engine, universe, total)
+    } else {
+        let (engine, universe) = load_engine_view(&state.pool.get(), user.id, id)
+            .await
+            .map_err(bad)?;
+        let total = engine.orders.len();
+        (engine, universe, total)
+    };
+    let rows = if paginated {
+        engine.orders.reverse();
+        order_page(&engine, &universe, now, &books, 0, limit)
+    } else {
+        order_rows(&engine, &universe, now, &books)
+    };
+    let mut result = json!({
         "orders": rows,
         "capital": capital_summary(&engine),
         "generated_at": now,
-    })))
+    });
+    if paginated {
+        result["pagination"] = json!({
+            "limit": limit, "offset": offset, "total": total,
+        });
+    }
+    Ok(Json(result))
 }
 
 async fn selection_status(

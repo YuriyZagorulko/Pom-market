@@ -874,7 +874,6 @@ async fn catalog_market_row(pool: &sqlx::PgPool, condition: &str) -> serde_json:
         .unwrap_or_else(|| panic!("catalog row missing for {condition}"))
 }
 
-
 async fn ensure_capture_disabled(pool: &sqlx::PgPool) {
     let mut tx = pool.begin().await.unwrap();
     let prefs = settings(&mut tx).await.unwrap();
@@ -1448,7 +1447,6 @@ async fn gamma_event_recording_bulk() {
     assert_eq!(enabled, 0);
 }
 
-
 fn health_row() -> Health {
     Health {
         connection_status: "live".into(),
@@ -1532,4 +1530,3 @@ async fn health_writer_upserts_after_reset_without_duplicates() {
     write_health(&mut tx, &Health::stopped()).await.unwrap();
     tx.commit().await.unwrap();
 }
-

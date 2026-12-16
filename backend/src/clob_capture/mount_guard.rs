@@ -240,7 +240,9 @@ pub fn capture_v2_storage_budget(
                 .parse::<u64>()
                 .ok()
                 .filter(|bytes| *bytes > 0)
-                .ok_or_else(|| format!("CAPTURE_V2_MAX_BYTES must be a positive byte count, got {value:?}"))
+                .ok_or_else(|| {
+                    format!("CAPTURE_V2_MAX_BYTES must be a positive byte count, got {value:?}")
+                })
         })
         .transpose()?;
     if guard_enabled && parsed.is_none() {
@@ -451,7 +453,10 @@ mod tests {
         let resolve = source.find("resolve_capture_dir(None)").expect("guard");
         let recorder = source.find("run_capture_v2(cache, cfg)").expect("socket");
         assert!(resolve < recorder);
-        assert!(!source.contains("run_drive("), "the V1 recorder loop is back");
+        assert!(
+            !source.contains("run_drive("),
+            "the V1 recorder loop is back"
+        );
         let compose = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../docker-compose.capture.yml"
@@ -514,7 +519,10 @@ mod tests {
         // archive collector service.
         assert!(!capture.contains("CAPTURE_RECORDER"));
         for retired in ["\"rtds\"", "\"data-api\"", "\"polygon\""] {
-            assert!(!capture.contains(retired), "retired V1 collector {retired} is still defined");
+            assert!(
+                !capture.contains(retired),
+                "retired V1 collector {retired} is still defined"
+            );
         }
         assert!(capture.contains("CLOB_CAPTURE_MOUNT_GUARD: \"1\""));
         assert!(!capture.contains("pom-api"));

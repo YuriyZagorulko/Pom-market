@@ -62,7 +62,8 @@ async fn tick_strategy_selection(
 ) -> Result<(), String> {
     // F2 (2026-12-11): a scan stamps decisions and run durations with the local clock;
     // while the paper tick has just seen that clock disagree with the venue, wait.
-    if let Some(skew) = super::super::clock_guard::recently_suspect(chrono::Utc::now().timestamp()) {
+    if let Some(skew) = super::super::clock_guard::recently_suspect(chrono::Utc::now().timestamp())
+    {
         tracing::error!(
             strategy = %strategy_id,
             clock_skew_s = skew,
@@ -424,6 +425,19 @@ async fn apply_lifecycle_plan(
             )
             .await?;
             return Err("selection run superseded after revalidation".into());
+        }
+        if super::super::event_runtime::event_admission(&market.condition_id) == Some(false) {
+            record_revalidate_skip(
+                pool,
+                run_id,
+                strategy_id,
+                &add.condition_id,
+                ev,
+                "technical_capacity",
+                "market monitor capacity reached",
+            )
+            .await?;
+            continue;
         }
         if let Err(err) = store::add_market_worker(pool, strategy_id, market.clone()).await {
             tracing::info!(strategy = %strategy_id, market = %ev.condition_id, error = %err, "gdsm auto-add skipped");
@@ -791,7 +805,7 @@ async fn consider_market(
         return;
     }
     let now = Utc::now().timestamp();
-    let collected = runtime::collect_snaps(
+    let collected = runtime::collect_discovery_snaps(
         client,
         data_api,
         &[market.clone()],
@@ -838,7 +852,8 @@ async fn consider_market(
         });
         if let Some(skip) = auto_add_eligible_for(&ev, admit_partial) {
             progress.lock().await.bump(skip);
-            let mut detail = snap_decision_detail(&snap, &cfg, &persisted.engine, now, persisted.engine.regime);
+            let mut detail =
+                snap_decision_detail(&snap, &cfg, &persisted.engine, now, persisted.engine.regime);
             if let Some(obj) = detail.as_object_mut() {
                 obj.insert("skip".into(), json!(skip));
             }
@@ -864,7 +879,12 @@ async fn consider_market(
                 Some(ev.tape_quality.as_str()),
                 &ev.reason_codes,
                 json!({ "skip": skip }),
-                &decision_idempotency_key(strategy_id, run_id, "auto_add_skipped", &market.condition_id),
+                &decision_idempotency_key(
+                    strategy_id,
+                    run_id,
+                    "auto_add_skipped",
+                    &market.condition_id,
+                ),
             )
             .await;
             // `universe_cap` is the last eligibility check: a market refused only for the
@@ -877,8 +897,18 @@ async fn consider_market(
                     .iter()
                     .all(|c| c == codes::UNIVERSE_MAX_CONCURRENT)
             {
-                note_rotation_candidate(pool, client, data_api, strategy_id, run_id, &snap, &cfg, now, progress)
-                    .await;
+                note_rotation_candidate(
+                    pool,
+                    client,
+                    data_api,
+                    strategy_id,
+                    run_id,
+                    &snap,
+                    &cfg,
+                    now,
+                    progress,
+                )
+                .await;
             }
             return;
         }
@@ -915,13 +945,24 @@ async fn consider_market(
             )
             .await;
             if reason == "max_concurrent_markets" && cfg.market_rotation.enabled {
-                note_rotation_candidate(pool, client, data_api, strategy_id, run_id, &snap, &cfg, now, progress)
-                    .await;
+                note_rotation_candidate(
+                    pool,
+                    client,
+                    data_api,
+                    strategy_id,
+                    run_id,
+                    &snap,
+                    &cfg,
+                    now,
+                    progress,
+                )
+                .await;
             }
             return;
         }
     }
-    let verdict = revalidate_auto_add(client, data_api, &market, &cfg, &persisted.engine, now).await;
+    let verdict =
+        revalidate_auto_add(client, data_api, &market, &cfg, &persisted.engine, now).await;
     if !verdict.passed {
         let reason = verdict.reason_code.unwrap_or("revalidate_failed");
         progress.lock().await.bump(reason);
@@ -961,12 +1002,27 @@ async fn consider_market(
             Ok(m) => flow_detail = Some(m),
             Err((code, metrics)) => {
                 progress.lock().await.bump(&code);
-                let mut detail = snap_decision_detail(&snap, &cfg, &persisted.engine, now, persisted.engine.regime);
+                let mut detail = snap_decision_detail(
+                    &snap,
+                    &cfg,
+                    &persisted.engine,
+                    now,
+                    persisted.engine.regime,
+                );
                 if let Some(obj) = detail.as_object_mut() {
                     obj.insert("flow".into(), json!(metrics));
                 }
-                journal_candidate(pool, run_id, strategy_id, &market.condition_id, true, "rejected", &code, detail)
-                    .await;
+                journal_candidate(
+                    pool,
+                    run_id,
+                    strategy_id,
+                    &market.condition_id,
+                    true,
+                    "rejected",
+                    &code,
+                    detail,
+                )
+                .await;
                 let _ = store::insert_selection_decision(
                     pool,
                     run_id,
@@ -978,7 +1034,12 @@ async fn consider_market(
                     None,
                     &[code.clone()],
                     json!({ "skip": code, "flow": metrics }),
-                    &decision_idempotency_key(strategy_id, run_id, "auto_add_skipped", &market.condition_id),
+                    &decision_idempotency_key(
+                        strategy_id,
+                        run_id,
+                        "auto_add_skipped",
+                        &market.condition_id,
+                    ),
                 )
                 .await;
                 return;
@@ -1025,6 +1086,24 @@ async fn consider_market(
             return;
         }
     }
+    if super::super::event_runtime::event_admission(&market.condition_id) == Some(false) {
+        let mut guard = progress.lock().await;
+        release_claim(&mut guard.state, &market.condition_id);
+        guard.bump("technical_capacity");
+        drop(guard);
+        journal_candidate(
+            pool,
+            run_id,
+            strategy_id,
+            &market.condition_id,
+            true,
+            "skipped",
+            "technical_capacity",
+            json!({"order_id": null}),
+        )
+        .await;
+        return;
+    }
     if let Err(err) = store::add_market_worker(pool, strategy_id, market.clone()).await {
         let mut guard = progress.lock().await;
         if err.contains("already") {
@@ -1047,7 +1126,31 @@ async fn consider_market(
         .await;
         return;
     }
-    let note = match runtime::tick_strategy(pool, client, data_api, strategy_id).await {
+    if super::super::event_runtime::event_admission(&market.condition_id).is_some() {
+        super::super::event_runtime::notify_admission();
+        journal_candidate(
+            pool,
+            run_id,
+            strategy_id,
+            &market.condition_id,
+            true,
+            "entered",
+            "first_leg_queued",
+            json!({"order_id": null}),
+        )
+        .await;
+        progress.lock().await.entered.push(market.condition_id);
+        return;
+    }
+    let note = match runtime::tick_admitted_market(
+        pool,
+        client,
+        data_api,
+        strategy_id,
+        &market.condition_id,
+    )
+    .await
+    {
         Ok(()) => "first-leg attempt finished".to_string(),
         Err(err) => err,
     };
@@ -1065,7 +1168,8 @@ async fn consider_market(
                 .then(|| order.id.clone())
             })
         });
-    let mut entered = snap_decision_detail(&snap, &cfg, &persisted.engine, now, persisted.engine.regime);
+    let mut entered =
+        snap_decision_detail(&snap, &cfg, &persisted.engine, now, persisted.engine.regime);
     if let Some(obj) = entered.as_object_mut() {
         obj.insert(
             "order_id".into(),
@@ -1117,12 +1221,23 @@ async fn note_rotation_candidate(
     {
         let guard = progress.lock().await;
         if guard.rotation_candidates.len() >= cfg.market_rotation.max_candidates_per_scan as usize
-            || guard.rotation_candidates.iter().any(|(id, _)| *id == snap.condition_id)
+            || guard
+                .rotation_candidates
+                .iter()
+                .any(|(id, _)| *id == snap.condition_id)
         {
             return;
         }
     }
-    let metrics = match super::flow::flow_for_snap(client.http_client(), data_api, snap, now, &cfg.market_rotation).await {
+    let metrics = match super::flow::flow_for_snap(
+        client.http_client(),
+        data_api,
+        snap,
+        now,
+        &cfg.market_rotation,
+    )
+    .await
+    {
         Ok(m) => m,
         Err(err) => {
             tracing::info!(market = %snap.condition_id, error = %err, "gdsm rotation candidate: tape unavailable");
@@ -1141,7 +1256,12 @@ async fn note_rotation_candidate(
         None,
         &[gate.err().unwrap_or("flow_ok").to_string()],
         json!({ "flow": metrics, "admissible": gate.is_ok() }),
-        &decision_idempotency_key(strategy_id, run_id, "rotation_candidate", &snap.condition_id),
+        &decision_idempotency_key(
+            strategy_id,
+            run_id,
+            "rotation_candidate",
+            &snap.condition_id,
+        ),
     )
     .await;
     if gate.is_ok() {
@@ -1176,7 +1296,10 @@ fn tier_label(tier: super::score::Tier) -> &'static str {
 /// Reasons for the scan stats map. Execution codes win when the book was assessed.
 /// Earlier rejects (screen, no post-only bid) often have an empty `execution_codes`
 /// list; their `reason_codes` are the real cause and must still be counted.
-pub(crate) fn rejection_reason_keys(execution_codes: &[String], reason_codes: &[String]) -> Vec<String> {
+pub(crate) fn rejection_reason_keys(
+    execution_codes: &[String],
+    reason_codes: &[String],
+) -> Vec<String> {
     if !execution_codes.is_empty() {
         return execution_codes.to_vec();
     }
@@ -1199,8 +1322,14 @@ mod tests {
             &["exec_executable_liquidity_failed".into()],
             &["data_tape_partial".into()],
         );
-        assert_eq!(assessed, vec!["exec_executable_liquidity_failed".to_string()]);
-        assert_eq!(rejection_reason_keys(&[], &[]), vec!["unspecified".to_string()]);
+        assert_eq!(
+            assessed,
+            vec!["exec_executable_liquidity_failed".to_string()]
+        );
+        assert_eq!(
+            rejection_reason_keys(&[], &[]),
+            vec!["unspecified".to_string()]
+        );
     }
 
     #[test]

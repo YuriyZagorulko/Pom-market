@@ -135,7 +135,10 @@ pub fn segment_entry_matches_filter(segment: &SegmentEntry, filter: &EventFilter
 }
 
 fn allow_full_capture_tree_walk() -> bool {
-    std::env::var("GDSM_REPLAY_ALLOW_FULL_CAPTURE_WALK").ok().as_deref() == Some("1")
+    std::env::var("GDSM_REPLAY_ALLOW_FULL_CAPTURE_WALK")
+        .ok()
+        .as_deref()
+        == Some("1")
 }
 
 /// Sorted Parquet paths for segments that match the filter (catalog-scoped; never walks the whole tree in production replay).
@@ -146,9 +149,7 @@ pub fn list_sorted_parquet_paths_for_filter(
     let catalog = load_catalog(root);
     if !catalog.indexed || catalog.segments.is_empty() {
         if allow_full_capture_tree_walk() {
-            return Ok(crate::historical_backtest::segment_stream::list_sorted_parquet_paths(
-                root,
-            ));
+            return Ok(crate::historical_backtest::segment_stream::list_sorted_parquet_paths(root));
         }
         return Err(
             "capture catalog is empty or not indexed — refresh the capture catalog before replay"
@@ -168,9 +169,7 @@ pub fn list_sorted_parquet_paths_for_filter(
     paths.sort();
     paths.dedup();
     if paths.is_empty() {
-        return Err(
-            "no sealed parquet segments match the selected markets and time window".into(),
-        );
+        return Err("no sealed parquet segments match the selected markets and time window".into());
     }
     Ok(paths)
 }
@@ -224,7 +223,12 @@ fn part_summaries(
     type Key = (PathBuf, u64, i64, String);
     type Cache = Mutex<HashMap<Key, Vec<capture_v2::replay::PartSummary>>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
-    let key: Key = (parquet.to_path_buf(), bytes, modified_ms, sha256.to_string());
+    let key: Key = (
+        parquet.to_path_buf(),
+        bytes,
+        modified_ms,
+        sha256.to_string(),
+    );
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(cache) = cache.lock() {
         if let Some(hit) = cache.get(&key) {
@@ -252,7 +256,12 @@ fn part_summaries(
 pub fn load_catalog(root: &Path) -> Catalog {
     // Capture V2 is the only source of new historical data: `<capture>/v2/catalog.jsonl`
     // names committed/sealed parts. The retired V1 `catalog/index.json` is never read.
-    let v2 = root.join("v2");
+    let root_is_v2 = capture_v2::catalog::catalog_path(root).is_file();
+    let v2 = if root_is_v2 {
+        root.to_path_buf()
+    } else {
+        root.join("v2")
+    };
     let entries = match capture_v2::catalog::load(&v2) {
         Ok(entries) => entries,
         Err(_) => return Catalog::default(),
@@ -299,7 +308,11 @@ pub fn load_catalog(root: &Path) -> Catalog {
             .collect();
         let data_start_ms = contributions.iter().filter_map(|c| c.min_ts_ms).min();
         let data_end_ms = contributions.iter().filter_map(|c| c.max_ts_ms).max();
-        let relative = format!("v2/{}", entry.path);
+        let relative = if root_is_v2 {
+            entry.path.clone()
+        } else {
+            format!("v2/{}", entry.path)
+        };
         let segment = SegmentEntry {
             path: relative.clone(),
             provider: "clob".into(),
@@ -490,7 +503,10 @@ mod tests {
         let before = first.segments.len();
         write_store(&dir, &[event("e2", "cond-a", "yes", 1_700_000_000_000_100)]);
         let second = refresh_catalog(&dir).unwrap();
-        assert!(second.segments.len() > before, "a new sealed part must be discovered");
+        assert!(
+            second.segments.len() > before,
+            "a new sealed part must be discovered"
+        );
         assert!(second.segments.values().any(|segment| segment.rows > 0));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -503,7 +519,9 @@ mod tests {
         cfg.max_age_us = i64::MAX;
         let mut store = Store::open(cfg).unwrap();
         store.set_now_us(1_700_000_000_000_000);
-        store.push(event("e1", "cond-a", "yes", 1_700_000_000_000_000)).unwrap();
+        store
+            .push(event("e1", "cond-a", "yes", 1_700_000_000_000_000))
+            .unwrap();
         // No shutdown: the row is buffered/WAL only and not in catalog.jsonl.
         let catalog = load_catalog(&dir);
         assert!(catalog.segments.is_empty());
@@ -519,15 +537,28 @@ mod tests {
         store.set_now_us(1_700_000_000_000_000);
         for n in 0..8 {
             store
-                .push(event(&format!("e{n}"), "cond-a", "yes", 1_700_000_000_000_000 + n))
+                .push(event(
+                    &format!("e{n}"),
+                    "cond-a",
+                    "yes",
+                    1_700_000_000_000_000 + n,
+                ))
                 .unwrap();
         }
         store.shutdown().unwrap();
         let first = refresh_catalog(&dir).unwrap();
         let shas: BTreeSet<String> = first.segments.values().map(|s| s.sha256.clone()).collect();
-        assert_eq!(shas.len(), first.segments.len(), "segments must be unique by sha");
+        assert_eq!(
+            shas.len(),
+            first.segments.len(),
+            "segments must be unique by sha"
+        );
         let again = refresh_catalog(&dir).unwrap();
-        assert_eq!(again.segments.len(), first.segments.len(), "refresh must not duplicate");
+        assert_eq!(
+            again.segments.len(),
+            first.segments.len(),
+            "refresh must not duplicate"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -599,13 +630,20 @@ mod tests {
         let mut store = Store::open(store_cfg(&dir)).unwrap();
         store.set_now_us(base + 10_000_000);
         let report = store.compact_open().unwrap();
-        assert!(report.output_files >= 1, "compaction produced no part: {report:?}");
+        assert!(
+            report.output_files >= 1,
+            "compaction produced no part: {report:?}"
+        );
         store.shutdown().unwrap();
 
         let after = load_catalog(&dir);
         assert!(!after.segments.is_empty());
         let shas: BTreeSet<String> = after.segments.values().map(|s| s.sha256.clone()).collect();
-        assert_eq!(shas.len(), after.segments.len(), "no duplicate segments by sha");
+        assert_eq!(
+            shas.len(),
+            after.segments.len(),
+            "no duplicate segments by sha"
+        );
         let mut paths = BTreeSet::new();
         for segment in after.segments.values() {
             assert!(
@@ -613,7 +651,10 @@ mod tests {
                 "catalog names a missing part: {}",
                 segment.path
             );
-            assert!(paths.insert(segment.path.clone()), "duplicate path in catalog");
+            assert!(
+                paths.insert(segment.path.clone()),
+                "duplicate path in catalog"
+            );
         }
         // The merged output replaced its sources: none of the pre-compaction rows survive.
         let survived = before
@@ -621,7 +662,10 @@ mod tests {
             .keys()
             .filter(|path| after.segments.contains_key(*path))
             .count();
-        assert_eq!(survived, 0, "compaction sources must be replaced, not listed twice");
+        assert_eq!(
+            survived, 0,
+            "compaction sources must be replaced, not listed twice"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -679,7 +723,10 @@ mod tests {
         let parquet = dir.join(&segment.path);
         fs::remove_file(&parquet).unwrap();
         let after = load_catalog(&dir);
-        assert!(after.segments.is_empty(), "a deleted part must not be offered");
+        assert!(
+            after.segments.is_empty(),
+            "a deleted part must not be offered"
+        );
         assert!(after.markets.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }

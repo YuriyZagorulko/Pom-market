@@ -47,7 +47,10 @@ async fn main() {
             .fetch_one(pool)
             .await
             .unwrap();
-        assert_eq!(&db, want_db, "refusing: connected to {db}, expected {want_db}");
+        assert_eq!(
+            &db, want_db,
+            "refusing: connected to {db}, expected {want_db}"
+        );
     }
     match args[3].as_str() {
         "create" => {
@@ -106,7 +109,10 @@ async fn main() {
             .expect("account exists");
             assert_eq!(row.0, user, "refusing: account belongs to another user");
             assert_eq!(row.1, "paper", "refusing: account_type is not paper");
-            assert_eq!(row.2, "paper_trading", "refusing: operating_mode is not paper_trading");
+            assert_eq!(
+                row.2, "paper_trading",
+                "refusing: operating_mode is not paper_trading"
+            );
             let others: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM gdsm_strategies WHERE trading_account_id = $1 AND deleted_at IS NULL",
             )

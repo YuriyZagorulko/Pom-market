@@ -24,8 +24,14 @@ fn d(s: &str) -> Decimal {
 
 fn bk(bid: &str, ask: &str, tick: &str) -> Book {
     Book {
-        bids: vec![Level { price: d(bid), size: d("5000") }],
-        asks: vec![Level { price: d(ask), size: d("5000") }],
+        bids: vec![Level {
+            price: d(bid),
+            size: d("5000"),
+        }],
+        asks: vec![Level {
+            price: d(ask),
+            size: d("5000"),
+        }],
         tick_size: d(tick),
     }
 }
@@ -58,7 +64,12 @@ fn mk(cid: &str, now: i64, yes: Book, no: Book) -> MarketSnap {
 
 /// YES held; the NO book is given directly.
 fn snap_no(now: i64, no_bid: &str, no_ask: &str) -> MarketSnap {
-    mk("c1", now, bk("0.38", "0.40", "0.01"), bk(no_bid, no_ask, "0.01"))
+    mk(
+        "c1",
+        now,
+        bk("0.38", "0.40", "0.01"),
+        bk(no_bid, no_ask, "0.01"),
+    )
 }
 
 fn cfg() -> GdsmConfig {
@@ -90,7 +101,13 @@ fn sell(id: &str, leg: Leg, price: &str, size: &str, ts: i64) -> Print {
     }
 }
 
-fn run(state: &mut EngineState, c: &GdsmConfig, mode: QuoteMode, now: i64, snaps: &[MarketSnap]) -> StepReport {
+fn run(
+    state: &mut EngineState,
+    c: &GdsmConfig,
+    mode: QuoteMode,
+    now: i64,
+    snaps: &[MarketSnap],
+) -> StepReport {
     let report = step(
         state,
         StepInput {
@@ -101,7 +118,10 @@ fn run(state: &mut EngineState, c: &GdsmConfig, mode: QuoteMode, now: i64, snaps
             snaps,
         },
     );
-    assert!(state.capital.identity_ok(), "capital identity broken at {now}");
+    assert!(
+        state.capital.identity_ok(),
+        "capital identity broken at {now}"
+    );
     report
 }
 
@@ -143,15 +163,19 @@ fn resting_buys(st: &EngineState, cid: &str, leg: Leg) -> Vec<RestingOrder> {
 }
 
 fn sells(st: &EngineState) -> usize {
-    st.orders.iter().filter(|o| o.side == OrderSide::Sell).count()
+    st.orders
+        .iter()
+        .filter(|o| o.side == OrderSide::Sell)
+        .count()
 }
 
 fn record(st: &EngineState, cid: &str) -> hold_first::HoldFirstRecord {
-    st.hold_first
-        .records
-        .get(cid)
-        .cloned()
-        .unwrap_or_else(|| panic!("no hold-first record for {cid}: {:?}", st.hold_first.records))
+    st.hold_first.records.get(cid).cloned().unwrap_or_else(|| {
+        panic!(
+            "no hold-first record for {cid}: {:?}",
+            st.hold_first.records
+        )
+    })
 }
 
 // =====================================================================================
@@ -170,7 +194,10 @@ fn c1_ceiling_and_edge_are_independent_and_the_cap_is_not_097() {
     // Every all-in pair from 0.976 to 0.980 passes; 0.981 fails on the ceiling.
     for milli in 976..=980 {
         let all_in = Decimal::new(milli, 3);
-        assert!(pair_ok(&c, d("0.48"), all_in - d("0.48")), "{all_in} must pass");
+        assert!(
+            pair_ok(&c, d("0.48"), all_in - d("0.48")),
+            "{all_in} must pass"
+        );
     }
     assert!(!pair_ok(&c, d("0.48"), d("0.501")), "0.981 must fail");
     // A pair at the cap passes `pair_ok` for every average on a 0.001 grid.
@@ -209,11 +236,21 @@ fn b1_second_leg_rests_at_the_unshaded_touch_inside_the_cap() {
     let r = hybrid(&mut st, &c, T0 + 10, snap_no(T0 + 10, "0.55", "0.57"));
     let no = resting_buys(&st, "c1", Leg::No);
     assert_eq!(no.len(), 1, "{:?}", r.notes);
-    assert_eq!(no[0].limit, d("0.55"), "joins the touch, never shaded below it");
+    assert_eq!(
+        no[0].limit,
+        d("0.55"),
+        "joins the touch, never shaded below it"
+    );
     assert_eq!(no[0].leg_role, OrderLegRole::SecondLeg);
     assert!(no[0].post_only);
-    assert!(no[0].original_shares <= d("100"), "never more than the unpaired size");
-    assert!(resting_buys(&st, "c1", Leg::Yes).is_empty(), "no add to the held leg");
+    assert!(
+        no[0].original_shares <= d("100"),
+        "never more than the unpaired size"
+    );
+    assert!(
+        resting_buys(&st, "c1", Leg::Yes).is_empty(),
+        "no add to the held leg"
+    );
     let rec = record(&st, "c1");
     assert_eq!(rec.decision, HoldFirstDecision::PlaceSecondLeg);
     assert_eq!(rec.second_leg_cap, Some(d("0.58")));
@@ -222,7 +259,10 @@ fn b1_second_leg_rests_at_the_unshaded_touch_inside_the_cap() {
     assert_eq!(rec.missing_leg, Some(Leg::No));
     assert_eq!(rec.pair_cost_at_bid, Some(d("0.95")));
     assert!(rec.order_action.starts_with("placed "));
-    assert_eq!(rec.risk_limits, "market<=2000 event<=3000 owner_event<=3000 total<=3000");
+    assert_eq!(
+        rec.risk_limits,
+        "market<=2000 event<=3000 owner_event<=3000 total<=3000"
+    );
 }
 
 #[test]
@@ -243,7 +283,10 @@ fn b2_touch_above_the_cap_holds_with_no_bid() {
             .any(|a| a.action == "REJECT_QUOTE_SECOND_LEG_ABOVE_CAP"),
         "the intentional HOLD is reported as above-cap, not an invalid post-only price"
     );
-    assert!(live_buys(&st, "c1", Leg::No).is_empty(), "no bid resting at the cap below the touch");
+    assert!(
+        live_buys(&st, "c1", Leg::No).is_empty(),
+        "no bid resting at the cap below the touch"
+    );
     assert_eq!(sells(&st), 0);
     let rec = record(&st, "c1");
     assert_eq!(rec.decision, HoldFirstDecision::Hold);
@@ -258,7 +301,10 @@ fn b3_touch_exactly_at_the_cap_is_allowed() {
     let no = resting_buys(&st, "c1", Leg::No);
     assert_eq!(no.len(), 1);
     assert_eq!(no[0].limit, d("0.58"));
-    assert!(pair_ok(&c, d("0.40"), no[0].limit), "0.98 all-in, edge 0.02");
+    assert!(
+        pair_ok(&c, d("0.40"), no[0].limit),
+        "0.98 all-in, edge 0.02"
+    );
 }
 
 // =====================================================================================
@@ -287,14 +333,24 @@ fn o1_a_falling_touch_cancels_the_stale_bid_at_once_then_rejoins() {
     assert!(r.cancelled.contains(&id));
     let meta = st.cancel_meta.get(&id).unwrap();
     assert_eq!(meta.class, "stale");
-    assert!(meta.reason.starts_with(CANCEL_STALE_SECOND_LEG), "{}", meta.reason);
+    assert!(
+        meta.reason.starts_with(CANCEL_STALE_SECOND_LEG),
+        "{}",
+        meta.reason
+    );
     assert_eq!(st.hold_first.stats.stale_second_leg_cancels, 1);
-    assert_eq!(record(&st, "c1").decision, HoldFirstDecision::CancelStaleSecondLeg);
+    assert_eq!(
+        record(&st, "c1").decision,
+        HoldFirstDecision::CancelStaleSecondLeg
+    );
     // Idempotent: the next step before the cancel is effective schedules nothing new.
     let r2 = hybrid(&mut st, &c, T0 + 16, snap_no(T0 + 16, "0.52", "0.54"));
     assert!(!r2.cancelled.contains(&id));
     assert_eq!(st.hold_first.stats.stale_second_leg_cancels, 1);
-    assert!(resting_buys(&st, "c1", Leg::No).is_empty(), "cancel first, then place");
+    assert!(
+        resting_buys(&st, "c1", Leg::No).is_empty(),
+        "cancel first, then place"
+    );
     // After the cancel delay: a new bid at the new touch.
     hybrid(&mut st, &c, T0 + 20, snap_no(T0 + 20, "0.52", "0.54"));
     assert_eq!(order(&st, &id).status, OrderStatus::Cancelled);
@@ -325,7 +381,9 @@ fn o3_a_touch_that_rises_above_the_cap_withdraws_the_bid_left_behind() {
     // if NO falls back through it.
     hybrid(&mut st, &c, T0 + 15, snap_no(T0 + 15, "0.62", "0.64"));
     assert_eq!(order(&st, &id).status, OrderStatus::CancelPending);
-    assert!(st.cancel_meta[&id].reason.contains("rose above the second-leg cap"));
+    assert!(st.cancel_meta[&id]
+        .reason
+        .contains("rose above the second-leg cap"));
     // While the touch stays above the cap nothing new is placed.
     hybrid(&mut st, &c, T0 + 20, snap_no(T0 + 20, "0.62", "0.64"));
     assert!(live_buys(&st, "c1", Leg::No).is_empty());
@@ -349,8 +407,16 @@ fn o5_a_print_inside_the_cancel_delay_still_fills_and_merges() {
     let mut f = snap_no(T0 + 16, "0.52", "0.54");
     f.trades = vec![sell("p1", Leg::No, "0.51", "500", T0 + 16)];
     let r = hybrid(&mut st, &c, T0 + 16, f);
-    let fill = r.new_fills.iter().find(|x| x.order_id == id).expect("fill inside the delay");
-    assert_eq!(fill.price, d("0.55"), "a maker fill trades at its own limit");
+    let fill = r
+        .new_fills
+        .iter()
+        .find(|x| x.order_id == id)
+        .expect("fill inside the delay");
+    assert_eq!(
+        fill.price,
+        d("0.55"),
+        "a maker fill trades at its own limit"
+    );
     assert_eq!(r.new_merges.len(), 1);
     let m = &r.new_merges[0];
     assert!((m.yes_cost + m.no_cost) / m.shares <= d("0.98"));
@@ -411,7 +477,10 @@ fn d1_the_held_leg_is_never_bought_again_but_the_missing_leg_is() {
     assert_eq!(below.0, REJECT_QUOTE_AVERAGE_DOWN);
     let above = held_leg_buy_refusal(&c, inv, Leg::Yes, d("0.55")).unwrap();
     assert_eq!(above.0, REJECT_QUOTE_HELD_LEG_ADD);
-    assert!(held_leg_buy_refusal(&c, inv, Leg::No, d("0.40")).is_none(), "second leg allowed");
+    assert!(
+        held_leg_buy_refusal(&c, inv, Leg::No, d("0.40")).is_none(),
+        "second leg allowed"
+    );
     let mut legacy = c.clone();
     legacy.hold_first = false;
     assert!(held_leg_buy_refusal(&legacy, inv, Leg::Yes, d("0.30")).is_none());
@@ -429,7 +498,12 @@ fn d2_a_replace_that_would_average_down_is_dropped() {
         target_shares: Some(d("30")),
         replaces_order_id: None,
     });
-    let f = mk("c1", T0 + 10, bk("0.39", "0.42", "0.01"), bk("0.70", "0.72", "0.01"));
+    let f = mk(
+        "c1",
+        T0 + 10,
+        bk("0.39", "0.42", "0.01"),
+        bk("0.70", "0.72", "0.01"),
+    );
     hybrid(&mut st, &c, T0 + 10, f);
     assert!(live_buys(&st, "c1", Leg::Yes).is_empty());
     assert!(st.pending_replaces.is_empty());
@@ -438,7 +512,12 @@ fn d2_a_replace_that_would_average_down_is_dropped() {
 
 #[test]
 fn d3_asymmetric_and_sequential_never_bid_a_collapsing_held_leg() {
-    for mode in [QuoteMode::Asymmetric, QuoteMode::Sequential, QuoteMode::Simultaneous, QuoteMode::Hybrid] {
+    for mode in [
+        QuoteMode::Asymmetric,
+        QuoteMode::Sequential,
+        QuoteMode::Simultaneous,
+        QuoteMode::Hybrid,
+    ] {
         let c = cfg();
         let mut st = held("c1", Leg::Yes, "100", "50", T0);
         for k in 0..10 {
@@ -448,10 +527,17 @@ fn d3_asymmetric_and_sequential_never_bid_a_collapsing_held_leg() {
                 "c1",
                 now,
                 bk(&y.to_string(), &(y + d("0.02")).to_string(), "0.01"),
-                bk(&(one() - y - d("0.02")).to_string(), &(one() - y).to_string(), "0.01"),
+                bk(
+                    &(one() - y - d("0.02")).to_string(),
+                    &(one() - y).to_string(),
+                    "0.01",
+                ),
             );
             run(&mut st, &c, mode, now, &[f]);
-            assert!(live_buys(&st, "c1", Leg::Yes).is_empty(), "{mode:?} day {k}");
+            assert!(
+                live_buys(&st, "c1", Leg::Yes).is_empty(),
+                "{mode:?} day {k}"
+            );
         }
         assert_eq!(st.markets["c1"].yes_shares, d("100"));
         assert_eq!(sells(&st), 0);
@@ -466,7 +552,12 @@ fn a1_no_loss_trailing_or_time_exit_and_no_residual_review() {
     // the 48 h legacy timeout, the 14-day review and the 30-day window.
     for day in [0, 1, 2, 3, 7, 14, 15, 29, 30, 31, 45, 59] {
         let now = T0 + day * DAY + 1;
-        let f = mk("c1", now, bk("0.03", "0.05", "0.01"), bk("0.95", "0.97", "0.01"));
+        let f = mk(
+            "c1",
+            now,
+            bk("0.03", "0.05", "0.01"),
+            bk("0.95", "0.97", "0.01"),
+        );
         let r = hybrid(&mut st, &c, now, f);
         assert_eq!(sells(&st), 0, "day {day}: {:?}", r.notes);
         let phase = st.markets["c1"].phase;
@@ -501,7 +592,12 @@ fn a2_after_thirty_days_the_second_leg_is_still_sought() {
 fn f1_tail_release_is_disabled() {
     let c = cfg();
     let st = held("c1", Leg::Yes, "100", "50", T0);
-    let f = mk("c1", T0, bk("0.01", "0.02", "0.01"), bk("0.97", "0.98", "0.01"));
+    let f = mk(
+        "c1",
+        T0,
+        bk("0.01", "0.02", "0.01"),
+        bk("0.97", "0.98", "0.01"),
+    );
     assert!(hold_first::tail_release_decision(&c, &st.markets["c1"], &f, T0 + 80 * DAY).is_none());
 }
 
@@ -515,7 +611,10 @@ fn g1_validation_refuses_adaptive_with_hold_first() {
     assert!(hold_first::validate(&c).is_ok());
     c.adaptive_unpaired = true;
     assert!(hold_first::validate(&c).is_err());
-    assert!(!hold_first::adaptive_selling_enabled(&c), "even an unvalidated config never sells");
+    assert!(
+        !hold_first::adaptive_selling_enabled(&c),
+        "even an unvalidated config never sells"
+    );
     let mut t = cfg();
     t.stale_bid_cancel_ticks = zero();
     assert!(hold_first::validate(&t).is_err());
@@ -540,7 +639,12 @@ fn g2_unwind_and_manual_policies_are_neutralised() {
     for day in 0..6 {
         let now = T0 + day * DAY + 1;
         // A profitable bid that adaptive mode would sell into.
-        let f = mk("c1", now, bk("0.80", "0.82", "0.01"), bk("0.17", "0.19", "0.01"));
+        let f = mk(
+            "c1",
+            now,
+            bk("0.80", "0.82", "0.01"),
+            bk("0.17", "0.19", "0.01"),
+        );
         hybrid(&mut st, &c, now, f);
     }
     assert_eq!(sells(&st), 0);
@@ -569,7 +673,12 @@ fn g3_legacy_phases_and_exit_asks_are_released_but_operator_orders_are_not() {
     st.orders.push(ask("s-review", OrderLegRole::ResidualExit));
     st.orders.push(ask("s-manual", OrderLegRole::ManualSell));
     st.orders.push(ask("s-liq", OrderLegRole::Liquidation));
-    let f = mk("c1", T0 + 10, bk("0.50", "0.52", "0.01"), bk("0.60", "0.62", "0.01"));
+    let f = mk(
+        "c1",
+        T0 + 10,
+        bk("0.50", "0.52", "0.01"),
+        bk("0.60", "0.62", "0.01"),
+    );
     hybrid(&mut st, &c, T0 + 10, f);
     assert!(matches!(
         st.markets["c1"].phase,
@@ -584,7 +693,11 @@ fn g3_legacy_phases_and_exit_asks_are_released_but_operator_orders_are_not() {
         st.cancel_meta.get("s-manual"),
         order(&st, "s-manual").cancellation_reason
     );
-    assert_eq!(order(&st, "s-liq").status, OrderStatus::Open, "HARD CLOSE untouched");
+    assert_eq!(
+        order(&st, "s-liq").status,
+        OrderStatus::Open,
+        "HARD CLOSE untouched"
+    );
     assert_eq!(st.hold_first.stats.exit_asks_cancelled, 2);
 }
 
@@ -600,7 +713,11 @@ fn r1_a_completing_second_leg_is_never_blocked_by_unpaired_caps() {
     c.max_event_group_unpaired_usd = d("10");
     let mut st = held("c1", Leg::Yes, "100", "40", T0);
     hybrid(&mut st, &c, T0 + 10, snap_no(T0 + 10, "0.55", "0.57"));
-    assert_eq!(resting_buys(&st, "c1", Leg::No).len(), 1, "completion reduces exposure");
+    assert_eq!(
+        resting_buys(&st, "c1", Leg::No).len(),
+        1,
+        "completion reduces exposure"
+    );
     // The legacy check counted the completing bid as more unpaired exposure and trapped
     // the residual.
     let mut legacy = c.clone();
@@ -608,7 +725,10 @@ fn r1_a_completing_second_leg_is_never_blocked_by_unpaired_caps() {
     let mut lst = held("c1", Leg::Yes, "100", "40", T0);
     let r = hybrid(&mut lst, &legacy, T0 + 10, snap_no(T0 + 10, "0.55", "0.57"));
     assert!(resting_buys(&lst, "c1", Leg::No).is_empty());
-    assert!(r.audits.iter().any(|a| a.action.starts_with("REJECT_QUOTE_UNPAIRED")));
+    assert!(r
+        .audits
+        .iter()
+        .any(|a| a.action.starts_with("REJECT_QUOTE_UNPAIRED")));
 }
 
 #[test]
@@ -618,13 +738,30 @@ fn r2_first_legs_are_capped_per_event_and_the_block_is_recorded() {
     c.min_clip_usd = d("20");
     c.max_clip_usd = d("20");
     let mut st = EngineState::new(d("10000"));
-    let a = mk("c1", T0, bk("0.40", "0.42", "0.01"), bk("0.55", "0.57", "0.01"));
-    let b = mk("c2", T0, bk("0.40", "0.42", "0.01"), bk("0.55", "0.57", "0.01"));
+    let a = mk(
+        "c1",
+        T0,
+        bk("0.40", "0.42", "0.01"),
+        bk("0.55", "0.57", "0.01"),
+    );
+    let b = mk(
+        "c2",
+        T0,
+        bk("0.40", "0.42", "0.01"),
+        bk("0.55", "0.57", "0.01"),
+    );
     let r = run(&mut st, &c, QuoteMode::Asymmetric, T0, &[a, b]);
-    let markets: std::collections::BTreeSet<_> =
-        st.orders.iter().filter(|o| o.live()).map(|o| o.condition_id.clone()).collect();
+    let markets: std::collections::BTreeSet<_> = st
+        .orders
+        .iter()
+        .filter(|o| o.live())
+        .map(|o| o.condition_id.clone())
+        .collect();
     assert_eq!(markets.len(), 1, "{:?}", r.notes);
-    assert!(r.audits.iter().any(|a| a.action == "REJECT_QUOTE_EVENT_GROUP"));
+    assert!(r
+        .audits
+        .iter()
+        .any(|a| a.action == "REJECT_QUOTE_EVENT_GROUP"));
     let blocked = if markets.contains("c1") { "c2" } else { "c1" };
     let rec = record(&st, blocked);
     assert_eq!(rec.decision, HoldFirstDecision::RiskLimitBlocked);
@@ -635,7 +772,8 @@ fn r2_first_legs_are_capped_per_event_and_the_block_is_recorded() {
 #[test]
 fn r3_commitments_are_not_double_counted() {
     let mut st = EngineState::new(d("10000"));
-    st.markets.insert("c1".into(), Inventory::new("c1", "g1", "t"));
+    st.markets
+        .insert("c1".into(), Inventory::new("c1", "g1", "t"));
     let bid = |id: &str, leg: Leg, reserve: &str, shares: &str, role: OrderLegRole| RestingOrder {
         id: id.into(),
         condition_id: "c1".into(),
@@ -649,21 +787,28 @@ fn r3_commitments_are_not_double_counted() {
         ..Default::default()
     };
     // Paired entry: two first-leg bids cannot both end unpaired.
-    st.orders.push(bid("y", Leg::Yes, "20", "50", OrderLegRole::FirstLeg));
-    st.orders.push(bid("n", Leg::No, "20", "50", OrderLegRole::FirstLeg));
+    st.orders
+        .push(bid("y", Leg::Yes, "20", "50", OrderLegRole::FirstLeg));
+    st.orders
+        .push(bid("n", Leg::No, "20", "50", OrderLegRole::FirstLeg));
     assert_eq!(market_commitment(&st, "c1", None), d("20"));
     // Held YES 100 @ 0.40 with a completing NO bid: only the held cost counts.
     let mut st = held("c1", Leg::Yes, "100", "40", T0);
-    st.orders.push(bid("n2", Leg::No, "40", "100", OrderLegRole::SecondLeg));
+    st.orders
+        .push(bid("n2", Leg::No, "40", "100", OrderLegRole::SecondLeg));
     assert_eq!(market_commitment(&st, "c1", None), d("40"));
     // A second leg bigger than the deficit: the excess 50 shares count (20 of 60 reserve).
     st.orders.clear();
-    st.orders.push(bid("n3", Leg::No, "60", "150", OrderLegRole::SecondLeg));
+    st.orders
+        .push(bid("n3", Leg::No, "60", "150", OrderLegRole::SecondLeg));
     assert_eq!(market_commitment(&st, "c1", None), d("40"));
     let no_side = d("20");
     assert!(market_commitment(&st, "c1", Some((Leg::No, zero()))) >= no_side);
     // Prospective first-leg reserve on the held side adds.
-    assert_eq!(market_commitment(&st, "c1", Some((Leg::Yes, d("10")))), d("50"));
+    assert_eq!(
+        market_commitment(&st, "c1", Some((Leg::Yes, d("10")))),
+        d("50")
+    );
 }
 
 #[test]
@@ -672,8 +817,14 @@ fn r4_paper_10k_uses_the_approved_dynamic_limits() {
     assert!(c.hold_first);
     assert_eq!(c.stale_bid_cancel_ticks, d("2"));
     // Owner-approved 2026-12-10: 5 % / 5 % / 5 % / 21 % of the configured bankroll.
-    let p = c.exposure_limits_pct.clone().expect("dynamic limits on by default");
-    assert_eq!(p, super::super::exposure_limits::ExposureLimitPercentages::standard());
+    let p = c
+        .exposure_limits_pct
+        .clone()
+        .expect("dynamic limits on by default");
+    assert_eq!(
+        p,
+        super::super::exposure_limits::ExposureLimitPercentages::standard()
+    );
     assert_eq!(c.max_unpaired_per_market_usd, d("500"));
     assert_eq!(c.max_event_group_unpaired_usd, d("500"));
     assert_eq!(c.max_unpaired_total_usd, d("2100"));
@@ -684,7 +835,12 @@ fn r4_paper_10k_uses_the_approved_dynamic_limits() {
     p.max_event_group_unpaired_usd = d("500");
     p.max_unpaired_total_usd = d("2100");
     let st = held("c1", Leg::Yes, "1000", "490", T0);
-    let s = mk("c1", T0, bk("0.40", "0.42", "0.01"), bk("0.55", "0.57", "0.01"));
+    let s = mk(
+        "c1",
+        T0,
+        bk("0.40", "0.42", "0.01"),
+        bk("0.55", "0.57", "0.01"),
+    );
     let refused = check_unpaired_limits(&st, &p, &s, Leg::Yes, d("50"), d("20")).unwrap_err();
     assert_eq!(refused.code, "REJECT_QUOTE_UNPAIRED_MARKET");
     assert_eq!(refused.limit, d("500"));
@@ -766,7 +922,10 @@ fn l3_completion_is_recorded_once_and_metrics_follow() {
     hybrid(&mut st, &c, T0 + 3_620, snap_no(T0 + 3_620, "0.55", "0.57"));
     assert!(!st.hold_first.records.contains_key("c1"));
     assert_eq!(st.hold_first.log.len(), log);
-    assert_eq!(hold_first::compute_metrics(&st, T0 + 3_620).completed_episodes, 1);
+    assert_eq!(
+        hold_first::compute_metrics(&st, T0 + 3_620).completed_episodes,
+        1
+    );
 }
 
 #[test]
@@ -801,7 +960,13 @@ fn l5_disabled_hold_first_writes_no_records() {
 
 /// Daily path for a held YES leg. Books are `y / y + spread` and `1 - y - spread / 1 - y`
 /// on `tick`. Asserts the hold-first invariants on every step and returns the state.
-fn replay(shares: &str, cost: &str, path: &[&str], tick: &str, spread: &str) -> (EngineState, Vec<Decimal>) {
+fn replay(
+    shares: &str,
+    cost: &str,
+    path: &[&str],
+    tick: &str,
+    spread: &str,
+) -> (EngineState, Vec<Decimal>) {
     let c = cfg();
     let mut st = held("c1", Leg::Yes, shares, cost, T0 - DAY);
     let avg = st.markets["c1"].avg(Leg::Yes);
@@ -822,19 +987,32 @@ fn replay(shares: &str, cost: &str, path: &[&str], tick: &str, spread: &str) -> 
         let r = hybrid(&mut st, &c, now, f);
         // A. never a sale; D. never a buy on the held leg.
         assert_eq!(sells(&st), 0, "day {i}");
-        assert!(live_buys(&st, "c1", Leg::Yes).is_empty(), "day {i}: add to the held leg");
-        assert_eq!(st.markets["c1"].yes_shares + st.merges.iter().map(|m| m.shares).sum::<Decimal>(), d(shares));
+        assert!(
+            live_buys(&st, "c1", Leg::Yes).is_empty(),
+            "day {i}: add to the held leg"
+        );
+        assert_eq!(
+            st.markets["c1"].yes_shares + st.merges.iter().map(|m| m.shares).sum::<Decimal>(),
+            d(shares)
+        );
         // B. every new second-leg bid is at the touch and inside the cap.
         for id in &r.placed {
             let o = order(&st, id);
             assert_eq!(o.leg, Leg::No);
             assert_eq!(o.limit, no_bid, "day {i}: not at the touch");
-            assert!(cap.is_some_and(|cap| o.limit <= cap), "day {i}: above the cap");
+            assert!(
+                cap.is_some_and(|cap| o.limit <= cap),
+                "day {i}: above the cap"
+            );
             second_leg_limits.push(o.limit);
         }
         // B. no resting bid two or more ticks off the touch on the wrong side.
         for o in resting_buys(&st, "c1", Leg::No) {
-            assert!(o.limit - no_bid < d("2") * t, "day {i}: stale bid {} vs touch {no_bid}", o.limit);
+            assert!(
+                o.limit - no_bid < d("2") * t,
+                "day {i}: stale bid {} vs touch {no_bid}",
+                o.limit
+            );
         }
     }
     (st, second_leg_limits)
@@ -850,7 +1028,9 @@ fn settle_pnl(st: &mut EngineState, winner: Leg, now: i64) -> Decimal {
 fn x1_spain_world_cup_holds_through_the_rise_and_wins() {
     // Example 1: YES @ 0.135, $175, price rose, Spain won. Research hold: +$1,125.
     // 175 / 0.135 = 1296.3; 1296 shares for $174.96.
-    let path = ["0.135", "0.130", "0.150", "0.200", "0.350", "0.600", "0.850", "0.970"];
+    let path = [
+        "0.135", "0.130", "0.150", "0.200", "0.350", "0.600", "0.850", "0.970",
+    ];
     let (mut st, limits) = replay("1296", "174.96", &path, "0.001", "0.010");
     // From day 2 the NO touch is inside the 0.845 cap and is joined, then left behind as
     // NO keeps falling; each time the stale bid is withdrawn and the new touch joined.
@@ -865,10 +1045,15 @@ fn x1_spain_world_cup_holds_through_the_rise_and_wins() {
 fn x2_government_shutdown_holds_the_drawdown_and_never_adds() {
     // Example 2: YES @ 0.752, $1,316, fell to 0.425 (-43%), recovered and won.
     // Research hold: +$434; a stop sold at 0.425 for -$572; an add was lucky.
-    let path = ["0.752", "0.700", "0.600", "0.500", "0.425", "0.500", "0.700", "0.900", "0.980"];
+    let path = [
+        "0.752", "0.700", "0.600", "0.500", "0.425", "0.500", "0.700", "0.900", "0.980",
+    ];
     let (mut st, _) = replay("1750", "1316", &path, "0.001", "0.010");
-    assert_eq!(st.hold_first.stats.average_down_refusals + st.hold_first.stats.held_leg_add_refusals, 0,
-        "Hybrid never even proposes the held leg");
+    assert_eq!(
+        st.hold_first.stats.average_down_refusals + st.hold_first.stats.held_leg_add_refusals,
+        0,
+        "Hybrid never even proposes the held leg"
+    );
     let pnl = settle_pnl(&mut st, Leg::Yes, T0 + 10 * DAY);
     assert_eq!(pnl, d("434"));
 }
@@ -876,7 +1061,9 @@ fn x2_government_shutdown_holds_the_drawdown_and_never_adds() {
 #[test]
 fn x3_fed_slide_holds_to_a_loss_without_a_tail_release() {
     // Example 3: YES @ 0.450, $495, slid to about 0.15 and resolved NO. Research hold: -$495.
-    let path = ["0.450", "0.400", "0.300", "0.200", "0.150", "0.145", "0.145"];
+    let path = [
+        "0.450", "0.400", "0.300", "0.200", "0.150", "0.145", "0.145",
+    ];
     let (mut st, limits) = replay("1100", "495", &path, "0.001", "0.010");
     // NO never comes inside the 0.53 cap: no completion bid at all.
     assert!(limits.is_empty());
@@ -903,7 +1090,9 @@ fn x4_iran_ceasefire_refuses_the_double_down() {
 fn x5_iranian_blockade_holds_the_tail_and_wins() {
     // Example 5: YES @ 0.230, $101, fell to 0.0765 for more than 72 h, then won.
     // Research: tail release would have sold for -$68; flag off held for +$339.
-    let path = ["0.230", "0.150", "0.100", "0.076", "0.076", "0.076", "0.076", "0.300", "0.600", "0.950"];
+    let path = [
+        "0.230", "0.150", "0.100", "0.076", "0.076", "0.076", "0.076", "0.300", "0.600", "0.950",
+    ];
     let (mut st, _) = replay("439", "101", &path, "0.001", "0.010");
     let pnl = settle_pnl(&mut st, Leg::Yes, T0 + 12 * DAY);
     assert_eq!(pnl, d("338"));
@@ -918,7 +1107,10 @@ fn x6_a_resting_completion_fills_only_at_its_own_touch_price() {
     let mut placed = None;
     // Day 1 joins 0.840; day 2 that bid is stale (NO fell to 0.790) and is withdrawn; day 3
     // joins 0.790; day 4 sellers trade through it.
-    for (i, y) in ["0.135", "0.150", "0.200", "0.200", "0.200"].iter().enumerate() {
+    for (i, y) in ["0.135", "0.150", "0.200", "0.200", "0.200"]
+        .iter()
+        .enumerate()
+    {
         let now = T0 + i as i64 * DAY;
         let y = d(y);
         let no_bid = one() - y - d("0.010");
@@ -929,7 +1121,13 @@ fn x6_a_resting_completion_fills_only_at_its_own_touch_price() {
             bk(&no_bid.to_string(), &(one() - y).to_string(), "0.001"),
         );
         if i == 4 {
-            f.trades = vec![sell("p", Leg::No, &(no_bid - d("0.001")).to_string(), "1000", now)];
+            f.trades = vec![sell(
+                "p",
+                Leg::No,
+                &(no_bid - d("0.001")).to_string(),
+                "1000",
+                now,
+            )];
         }
         let r = hybrid(&mut st, &c, now, f);
         if let Some(id) = r.placed.first() {
@@ -966,7 +1164,12 @@ fn g4_replacement_never_treats_a_resting_sell_as_a_bid() {
         leg_role: OrderLegRole::ManualSell,
         ..Default::default()
     });
-    let f = mk("c1", T0 + 10, bk("0.50", "0.52", "0.01"), bk("0.45", "0.47", "0.01"));
+    let f = mk(
+        "c1",
+        T0 + 10,
+        bk("0.50", "0.52", "0.01"),
+        bk("0.45", "0.47", "0.01"),
+    );
     hybrid(&mut st, &c, T0 + 10, f);
     assert_eq!(order(&st, "s-manual").status, OrderStatus::Open);
 }
@@ -982,7 +1185,10 @@ fn m1_strategy_metrics_carry_the_hold_first_section_only_when_enabled() {
     legacy.hold_first = false;
     let m = crate::gdsm::metrics::compute(&st, &legacy, T0 + 20);
     assert!(m.hold_first.is_none());
-    assert!(serde_json::to_value(&m).unwrap().get("hold_first").is_none());
+    assert!(serde_json::to_value(&m)
+        .unwrap()
+        .get("hold_first")
+        .is_none());
 }
 
 // =====================================================================================
@@ -1001,7 +1207,11 @@ fn a0_falls_of_5_20_and_50_percent_are_held() {
                 "c1",
                 now,
                 bk(&y.to_string(), &(y + d("0.01")).to_string(), "0.001"),
-                bk(&(one() - y - d("0.01")).to_string(), &(one() - y).to_string(), "0.001"),
+                bk(
+                    &(one() - y - d("0.01")).to_string(),
+                    &(one() - y).to_string(),
+                    "0.001",
+                ),
             );
             hybrid(&mut st, &c, now, f);
         }
@@ -1039,7 +1249,10 @@ fn o9_a_partial_fill_inside_the_cancel_delay_keeps_the_shares_and_drops_the_rest
     assert_eq!(st.markets["c1"].yes_shares, d("80"), "20 paired and merged");
     let next = resting_buys(&st, "c1", Leg::No);
     assert_eq!(next.len(), 1);
-    assert!(next[0].original_shares <= d("80"), "replacement sized to the new deficit");
+    assert!(
+        next[0].original_shares <= d("80"),
+        "replacement sized to the new deficit"
+    );
     assert_eq!(next[0].limit, d("0.52"));
 }
 
@@ -1050,7 +1263,10 @@ fn o10_a_restart_with_a_pending_cancel_finishes_it_once() {
     let mut back = reload(&st);
     assert_eq!(order(&back, &id).status, OrderStatus::CancelPending);
     let r = hybrid(&mut back, &c, T0 + 16, snap_no(T0 + 16, "0.52", "0.54"));
-    assert!(!r.cancelled.contains(&id), "not cancelled twice after a restart");
+    assert!(
+        !r.cancelled.contains(&id),
+        "not cancelled twice after a restart"
+    );
     hybrid(&mut back, &c, T0 + 20, snap_no(T0 + 20, "0.52", "0.54"));
     assert_eq!(order(&back, &id).status, OrderStatus::Cancelled);
     assert_eq!(resting_buys(&back, "c1", Leg::No).len(), 1);
@@ -1063,11 +1279,25 @@ fn r6_the_aggregate_limit_blocks_a_new_first_leg_elsewhere() {
     c.max_unpaired_total_usd = d("50");
     let mut st = held("c1", Leg::Yes, "100", "40", T0);
     st.markets.get_mut("c1").unwrap().event_group = "g-other".into();
-    let fresh = mk("c2", T0 + 10, bk("0.40", "0.42", "0.01"), bk("0.55", "0.57", "0.01"));
+    let fresh = mk(
+        "c2",
+        T0 + 10,
+        bk("0.40", "0.42", "0.01"),
+        bk("0.55", "0.57", "0.01"),
+    );
     let r = run(&mut st, &c, QuoteMode::Asymmetric, T0 + 10, &[fresh]);
     assert!(live_buys(&st, "c2", Leg::Yes).is_empty() && live_buys(&st, "c2", Leg::No).is_empty());
-    assert!(r.audits.iter().any(|a| a.action == "REJECT_QUOTE_UNPAIRED_TOTAL"), "{:?}", r.notes);
-    assert_eq!(record(&st, "c2").decision, HoldFirstDecision::RiskLimitBlocked);
+    assert!(
+        r.audits
+            .iter()
+            .any(|a| a.action == "REJECT_QUOTE_UNPAIRED_TOTAL"),
+        "{:?}",
+        r.notes
+    );
+    assert_eq!(
+        record(&st, "c2").decision,
+        HoldFirstDecision::RiskLimitBlocked
+    );
 }
 
 #[test]
@@ -1097,11 +1327,19 @@ fn x7_two_held_positions_in_one_event_are_managed_separately() {
     st.capital.invested += d("30");
     let a = snap_no(T0 + 10, "0.55", "0.57");
     // c2 holds NO @ 0.30: YES cap 0.68, YES touch 0.70 is above it.
-    let b = mk("c2", T0 + 10, bk("0.70", "0.72", "0.01"), bk("0.27", "0.29", "0.01"));
+    let b = mk(
+        "c2",
+        T0 + 10,
+        bk("0.70", "0.72", "0.01"),
+        bk("0.27", "0.29", "0.01"),
+    );
     run(&mut st, &c, QuoteMode::Hybrid, T0 + 10, &[a, b]);
     assert_eq!(resting_buys(&st, "c1", Leg::No).len(), 1);
     assert!(live_buys(&st, "c2", Leg::Yes).is_empty());
-    assert_eq!(record(&st, "c1").decision, HoldFirstDecision::PlaceSecondLeg);
+    assert_eq!(
+        record(&st, "c1").decision,
+        HoldFirstDecision::PlaceSecondLeg
+    );
     assert_eq!(record(&st, "c2").decision, HoldFirstDecision::Hold);
     // Event commitment = both held legs; the completing c1 bid adds nothing.
     assert_eq!(record(&st, "c1").event_commitment_usd, d("70"));
