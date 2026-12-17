@@ -47,6 +47,11 @@ services:
     env_file:
       - path: .env
         required: false
+    environment:
+      # GDSM PAPER execution: event-driven path, technical capacity 200 (hard cap 200).
+      GDSM_EVENT_EXECUTION: ${GDSM_EVENT_EXECUTION:-true}
+      GDSM_CERTIFIED_MARKETS: ${GDSM_CERTIFIED_MARKETS:-200}
+      GDSM_TECHNICAL_MAX_MARKETS: ${GDSM_TECHNICAL_MAX_MARKETS:-200}
     dns:
       - 1.1.1.1
       - 8.8.8.8

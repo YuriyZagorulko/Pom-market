@@ -24,6 +24,8 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use super::{Book, Level};
 
 pub(super) const TOKENS_PER_CONNECTION: usize = 100;
+/// Feed-lag samples kept between two controller reads (2 s apart).
+const FEED_LAG_SAMPLES: usize = 4096;
 
 #[derive(Default)]
 pub(super) struct EventBooks {
@@ -33,6 +35,11 @@ pub(super) struct EventBooks {
     pub(super) trade_hints: BTreeSet<String>,
     pub(super) gaps: u64,
     pub(super) reconnects: u64,
+    /// Venue-to-process delivery delay (ms) of accepted `price_change` events, one sample
+    /// per event, drained by the capacity controller. A `book` snapshot is not sampled:
+    /// its timestamp is the book's last change, which on a quiet market is long before
+    /// the snapshot was sent.
+    feed_lags_ms: Vec<u64>,
     resnapshot: BTreeSet<String>,
 }
 
@@ -58,6 +65,11 @@ impl EventBooks {
                     && book.accepts_deltas()
                     && !(book.bids.is_empty() && book.asks.is_empty())
             })
+    }
+
+    /// Feed-lag samples collected since the last call.
+    pub(super) fn take_feed_lags(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.feed_lags_ms)
     }
 
     pub(super) fn view(&self, token: &str) -> Option<BookView> {
@@ -186,6 +198,10 @@ impl EventBooks {
             }
             if snapshot {
                 self.resnapshot.remove(&token);
+            }
+            if event.event_type == "price_change" && self.feed_lags_ms.len() < FEED_LAG_SAMPLES {
+                self.feed_lags_ms
+                    .push((received / 1000).saturating_sub(timestamp).max(0) as u64);
             }
             let watermark = if event.event_type == "best_bid_ask" {
                 previous.map_or(timestamp, |(_, last)| last)
@@ -321,6 +337,41 @@ mod tests {
             _ => json!({"event_type":"last_trade_price", "asset_id":"yes","market":"condition",
                 "timestamp":ts.to_string(),"price":"0.30","size":"10","side":"SELL"}),
         }.to_string()
+    }
+
+    /// PAPER run 2026-12-16/17: a quiet market's book is old, and the snapshot sent on
+    /// subscription carries the time of its last change. Neither is delivery delay.
+    #[test]
+    fn feed_lag_is_sampled_once_per_price_change_and_never_from_a_snapshot() {
+        let ts = 1_800_000_000_000;
+        let tokens = BTreeSet::from(["yes".into()]);
+        let mut state = EventBooks::default();
+        // Snapshot of a book that last changed 9 s before it was delivered.
+        state.accept(&frame("book", ts), (ts + 9_000) * 1000, 1, &tokens);
+        assert!(state.take_feed_lags().is_empty());
+        // A delta delivered 80 ms after the venue stamped it, then one delivered 3 s late.
+        state.accept(&frame("delta", ts + 9_500), (ts + 9_580) * 1000, 1, &tokens);
+        state.accept(
+            &frame("delta", ts + 10_000),
+            (ts + 13_000) * 1000,
+            1,
+            &tokens,
+        );
+        // A trade print and a local clock behind the venue add nothing negative.
+        state.accept(
+            &frame("trade", ts + 13_001),
+            (ts + 13_002) * 1000,
+            1,
+            &tokens,
+        );
+        state.accept(
+            &frame("delta", ts + 13_050),
+            (ts + 13_010) * 1000,
+            1,
+            &tokens,
+        );
+        assert_eq!(state.take_feed_lags(), vec![80, 3_000, 0]);
+        assert!(state.take_feed_lags().is_empty(), "drained once");
     }
 
     #[test]

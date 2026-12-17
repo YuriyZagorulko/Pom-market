@@ -13,6 +13,10 @@ trap for a later Coolify Deploy:
   * admin/user images become ``${POM_ADMIN_IMAGE}``/``${POM_USER_IMAGE}`` (the CI images of
     the release, already pulled by registry digest);
   * ``pull_policy: never`` is added where an image is declared directly;
+  * the worker gets the GDSM event-execution defaults of the release templates
+    (``docker-compose.prod.yml`` / ``docker-compose.coolify.yml``) when its ``environment``
+    does not name them: the stored compose predates them, so without this the release
+    values never reach the worker. A value set in the env file still wins;
   * with ``--market-labels`` a Traefik router for the extra public hostname is added to the
     user service (the generated compose has labels; the raw compose does not need them
     because Coolify generates labels from docker_compose_domains).
@@ -27,6 +31,13 @@ import sys
 
 TARGET_SERVICES = {"migrate", "api", "worker", "historical-replay-worker", "admin", "user"}
 FRONTENDS = {"admin": "POM_ADMIN_IMAGE", "user": "POM_USER_IMAGE"}
+# Worker environment the release templates declare and an older stored compose lacks.
+# Kept equal to docker-compose.coolify.yml by test-production-deploy-gates.sh.
+WORKER_ENV_DEFAULTS = (
+    ("GDSM_EVENT_EXECUTION", "true"),
+    ("GDSM_CERTIFIED_MARKETS", "200"),
+    ("GDSM_TECHNICAL_MAX_MARKETS", "200"),
+)
 SERVICE_LINE = re.compile(r"^(\s*)([A-Za-z0-9_.-]+):\s*$")
 TOP_LINE = re.compile(r"^[A-Za-z0-9_.-]+:")
 
@@ -87,8 +98,51 @@ def market_labels(uuid, domain):
     ]
 
 
+def ensure_worker_env(block, key_indent):
+    """Add the missing WORKER_ENV_DEFAULTS to the service's environment (mapping or list)."""
+    missing = [
+        (key, value)
+        for key, value in WORKER_ENV_DEFAULTS
+        if not any(re.match(rf"^\s*(- )?['\"]?{key}\b", line) for line in block)
+    ]
+    if not missing:
+        return block
+    start = next(
+        (i for i, l in enumerate(block) if re.match(rf"^\s{{{key_indent}}}environment:\s*$", l)),
+        None,
+    )
+    if start is None:
+        tail = len(block)
+        while tail > 1 and block[tail - 1].strip() == "":
+            tail -= 1
+        child = key_indent + (key_indent - indent_of(block[0]))
+        added = [" " * key_indent + "environment:"] + [
+            f"{' ' * child}{key}: '${{{key}:-{value}}}'" for key, value in missing
+        ]
+        return block[:tail] + added + block[tail:]
+    end = start + 1
+    while end < len(block) and (block[end].strip() == "" or indent_of(block[end]) > key_indent):
+        end += 1
+    children = [l for l in block[start + 1 : end] if l.strip() and not l.lstrip().startswith("#")]
+    if not children:
+        # `environment:` with no entries under it; leave an unusual shape alone.
+        return block
+    child = indent_of(children[0])
+    if children[0].lstrip().startswith("- "):
+        added = [f"{' ' * child}- {key}=${{{key}:-{value}}}" for key, value in missing]
+    else:
+        added = [f"{' ' * child}{key}: '${{{key}:-{value}}}'" for key, value in missing]
+    last = start + 1
+    for i in range(start + 1, end):
+        if block[i].strip():
+            last = i + 1
+    return block[:last] + added + block[last:]
+
+
 def patch_service(name, block, key_indent, uuid, market_domain, market_labels_on):
     block = strip_build(block)
+    if name == "worker":
+        block = ensure_worker_env(block, key_indent)
     out = []
     replaced_image = False
     for line in block:

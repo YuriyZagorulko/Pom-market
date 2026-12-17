@@ -276,3 +276,157 @@ async fn new_strategies_start_with_the_live_paper_defaults() {
         "reading an existing strategy never rewrites its config"
     );
 }
+
+/// Balanced Adaptive is applied only when the caller sends the served profile back as
+/// `config`: what the API serves is what the row stores and what every reader gets.
+#[tokio::test]
+#[ignore = "requires PostgreSQL pommarket_test"]
+async fn a_served_balanced_adaptive_profile_is_stored_as_served() {
+    let api = TestApi::boot().await;
+    let migration = pommarket::db::connect(&std::env::var("MIGRATION_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let admin = api
+        .login_user(
+            &std::env::var("BOOTSTRAP_ADMIN_EMAIL").unwrap(),
+            &std::env::var("BOOTSTRAP_ADMIN_PASSWORD").unwrap(),
+        )
+        .await;
+    let email = "gdsm-balanced-profile@example.com";
+    let pass = api.invite_user(&admin, email, "Balanced").await;
+    let user = api.login_user(email, &pass).await;
+    let account = paper_account(&migration, email).await;
+
+    let path = "/api/v1/gdsm/profile?profile=balanced_adaptive&bankroll=10000&first_leg=balanced";
+    let profile = get(&api, &user, path).await;
+    assert_eq!(profile["first_leg_selection"], "economics");
+    assert_eq!(profile["first_leg_quote"], "best_bid");
+    assert_eq!(profile["second_leg_full_remainder"], true);
+    assert_eq!(profile["completion_reserve_pct"], "50");
+    assert_eq!(profile["max_pair_cost"], "0.98");
+    assert_eq!(profile["hold_first"], true);
+    assert_eq!(
+        profile,
+        serde_json::to_value(pommarket::gdsm::profiles::with_first_leg_variant(
+            pommarket::gdsm::profiles::profile_config(
+                pommarket::gdsm::profiles::Profile::BalancedAdaptive,
+                "10000".parse().unwrap(),
+            ),
+            pommarket::gdsm::profiles::FirstLegVariant::Balanced,
+        ))
+        .unwrap(),
+        "the API serves the library profile"
+    );
+    for bad in [
+        "/api/v1/gdsm/profile?profile=nope&bankroll=10000",
+        "/api/v1/gdsm/profile?profile=balanced_adaptive",
+        "/api/v1/gdsm/profile?profile=balanced_adaptive&bankroll=0",
+        "/api/v1/gdsm/profile?profile=balanced_adaptive&bankroll=10000&first_leg=nope",
+    ] {
+        let (st, body) = api.request_json("GET", bad, Some(&user), None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+
+    let created = api
+        .send(
+            "POST",
+            "/api/v1/gdsm",
+            &user,
+            json!({
+                "trading_account_id": account,
+                "name": "Balanced Adaptive",
+                "quote_mode": "hybrid",
+                "sim_mode": "conservative",
+                "bankroll_usd": "10000",
+                "config": profile
+            }),
+        )
+        .await;
+    assert_eq!(created["execution"], "paper");
+    let id = created["id"].as_str().unwrap().to_string();
+    let detail = get(&api, &user, &format!("/api/v1/gdsm/{id}")).await;
+    let live = get(&api, &user, &format!("/api/v1/gdsm/{id}?live=true")).await;
+    let stored: Value = sqlx::query_scalar("SELECT config FROM gdsm_strategies WHERE id = $1")
+        .bind(Uuid::parse_str(&id).unwrap())
+        .fetch_one(&migration)
+        .await
+        .unwrap();
+    assert_eq!(cfg_of(&detail), &stored, "detail serves the stored row");
+    assert_eq!(
+        cfg_of(&live),
+        &stored,
+        "the live view serves the stored row"
+    );
+
+    let mut expected = profile.clone();
+    let mut got = stored.clone();
+    for c in [&mut expected, &mut got] {
+        for k in [
+            "max_unpaired_per_market_usd",
+            "max_unpaired_total_usd",
+            "max_event_group_unpaired_usd",
+            "shared_event_exposure_usd",
+        ] {
+            c.as_object_mut().unwrap().remove(k); // bankroll-derived, formatted to the cent
+        }
+    }
+    assert_eq!(got, expected, "stored config must equal the served profile");
+    for (k, v) in [
+        ("max_unpaired_per_market_usd", "500"),
+        ("max_event_group_unpaired_usd", "750"),
+        ("max_unpaired_total_usd", "2100"),
+    ] {
+        assert_eq!(usd(&stored[k]), v.parse().unwrap(), "{k}");
+    }
+
+    // A UI-style patch (the whole stored config with one field changed) keeps the rest.
+    let mut patched = stored.clone();
+    patched["selection_scan_interval_secs"] = json!(120);
+    let (st, body) = api
+        .request_json(
+            "PATCH",
+            &format!("/api/v1/gdsm/{id}"),
+            Some(&user),
+            Some(json!({ "config": patched })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let after = get(&api, &user, &format!("/api/v1/gdsm/{id}")).await;
+    let mut after_cfg = cfg_of(&after).clone();
+    for c in [&mut after_cfg, &mut patched] {
+        for k in [
+            "max_unpaired_per_market_usd",
+            "max_unpaired_total_usd",
+            "max_event_group_unpaired_usd",
+            "shared_event_exposure_usd",
+        ] {
+            c.as_object_mut().unwrap().remove(k); // re-derived from the bankroll on patch
+        }
+    }
+    assert_eq!(after_cfg, patched);
+
+    // The default create path is untouched: no Balanced Adaptive field appears.
+    let plain = api
+        .send(
+            "POST",
+            "/api/v1/gdsm",
+            &user,
+            json!({ "trading_account_id": account, "name": "Plain", "bankroll_usd": "10000" }),
+        )
+        .await;
+    let plain_id = plain["id"].as_str().unwrap();
+    let plain_detail = get(&api, &user, &format!("/api/v1/gdsm/{plain_id}")).await;
+    for k in [
+        "first_leg_selection",
+        "first_leg_quote",
+        "pair_sizing",
+        "second_leg_full_remainder",
+        "completion_reserve_pct",
+        "first_leg_preferred",
+    ] {
+        assert!(
+            cfg_of(&plain_detail).get(k).is_none(),
+            "{k} on a default strategy"
+        );
+    }
+}

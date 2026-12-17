@@ -317,16 +317,30 @@ pub fn assess_passive_first_leg_entry(
             "first leg has no bid to rest against",
         );
     };
-    if first_limit > bid {
+    // `bid_plus_one` may lead the touch by one tick; it still has to stay strictly below the
+    // ask. Every other quote mode rests at or below the best bid, as before.
+    let lead = if cfg.first_leg_quote == crate::gdsm::pair_entry::FirstLegQuote::BidPlusOne {
+        valid_tick(own.tick_size).unwrap_or(zero())
+    } else {
+        zero()
+    };
+    if first_limit > bid + lead {
         return SecondLegFeasibility::reject(
             "first_limit_crosses",
             format!("first limit {first_limit} is above the best bid {bid}"),
         );
     }
+    if lead > zero() && own.best_ask().is_some_and(|ask| first_limit >= ask.price) {
+        return SecondLegFeasibility::reject(
+            "first_limit_crosses",
+            format!("first limit {first_limit} is not strictly below the ask"),
+        );
+    }
+    let depth_floor = first_limit.min(bid);
     let depth = own
         .bids
         .iter()
-        .filter(|level| level.price >= first_limit)
+        .filter(|level| level.price >= depth_floor)
         .map(|level| level.price * level.size)
         .sum::<Decimal>();
     if depth < cfg.min_depth_usd {

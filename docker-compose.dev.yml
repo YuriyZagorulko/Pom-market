@@ -98,6 +98,9 @@ services:
       - capture-data-dev:/var/lib/pommarket-capture
     environment:
       CARGO_TARGET_DIR: /src/target-worker
+      GDSM_EVENT_EXECUTION: ${GDSM_EVENT_EXECUTION:-true}
+      GDSM_CERTIFIED_MARKETS: ${GDSM_CERTIFIED_MARKETS:-200}
+      GDSM_TECHNICAL_MAX_MARKETS: ${GDSM_TECHNICAL_MAX_MARKETS:-200}
       <<: *capture_dev_env
 
   admin:

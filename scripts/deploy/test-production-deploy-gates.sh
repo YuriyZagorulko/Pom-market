@@ -1362,6 +1362,59 @@ grep -q 'artisan tinker' "$DEPLOY/coolify-compose-sync.sh" \
 ! grep -Rqs "^ *build:" "$d/snap/"*/coolify-compose/docker-compose.release.yaml \
   && pass "cutover: build blocks removed from the compose the cutover runs" \
   || fail_test "cutover: build blocks remain in the cutover compose"
+# A stored compose that predates the GDSM event-execution variables gets the release
+# defaults on the worker only; one that already names them is left alone; the defaults equal
+# the repository template.
+python3 - "$DEPLOY/release-compose-patch.py" "$ROOT/docker-compose.coolify.yml" "$WORK" <<'PY' \
+  && pass "release-compose-patch: worker gets the release GDSM event-execution defaults (template-equal, idempotent)" \
+  || fail_test "release-compose-patch: worker GDSM event-execution defaults"
+import re, subprocess, sys
+patch, template, work = sys.argv[1:4]
+keys = ("GDSM_EVENT_EXECUTION", "GDSM_CERTIFIED_MARKETS", "GDSM_TECHNICAL_MAX_MARKETS")
+def run(src, dst):
+    subprocess.run([sys.executable, patch, src, dst], check=True)
+    return open(dst, encoding="utf-8").read()
+def service(text, name):
+    m = re.search(rf"^(\s+){name}:\s*$", text, re.M)
+    ind = len(m.group(1))
+    out = []
+    for line in text[m.end():].splitlines()[1:]:
+        if line.strip() and len(line) - len(line.lstrip()) <= ind:
+            break
+        out.append(line)
+    return "\n".join(out)
+tpl = open(template, encoding="utf-8").read()
+want = {k: re.search(rf"{k}: \$\{{{k}:-([^}}]*)\}}", service(tpl, "worker")).group(1) for k in keys}
+assert want == {"GDSM_EVENT_EXECUTION": "true", "GDSM_CERTIFIED_MARKETS": "200", "GDSM_TECHNICAL_MAX_MARKETS": "200"}, want
+# Generated (four-space mapping) and list-form stored composes without the keys.
+mapping = """services:
+    api:
+        image: 'ghcr.io/x/pom-market-backend:old'
+        environment:
+            ENVIRONMENT: production
+    worker:
+        image: 'ghcr.io/x/pom-market-backend:old'
+        environment:
+            ENVIRONMENT: production
+            CONFIRM_LIVE_TRADING: 'false'
+        volumes:
+            - '/a:/b:ro'
+"""
+listed = mapping.replace("ENVIRONMENT: production", "- ENVIRONMENT=production").replace("CONFIRM_LIVE_TRADING: 'false'", "- CONFIRM_LIVE_TRADING=false")
+for label, text in (("mapping", mapping), ("list", listed)):
+    src, dst = f"{work}/rcp-{label}.yaml", f"{work}/rcp-{label}.out.yaml"
+    open(src, "w", encoding="utf-8").write(text)
+    out = run(src, dst)
+    worker, api = service(out, "worker"), service(out, "api")
+    for k in keys:
+        assert f"{k}:-{want[k]}}}" in worker, (label, k, worker)
+        assert k not in api, (label, k)
+    assert worker.index("GDSM_EVENT_EXECUTION") < worker.index("volumes:"), label
+    assert run(dst, f"{work}/rcp-{label}.again.yaml") == out, f"{label}: not idempotent"
+# A compose that already names the keys (the repository template) keeps its own lines.
+out = run(template, f"{work}/rcp-template.out.yaml")
+assert all(out.count(k + ":") == tpl.count(k + ":") for k in keys)
+PY
 run_coolify coolify-domain "$WORK/coolify-home" "$WORK/env-ok" POM_MARKET_DOMAIN=market.pomvix.com
 d="$WORK/cut-coolify-domain"
 if [[ "$(cut_rc coolify-domain)" == 0 ]]; then pass "cutover: Coolify domain path succeeds"; else fail_test "cutover: Coolify domain path failed"; show_out coolify-domain; fi

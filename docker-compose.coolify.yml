@@ -81,6 +81,12 @@ services:
       ENVIRONMENT: ${ENVIRONMENT:-staging}
       LOG_FORMAT: ${LOG_FORMAT:-json}
       CONFIRM_LIVE_TRADING: "false"
+      # GDSM PAPER execution: event-driven path, technical capacity 200 (hard cap 200).
+      # The capacity controller lowers admission under load; financial limits of each
+      # strategy stay in its own stored config. LIVE trading stays off above.
+      GDSM_EVENT_EXECUTION: ${GDSM_EVENT_EXECUTION:-true}
+      GDSM_CERTIFIED_MARKETS: ${GDSM_CERTIFIED_MARKETS:-200}
+      GDSM_TECHNICAL_MAX_MARKETS: ${GDSM_TECHNICAL_MAX_MARKETS:-200}
     depends_on:
       postgres:
         condition: service_healthy

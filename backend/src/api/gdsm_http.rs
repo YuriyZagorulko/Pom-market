@@ -41,9 +41,35 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/gdsm/{id}/selection/scan", post(selection_scan))
 }
 
-/// The config a strategy created without `config` starts with (`paper_strategy_defaults`).
-async fn profile() -> Json<GdsmConfig> {
-    Json(crate::gdsm::paper_strategy_defaults())
+#[derive(Deserialize)]
+struct ProfileQuery {
+    profile: Option<String>,
+    bankroll: Option<Decimal>,
+    first_leg: Option<String>,
+}
+
+/// Without parameters: the config a strategy created without `config` starts with
+/// (`paper_strategy_defaults`). With `profile` (`conservative`, `balanced_adaptive`,
+/// `higher_activity`) and `bankroll`: that bankroll-scaled profile (`gdsm::profiles`), with an
+/// optional `first_leg` variant (`control`, `balanced`, `mid_range`). Read-only: the result is
+/// applied only when the caller sends it back as `config` on create.
+async fn profile(Query(q): Query<ProfileQuery>) -> Result<Json<GdsmConfig>, ApiError> {
+    let Some(name) = q.profile else {
+        return Ok(Json(crate::gdsm::paper_strategy_defaults()));
+    };
+    let profile = crate::gdsm::profiles::Profile::parse(&name)
+        .ok_or_else(|| bad("profile must be conservative, balanced_adaptive or higher_activity"))?;
+    let bankroll = q
+        .bankroll
+        .filter(|b| *b > Decimal::ZERO)
+        .ok_or_else(|| bad("bankroll must be a positive number"))?;
+    let mut cfg = crate::gdsm::profiles::profile_config(profile, bankroll);
+    if let Some(variant) = q.first_leg {
+        let variant = crate::gdsm::profiles::FirstLegVariant::parse(&variant)
+            .ok_or_else(|| bad("first_leg must be control, balanced or mid_range"))?;
+        cfg = crate::gdsm::profiles::with_first_leg_variant(cfg, variant);
+    }
+    Ok(Json(cfg))
 }
 
 async fn admin_list(

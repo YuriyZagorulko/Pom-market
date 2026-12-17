@@ -510,6 +510,44 @@ pub struct GdsmConfig {
     /// fallback. `paper_10k` sets 5 / 5 / 5 / 21 %. Stored configs that omit it keep fixed dollars.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure_limits_pct: Option<super::exposure_limits::ExposureLimitPercentages>,
+    /// Which leg opens a new pair (`gdsm/pair_entry.rs`). Stored configs without the field
+    /// keep `cheapest`: the leg with the lower best bid.
+    #[serde(
+        default,
+        skip_serializing_if = "super::pair_entry::FirstLegSelection::is_cheapest"
+    )]
+    pub first_leg_selection: super::pair_entry::FirstLegSelection,
+    /// Preferred first-leg price range for `first_leg_selection = economics`. Soft: a price
+    /// outside it lowers the score, it is not refused outright.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_leg_preferred: Option<super::pair_entry::PriceBand>,
+    /// Where the first-leg bid rests relative to its touch bid. `legacy` (stored configs
+    /// without the field) keeps the `first_leg_passive_ticks` walk.
+    #[serde(
+        default,
+        skip_serializing_if = "super::pair_entry::FirstLegQuote::is_legacy"
+    )]
+    pub first_leg_quote: super::pair_entry::FirstLegQuote,
+    /// Size a first leg from the budget of the full pair instead of `max_clip_usd` alone.
+    /// `None` (stored configs without the field) keeps the dollar clip. With it set,
+    /// `max_clip_usd` stays the dollar cap of one first-leg order and `min_clip_usd` is the
+    /// smallest pair notional worth opening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_sizing: Option<super::pair_entry::PairSizing>,
+    /// Size a completing second-leg order from the whole unpaired remainder (less live
+    /// second-leg bids), bounded by cash and `max_deployed_usd`, instead of `max_clip_usd`.
+    /// Stored configs without the field keep the clip cap.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub second_leg_full_remainder: bool,
+    /// Percent (0..=100) of the worst-case completion cost of everything open and resting
+    /// that must stay free before a new first-leg order (`pair_entry::completion_need`).
+    /// `0` (stored configs without the field) holds no completion reserve.
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub completion_reserve_pct: Decimal,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl GdsmConfig {
@@ -697,6 +735,7 @@ pub fn validate_settings(cfg: &GdsmConfig) -> Result<(), String> {
     if cfg.book_stale_secs < 1 {
         return fail("book_stale_secs must be at least 1".into());
     }
+    super::pair_entry::validate(cfg)?;
     Ok(())
 }
 
@@ -1025,6 +1064,12 @@ pub fn paper_10k() -> GdsmConfig {
         shared_event_exposure_usd: Some(dec("500")),
         shared_outcome_exposure_usd: None,
         exposure_limits_pct: Some(super::exposure_limits::ExposureLimitPercentages::standard()),
+        first_leg_selection: super::pair_entry::FirstLegSelection::Cheapest,
+        first_leg_preferred: None,
+        first_leg_quote: super::pair_entry::FirstLegQuote::Legacy,
+        pair_sizing: None,
+        second_leg_full_remainder: false,
+        completion_reserve_pct: zero(),
     }
 }
 
@@ -2271,7 +2316,7 @@ pub(crate) fn held_unpaired_avg(
         .map(|m| m.avg(leg))
 }
 
-fn is_first_leg(state: &EngineState, snap: &MarketSnap, leg: Leg) -> bool {
+pub(crate) fn is_first_leg(state: &EngineState, snap: &MarketSnap, leg: Leg) -> bool {
     state
         .markets
         .get(&snap.condition_id)
@@ -2627,7 +2672,7 @@ fn hybrid_first_leg_fallback(
     first: Leg,
     first_limit: Decimal,
 ) -> bool {
-    let shares = (cfg.max_clip_usd / first_limit).floor();
+    let shares = super::pair_entry::reference_shares(cfg, state.capital.bankroll, first_limit);
     let notional = shares * first_limit;
     let fee = fee_on(notional, cfg.fee_bps);
     let reserve = notional + fee;
@@ -4286,12 +4331,6 @@ fn bucket_note(note: &str) -> String {
     if lower.contains("technical_capacity") {
         return "technical_capacity".into();
     }
-    if lower.contains("capital")
-        || lower.contains("collateral")
-        || lower.contains("insufficient collateral")
-    {
-        return "insufficient_capital".into();
-    }
     if lower.contains("skipped:")
         || lower.contains("screen")
         || lower.contains("liquidity")
@@ -4329,9 +4368,53 @@ fn refusal_bucket(audit: &super::audit::DecisionAudit) -> Option<String> {
         }
         "REJECT_QUOTE_BOOK_MISSING" | "REJECT_QUOTE_BOOK_INVALID" => Some("book_invalid".into()),
         "REJECT_QUOTE_ASK_DEPTH" => Some("insufficient_depth".into()),
+        // Free cash and the configured deployment limit are different conditions
+        // (2026-12-16): the former `insufficient_capital` bucket merged them.
+        "REJECT_QUOTE_INSUFFICIENT_CASH" => Some("insufficient_cash".into()),
+        "REJECT_QUOTE_DEPLOYED_LIMIT" => Some("deployed_limit".into()),
         "REJECT_QUOTE_CAPITAL_LIMIT" | "REJECT_QUOTE_INSUFFICIENT_COLLATERAL" => {
-            Some("insufficient_capital".into())
+            let cash = audit
+                .checks
+                .iter()
+                .any(|c| !c.passed && (c.explanation.contains("free cash") || c.name == "cash"));
+            Some(
+                if cash {
+                    "insufficient_cash"
+                } else {
+                    "deployed_limit"
+                }
+                .into(),
+            )
         }
+        "REJECT_QUOTE_COMPLETION_RESERVE" => Some("completion_reserve".into()),
+        "REJECT_QUOTE_BELOW_MINIMUM" => Some("below_venue_minimum".into()),
+        "REJECT_QUOTE_LIQUIDITY_SIZE" => Some("liquidity_size".into()),
+        "REJECT_QUOTE_SECOND_LEG_FILLED" => Some("second_leg_covered".into()),
+        "REJECT_QUOTE_FIRST_LEG_SCORE" => Some("first_leg_score".into()),
+        "REJECT_QUOTE_FIRST_LEG_PASSIVE_UNAVAILABLE" | "REJECT_QUOTE_PAIR_ECONOMICS" => {
+            Some("pair_economics".into())
+        }
+        "REJECT_QUOTE_SECOND_LEG_INFEASIBLE" => Some(
+            if audit
+                .checks
+                .iter()
+                .any(|c| !c.passed && c.explanation.contains("depth"))
+            {
+                "insufficient_depth"
+            } else {
+                "completion_path"
+            }
+            .into(),
+        ),
+        "REJECT_QUOTE_QUEUE" => Some("queue_too_long".into()),
+        // A market skipped for a stale or unavailable book was not counted before 2026-12-16.
+        "STALE_BOOK" => Some("stale_book".into()),
+        // Hybrid first-leg-only refusals were not counted at all before 2026-12-16.
+        "HYBRID_FALLBACK_EXPOSURE_LIMIT" => Some("exposure_limit".into()),
+        "HYBRID_FALLBACK_LIQUIDITY_FAILED" => Some("insufficient_depth".into()),
+        "HYBRID_FALLBACK_SECOND_LEG_ECONOMICS_FAILED" => Some("completion_path".into()),
+        "HYBRID_FALLBACK_RESIDUAL_RISK_FAILED" => Some("residual_horizon".into()),
+        "REJECT_QUOTE_REDUCE_ONLY" | "REJECT_QUOTE_PHASE_FIRST_LEG" => Some("reduce_only".into()),
         "REJECT_QUOTE_CLIP_ZERO" => Some("clip_below_minimum".into()),
         "REJECT_QUOTE_DUST_RESIDUAL" => Some("dust_residual".into()),
         "REJECT_MARKET_CLOSED" => Some("market_not_eligible".into()),
@@ -4341,17 +4424,32 @@ fn refusal_bucket(audit: &super::audit::DecisionAudit) -> Option<String> {
         | "REJECT_QUOTE_SHARED_EXPOSURE" => Some("exposure_limit".into()),
         "REJECT_QUOTE_MAX_CONCURRENT" => Some("market_slots".into()),
         "REJECT" => {
-            if audit.checks.iter().any(|c| c.name == "max_open_orders") {
-                Some("order_slots".into())
-            } else if audit.checks.iter().any(|c| c.name.contains("depth")) {
-                Some("insufficient_depth".into())
-            } else if audit.checks.iter().any(|c| c.name.contains("spread")) {
-                Some("spread_too_wide".into())
-            } else if audit.checks.iter().any(|c| c.name.contains("stale")) {
-                Some("stale_order".into())
-            } else {
-                Some("market_not_eligible".into())
-            }
+            // Bucket by the check that actually failed. Before 2026-12-16 a check that
+            // passed could name the bucket and a stale book (`book_freshness`) never did.
+            let failed = |part: &str| {
+                audit
+                    .checks
+                    .iter()
+                    .any(|c| !c.passed && c.name.contains(part))
+            };
+            Some(
+                if failed("max_open_orders") {
+                    "order_slots"
+                } else if failed("book_freshness") || failed("stale") {
+                    "stale_book"
+                } else if failed("order_book_valid") {
+                    "book_invalid"
+                } else if failed("depth") {
+                    "insufficient_depth"
+                } else if failed("spread") {
+                    "spread_too_wide"
+                } else if failed("volatility") {
+                    "volatility"
+                } else {
+                    "market_not_eligible"
+                }
+                .into(),
+            )
         }
         "REPRICE_HOLD" if audit.decision_reason.contains("reprice cooldown") => {
             Some("reprice_cooldown".into())
@@ -5845,14 +5943,7 @@ fn reprice_resting_for_market(
         let target = if cfg.first_leg_passive_entry {
             match touch {
                 Some(touch) if is_first_leg(state, snap, leg) => {
-                    super::feasibility::passive_first_leg_limit(
-                        snap,
-                        cfg,
-                        leg,
-                        touch,
-                        cfg.first_leg_passive_ticks.min(MAX_FIRST_LEG_PASSIVE_TICKS),
-                        held_unpaired_avg(state, &snap.condition_id, leg),
-                    )
+                    super::pair_entry::first_leg_target(state, cfg, snap, leg, touch)
                 }
                 other => other,
             }
@@ -5872,6 +5963,20 @@ fn reprice_resting_for_market(
             continue;
         };
         let order_id = state.orders[index].id.clone();
+        // An improved bid (`bid_plus_one`) is not chased: while our own bid still leads the
+        // touch, is below the ask and keeps its completion path, it is the target.
+        let target = if is_first_leg(state, snap, leg) {
+            super::pair_entry::keep_own_improvement(
+                state,
+                cfg,
+                snap,
+                leg,
+                state.orders[index].limit,
+            )
+            .or(target)
+        } else {
+            target
+        };
         if target.is_some() {
             state.no_target_since.remove(&order_id);
         } else {
@@ -6654,7 +6759,8 @@ fn quote(
             );
             return;
         }
-        let est_shares = (cfg.max_clip_usd / yes_bid.min(no_bid)).floor();
+        let est_shares =
+            super::pair_entry::reference_shares(cfg, state.capital.bankroll, yes_bid.min(no_bid));
         let sim_check =
             super::feasibility::assess_simultaneous_entry(snap, cfg, yes_bid, no_bid, est_shares);
         if sim_check.feasible {
@@ -6712,7 +6818,16 @@ fn quote(
         // the configured second-leg cap. Decide explicitly whether a first-leg-only entry is
         // justified (second-leg economics, executable depth, exposure, residual horizon) and
         // refuse with a recorded reason instead of placing a bare first leg.
-        let fallback_first = first_leg(snap);
+        let fallback_first = super::pair_entry::choose_first_leg(
+            state,
+            cfg,
+            snap,
+            now,
+            yes_bid,
+            no_bid,
+            resting_first_leg(state, &snap.condition_id),
+        )
+        .leg;
         let fallback_price = if fallback_first == Leg::Yes {
             yes_bid
         } else {
@@ -6765,19 +6880,56 @@ fn quote(
             );
             return;
         }
-        let first = first_leg(snap);
+        // One decision for the leg and its passive price (`pair_entry`): the cheaper leg with
+        // the tick walk by default, or both legs scored when `first_leg_selection = economics`.
+        let choice = super::pair_entry::choose_first_leg(
+            state,
+            cfg,
+            snap,
+            now,
+            yes_bid,
+            no_bid,
+            resting_first_leg(state, &snap.condition_id),
+        );
+        let first = choice.leg;
         let touch = if first == Leg::Yes { yes_bid } else { no_bid };
+        if !choice.candidates.is_empty() {
+            report
+                .notes
+                .push(format!("{} {}", snap.condition_id, choice.note()));
+        }
+        if !choice.score_ok {
+            quote_reject(
+                state,
+                cfg,
+                snap,
+                now,
+                regime,
+                report,
+                "REJECT_QUOTE_FIRST_LEG_SCORE",
+                "first-leg price is outside the preferred range and the pair is not cheap \
+                 enough to carry the range penalty",
+                vec![super::audit::AuditCheck {
+                    name: "first_leg_preferred".into(),
+                    passed: false,
+                    explanation: choice.note(),
+                    observed: choice.limit.map(super::audit::dec_str),
+                    limit: cfg.first_leg_preferred.as_ref().map(|band| {
+                        format!(
+                            "{}..{}",
+                            super::audit::dec_str(band.min),
+                            super::audit::dec_str(band.max)
+                        )
+                    }),
+                }],
+                vec!["PLACE_BID_FIRST_LEG".into()],
+            );
+            return;
+        }
         // Passive first-leg mode (opt-in): quote below the touch so the pair can be completed by a
         // *passive* second leg. Legacy mode keeps the touch price byte-for-byte.
         let (px, passive_note) = if cfg.first_leg_passive_entry {
-            match super::feasibility::passive_first_leg_limit(
-                snap,
-                cfg,
-                first,
-                touch,
-                cfg.first_leg_passive_ticks.min(MAX_FIRST_LEG_PASSIVE_TICKS),
-                held_unpaired_avg(state, &snap.condition_id, first),
-            ) {
+            match choice.limit {
                 Some(limit) => {
                     let ticks = ((touch - limit) / snap_tick(snap, first)).round();
                     (
@@ -6969,7 +7121,7 @@ fn quote(
     let unpaired_owned = state
         .markets
         .get(&snap.condition_id)
-        .map(|m| m.unpaired(first_leg(snap)))
+        .map(|m| m.unpaired(heavy))
         .unwrap_or(zero());
     if unpaired_owned <= zero() {
         return;
@@ -7187,7 +7339,28 @@ pub fn sell_on_tick(book: &Book, price: Decimal) -> Option<Decimal> {
     }
 }
 
-fn first_leg(snap: &MarketSnap) -> Leg {
+/// The leg of this market that already carries a live first-leg bid, when exactly one does and
+/// the market holds no inventory. The leg ranking keeps to it, so a change of rank between two
+/// steps does not open a second first-leg bid on the other side.
+fn resting_first_leg(state: &EngineState, condition_id: &str) -> Option<Leg> {
+    if state
+        .markets
+        .get(condition_id)
+        .is_some_and(|m| has_inventory(m.yes_shares) || has_inventory(m.no_shares))
+    {
+        return None;
+    }
+    let live = |leg: Leg| state.live_leg_count(condition_id, leg, OrderSide::Buy) > 0;
+    match (live(Leg::Yes), live(Leg::No)) {
+        (true, false) => Some(Leg::Yes),
+        (false, true) => Some(Leg::No),
+        _ => None,
+    }
+}
+
+/// The leg with the lower best bid (YES on a tie): the first leg of
+/// `FirstLegSelection::Cheapest`.
+pub(crate) fn cheapest_first_leg(snap: &MarketSnap) -> Leg {
     let yes = snap
         .yes
         .best_bid()
@@ -8195,6 +8368,13 @@ fn place_leg_internal(
             "{} REJECT_QUOTE_TECHNICAL_CAPACITY",
             snap.condition_id
         ));
+        // A note, not an audit, so it is counted here: technical overload must not be read
+        // as a strategy or capital refusal.
+        *state
+            .stats
+            .refusals
+            .entry("technical_capacity".into())
+            .or_insert(0) += 1;
         return;
     }
     let before = state.state_slice(&snap.condition_id, cfg);
@@ -8631,65 +8811,272 @@ fn place_leg_internal(
             return;
         }
     }
-    let mut clip = cfg.max_clip_usd;
-    if regime == Regime::Trending {
-        clip /= Decimal::from(2);
-    }
-    clip = min_d(clip, cfg.max_clip_usd);
-    if clip < cfg.min_clip_usd {
-        clip = cfg.min_clip_usd;
-    }
     let room_deploy = cfg.max_deployed_usd - state.capital.deployed();
     let room_cash = state.capital.available;
-    clip = min_d(clip, min_d(room_deploy, room_cash));
-    if clip + dec("0.0000001") < cfg.min_clip_usd {
-        place_reject(
-            state,
-            cfg,
-            snap,
-            now,
-            regime,
-            report,
-            leg,
-            "REJECT_QUOTE_CAPITAL_LIMIT",
-            "capital limit",
-            super::audit::AuditCheck {
-                name: "min_clip_usd".into(),
-                passed: false,
-                explanation: "deployed/cash room below min clip".into(),
-                observed: Some(super::audit::dec_str(clip)),
-                limit: Some(super::audit::dec_str(cfg.min_clip_usd)),
-            },
-        );
-        return;
-    }
-    let mut shares = (clip / limit).floor();
-    if let Some(budget) = share_budget {
-        if budget <= dec("0.0000001") {
+    let room = min_d(room_deploy, room_cash);
+    // Which bound is the binding one, for the refusal reason: free cash, or the configured
+    // `max_deployed_usd` while cash is still free.
+    let room_bound = if room_cash <= room_deploy {
+        ("REJECT_QUOTE_INSUFFICIENT_CASH", "free cash")
+    } else {
+        ("REJECT_QUOTE_DEPLOYED_LIMIT", "max_deployed_usd room")
+    };
+    let cost_per_share = limit + fee_on(limit, cfg.fee_bps);
+    let min_shares = super::dust::min_tradable_shares(state, &snap.condition_id, leg);
+    // A share budget marks a completing second leg only when the opposite leg holds
+    // unpaired inventory; a replaced first-leg bid carries one too (its old remainder).
+    let completing = share_budget.is_some() && !is_first_leg(state, snap, leg);
+    let pair_budget =
+        super::pair_entry::pair_budget(cfg, state.capital.bankroll).filter(|_| !completing);
+    let mut clip = cfg.max_clip_usd;
+    let mut shares;
+    if completing && cfg.second_leg_full_remainder {
+        // Completing second leg: the whole unpaired remainder (the caller already took live
+        // second-leg bids off it), never more, and only what cash and `max_deployed_usd`
+        // allow. The rest is placed after this order fills or frees cash.
+        // Never more than what is unpaired right now: a late fill or a merge between a
+        // cancel and its replacement may have shrunk the remainder the request was made for.
+        let unpaired_now = state
+            .markets
+            .get(&snap.condition_id)
+            .map_or(zero(), |m| m.unpaired(leg.other()));
+        let need = min_d(share_budget.unwrap_or(zero()), unpaired_now).floor();
+        if need <= dec("0.0000001") {
             return;
         }
-        shares = min_d(shares, budget.floor());
+        let affordable = (room / cost_per_share).floor().max(zero());
+        shares = min_d(need, affordable);
+        if shares < min_d(min_shares, need) {
+            place_reject(
+                state,
+                cfg,
+                snap,
+                now,
+                regime,
+                report,
+                leg,
+                room_bound.0,
+                &format!(
+                    "second leg needs {} shares at {}, {} covers {}",
+                    super::audit::dec_str(need),
+                    super::audit::dec_str(limit),
+                    room_bound.1,
+                    super::audit::dec_str(affordable)
+                ),
+                super::audit::AuditCheck {
+                    name: "second_leg_room".into(),
+                    passed: false,
+                    explanation: format!("{} below the smallest completing order", room_bound.1),
+                    observed: Some(super::audit::dec_str(room)),
+                    limit: Some(super::audit::dec_str(
+                        min_d(min_shares, need) * cost_per_share,
+                    )),
+                },
+            );
+            return;
+        }
+    } else if let Some(budget) = pair_budget {
+        // First leg sized from the full pair: shares = floor(pair budget / maximum pair cost).
+        let budget = if regime == Regime::Trending {
+            budget / Decimal::from(2)
+        } else {
+            budget
+        };
+        let Some(size) = super::pair_entry::first_leg_pair_size(cfg, snap, leg, limit, budget)
+        else {
+            place_reject(
+                state,
+                cfg,
+                snap,
+                now,
+                regime,
+                report,
+                leg,
+                "REJECT_QUOTE_PAIR_ECONOMICS",
+                "no pair cost inside max_pair_cost and min_net_edge after fees",
+                super::audit::AuditCheck {
+                    name: "pair_sizing".into(),
+                    passed: false,
+                    explanation: "maximum pair cost is not positive".into(),
+                    observed: Some(super::audit::dec_str(limit)),
+                    limit: Some(super::audit::dec_str(cfg.max_pair_cost)),
+                },
+            );
+            return;
+        };
+        let affordable = (room / cost_per_share).floor().max(zero());
+        shares = min_d(size.shares, affordable);
+        if let Some(budget) = share_budget {
+            // A replaced first-leg bid never grows past the remainder it replaces.
+            shares = min_d(shares, budget.floor());
+        }
+        let too_small = shares < min_shares
+            || shares * size.max_pair_cost + dec("0.0000001") < cfg.min_clip_usd;
+        if too_small {
+            let (code, why) = if affordable < size.shares {
+                (
+                    room_bound.0,
+                    format!(
+                        "{} covers {} shares",
+                        room_bound.1,
+                        super::audit::dec_str(affordable)
+                    ),
+                )
+            } else if size.liquidity_cap.is_some_and(|cap| cap <= shares) {
+                (
+                    "REJECT_QUOTE_LIQUIDITY_SIZE",
+                    "displayed size near the entry price is too small for the smallest order"
+                        .to_string(),
+                )
+            } else {
+                (
+                    "REJECT_QUOTE_BELOW_MINIMUM",
+                    "pair budget is below the smallest order".to_string(),
+                )
+            };
+            place_reject(
+                state,
+                cfg,
+                snap,
+                now,
+                regime,
+                report,
+                leg,
+                code,
+                &format!(
+                    "pair size {} shares at {} is below the minimum ({} shares, pair notional {}): {why}",
+                    super::audit::dec_str(shares),
+                    super::audit::dec_str(limit),
+                    super::audit::dec_str(min_shares),
+                    super::audit::dec_str(cfg.min_clip_usd)
+                ),
+                super::audit::AuditCheck {
+                    name: "pair_sizing".into(),
+                    passed: false,
+                    explanation: why,
+                    observed: Some(super::audit::dec_str(shares)),
+                    limit: Some(super::audit::dec_str(min_shares)),
+                },
+            );
+            return;
+        }
+        report.notes.push(format!(
+            "{} pair_sizing: budget={} max_pair_cost={} shares={} first_leg_cost={} completion_budget={}",
+            snap.condition_id,
+            super::audit::dec_str(size.pair_budget_usd),
+            super::audit::dec_str(size.max_pair_cost),
+            super::audit::dec_str(shares),
+            super::audit::dec_str(shares * limit),
+            super::audit::dec_str(
+                shares * max_second_leg_price(cfg, limit).unwrap_or(zero())
+            )
+        ));
+    } else {
+        if regime == Regime::Trending {
+            clip /= Decimal::from(2);
+        }
+        clip = min_d(clip, cfg.max_clip_usd);
+        if clip < cfg.min_clip_usd {
+            clip = cfg.min_clip_usd;
+        }
+        clip = min_d(clip, room);
+        if clip + dec("0.0000001") < cfg.min_clip_usd {
+            place_reject(
+                state,
+                cfg,
+                snap,
+                now,
+                regime,
+                report,
+                leg,
+                "REJECT_QUOTE_CAPITAL_LIMIT",
+                "capital limit",
+                super::audit::AuditCheck {
+                    name: "min_clip_usd".into(),
+                    passed: false,
+                    explanation: format!("{} below min clip", room_bound.1),
+                    observed: Some(super::audit::dec_str(clip)),
+                    limit: Some(super::audit::dec_str(cfg.min_clip_usd)),
+                },
+            );
+            return;
+        }
+        shares = (clip / limit).floor();
+        if let Some(budget) = share_budget {
+            if budget <= dec("0.0000001") {
+                return;
+            }
+            shares = min_d(shares, budget.floor());
+        }
+        if shares <= zero() {
+            place_reject(
+                state,
+                cfg,
+                snap,
+                now,
+                regime,
+                report,
+                leg,
+                "REJECT_QUOTE_CLIP_ZERO",
+                &format!("clip rounds to zero shares at limit {limit}"),
+                super::audit::AuditCheck {
+                    name: "clip_shares".into(),
+                    passed: false,
+                    explanation: "limit price too high for clip budget".into(),
+                    observed: Some(super::audit::dec_str(limit)),
+                    limit: Some(super::audit::dec_str(clip)),
+                },
+            );
+            return;
+        }
     }
-    if shares <= zero() {
-        place_reject(
+    // Completion reserve: a new first leg may only take cash that is not needed to complete
+    // what is already open or resting (`pair_entry::completion_need`). The order is shrunk to
+    // what fits; below the smallest order it is refused.
+    if !completing && cfg.completion_reserve_pct > zero() && is_first_leg(state, snap, leg) {
+        let allowed = super::pair_entry::shares_within_completion_reserve(
             state,
             cfg,
-            snap,
-            now,
-            regime,
-            report,
+            &snap.condition_id,
             leg,
-            "REJECT_QUOTE_CLIP_ZERO",
-            &format!("clip rounds to zero shares at limit {limit}"),
-            super::audit::AuditCheck {
-                name: "clip_shares".into(),
-                passed: false,
-                explanation: "limit price too high for clip budget".into(),
-                observed: Some(super::audit::dec_str(limit)),
-                limit: Some(super::audit::dec_str(clip)),
-            },
+            limit,
+            shares,
+            room,
         );
-        return;
+        if allowed < shares {
+            let pair_floor = super::pair_entry::max_pair_cost_per_share(cfg)
+                .filter(|_| pair_budget.is_some())
+                .map_or(zero(), |cost| cfg.min_clip_usd / cost);
+            if allowed < min_shares.max(pair_floor.ceil()) {
+                let need = super::pair_entry::completion_need(state, cfg, None);
+                place_reject(
+                    state,
+                    cfg,
+                    snap,
+                    now,
+                    regime,
+                    report,
+                    leg,
+                    "REJECT_QUOTE_COMPLETION_RESERVE",
+                    "completion reserve: free cash is kept for the second legs of open positions",
+                    super::audit::AuditCheck {
+                        name: "completion_reserve".into(),
+                        passed: false,
+                        explanation: format!(
+                            "{}% of the completion need {} must stay free",
+                            super::audit::dec_str(cfg.completion_reserve_pct),
+                            super::audit::dec_str(need)
+                        ),
+                        observed: Some(super::audit::dec_str(room)),
+                        limit: Some(super::audit::dec_str(
+                            need * cfg.completion_reserve_pct / dec("100"),
+                        )),
+                    },
+                );
+                return;
+            }
+            shares = allowed;
+        }
     }
     // Any order that adds first-leg exposure is qualified: opening a market, and also adding
     // to a leg that already holds unpaired inventory (before 2026-12-10 only `opening_first`
@@ -8941,7 +9328,11 @@ fn place_leg_internal(
             super::audit::AuditCheck {
                 name: "collateral".into(),
                 passed: false,
-                explanation: "available or max_deployed_usd".into(),
+                explanation: if state.capital.available < reserve {
+                    "free cash below the order reserve".into()
+                } else {
+                    "order reserve exceeds max_deployed_usd room".into()
+                },
                 observed: Some(format!(
                     "available={} reserve={} deployed={}",
                     state.capital.available,
@@ -14970,3 +15361,7 @@ mod hold_first_scenarios;
 #[cfg(test)]
 #[path = "corrections_validation.rs"]
 mod corrections_validation;
+
+#[cfg(test)]
+#[path = "balanced_adaptive_scenarios.rs"]
+mod balanced_adaptive_scenarios;

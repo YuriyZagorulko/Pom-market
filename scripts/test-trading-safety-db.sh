@@ -10,6 +10,7 @@
 #   HARD CLOSE (idempotency, retry, GDSM inventory)        hard_close_safety, trading_lifecycle_db
 #   cash identity and per-account / per-market isolation   gdsm_cash_isolation_db
 #   fills, duplicate fills, restart persistence            gdsm_fill_e2e_db, gdsm_selection_lifecycle_db
+#   Balanced Adaptive config persistence, reservations    gdsm_balanced_adaptive_db
 #   release migrations never create the unused 0071 schema capture_v2_release_db
 #
 # Databases (all disposable, all on 127.0.0.1):
@@ -118,6 +119,7 @@ tests=(
   hard_close_safety
   gdsm_cash_isolation_db
   gdsm_fill_e2e_db
+  gdsm_balanced_adaptive_db
   capture_v2_release_db
 )
 args=()

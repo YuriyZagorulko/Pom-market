@@ -45,6 +45,9 @@ const METRICS_WINDOW: Duration = Duration::from_secs(60);
 const METRICS_SAMPLE_LIMIT: usize = 16_384;
 const TAPE_INTERVAL: Duration = Duration::from_secs(15);
 const BOOK_MAX_AGE_US: i64 = 15_000_000;
+/// A book update that reached this process more than this long after the venue stamped it.
+const BOOK_FEED_LAG_PRESSURE_MS: u64 = 2_000;
+const FEED_LAG_WINDOW_SAMPLES: usize = 8_192;
 const VENUE_WS: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
 
 #[derive(Clone, Debug)]
@@ -553,6 +556,20 @@ impl Capacity {
             }
         }
     }
+}
+
+/// Book pressure: more than 1 % of at least 20 recent book updates arrived late.
+///
+/// The age of a book at decision time is not a pressure signal. A quiet market's book is
+/// old because nothing changed, and a decision on it is as fresh as the venue allows.
+fn sustained_book_pressure(feed_lags_ms: impl ExactSizeIterator<Item = u64>) -> bool {
+    let total = feed_lags_ms.len();
+    total >= 20
+        && feed_lags_ms
+            .filter(|lag| *lag > BOOK_FEED_LAG_PRESSURE_MS)
+            .count()
+            * 100
+            > total
 }
 
 fn expire_pressure_samples<T>(samples: &mut VecDeque<(Instant, T)>, now: Instant) {
@@ -1241,6 +1258,7 @@ pub async fn run_event_execution(
     let mut lag_observed_at = None;
     let mut samples = VecDeque::<(Instant, (u64, u64))>::with_capacity(512);
     let mut book_ages = VecDeque::<(Instant, u64)>::with_capacity(512);
+    let mut feed_lags = VecDeque::<(Instant, u64)>::with_capacity(512);
     let mut route_reader = JoinSet::<Result<BTreeMap<String, MarketRoute>, String>>::new();
     let mut latest_routes = None;
     let mut resources = ResourcePressure::default();
@@ -1261,6 +1279,10 @@ pub async fn run_event_execution(
                 ages.sort_unstable();
                 let decision_age = [50, 95, 99].map(|p|
                     ages.get((ages.len() * p).div_ceil(100).saturating_sub(1)).copied());
+                let mut lags = feed_lags.iter().map(|(_, lag)| *lag).collect::<Vec<_>>();
+                lags.sort_unstable();
+                let feed_lag = [50, 95, 99].map(|p|
+                    lags.get((lags.len() * p).div_ceil(100).saturating_sub(1)).copied());
                 let cache = books.lock().unwrap();
                 let queue_metrics = metrics.snapshot();
                 tracing::info!(markets = registry.len(), required = registry.values().filter(|r| r.required()).count(),
@@ -1271,6 +1293,7 @@ pub async fn run_event_execution(
                     batch_queue_to_commit_ms = ?percentiles(|s| s.0),
                     transaction_ms = ?percentiles(|s| s.1),
                     decision_book_age_ms = ?decision_age,
+                    book_feed_lag_ms = ?feed_lag,
                     deferred_print_markets = work.values().filter(|market| !market.tape.is_empty()).count(),
                     cpu_quota_fraction = resources.cpu, memory_limit_fraction = resources.memory,
                     queue_metrics = %serde_json::to_string(&queue_metrics).unwrap_or_default(),
@@ -1351,13 +1374,19 @@ pub async fn run_event_execution(
             let now = Instant::now();
             expire_pressure_samples(&mut samples, now);
             expire_pressure_samples(&mut book_ages, now);
+            for lag in books.lock().unwrap().take_feed_lags() {
+                if feed_lags.len() == FEED_LAG_WINDOW_SAMPLES {
+                    feed_lags.pop_front();
+                }
+                feed_lags.push_back((now, lag));
+            }
+            expire_pressure_samples(&mut feed_lags, now);
             let recent_lag = lag > 1_500
                 && lag_observed_at
                     .is_some_and(|at| now.saturating_duration_since(at) < COMMIT_PRESSURE_WINDOW);
             let sustained_db = samples.len() >= 20
                 && samples.iter().filter(|(_, (_, ms))| *ms > 500).count() * 20 > samples.len();
-            let sustained_books = book_ages.len() >= 20
-                && book_ages.iter().filter(|(_, age)| *age > 2_000).count() * 100 > book_ages.len();
+            let sustained_books = sustained_book_pressure(feed_lags.iter().map(|(_, lag)| *lag));
             let queue_snapshot = metrics.snapshot();
             let lane_pressure = queue_snapshot.iter().any(|lane| lane.utilization >= 0.90);
             let processing_pressure = resources.overloaded()
@@ -1699,6 +1728,27 @@ mod tests {
         }
         assert_eq!(c.soft, 80);
         assert!(!c.reject_new_risk);
+    }
+
+    /// PAPER run 2026-12-16: four quiet markets, commits in ~30 ms, and decisions on books
+    /// that had not changed for up to 13 s kept new risk paused for most of an hour.
+    #[test]
+    fn timely_book_updates_are_not_pressure() {
+        assert!(!sustained_book_pressure([80u64; 200].into_iter()));
+        assert!(!sustained_book_pressure(Vec::<u64>::new().into_iter()));
+    }
+
+    #[test]
+    fn late_book_delivery_is_pressure() {
+        let mut lags = vec![80u64; 97];
+        lags.extend([2_500, 3_000, 9_000]);
+        assert!(sustained_book_pressure(lags.iter().copied()));
+        // Exactly 1 % late is tolerated; fewer than 20 samples decide nothing.
+        let mut one = vec![80u64; 99];
+        one.push(5_000);
+        assert!(!sustained_book_pressure(one.iter().copied()));
+        assert!(!sustained_book_pressure([9_000u64; 19].into_iter()));
+        assert!(sustained_book_pressure([9_000u64; 20].into_iter()));
     }
 
     #[test]

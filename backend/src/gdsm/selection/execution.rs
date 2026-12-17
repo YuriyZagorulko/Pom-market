@@ -87,7 +87,22 @@ pub fn assess_execution_suitability(
         },
         ..FallbackRiskInputs::default()
     };
-    let only = assess_first_leg_only_entry(snap, cfg, first, first_limit, clip, &risk);
+    let mut only = assess_first_leg_only_entry(snap, cfg, first, first_limit, clip, &risk);
+    let mut first = first;
+    // With `first_leg_selection = economics` the engine opens either leg, and takes the one
+    // that can be opened. Judging only the cheaper leg would refuse a market the engine can
+    // trade. `cheapest` keeps the single-leg check.
+    if !only.allowed && !cfg.first_leg_selection.is_cheapest() {
+        let (other, other_limit) = match first {
+            Leg::Yes => (Leg::No, no),
+            Leg::No => (Leg::Yes, yes),
+        };
+        let alt = assess_first_leg_only_entry(snap, cfg, other, other_limit, clip, &risk);
+        if alt.allowed {
+            only = alt;
+            first = other;
+        }
+    }
     let mut codes_out = Vec::new();
     if !sim.feasible {
         codes_out.push(codes::EXEC_NO_SIMULTANEOUS_PAIR.into());
@@ -246,5 +261,46 @@ mod tests {
             "{:?}",
             out.codes
         );
+    }
+    /// PAPER run 2026-12-16: admission judged only the cheaper leg, while Balanced Adaptive
+    /// opens whichever leg can be opened.
+    #[test]
+    fn economics_selection_admits_a_market_whose_other_leg_can_open() {
+        let now = 1_700_000_000i64;
+        let state = EngineState::new(dec("10000"));
+        // Cheaper YES has $45 at its touch (below min_depth_usd 50); NO has $335.
+        let s = snap(
+            now,
+            book("0.30", "150", "0.33", "800"),
+            book("0.67", "500", "0.70", "800"),
+        );
+        let legacy = paper_10k();
+        let econ = resting_pair_economics(&s, &legacy, &state, Regime::Quiet);
+        let out = assess_execution_suitability(&s, &legacy, &econ, now);
+        assert!(
+            !out.executable,
+            "cheapest-first is unchanged: {}",
+            out.detail
+        );
+        assert!(out.codes.iter().any(|c| c == codes::EXEC_LIQUIDITY_FAILED));
+
+        let balanced = crate::gdsm::profiles::profile_config(
+            crate::gdsm::profiles::Profile::BalancedAdaptive,
+            dec("10000"),
+        );
+        let econ = resting_pair_economics(&s, &balanced, &state, Regime::Quiet);
+        let out = assess_execution_suitability(&s, &balanced, &econ, now);
+        assert!(out.executable && out.first_leg_only, "{}", out.detail);
+        assert_eq!(out.first_leg.as_deref(), Some("no"));
+
+        // Neither leg can open: still refused.
+        let thin = snap(
+            now,
+            book("0.30", "150", "0.33", "800"),
+            book("0.67", "60", "0.70", "800"),
+        );
+        let econ = resting_pair_economics(&thin, &balanced, &state, Regime::Quiet);
+        let out = assess_execution_suitability(&thin, &balanced, &econ, now);
+        assert!(!out.executable, "{}", out.detail);
     }
 }

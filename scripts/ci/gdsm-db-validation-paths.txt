@@ -36,6 +36,7 @@ backend/tests/account_trading_control.rs
 backend/tests/hard_close_safety.rs
 backend/tests/gdsm_cash_isolation_db.rs
 backend/tests/gdsm_fill_e2e_db.rs
+backend/tests/gdsm_balanced_adaptive_db.rs
 backend/tests/capture_v2_release_db.rs
 backend/tests/test_support.rs
 scripts/test-trading-safety-db.sh
