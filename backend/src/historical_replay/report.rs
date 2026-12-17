@@ -9,6 +9,13 @@ use crate::historical_backtest::HistoricalReport;
 
 pub const ANALYTICS_VERSION: &str = "replay-analytics-1";
 
+/// Most points one derived series keeps. A series records a point only when its value changes,
+/// so a run reaches this cap only with tens of thousands of real changes; past it the points are
+/// counted in `series_limits` and not stored. Every decision stays in `gdsm_replay_decisions`.
+pub const MAX_SERIES_POINTS: usize = 20_000;
+/// Most order events kept in the per-order execution section.
+pub const MAX_EXECUTION_EVENTS: usize = 50_000;
+
 fn dec_str(d: Decimal) -> String {
     d.normalize().to_string()
 }
@@ -34,7 +41,20 @@ fn pnl_realized_delta(payload: &Value) -> Option<Decimal> {
 /// Incremental analytics builder. Decisions are fed one at a time and their payloads are never
 /// retained, so finalization memory is bounded by the derived series instead of by every
 /// persisted decision payload (which is several GiB at 13 markets x 6 h).
+///
+/// The derived series are bounded too. One point per decision made a 30-market, 4-hour run
+/// (372,378 decisions, no orders) build a 112 MB document and 1.5 GiB of worker memory. The
+/// capital and inventory series now hold one point per change, a risk event repeated on the same
+/// market is one row with a repeat count, and every series has a hard cap.
 pub struct AnalyticsBuilder {
+    last_capital: Option<(Decimal, Decimal, Decimal)>,
+    last_inventory: BTreeMap<String, String>,
+    last_risk: BTreeMap<String, (String, usize)>,
+    capital_points_seen: u64,
+    inventory_points_seen: u64,
+    risk_events_seen: u64,
+    execution_events_seen: u64,
+    execution_events_kept: usize,
     by_action: BTreeMap<String, u64>,
     merge_pnl: Decimal,
     fill_pnl: Decimal,
@@ -57,6 +77,14 @@ impl Default for AnalyticsBuilder {
 impl AnalyticsBuilder {
     pub fn new() -> Self {
         Self {
+            last_capital: None,
+            last_inventory: BTreeMap::new(),
+            last_risk: BTreeMap::new(),
+            capital_points_seen: 0,
+            inventory_points_seen: 0,
+            risk_events_seen: 0,
+            execution_events_seen: 0,
+            execution_events_kept: 0,
             by_action: BTreeMap::new(),
             merge_pnl: Decimal::ZERO,
             fill_pnl: Decimal::ZERO,
@@ -93,6 +121,11 @@ impl AnalyticsBuilder {
             .next()
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
+        let market = payload
+            .get("market")
+            .and_then(|m| m.get("condition_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
 
         if action.starts_with("PLACE_BID") {
             self.stats["place_bids"] = json!(self.stats["place_bids"].as_u64().unwrap_or(0) + 1);
@@ -143,13 +176,36 @@ impl AnalyticsBuilder {
             || action.starts_with("REJECT_FILL_PAIR")
             || action == "MERGE_REJECT"
         {
-            self.risk_events.push(json!({
-                "decision_id": decision_id,
-                "step_index": step_index,
-                "historical_ts": historical_ts,
-                "action": action,
-                "reason": payload.get("decision_reason"),
-            }));
+            self.risk_events_seen += 1;
+            let reason = payload.get("decision_reason");
+            let signature = format!(
+                "{action}|{}",
+                reason.map_or(String::new(), Value::to_string)
+            );
+            match self.last_risk.get(market) {
+                // The same event on the same market again: one row, counted.
+                Some((last, index)) if *last == signature => {
+                    if let Some(row) = self.risk_events.get_mut(*index) {
+                        row["repeats"] = json!(row["repeats"].as_u64().unwrap_or(1) + 1);
+                        row["last_historical_ts"] = json!(historical_ts);
+                    }
+                }
+                _ if self.risk_events.len() < MAX_SERIES_POINTS => {
+                    self.last_risk
+                        .insert(market.to_string(), (signature, self.risk_events.len()));
+                    self.risk_events.push(json!({
+                        "decision_id": decision_id,
+                        "step_index": step_index,
+                        "historical_ts": historical_ts,
+                        "last_historical_ts": historical_ts,
+                        "condition_id": market,
+                        "action": action,
+                        "reason": reason,
+                        "repeats": 1,
+                    }));
+                }
+                _ => {}
+            }
         }
 
         if let Some(capital) = payload.get("state_after").and_then(|s| s.get("capital")) {
@@ -171,23 +227,43 @@ impl AnalyticsBuilder {
             if reserved > self.max_reserved {
                 self.max_reserved = reserved;
             }
-            self.capital_series.push(json!({
-                "step_index": step_index,
-                "historical_ts": historical_ts,
-                "decision_id": decision_id,
-                "equity": dec_str(equity),
-                "available": dec_str(available),
-                "reserved": dec_str(reserved),
-            }));
+            self.capital_points_seen += 1;
+            let point = (equity, available, reserved);
+            if self.last_capital != Some(point) {
+                self.last_capital = Some(point);
+                if self.capital_series.len() < MAX_SERIES_POINTS {
+                    self.capital_series.push(json!({
+                        "step_index": step_index,
+                        "historical_ts": historical_ts,
+                        "decision_id": decision_id,
+                        "equity": dec_str(equity),
+                        "available": dec_str(available),
+                        "reserved": dec_str(reserved),
+                    }));
+                }
+            }
         }
         if let Some(inv) = payload.get("state_after").and_then(|s| s.get("inventory")) {
-            self.inventory_series.push(json!({
-                "step_index": step_index,
-                "historical_ts": historical_ts,
-                "yes_shares": inv.get("yes_shares"),
-                "no_shares": inv.get("no_shares"),
-                "paired": inv.get("paired"),
-            }));
+            self.inventory_points_seen += 1;
+            let (yes, no, paired) = (
+                inv.get("yes_shares"),
+                inv.get("no_shares"),
+                inv.get("paired"),
+            );
+            let value = format!("{yes:?}|{no:?}|{paired:?}");
+            if self.last_inventory.get(market) != Some(&value) {
+                self.last_inventory.insert(market.to_string(), value);
+                if self.inventory_series.len() < MAX_SERIES_POINTS {
+                    self.inventory_series.push(json!({
+                        "step_index": step_index,
+                        "historical_ts": historical_ts,
+                        "condition_id": market,
+                        "yes_shares": yes,
+                        "no_shares": no,
+                        "paired": paired,
+                    }));
+                }
+            }
         }
 
         if let Some(order_id) = payload
@@ -195,17 +271,21 @@ impl AnalyticsBuilder {
             .or_else(|| payload.get("execution").and_then(|e| e.get("order_id")))
             .and_then(|v| v.as_str())
         {
-            self.execution_orders
-                .entry(order_id.to_string())
-                .or_default()
-                .push(json!({
-                    "decision_id": decision_id,
-                    "step_index": step_index,
-                    "historical_ts": historical_ts,
-                    "action": action,
-                    "reason": payload.get("decision_reason"),
-                    "execution": payload.get("execution"),
-                }));
+            self.execution_events_seen += 1;
+            if self.execution_events_kept < MAX_EXECUTION_EVENTS {
+                self.execution_events_kept += 1;
+                self.execution_orders
+                    .entry(order_id.to_string())
+                    .or_default()
+                    .push(json!({
+                        "decision_id": decision_id,
+                        "step_index": step_index,
+                        "historical_ts": historical_ts,
+                        "action": action,
+                        "reason": payload.get("decision_reason"),
+                        "execution": payload.get("execution"),
+                    }));
+            }
         }
     }
 
@@ -345,6 +425,23 @@ impl AnalyticsBuilder {
                 "capital_utilization_note": "Max reserved from audit state_after; max deployed USD from config is not replayed step-by-step.",
             },
             "risk_events": self.risk_events,
+            "series_limits": {
+                "policy": "capital and inventory series hold one point per change; a risk event repeated on one market is one row with `repeats`; every decision stays in the decision audit",
+                "max_series_points": MAX_SERIES_POINTS,
+                "max_execution_events": MAX_EXECUTION_EVENTS,
+                "capital_points_seen": self.capital_points_seen,
+                "capital_points_kept": self.capital_series.len(),
+                "inventory_points_seen": self.inventory_points_seen,
+                "inventory_points_kept": self.inventory_series.len(),
+                "risk_events_seen": self.risk_events_seen,
+                "risk_event_rows_kept": self.risk_events.len(),
+                "execution_events_seen": self.execution_events_seen,
+                "execution_events_kept": self.execution_events_kept,
+                "truncated": self.capital_series.len() >= MAX_SERIES_POINTS
+                    || self.inventory_series.len() >= MAX_SERIES_POINTS
+                    || self.risk_events.len() >= MAX_SERIES_POINTS
+                    || self.execution_events_seen > self.execution_events_kept as u64,
+            },
             "execution": { "orders": execution },
             "unavailable_metrics": unavailable,
         })
@@ -435,6 +532,113 @@ mod tests {
         assert_eq!(snap["decision_stats"]["merges_ok"], 1);
         assert_eq!(snap["decision_stats"]["fills_ok"], 1);
         assert_eq!(snap["overview"]["total_volume_traded"], "39");
+    }
+
+    /// The production shape that reached the worker's memory limit: 372,378 decisions over 30
+    /// markets with no orders, so capital and inventory never change and the same quote
+    /// rejection repeats every second.
+    #[test]
+    fn a_run_with_no_changes_builds_a_small_document() {
+        let mut builder = AnalyticsBuilder::new();
+        let decisions = 372_378u64;
+        for n in 0..decisions {
+            let market = format!("0x{:02}", n % 30);
+            let action = if (n / 30) % 3 == 0 {
+                "REJECT_QUOTE_FIRST_LEG_PASSIVE_UNAVAILABLE"
+            } else {
+                "QUIET_BOOK_HOLD"
+            };
+            builder.push(
+                &format!("{}:{}:{action}", n / 30, n % 30),
+                action,
+                1_797_422_400 + (n / 30) as i64,
+                &json!({
+                    "market": { "condition_id": market },
+                    "decision_reason": "no passive first-leg price within the configured tick distance",
+                    "state_after": {
+                        "capital": { "equity": "10000", "available": "10000", "reserved": "0" },
+                        "inventory": { "yes_shares": "0", "no_shares": "0", "paired": "0" },
+                    },
+                }),
+            );
+        }
+        let doc = builder.finish(&empty_report(), &json!({}), &json!({}));
+        assert_eq!(doc["decision_stats"]["total_decisions"], decisions);
+        assert_eq!(
+            doc["series"]["capital_from_audit"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            doc["series"]["inventory_from_audit"]
+                .as_array()
+                .unwrap()
+                .len(),
+            30
+        );
+        let risk = doc["risk_events"].as_array().unwrap();
+        assert_eq!(risk.len(), 30, "one row per market, not one per decision");
+        let repeats: u64 = risk
+            .iter()
+            .map(|row| row["repeats"].as_u64().unwrap())
+            .sum();
+        assert_eq!(
+            repeats,
+            doc["series_limits"]["risk_events_seen"].as_u64().unwrap()
+        );
+        assert_eq!(doc["series_limits"]["capital_points_seen"], decisions);
+        assert_eq!(doc["series_limits"]["truncated"], false);
+        assert!(doc.to_string().len() < 64 * 1024, "document stays small");
+    }
+
+    #[test]
+    fn every_change_is_a_point_and_the_cap_is_reported() {
+        let mut builder = AnalyticsBuilder::new();
+        let total = MAX_SERIES_POINTS as u64 + 500;
+        for n in 0..total {
+            builder.push(
+                &format!("{n}:1:REGIME_HALT"),
+                "REGIME_HALT",
+                n as i64,
+                &json!({
+                    "market": { "condition_id": "0xaa" },
+                    "decision_reason": format!("reason {n}"),
+                    "related_order_id": format!("ord-{}", n % 7),
+                    "state_after": {
+                        "capital": { "equity": n.to_string(), "available": "1", "reserved": "0" },
+                        "inventory": { "yes_shares": n.to_string(), "no_shares": "0", "paired": "0" },
+                    },
+                }),
+            );
+        }
+        let doc = builder.finish(&empty_report(), &json!({}), &json!({}));
+        let limits = &doc["series_limits"];
+        for (series, kept, seen) in [
+            (
+                &doc["series"]["capital_from_audit"],
+                "capital_points_kept",
+                "capital_points_seen",
+            ),
+            (
+                &doc["series"]["inventory_from_audit"],
+                "inventory_points_kept",
+                "inventory_points_seen",
+            ),
+            (
+                &doc["risk_events"],
+                "risk_event_rows_kept",
+                "risk_events_seen",
+            ),
+        ] {
+            assert_eq!(series.as_array().unwrap().len(), MAX_SERIES_POINTS);
+            assert_eq!(limits[kept], MAX_SERIES_POINTS);
+            assert_eq!(limits[seen], total);
+        }
+        assert_eq!(doc["series"]["capital_from_audit"][5]["equity"], "5");
+        assert_eq!(limits["execution_events_seen"], total);
+        assert_eq!(limits["truncated"], true);
     }
 }
 
