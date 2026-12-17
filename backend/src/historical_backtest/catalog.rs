@@ -18,6 +18,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+/// Error of a replay read that finds no recorded segment for its markets and window.
+pub const NO_SEGMENTS_MSG: &str =
+    "no sealed parquet segments match the selected markets and time window";
+
 use serde::{Deserialize, Serialize};
 
 use super::replay::EventFilter;
@@ -169,7 +173,7 @@ pub fn list_sorted_parquet_paths_for_filter(
     paths.sort();
     paths.dedup();
     if paths.is_empty() {
-        return Err("no sealed parquet segments match the selected markets and time window".into());
+        return Err(NO_SEGMENTS_MSG.into());
     }
     Ok(paths)
 }

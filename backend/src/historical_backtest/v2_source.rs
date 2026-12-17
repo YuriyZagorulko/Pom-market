@@ -190,7 +190,13 @@ fn load_v2(root: &Path) -> Result<Vec<CaptureEvent>, String> {
     capture_v2::catalog::load_events(root)
 }
 
+/// Why a replay over `coverage` cannot run for `markets`, from the published catalog.
+///
+/// Reads catalog metadata only (per-part market and time summaries). It never loads
+/// events: a preflight for a long window used to materialise every row of it in the API
+/// process. `catalog` is the default store's catalog when the caller already has it.
 pub fn explain(
+    catalog: Option<&super::catalog::Catalog>,
     sources: &[String],
     markets: &[super::execute::MarketSpec],
     coverage: &super::execute::Coverage,
@@ -201,61 +207,84 @@ pub fn explain(
                 .into(),
         ];
     };
-    let query = capture_v2::catalog::Query {
-        from_us: coverage.from_ms.map(|ms| ms.saturating_mul(1000)),
-        to_us: coverage.to_ms.map(|ms| ms.saturating_mul(1000)),
-        condition_id: None,
-        token_id: None,
-        contiguous: coverage.from_ms.is_none() && coverage.to_ms.is_none(),
+    if let (Some(from), Some(to)) = (coverage.from_ms, coverage.to_ms) {
+        if from > to {
+            return vec![format!("time range is empty: {from} is after {to}")];
+        }
+    }
+    let root_text = root.to_string_lossy();
+    if root_text.contains("l2_capture") || root_text.contains("dataset=l2") {
+        return vec!["refusing to read a V1 l2_capture path for a V2 replay".into()];
+    }
+    if !capture_v2::catalog::catalog_path(&root).is_file() {
+        return vec![format!(
+            "V2 catalog {} is not published and will not fall back to V1",
+            capture_v2::catalog::catalog_path(&root).display()
+        )];
+    }
+    let loaded;
+    let catalog = match catalog
+        .filter(|catalog| explicit_v2_root(sources).is_none() && !catalog.segments.is_empty())
+    {
+        Some(catalog) => catalog,
+        None => {
+            loaded = super::catalog::load_catalog(&root);
+            &loaded
+        }
     };
-    let condition_ids = markets
-        .iter()
-        .map(|market| market.condition_id.clone())
-        .collect::<std::collections::BTreeSet<_>>();
-    let token_ids = markets
-        .iter()
-        .flat_map(|market| [market.yes_token.clone(), market.no_token.clone()])
-        .collect::<std::collections::BTreeSet<_>>();
-    let loaded = match capture_v2::catalog::read_range_for_markets(
-        &root,
-        &query,
-        Some(&condition_ids),
-        Some(&token_ids),
-    ) {
-        Ok(loaded) => loaded,
-        Err(err) => return vec![err],
+    let in_window = |min: Option<i64>, max: Option<i64>| {
+        let (Some(low), Some(high)) = (min, max) else {
+            return true;
+        };
+        coverage.from_ms.is_none_or(|from| high >= from)
+            && coverage.to_ms.is_none_or(|to| low <= to)
     };
+    // Tokens of each selected market that have recorded rows inside the window.
+    let mut recorded: std::collections::BTreeMap<&str, std::collections::BTreeSet<&str>> =
+        std::collections::BTreeMap::new();
+    let (mut first_ms, mut last_ms) = (None::<i64>, None::<i64>);
+    for segment in catalog.segments.values() {
+        first_ms = match (first_ms, segment.data_start_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        last_ms = match (last_ms, segment.data_end_ms) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        for part in &segment.contributions {
+            if part.events > 0 && in_window(part.min_ts_ms, part.max_ts_ms) {
+                recorded
+                    .entry(part.condition_id.as_str())
+                    .or_default()
+                    .insert(part.token_id.as_str());
+            }
+        }
+    }
     let mut reasons = Vec::new();
-    if loaded.events.is_empty() {
+    if !markets
+        .iter()
+        .any(|market| recorded.contains_key(market.condition_id.as_str()))
+    {
+        let bound = |value: Option<i64>| value.map_or("none".into(), |ms| ms.to_string());
         reasons.push(format!(
-            "V2 capture {} has no events in the requested range (sealed {}..{})",
+            "V2 capture {} has no events in the requested range (sealed {}..{} ms)",
             root.display(),
-            loaded
-                .from_us
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "none".into()),
-            loaded
-                .to_us
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "none".into())
+            bound(first_ms),
+            bound(last_ms)
         ));
     }
     for market in markets {
-        if !loaded
-            .markets
-            .iter()
-            .any(|condition| condition == &market.condition_id)
-        {
+        let Some(tokens) = recorded.get(market.condition_id.as_str()) else {
             reasons.push(format!(
                 "{} is not in the V2 catalog at {}",
                 market.condition_id,
                 root.display()
             ));
             continue;
-        }
-        let yes = loaded.tokens.iter().any(|token| token == &market.yes_token);
-        let no = loaded.tokens.iter().any(|token| token == &market.no_token);
-        if !yes || !no {
+        };
+        if !tokens.contains(market.yes_token.as_str()) || !tokens.contains(market.no_token.as_str())
+        {
             reasons.push(format!(
                 "{} is missing a YES or NO token in the V2 capture {}",
                 market.condition_id,
@@ -281,8 +310,11 @@ pub struct V2Replay {
     pub dataset_id: String,
     /// One journal record per GDSM step, in step order.
     pub records: Vec<super::execute::StepRecord>,
-    /// Decision audit for every step that produced one, in step order.
+    /// Decision audit for every step that produced one, in step order. Empty when the
+    /// replay was asked to keep the audit on disk ([`AuditStore::Disk`]).
     pub audit: Vec<super::execute::StepAuditEnvelope>,
+    /// The same audit on disk, for [`AuditStore::Disk`].
+    pub audit_spool: Option<super::AuditSpool>,
     /// Recorded events that carry no book state, print, tick or gap for GDSM, by type.
     pub skipped_events: std::collections::BTreeMap<String, usize>,
 }
@@ -339,7 +371,19 @@ pub fn run_gdsm_v2(
         from_ms,
         to_ms,
         &crate::historical_replay::ReplayLimits::default(),
+        AuditStore::Memory,
     )
+}
+
+/// Where a replay keeps its decision audit until the caller has stored it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditStore {
+    /// In [`V2Replay::audit`]. For short runs and tests: the audit of a long window is
+    /// far larger than everything else the job holds.
+    Memory,
+    /// In a temporary file ([`V2Replay::audit_spool`]), bounded by the replay's
+    /// temporary-disk limit. The job's memory does not grow with the window.
+    Disk,
 }
 
 pub fn run_gdsm_v2_with_limits(
@@ -348,6 +392,7 @@ pub fn run_gdsm_v2_with_limits(
     from_ms: Option<i64>,
     to_ms: Option<i64>,
     limits: &crate::historical_replay::ReplayLimits,
+    audit_store: AuditStore,
 ) -> Result<V2Replay, String> {
     use sha2::Digest;
 
@@ -370,6 +415,47 @@ pub fn run_gdsm_v2_with_limits(
     };
     let replay_root = root;
     let budget = super::segment_stream::StreamBudget::from_limits(limits);
+    // Books as they stood just before the window, rebuilt from the recording that
+    // precedes it. An open-ended run starts at the archive's first event and has nothing
+    // before it.
+    let warm = match from_ms {
+        Some(start_ms) => Some(super::execute::warm_books(
+            spec,
+            start_ms,
+            |warm_from, warm_to, conditions, sink| {
+                let range = window_query(Some(warm_from), Some(warm_to));
+                capture_v2::catalog::verify_range(&store_root, &range)?;
+                let filter = super::replay::EventFilter {
+                    from_ms: Some(warm_from),
+                    to_ms: Some(warm_to),
+                    conditions: conditions.to_vec(),
+                    providers: Vec::new(),
+                };
+                let mut merged = match super::streaming::MergedReplayEvents::open_with_cursor_prep(
+                    replay_root,
+                    &filter,
+                    None,
+                    budget.clone(),
+                    None,
+                    limits.max_merge_temp_disk_bytes,
+                    &mut None,
+                ) {
+                    Ok(merged) => merged,
+                    // Nothing was recorded for these markets before the window: they
+                    // start without a book.
+                    Err(err) if err.contains(super::catalog::NO_SEGMENTS_MSG) => return Ok(()),
+                    Err(err) => return Err(err),
+                };
+                let mut fallible = super::streaming::FallibleMerge::new(&mut merged);
+                for event in fallible.by_ref() {
+                    sink(event);
+                }
+                budget.check_process()?;
+                fallible.take_error().map_or(Ok(()), Err)
+            },
+        )?),
+        None => None,
+    };
     let mut merged = super::streaming::MergedReplayEvents::open_with_cursor_prep(
         replay_root, &filter, None, budget.clone(), None, limits.max_merge_temp_disk_bytes, &mut None,
     )?;
@@ -398,6 +484,14 @@ pub fn run_gdsm_v2_with_limits(
     });
     let mut records = Some(Vec::new());
     let mut audit = Some(Vec::new());
+    let mut audit_spool = match audit_store {
+        AuditStore::Memory => None,
+        AuditStore::Disk => Some(super::AuditSpool::create(limits.max_merge_temp_disk_bytes)?),
+    };
+    let mut spool_step = |envelope: super::execute::StepAuditEnvelope| match audit_spool.as_mut() {
+        Some(spool) => spool.push(&envelope),
+        None => Ok(()),
+    };
     let mut output = super::execute::run_gdsm_sorted_iter(
         &mut events,
         None,
@@ -407,11 +501,34 @@ pub fn run_gdsm_v2_with_limits(
         &mut audit,
         None,
         Some(&budget),
+        warm,
+        match audit_store {
+            AuditStore::Memory => None,
+            AuditStore::Disk => Some(&mut spool_step),
+        },
     )?;
+    if let Some(spool) = audit_spool.as_mut() {
+        spool.finish()?;
+    }
     drop(events);
     budget.check_process()?;
     if let Some(error) = fallible.take_error() {
         return Err(error);
+    }
+    if output.report.initialization.usable_market_steps == 0 {
+        // No step ran on a usable book: there is no simulation to report, and an empty
+        // result must not pass for a strategy that chose not to trade.
+        let init = &output.report.initialization;
+        return Err(format!(
+            "INSUFFICIENT DATA: none of the {} selected market(s) had both order books in \
+             the requested window ({} event(s) read; books rebuilt before the window for {} \
+             market(s), looking back {} s). Choose a window and markets that Capture V2 \
+             recorded.",
+            init.markets_total,
+            events_loaded,
+            init.markets_initialized(),
+            init.warmup_lookback_secs
+        ));
     }
     if spec.integrity_mode == super::replay_integrity::ReplayIntegrityMode::Strict && gaps_seen > 0 {
         return Err(format!(
@@ -446,6 +563,7 @@ pub fn run_gdsm_v2_with_limits(
         dataset_id,
         records: records.unwrap_or_default(),
         audit: audit.unwrap_or_default(),
+        audit_spool,
         skipped_events: std::collections::BTreeMap::new(),
     })
 }
@@ -605,6 +723,382 @@ pub fn to_replay(event: &CaptureEvent) -> Result<Option<super::replay::ReplayEve
 mod tests {
     use super::*;
 
+    const WARM_BASE: i64 = 1_700_000_000_000;
+
+    fn warm_market(id: &str) -> super::super::execute::MarketSpec {
+        super::super::execute::MarketSpec {
+            condition_id: format!("cond-{id}"),
+            yes_token: format!("yes-{id}"),
+            no_token: format!("no-{id}"),
+            title: format!("Warm-up market {id}"),
+            event_group: format!("group-{id}"),
+            end_ts: 1_700_000_000 + 30 * 86_400,
+            tags: vec![],
+        }
+    }
+
+    fn warm_event(kind: &str, id: &str, token: &str, at_secs: i64, n: usize) -> CaptureEvent {
+        let ts = WARM_BASE + at_secs * 1000;
+        let raw = format!(r#"{{"fixture":"{kind}","token":"{token}","ts":{ts},"n":{n}}}"#);
+        let mut event = CaptureEvent::skeleton("polymarket_clob_ws", kind, &raw, ts * 1000);
+        event.condition_id = Some(format!("cond-{id}"));
+        event.token_id = Some(token.into());
+        event.timestamp_exchange_ms = Some(ts);
+        event
+    }
+
+    /// A recording that starts long before the replay window, in one Parquet segment.
+    ///
+    /// * `a`: snapshots at 0 s, a bid change at 60 s, a print at 100 s, then inside the
+    ///   window a print at 1 000 s and a new, different snapshot at 2 000 s.
+    /// * `b`: its first snapshots are inside the window, at 1 500 s.
+    /// * `c`: snapshots at 0 s, a recorded gap at 500 s and nothing after.
+    fn write_warm_tape(dir: &Path) -> std::path::PathBuf {
+        let root = capture_v2::service::v2_dir(dir);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = capture_v2::Config::new(&root);
+        config.wal_sync_every = 1;
+        let mut store = capture_v2::Store::open(config).unwrap();
+        let mut n = 0usize;
+        let mut push = |store: &mut capture_v2::Store, event: CaptureEvent| {
+            n += 1;
+            store.push(event).unwrap();
+        };
+        let book = |id: &str, token: &str, at: i64, bid: &str, ask: &str, n: usize| {
+            let mut event = warm_event("book", id, token, at, n);
+            event.bids_json = Some(format!(r#"[["{bid}","1000"]]"#));
+            event.asks_json = Some(format!(r#"[["{ask}","1000"]]"#));
+            event.tick_size = Some("0.01".into());
+            event
+        };
+        let level = |id: &str, token: &str, at: i64, side: &str, price: &str, size: &str| {
+            let n = (price.len() + size.len()) * 1000 + price.bytes().map(usize::from).sum::<usize>();
+            let mut event = warm_event("price_change", id, token, at, n);
+            event.side = Some(side.into());
+            event.price = Some(price.into());
+            event.size = Some(size.into());
+            event
+        };
+        let print = |id: &str, token: &str, at: i64, price: &str| {
+            let mut event = warm_event("trade", id, token, at, 0);
+            event.trade_id = Some(format!("print-{token}-{at}"));
+            event.price = Some(price.into());
+            event.size = Some("500".into());
+            event.side = Some("sell".into());
+            event
+        };
+        for id in ["a", "c"] {
+            push(&mut store, book(id, &format!("yes-{id}"), 0, "0.40", "0.42", 1));
+            push(&mut store, book(id, &format!("no-{id}"), 0, "0.50", "0.52", 2));
+        }
+        // The YES bid of `a` moves from 0.40 to 0.41 well before the window.
+        push(&mut store, level("a", "yes-a", 60, "buy", "0.40", "0"));
+        push(&mut store, level("a", "yes-a", 60, "buy", "0.41", "1000"));
+        // A print before the window: it must never fill anything.
+        push(&mut store, print("a", "yes-a", 100, "0.30"));
+        push(&mut store, print("a", "no-a", 100, "0.30"));
+        let mut gap = collector_gap("yes-c", 500);
+        gap.condition_id = Some("cond-c".into());
+        push(&mut store, gap);
+        // Inside the window (it starts at 900.5 s).
+        push(&mut store, print("a", "yes-a", 1_000, "0.39"));
+        // Level changes inside the window. They apply only on top of a book that exists.
+        push(&mut store, level("a", "yes-a", 1_100, "sell", "0.42", "900"));
+        push(&mut store, level("a", "no-a", 1_100, "sell", "0.52", "900"));
+        push(&mut store, print("c", "no-c", 1_200, "0.49"));
+        push(&mut store, book("b", "yes-b", 1_500, "0.40", "0.42", 3));
+        push(&mut store, book("b", "no-b", 1_500, "0.50", "0.52", 4));
+        push(&mut store, book("a", "yes-a", 2_000, "0.20", "0.22", 5));
+        push(&mut store, book("a", "no-a", 2_000, "0.70", "0.72", 6));
+        push(&mut store, print("a", "yes-a", 2_100, "0.19"));
+        store.shutdown().unwrap();
+        root
+    }
+
+    fn collector_gap(token: &str, at_secs: i64) -> CaptureEvent {
+        let ts = WARM_BASE + at_secs * 1000;
+        let mut event = capture_v2::collector::gap_event(token, ts * 1000, 1);
+        event.token_id = Some(token.into());
+        event.timestamp_exchange_ms = Some(ts);
+        event
+    }
+
+    fn warm_spec(ids: &[&str]) -> super::super::execute::RunSpec {
+        let mut spec =
+            super::super::execute::synthetic_spec(rust_decimal::Decimal::new(10_000, 0), 0);
+        spec.markets = ids.iter().map(|id| warm_market(id)).collect();
+        spec
+    }
+
+    #[test]
+    fn a_window_between_snapshots_starts_from_the_last_recorded_book() {
+        use rust_decimal::Decimal;
+        let dir = std::env::temp_dir().join(format!("capv2-warm-{}", uuid::Uuid::new_v4()));
+        let root = write_warm_tape(&dir);
+        // The whole recording lies inside one hour partition, so every segment that holds
+        // rows of the window also holds rows from before it: the window starts mid-segment.
+        assert!(capture_v2::catalog::load(&root).unwrap().len() <= 4);
+        let spec = warm_spec(&["a", "b", "c"]);
+        let from = WARM_BASE + 900_500;
+        let to = WARM_BASE + 1_900_000;
+        let run = run_gdsm_v2(&root, &spec, Some(from), Some(to)).unwrap();
+        let init = &run.output.report.initialization;
+        assert_eq!(init.markets_total, 3);
+        assert_eq!(
+            init.initialized_at_start.iter().collect::<Vec<_>>(),
+            vec!["cond-a"]
+        );
+        assert_eq!(init.markets_without_initial_snapshot(), 2);
+        assert_eq!(
+            init.markets_with_valid_books.iter().collect::<Vec<_>>(),
+            vec!["cond-a", "cond-b"]
+        );
+        assert_eq!(init.markets_awaiting_snapshot(), 1, "`c` lost its book to a gap");
+        assert!(init.warmup_events >= 6, "{init:?}");
+        assert_eq!(init.warmup_lookback_secs, 86_400, "`b` and `c` were searched to the limit");
+        let coverage = init.effective_coverage();
+        assert!(coverage > Decimal::ZERO && coverage < Decimal::ONE, "{coverage}");
+        assert_eq!(init.first_usable_ts, Some(WARM_BASE / 1000 + 1_000));
+
+        // Only events of the window are replayed; the dataset identity is the window's.
+        assert_eq!(run.events_loaded, 6);
+        assert_eq!(run.dataset_id, v2_dataset_id(&root, Some(from), Some(to)).unwrap());
+        // Nothing happens before the window.
+        assert!(run.records.iter().all(|record| record.ts * 1000 >= from - 500));
+        assert_eq!(run.records.first().unwrap().ts, WARM_BASE / 1000 + 1_000);
+        let state = &run.output.state;
+        assert!(state.orders.iter().all(|order| order.placed_ts * 1000 >= from - 500));
+        assert!(state.fills.iter().all(|fill| fill.ts * 1000 >= from - 500));
+        // The first step sees the book as it stood before the window: the snapshot of 0 s
+        // with the bid change of 60 s applied (0.41 / 0.42), not the snapshot of 2 000 s.
+        let first = run.records.first().unwrap();
+        let mid = first.yes_mid.expect("`a` is usable at the first step");
+        assert!(mid > Decimal::new(41, 2) - Decimal::new(1, 2) && mid < Decimal::new(42, 2));
+        assert!(mid > Decimal::new(40, 2) + Decimal::new(4, 3), "the 60 s change is applied: {mid}");
+        // At its first step `a` has a quiet, valid book: exactly as live, resting bids
+        // would be kept and nothing new is quoted, and the market is not halted.
+        let first_step: Vec<&str> = run.audit[0]
+            .decisions
+            .iter()
+            .filter(|decision| decision.condition_id == "cond-a")
+            .map(|decision| decision.action.as_str())
+            .collect();
+        assert!(first_step.contains(&"QUIET_BOOK_HOLD"), "{first_step:?}");
+        assert!(!first_step.contains(&"REGIME_DATA_HALT"), "{first_step:?}");
+        // The level changes of 1 100 s land on the rebuilt book and `a` is quoted then.
+        // Without the warm-up they would have had no baseline until 2 000 s.
+        let a_orders: Vec<_> = state
+            .orders
+            .iter()
+            .filter(|order| order.condition_id == "cond-a")
+            .collect();
+        assert!(!a_orders.is_empty());
+        assert_eq!(a_orders[0].placed_ts, WARM_BASE / 1000 + 1_100);
+        // `b` trades only after its own snapshots, `c` never.
+        assert!(state
+            .orders
+            .iter()
+            .filter(|order| order.condition_id == "cond-b")
+            .all(|order| order.placed_ts >= WARM_BASE / 1000 + 1_500));
+        assert!(state.orders.iter().all(|order| order.condition_id != "cond-c"));
+        assert!(state.capital.identity_ok());
+
+        // Deterministic.
+        let again = run_gdsm_v2(&root, &spec, Some(from), Some(to)).unwrap();
+        assert_eq!(again.output.report.fingerprint, run.output.report.fingerprint);
+        assert_eq!(again.output.report.initialization, *init);
+        assert_eq!(again.output.state.orders.len(), state.orders.len());
+    }
+
+    #[test]
+    fn a_window_over_many_segments_is_read_after_the_warm_up() {
+        // One row per segment: the reader merges through temporary runs (fan-in).
+        let dir = std::env::temp_dir().join(format!("capv2-warm-fan-{}", uuid::Uuid::new_v4()));
+        let markets = write_multi_market_v2_tape(&dir, 6).unwrap();
+        let root = capture_v2::service::v2_dir(&dir);
+        let mut spec =
+            super::super::execute::synthetic_spec(rust_decimal::Decimal::new(10_000, 0), 0);
+        spec.markets = markets;
+        let base = 1_700_000_000_000i64;
+        let whole = run_gdsm_v2(&root, &spec, None, None).unwrap();
+        assert_eq!(whole.events_loaded, 6 * 10);
+        // The window starts after the first two snapshots of every token.
+        let run = run_gdsm_v2(&root, &spec, Some(base + 1_500), Some(base + 3_000)).unwrap();
+        assert_eq!(run.events_loaded, 6 * 2 * 3, "two snapshots and one print per token");
+        let init = &run.output.report.initialization;
+        assert_eq!(init.markets_initialized(), 6);
+        assert_eq!(init.warmup_events, 6 * 2 * 2);
+        assert_eq!(init.effective_coverage(), rust_decimal::Decimal::ONE);
+    }
+
+    #[test]
+    fn a_long_recording_is_replayed_from_a_window_in_its_middle() {
+        // Ten minutes of level changes for three markets, then a window over the last
+        // five. The books come from the warm-up; every row of the window is replayed.
+        let dir = std::env::temp_dir().join(format!("capv2-warm-long-{}", uuid::Uuid::new_v4()));
+        let root = capture_v2::service::v2_dir(&dir);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut store = capture_v2::Store::open(capture_v2::Config::new(&root)).unwrap();
+        let ids = ["l0", "l1", "l2"];
+        let mut n = 0usize;
+        for id in ids {
+            for (token, bid, ask) in [(format!("yes-{id}"), "0.40", "0.42"), (format!("no-{id}"), "0.50", "0.52")] {
+                n += 1;
+                let mut book = warm_event("book", id, &token, 0, n);
+                book.bids_json = Some(format!(r#"[["{bid}","1000"]]"#));
+                book.asks_json = Some(format!(r#"[["{ask}","1000"]]"#));
+                book.tick_size = Some("0.01".into());
+                store.push(book).unwrap();
+            }
+        }
+        let mut in_window = 0usize;
+        for second in 1..600i64 {
+            for id in ids {
+                for (token, price) in [(format!("yes-{id}"), "0.40"), (format!("no-{id}"), "0.50")] {
+                    n += 1;
+                    let mut level = warm_event("price_change", id, &token, second, n);
+                    level.side = Some("buy".into());
+                    level.price = Some(price.into());
+                    level.size = Some((900 + second % 7).to_string());
+                    store.push(level).unwrap();
+                    in_window += usize::from(second >= 300);
+                }
+            }
+        }
+        store.shutdown().unwrap();
+        let spec = warm_spec(&ids);
+        let run = run_gdsm_v2(
+            &root,
+            &spec,
+            Some(WARM_BASE + 300_000),
+            Some(WARM_BASE + 600_000),
+        )
+        .unwrap();
+        assert_eq!(run.events_loaded, in_window);
+        let init = &run.output.report.initialization;
+        assert_eq!(init.markets_initialized(), 3);
+        assert_eq!(init.warmup_lookback_secs, 3_600);
+        assert_eq!(init.effective_coverage(), rust_decimal::Decimal::ONE);
+        assert_eq!(run.output.report.book_freshness.waiting_snapshot, 0);
+        assert!(run.output.report.orders > 0);
+    }
+
+    #[test]
+    fn rows_of_other_markets_and_earlier_rows_do_not_end_a_segment() {
+        // The reader takes eight rows at a time. A run of rows that belong to other
+        // markets, or lie before the window, used to end the whole segment for a replay.
+        let dir = std::env::temp_dir().join(format!("capv2-skip-{}", uuid::Uuid::new_v4()));
+        let markets = write_multi_market_v2_tape_in_one_segment(&dir, 12);
+        let root = capture_v2::service::v2_dir(&dir);
+        let mut spec =
+            super::super::execute::synthetic_spec(rust_decimal::Decimal::new(10_000, 0), 0);
+        // Only the last market: every row before it in each segment is someone else's.
+        spec.markets = vec![markets.last().unwrap().clone()];
+        let run = run_gdsm_v2(&root, &spec, None, None).unwrap();
+        assert_eq!(run.events_loaded, 10, "four snapshots and one print per token");
+        let all = {
+            let mut spec = spec.clone();
+            spec.markets = markets;
+            run_gdsm_v2(&root, &spec, None, None).unwrap()
+        };
+        assert_eq!(all.events_loaded, 12 * 10);
+    }
+
+    /// `write_multi_market_v2_tape` with the default store layout: few, large segments.
+    fn write_multi_market_v2_tape_in_one_segment(
+        dir: &Path,
+        markets: usize,
+    ) -> Vec<super::super::execute::MarketSpec> {
+        let root = capture_v2::service::v2_dir(dir);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut store = capture_v2::Store::open(capture_v2::Config::new(&root)).unwrap();
+        let mut specs = Vec::new();
+        for index in 0..markets {
+            let id = format!("m{index:02}");
+            for (token, bid, ask, print) in [
+                (format!("yes-{id}"), "0.40", "0.42", "0.39"),
+                (format!("no-{id}"), "0.50", "0.52", "0.49"),
+            ] {
+                for second in 0..4i64 {
+                    let mut book = warm_event("book", &id, &token, second, index);
+                    book.bids_json = Some(format!(r#"[["{bid}","1000"]]"#));
+                    book.asks_json = Some(format!(r#"[["{ask}","1000"]]"#));
+                    book.tick_size = Some("0.01".into());
+                    store.push(book).unwrap();
+                }
+                let mut trade = warm_event("trade", &id, &token, 2, index);
+                trade.trade_id = Some(format!("print-{token}"));
+                trade.price = Some(print.into());
+                trade.size = Some("100".into());
+                trade.side = Some("sell".into());
+                store.push(trade).unwrap();
+            }
+            specs.push(warm_market(&id));
+        }
+        store.shutdown().unwrap();
+        specs
+    }
+
+    #[test]
+    fn the_warm_up_never_reads_the_window_or_what_follows_it() {
+        let dir = std::env::temp_dir().join(format!("capv2-warm-la-{}", uuid::Uuid::new_v4()));
+        let root = write_warm_tape(&dir);
+        // The window ends before the snapshot of 2 000 s. A second recording differs only
+        // after the window: the two runs must be identical.
+        let spec = warm_spec(&["a"]);
+        let from = WARM_BASE + 900_500;
+        let to = WARM_BASE + 1_900_000;
+        let run = run_gdsm_v2(&root, &spec, Some(from), Some(to)).unwrap();
+        let mut seen = Vec::new();
+        let warm = super::super::execute::warm_books(&spec, from, |warm_from, warm_to, _, sink| {
+            seen.push((warm_from, warm_to));
+            for event in load_v2(&root).unwrap() {
+                if let Some(event) = to_replay(&event).unwrap() {
+                    // Hand over everything, later events included: they must be ignored.
+                    sink(event);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, vec![(from - 3_600_000, from - 1)]);
+        assert_eq!(warm.as_of_ms, from - 1);
+        assert_eq!(warm.events_applied, 4, "two snapshots and two level rows of `a`");
+        // A window that starts before the first snapshot has no initial book.
+        let early = run_gdsm_v2(&root, &spec, Some(WARM_BASE - 5_000), Some(to)).unwrap();
+        assert!(early.output.report.initialization.initialized_at_start.is_empty());
+        assert_eq!(early.output.report.initialization.markets_with_valid_books.len(), 1);
+        assert_eq!(run.output.report.initialization.initialized_at_start.len(), 1);
+    }
+
+    #[test]
+    fn a_window_without_any_usable_book_is_not_a_successful_replay() {
+        let dir = std::env::temp_dir().join(format!("capv2-warm-empty-{}", uuid::Uuid::new_v4()));
+        let root = write_warm_tape(&dir);
+        // `c` lost its book to a gap at 500 s and never got a snapshot again.
+        let error = match run_gdsm_v2(
+            &root,
+            &warm_spec(&["c"]),
+            Some(WARM_BASE + 900_500),
+            Some(WARM_BASE + 1_900_000),
+        ) {
+            Ok(_) => panic!("an empty replay must not succeed"),
+            Err(error) => error,
+        };
+        assert!(error.starts_with("INSUFFICIENT DATA"), "{error}");
+        // `b` has no rows before 1 500 s: a window that ends earlier is refused as well.
+        let error = match run_gdsm_v2(
+            &root,
+            &warm_spec(&["b"]),
+            Some(WARM_BASE + 900_500),
+            Some(WARM_BASE + 1_400_000),
+        ) {
+            Ok(_) => panic!("an empty replay must not succeed"),
+            Err(error) => error,
+        };
+        assert!(error.contains("no sealed parquet segments match"), "{error}");
+    }
+
     #[test]
     fn v2_does_not_fall_back_to_l2_capture() {
         assert_eq!(classify(&["V2_ONLY".into()]).unwrap(), ReplaySource::V2Only);
@@ -619,6 +1113,35 @@ mod tests {
         assert!(err.contains("will not fall back"));
         let err = load_v2(Path::new("/tmp/v1/dataset=l2_capture")).unwrap_err();
         assert!(err.contains("refusing"));
+    }
+
+    #[test]
+    fn the_audit_kept_on_disk_is_the_audit_kept_in_memory() {
+        let dir = std::env::temp_dir().join(format!("capv2-spool-{}", uuid::Uuid::new_v4()));
+        let root = write_synthetic_v2_tape(&dir).unwrap();
+        let spec = super::super::execute::synthetic_spec(rust_decimal::Decimal::new(10_000, 0), 0);
+        let limits = crate::historical_replay::ReplayLimits::default();
+        let memory = run_gdsm_v2(&root, &spec, None, None).unwrap();
+        let disk =
+            run_gdsm_v2_with_limits(&root, &spec, None, None, &limits, AuditStore::Disk).unwrap();
+        assert!(memory.audit_spool.is_none());
+        assert!(disk.audit.is_empty(), "nothing is held in the heap");
+        let spool = disk.audit_spool.as_ref().expect("audit spool");
+        let back: Vec<_> = spool.read().unwrap().map(Result::unwrap).collect();
+        assert!(!back.is_empty());
+        assert_eq!(back, memory.audit);
+        assert_eq!(spool.steps() as usize, memory.audit.len());
+        assert_eq!(
+            spool.decisions() as usize,
+            memory.audit.iter().map(|step| step.decisions.len()).sum::<usize>()
+        );
+        // Where the audit is kept changes nothing about the simulation.
+        assert_eq!(
+            disk.output.report.fingerprint,
+            memory.output.report.fingerprint
+        );
+        assert_eq!(disk.records, memory.records);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

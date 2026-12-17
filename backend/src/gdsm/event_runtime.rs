@@ -45,6 +45,96 @@ const METRICS_WINDOW: Duration = Duration::from_secs(60);
 const METRICS_SAMPLE_LIMIT: usize = 16_384;
 const TAPE_INTERVAL: Duration = Duration::from_secs(15);
 const BOOK_MAX_AGE_US: i64 = 15_000_000;
+/// How long a market with resting orders or inventory may stay without a confirmed book
+/// before its orders are cancelled. During this window nothing is quoted or repriced on
+/// the market, its prints are kept for later matching, and a REST book is requested every
+/// `RECOVERY_FALLBACK_INTERVAL`. A stream reconnect takes 0.25–5 s and a REST book 0.1–0.4 s
+/// (production, 2026-12-17), so the window allows several attempts of both, including one
+/// REST request that runs into its 8 s timeout. With `BOOK_MAX_AGE_US` an order rests on
+/// unconfirmed data for at most 45 s.
+const BOOK_RECOVERY_WINDOW: Duration = Duration::from_secs(30);
+const RECOVERY_FALLBACK_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Book-recovery counters since process start, reported with the capacity line.
+#[derive(Default)]
+struct RecoveryCounters {
+    started: AtomicU64,
+    recovered: AtomicU64,
+    expired: AtomicU64,
+    held_observations: AtomicU64,
+    rest_books: AtomicU64,
+    rest_failures: AtomicU64,
+    clocks_reconciled: AtomicU64,
+    stale_snapshots_rejected: AtomicU64,
+}
+
+static RECOVERY: RecoveryCounters = RecoveryCounters {
+    started: AtomicU64::new(0),
+    recovered: AtomicU64::new(0),
+    expired: AtomicU64::new(0),
+    held_observations: AtomicU64::new(0),
+    rest_books: AtomicU64::new(0),
+    rest_failures: AtomicU64::new(0),
+    clocks_reconciled: AtomicU64::new(0),
+    stale_snapshots_rejected: AtomicU64::new(0),
+};
+
+/// A book whose source clock was behind the state already acted on, accepted because the
+/// evidence itself was newer.
+pub(super) fn note_book_clock_reconciled() {
+    RECOVERY.clocks_reconciled.fetch_add(1, Ordering::Relaxed);
+}
+
+/// An older REST book without newer venue evidence, not used.
+pub(super) fn note_stale_snapshot_rejected() {
+    RECOVERY
+        .stale_snapshots_rejected
+        .fetch_add(1, Ordering::Relaxed);
+}
+#[derive(Debug, PartialEq, Eq)]
+enum RecoveryAction {
+    /// Send the observation to the engine: the book is confirmed, the market holds
+    /// nothing to protect, or the recovery window ran out and the engine must cancel.
+    Step,
+    /// Keep the market's orders and wait for a confirmed book.
+    Hold,
+}
+
+/// Decides what a market with (`usable`) or without a confirmed book does this pass.
+/// `since`/`expired` are the market's recovery state; the window is counted from the
+/// first pass without a confirmed book and is not restarted by further failures.
+fn recovery_action(
+    since: &mut Option<Instant>,
+    expired: &mut bool,
+    usable: bool,
+    required: bool,
+    now: Instant,
+) -> RecoveryAction {
+    if usable {
+        if since.take().is_some() && !*expired {
+            RECOVERY.recovered.fetch_add(1, Ordering::Relaxed);
+        }
+        *expired = false;
+        return RecoveryAction::Step;
+    }
+    if !required {
+        return RecoveryAction::Step;
+    }
+    let started = *since.get_or_insert_with(|| {
+        RECOVERY.started.fetch_add(1, Ordering::Relaxed);
+        now
+    });
+    if now.saturating_duration_since(started) < BOOK_RECOVERY_WINDOW {
+        RECOVERY.held_observations.fetch_add(1, Ordering::Relaxed);
+        return RecoveryAction::Hold;
+    }
+    if !*expired {
+        *expired = true;
+        RECOVERY.expired.fetch_add(1, Ordering::Relaxed);
+    }
+    RecoveryAction::Step
+}
+
 /// A book update that reached this process more than this long after the venue stamped it.
 const BOOK_FEED_LAG_PRESSURE_MS: u64 = 2_000;
 const FEED_LAG_WINDOW_SAMPLES: usize = 8_192;
@@ -813,6 +903,9 @@ struct MarketWork {
     // REST only supplies a snapshot. Its lifetime is bounded even while the
     // WebSocket is reconnecting.
     fallback: Option<FallbackBook>,
+    /// Since when this market has had no confirmed book (`BOOK_RECOVERY_WINDOW`).
+    recovering_since: Option<Instant>,
+    recovery_expired: bool,
 }
 
 struct FallbackBook {
@@ -1023,6 +1116,8 @@ async fn writer(
             Uuid,
             BTreeMap<String, (MarketSnap, Option<i64>, bool, QueueLane, Instant, Instant)>,
         >::new();
+        // The newest observation of a market decides whether it is a safety observation.
+        let mut safety_by = BTreeMap::<(Uuid, String), bool>::new();
         for observation in queue.drain(..) {
             let lane = observation.lane;
             let enqueued_at = observation.queued_at;
@@ -1039,6 +1134,7 @@ async fn writer(
                     metrics.coalesced(lane);
                     continue;
                 }
+                safety_by.insert(key.clone(), observation.safety);
                 last_books
                     .entry(key)
                     .and_modify(|last| *last = (*last).max(observation.queued_at))
@@ -1102,6 +1198,11 @@ async fn writer(
                 .filter(|(_, (_, _, ws, _, _, _))| *ws)
                 .map(|(market, _)| market.clone())
                 .collect::<BTreeSet<_>>();
+            let safety = markets
+                .keys()
+                .filter(|market| safety_by.get(&(strategy, (*market).clone())) == Some(&true))
+                .cloned()
+                .collect::<BTreeSet<_>>();
             let complete = markets
                 .iter()
                 .filter_map(|(market, (_, complete, _, _, _, _))| {
@@ -1125,6 +1226,7 @@ async fn writer(
                 &complete,
                 &books,
                 &ws_sources,
+                &safety,
                 technical_reduce_only(),
             )
             .await
@@ -1155,7 +1257,7 @@ async fn writer(
                                 strategies: vec![strategy],
                                 complete_tape: complete.get(&snap.condition_id).copied(),
                                 websocket: ws_sources.contains(&snap.condition_id),
-                                safety: !snap.data_ok,
+                                safety: safety.contains(&snap.condition_id),
                                 snap: snap.clone(),
                                 queued_at: *queued_at,
                                 dequeued_at: None,
@@ -1195,7 +1297,7 @@ async fn writer(
                                 strategies: vec![strategy],
                                 complete_tape: complete.get(&snap.condition_id).copied(),
                                 websocket: ws_sources.contains(&snap.condition_id),
-                                safety: !snap.data_ok,
+                                safety: safety.contains(&snap.condition_id),
                                 snap: snap.clone(),
                                 queued_at: *queued_at,
                                 dequeued_at: None,
@@ -1298,7 +1400,17 @@ pub async fn run_event_execution(
                     cpu_quota_fraction = resources.cpu, memory_limit_fraction = resources.memory,
                     queue_metrics = %serde_json::to_string(&queue_metrics).unwrap_or_default(),
                     reject_new_risk = capacity.reject_new_risk,
-                    gaps = cache.gaps, reconnects = cache.reconnects, "gdsm market data capacity");
+                    gaps = cache.gaps, reconnects = cache.reconnects,
+                    recovering = work.values().filter(|market| market.recovering_since.is_some()).count(),
+                    recoveries_started = RECOVERY.started.load(Ordering::Relaxed),
+                    recoveries_completed = RECOVERY.recovered.load(Ordering::Relaxed),
+                    recoveries_expired = RECOVERY.expired.load(Ordering::Relaxed),
+                    held_observations = RECOVERY.held_observations.load(Ordering::Relaxed),
+                    rest_books = RECOVERY.rest_books.load(Ordering::Relaxed),
+                    rest_failures = RECOVERY.rest_failures.load(Ordering::Relaxed),
+                    book_clocks_reconciled = RECOVERY.clocks_reconciled.load(Ordering::Relaxed),
+                    stale_snapshots_rejected = RECOVERY.stale_snapshots_rejected.load(Ordering::Relaxed),
+                    "gdsm market data capacity");
                 false
             }
             result = results.recv() => {
@@ -1329,6 +1441,10 @@ pub async fn run_event_execution(
                     }
                     Some(WriterResult::Deferred(event)) => {
                         if let Some(item) = work.get_mut(&event.snap.condition_id) {
+                            // Look at the market again shortly: its book may be confirmed
+                            // by then, or its recovery window may have run out.
+                            item.next_stale_check
+                                .get_or_insert(Instant::now() + Duration::from_secs(1));
                             item.complete = item.complete.max(event.complete_tape);
                             item.tape.extend(event.snap.trades.into_iter().map(|print| (print.id.clone(), print)));
                         }
@@ -1356,7 +1472,14 @@ pub async fn run_event_execution(
             }
             Some(Acquisition::Books(id, fallback)) = fallbacks.next(), if !fallbacks.is_empty() => {
                 if let Some(item) = work.get_mut(&id) {
-                    item.fallback = fallback;
+                    // A failed read does not erase the last book: that one expires by its
+                    // own age.
+                    if fallback.is_some() {
+                        RECOVERY.rest_books.fetch_add(1, Ordering::Relaxed);
+                        item.fallback = fallback;
+                    } else {
+                        RECOVERY.rest_failures.fetch_add(1, Ordering::Relaxed);
+                    }
                     item.dirty = true;
                 }
                 false
@@ -1527,7 +1650,13 @@ pub async fn run_event_execution(
                 if ws_current {
                     item.next_fallback = Some(now + Duration::from_secs(1));
                 } else {
-                    item.next_fallback = Some(now + Duration::from_secs(10));
+                    item.next_fallback = Some(
+                        now + if item.recovering_since.is_some() {
+                            RECOVERY_FALLBACK_INTERVAL
+                        } else {
+                            Duration::from_secs(10)
+                        },
+                    );
                     let client = client.clone();
                     let market = route.market.clone();
                     let id = id.clone();
@@ -1581,6 +1710,31 @@ pub async fn run_event_execution(
                         .is_some_and(|at| now.duration_since(at) < Duration::from_secs(1))
                 {
                     continue;
+                }
+                // Losing the transport says nothing about the orders resting on this
+                // market. They stay for a bounded time while the stream reconnects and
+                // REST is asked for the book. The market is not stepped meanwhile, so
+                // nothing is quoted, repriced or filled on unconfirmed data; its
+                // prints wait in `tape` and are matched once the book is confirmed.
+                match recovery_action(
+                    &mut item.recovering_since,
+                    &mut item.recovery_expired,
+                    usable,
+                    route.required(),
+                    now,
+                ) {
+                    RecoveryAction::Step => {}
+                    RecoveryAction::Hold => {
+                        item.dirty = false;
+                        item.next_stale_check = Some(now + Duration::from_secs(1));
+                        if item
+                            .next_fallback
+                            .is_none_or(|at| at > now + RECOVERY_FALLBACK_INTERVAL)
+                        {
+                            item.next_fallback = Some(now + Duration::from_millis(100));
+                        }
+                        continue;
+                    }
                 }
                 let mid = snap.yes.microprice();
                 let moving_book = item
@@ -1656,6 +1810,84 @@ pub async fn run_event_execution(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_market_without_a_confirmed_book_keeps_its_orders_for_the_recovery_window_only() {
+        let start = Instant::now();
+        let (mut since, mut expired) = (None, false);
+        // First and second legs alike: `required` is all the decision knows.
+        assert_eq!(
+            recovery_action(&mut since, &mut expired, false, true, start),
+            RecoveryAction::Hold
+        );
+        assert_eq!(since, Some(start));
+        // Further failures (REST errors, more reconnects) do not restart the window.
+        for secs in [1, 5, 15, 29] {
+            let now = start + Duration::from_secs(secs);
+            assert_eq!(
+                recovery_action(&mut since, &mut expired, false, true, now),
+                RecoveryAction::Hold
+            );
+            assert_eq!(since, Some(start));
+        }
+        // The window is over: the observation goes to the engine, which cancels.
+        let late = start + BOOK_RECOVERY_WINDOW;
+        assert_eq!(
+            recovery_action(&mut since, &mut expired, false, true, late),
+            RecoveryAction::Step
+        );
+        assert!(expired);
+        assert_eq!(
+            recovery_action(&mut since, &mut expired, false, true, late + Duration::from_secs(60)),
+            RecoveryAction::Step
+        );
+        // A confirmed book ends the episode; the next loss gets a full window again.
+        let back = late + Duration::from_secs(90);
+        assert_eq!(
+            recovery_action(&mut since, &mut expired, true, true, back),
+            RecoveryAction::Step
+        );
+        assert_eq!((since, expired), (None, false));
+        assert_eq!(
+            recovery_action(&mut since, &mut expired, false, true, back + Duration::from_secs(1)),
+            RecoveryAction::Hold
+        );
+    }
+
+    #[test]
+    fn a_short_reconnect_ends_without_a_safety_observation() {
+        let start = Instant::now();
+        let (mut since, mut expired) = (None, false);
+        assert_eq!(
+            recovery_action(&mut since, &mut expired, false, true, start),
+            RecoveryAction::Hold
+        );
+        assert_eq!(
+            recovery_action(&mut since, &mut expired, true, true, start + Duration::from_secs(4)),
+            RecoveryAction::Step
+        );
+        assert_eq!((since, expired), (None, false));
+    }
+
+    #[test]
+    fn a_market_with_nothing_to_protect_is_not_held() {
+        let (mut since, mut expired) = (None, false);
+        assert_eq!(
+            recovery_action(&mut since, &mut expired, false, false, Instant::now()),
+            RecoveryAction::Step
+        );
+        assert_eq!((since, expired), (None, false));
+    }
+
+    #[test]
+    fn the_recovery_window_is_bounded_and_covers_several_recovery_attempts() {
+        // Reconnect backoff tops out at 15 s with a 5 s connect timeout; a REST book has
+        // an 8 s timeout. The window fits one worst case of each and stays under a minute
+        // of unconfirmed resting together with the 15 s book age limit.
+        assert!(BOOK_RECOVERY_WINDOW >= Duration::from_secs(8 + 15));
+        assert!(BOOK_RECOVERY_WINDOW.as_micros() as i64 + BOOK_MAX_AGE_US <= 60_000_000);
+        assert!(BOOK_RECOVERY_WINDOW >= RECOVERY_FALLBACK_INTERVAL * 5);
+    }
     use super::*;
 
     #[test]

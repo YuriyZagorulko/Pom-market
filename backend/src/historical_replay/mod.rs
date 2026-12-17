@@ -9,6 +9,7 @@ mod deletion;
 mod fingerprint;
 mod launch;
 mod limits;
+mod memory;
 mod pagination;
 mod progress;
 mod report;
@@ -28,6 +29,7 @@ pub use deletion::{
 pub use fingerprint::fingerprint_from_catalog;
 pub use launch::queue_replay_from_config;
 pub use limits::ReplayLimits;
+pub use memory::{release_retained_memory, HeapUsage};
 pub use pagination::{
     last_page, normalize_page_query, pagination_meta, total_pages, PageQuery, PaginationMeta,
     DEFAULT_PAGE_SIZE, PAGE_SIZE_OPTIONS,

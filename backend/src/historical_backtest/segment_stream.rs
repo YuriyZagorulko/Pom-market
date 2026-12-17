@@ -327,6 +327,7 @@ impl StreamingSegmentReader {
         }
     }
 
+    /// Reads the next record batch into `pending`. `false` only at the end of the file.
     fn load_next_batch(&mut self) -> Result<bool, String> {
         self.budget.check_process()?;
         let Some(batch) = self.batches.next() else {
@@ -366,7 +367,9 @@ impl StreamingSegmentReader {
             self.pending.push_back(event);
         }
         drop(batch);
-        Ok(!self.pending.is_empty())
+        // A batch was read. It may hold no row of this replay (rows before the window,
+        // rows of other markets): the segment still continues after it.
+        Ok(true)
     }
 
     /// Segment plus the requested markets/window, so a damaged file is never reported

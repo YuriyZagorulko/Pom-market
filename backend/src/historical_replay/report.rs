@@ -394,6 +394,7 @@ mod tests {
             assumptions: vec![],
             gaps: 0,
             book_freshness: Default::default(),
+            initialization: Default::default(),
             stopped: false,
             next_step: 1,
             integrity_gaps_seen: 0,

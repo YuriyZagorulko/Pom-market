@@ -1189,6 +1189,8 @@ impl Book {
 pub enum BookState {
     Active,
     QuietConfirmed,
+    /// No book was delivered at all (transport loss, first observation after a start).
+    NoData,
     MissingTimestamp,
     Incomplete,
     InvalidTick,
@@ -1197,11 +1199,23 @@ pub enum BookState {
     VenueEvidenceExpired,
 }
 
+impl RestingOrder {
+    /// Marks a cancel request. The order stays live, and keeps its reserve, until the
+    /// cancel is finalized.
+    pub(super) fn request_cancel(&mut self, now: i64, effective: i64) {
+        self.status = OrderStatus::CancelPending;
+        self.cancel_effective_ts = Some(effective);
+        self.cancel_scheduled_effective_ts = Some(effective);
+        self.cancel_requested_ts.get_or_insert(now);
+    }
+}
+
 impl BookState {
     pub fn code(self) -> &'static str {
         match self {
             Self::Active => "active",
             Self::QuietConfirmed => "quiet_confirmed",
+            Self::NoData => "no_data",
             Self::MissingTimestamp => "missing_timestamp",
             Self::Incomplete => "incomplete_book",
             Self::InvalidTick => "invalid_tick",
@@ -1223,6 +1237,10 @@ impl BookState {
 
 /// Classify the book observation without weakening the existing freshness rule.
 pub fn book_state(snap: &MarketSnap, cfg: &GdsmConfig, now: i64) -> BookState {
+    let empty = |b: &Book| b.bids.is_empty() && b.asks.is_empty();
+    if !snap.data_ok && snap.book_ts <= 0 && empty(&snap.yes) && empty(&snap.no) {
+        return BookState::NoData;
+    }
     if valid_tick(snap.yes.tick_size).is_none() || valid_tick(snap.no.tick_size).is_none() {
         return BookState::InvalidTick;
     }
@@ -1486,6 +1504,13 @@ pub struct RestingOrder {
     /// Local time the cancel was requested/sent (distinct from `cancel_effective_ts`).
     #[serde(default)]
     pub cancel_requested_ts: Option<i64>,
+    /// Effective time of the cancel as scheduled. `cancel_effective_ts` is cleared when the
+    /// cancel is finalized; this copy stays for the order's history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_scheduled_effective_ts: Option<i64>,
+    /// Time the cancel was finalized and the order's reserve released.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_finalized_ts: Option<i64>,
     pub queue_ahead: Option<Decimal>,
     pub queue_estimated: bool,
     // ---- full lifecycle (all defaulted so pre-existing snapshots still load) ----
@@ -1545,6 +1570,8 @@ impl Default for RestingOrder {
             placed_ts: 0,
             cancel_effective_ts: None,
             cancel_requested_ts: None,
+            cancel_scheduled_effective_ts: None,
+            cancel_finalized_ts: None,
             queue_ahead: None,
             queue_estimated: true,
             order_type: OrderType::Limit,
@@ -1721,6 +1748,10 @@ pub struct GdsmStats {
     /// Print matches rejected because their timestamp was at/after the effective cancel.
     #[serde(default)]
     pub fills_after_effective_cancel: u64,
+    /// Cancels finalized at the hard deadline because no complete tape read could cover
+    /// the order's resting period any more.
+    #[serde(default)]
+    pub cancels_finalized_without_tape_proof: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1819,7 +1850,7 @@ pub struct EngineState {
     #[serde(skip)]
     pub(super) technical_reduce_only: bool,
     #[serde(skip)]
-    scoped_execution: bool,
+    pub(super) scoped_execution: bool,
     /// Last listed metadata for markets with obligations, also usable after restart.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) obligation_routes: BTreeMap<String, super::store::ListedMarket>,
@@ -3352,6 +3383,23 @@ fn step_scoped(
     report
 }
 
+/// A report for a step that decided nothing.
+pub(super) fn empty_report(regime: Regime) -> StepReport {
+    StepReport {
+        funnel: Default::default(),
+        regime,
+        new_fills: vec![],
+        new_merges: vec![],
+        placed: vec![],
+        cancelled: vec![],
+        order_events: vec![],
+        notes: vec![],
+        audits: vec![],
+        audit_seq: 0,
+        replacement_decisions: vec![],
+    }
+}
+
 fn step_guarded(
     state: &mut EngineState,
     input: StepInput<'_>,
@@ -3436,13 +3484,18 @@ fn step_guarded(
         .map(|s| s.condition_id.as_str())
         .unwrap_or("portfolio");
     // A stale book cancels only that market. It does not choose the portfolio regime.
-    let unusable: BTreeSet<String> = input
-        .snaps
-        .iter()
-        .filter(|snap| book_unusable(snap, input.config, input.now))
-        .map(|snap| snap.condition_id.clone())
-        .collect();
-    if !unusable.is_empty() {
+    let mut unusable_by_state: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
+    for snap in input.snaps {
+        if let Some(bad) = book_unusable_reason(snap, input.config, input.now) {
+            let last = state.last_book_ts.get(&snap.condition_id).copied();
+            unusable_by_state
+                .entry(unusable_code(snap, bad, last, input.config, input.now))
+                .or_default()
+                .insert(snap.condition_id.clone());
+        }
+    }
+    // The cancel reason names the exact book state, so a cancel can be traced to its cause.
+    for (code, markets) in &unusable_by_state {
         cancel_all(
             state,
             input.now,
@@ -3450,9 +3503,11 @@ fn step_guarded(
             &mut report,
             regime,
             "REGIME_DATA_HALT",
-            "stale or invalid book: cancel resting bids on markets with a bad book",
+            &format!(
+                "stale or invalid book ({code}): cancel resting bids on markets with a bad book"
+            ),
             halt_fallback,
-            Some(&unusable),
+            Some(markets),
         );
     }
     let mut event_groups: BTreeSet<_> = input
@@ -4516,6 +4571,31 @@ pub(crate) fn book_unusable_reason(
     (!state.is_usable()).then_some(state)
 }
 
+/// Diagnostic code of an unusable book. `guard_book_regressions` clears `data_ok` on a
+/// book whose source clock is behind the state already acted on; that is told apart here
+/// from a book that never had a timestamp. A regressed book that is also too old is
+/// reported by its age, the more specific cause.
+fn unusable_code(
+    snap: &MarketSnap,
+    bad: BookState,
+    last_book_ts: Option<i64>,
+    cfg: &GdsmConfig,
+    now: i64,
+) -> &'static str {
+    let regressed = bad == BookState::MissingTimestamp
+        && snap.book_ts > 0
+        && last_book_ts.is_some_and(|last| snap.book_ts < last);
+    if !regressed {
+        return bad.code();
+    }
+    let mut as_read = snap.clone();
+    as_read.data_ok = true;
+    match book_state(&as_read, cfg, now) {
+        aged @ (BookState::StaleUnconfirmed | BookState::VenueEvidenceExpired) => aged.code(),
+        _ => "book_ts_regression",
+    }
+}
+
 fn detect_regime(state: &EngineState, cfg: &GdsmConfig, now: i64, snaps: &[MarketSnap]) -> Regime {
     // One stale book is that market's problem. Halted is only the case where
     // the tick has no usable book left to judge. Event, trend, and reduce-only
@@ -4624,8 +4704,7 @@ fn cancel_all(
         let (action, reason, schedule) = match order.status {
             OrderStatus::Open | OrderStatus::Partial => {
                 let effective = now + cfg.cancel_delay_secs;
-                state.orders[index].status = OrderStatus::CancelPending;
-                state.orders[index].cancel_effective_ts = Some(effective);
+                state.orders[index].request_cancel(now, effective);
                 report.cancelled.push(order.id.clone());
                 (
                     "CANCEL_ORDER",
@@ -4741,16 +4820,35 @@ fn apply_cancels_scoped(
             continue;
         }
         let effective = pending.cancel_effective_ts.unwrap_or(i64::MAX);
-        if complete_tapes.is_some_and(|tapes| {
-            tapes.get(&pending.condition_id).is_none_or(|watermark| {
-                *watermark < effective.saturating_add(cfg.late_print_grace_secs.max(0))
-                    || watermark.saturating_sub(effective) >= super::runtime::TRADE_LOOKBACK_SECS
-            })
-        }) {
-            continue;
-        }
         if effective > now {
             continue;
+        }
+        let grace = cfg.late_print_grace_secs.max(0);
+        // A tape read covers `TRADE_LOOKBACK_SECS`. Once that much time has passed after
+        // the late-print grace, no later read can still prove what traded while the order
+        // rested. The cancel is finalized then, whatever this market's feed is doing, so a
+        // market without a usable book or a complete tape cannot hold a reserve for ever.
+        let unprovable = now
+            >= effective
+                .saturating_add(grace)
+                .saturating_add(super::runtime::TRADE_LOOKBACK_SECS);
+        let unproven = complete_tapes.is_some_and(|tapes| {
+            tapes.get(&pending.condition_id).is_none_or(|watermark| {
+                *watermark < effective.saturating_add(grace)
+                    || watermark.saturating_sub(effective) >= super::runtime::TRADE_LOOKBACK_SECS
+            })
+        });
+        if unproven {
+            if !unprovable {
+                continue;
+            }
+            state.stats.cancels_finalized_without_tape_proof += 1;
+            report.notes.push(format!(
+                "CANCEL_FINALIZED_WITHOUT_TAPE_PROOF {}: no complete tape within {} s of the \
+                 effective cancel; reserve released at the deadline",
+                pending.id,
+                grace + super::runtime::TRADE_LOOKBACK_SECS
+            ));
         }
         // Late-print grace (F1, 2026-12-11): the public tape lags the book, so prints that
         // traded through this bid before the cancel took effect can arrive after it. The order
@@ -4766,6 +4864,7 @@ fn apply_cancels_scoped(
         if order.remaining() <= dec("0.0000001") {
             state.orders[index].status = OrderStatus::Cancelled;
             state.orders[index].cancel_effective_ts = None;
+            state.orders[index].cancel_finalized_ts = Some(now);
             let reason = state
                 .cancel_meta
                 .get(&order.id)
@@ -4780,6 +4879,7 @@ fn apply_cancels_scoped(
         state.orders[index].reserved_usd = zero();
         state.orders[index].status = OrderStatus::Cancelled;
         state.orders[index].cancel_effective_ts = None;
+        state.orders[index].cancel_finalized_ts = Some(now);
         state.orders[index].updated_at = now;
         let cancel_reason = state
             .cancel_meta
@@ -7523,9 +7623,7 @@ pub(crate) fn schedule_order_cancel(
         return;
     }
     let effective = now + cfg.cancel_delay_secs;
-    state.orders[index].status = OrderStatus::CancelPending;
-    state.orders[index].cancel_effective_ts = Some(effective);
-    state.orders[index].cancel_requested_ts = Some(now);
+    state.orders[index].request_cancel(now, effective);
     let class = execution::classify_cancel_trigger(trigger);
     state.cancel_meta.insert(
         order.id.clone(),

@@ -891,13 +891,15 @@ pub async fn append_decisions(
     })).await
 }
 
-pub(crate) async fn append_decision_rows<'a, I, P>(
+pub(crate) async fn append_decision_rows<I, C, A, P>(
     pool: &PgPool,
     run_id: Uuid,
-    rows: impl Iterator<Item = Result<(I, i64, i64, &'a str, &'a str, P), String>>,
+    rows: impl Iterator<Item = Result<(I, i64, i64, C, A, P), String>>,
 ) -> Result<(), String>
 where
     I: AsRef<str>,
+    C: AsRef<str>,
+    A: AsRef<str>,
     P: std::borrow::Borrow<Value>,
 {
     let mut tx = begin_as(pool, None, "worker")
@@ -914,8 +916,8 @@ where
         .bind(decision_id.as_ref())
         .bind(step_index)
         .bind(historical_ts)
-        .bind(condition_id)
-        .bind(action)
+        .bind(condition_id.as_ref())
+        .bind(action.as_ref())
         .bind(payload.borrow())
         .execute(&mut *tx)
         .await

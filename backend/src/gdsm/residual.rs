@@ -721,8 +721,19 @@ pub fn record_untradable_hold(
 
 pub fn record_evaluation(state: &mut EngineState, eval: ResidualEvaluation) {
     const CAP: usize = 64;
+    let mut repeated = false;
     if let Some(inv) = state.markets.get_mut(&eval.condition_id) {
+        repeated = inv.last_residual.as_ref().is_some_and(|last| {
+            last.action == eval.action
+                && last.decision == eval.decision
+                && last.rejection_reason == eval.rejection_reason
+        });
         inv.last_residual = Some(eval.clone());
+    }
+    // The log records changes of decision. The latest evaluation of every market is
+    // always in `last_residual`.
+    if repeated {
+        return;
     }
     state.residual_log.push(eval);
     if state.residual_log.len() > CAP {

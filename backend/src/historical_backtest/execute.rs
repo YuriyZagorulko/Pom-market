@@ -157,6 +157,10 @@ pub struct HistoricalReport {
     /// waiting for the first snapshot / expired). Additive and backward compatible.
     #[serde(default)]
     pub book_freshness: BookFreshnessCounters,
+    /// How the run's books were initialised and how much of the window was simulated on
+    /// usable books. Additive and backward compatible.
+    #[serde(default)]
+    pub initialization: ReplayInitialization,
     pub stopped: bool,
     pub next_step: usize,
     #[serde(default)]
@@ -216,6 +220,9 @@ pub struct Resume {
     /// Book-freshness counters accumulated before `next_step`.
     #[serde(default)]
     pub book_freshness: BookFreshnessCounters,
+    /// Book initialisation and coverage accumulated before `next_step`.
+    #[serde(default)]
+    pub initialization: ReplayInitialization,
     /// Integrity counters accumulated before `next_step`.
     #[serde(default)]
     pub integrity: super::replay_integrity::ReplayIntegrityReport,
@@ -251,6 +258,7 @@ impl Resume {
             gaps: output.report.gaps,
             integrity: output.integrity.clone(),
             book_freshness: output.report.book_freshness,
+            initialization: output.report.initialization.clone(),
         }
     }
 }
@@ -295,6 +303,8 @@ pub fn assumptions() -> Vec<String> {
         "Configured slippage worsens the print before the step. It is not a measured historical slippage.".into(),
         "YES/NO labels and the market end time come from the run when the parquet row does not carry them.".into(),
         "Volatility and jump use only mids already seen. A gap makes both books unusable until each token has a new snapshot.".into(),
+        "Books at the start of the window are rebuilt from the recording before it: each token's last full snapshot within 24 hours and every level change after it. Nothing is stepped, quoted or filled before the window, and no event from inside the window is used early. A market without both books waits for its first snapshots inside the window and is not simulated until then.".into(),
+        "A book that has not changed for longer than the freshness limit stays usable while the recording shows no gap for its tokens: the recorded stream carries every change, and a lost stream is recorded as a gap. The live strategy needs a REST confirmation for the same book.".into(),
         "Inside one second the step sees the book after every row of that second. A print can fill an older order at the print price. It cannot fill the quote placed by the same step.".into(),
         "Residual unpaired shares stay invested. They are not marked to market and are not realized profit.".into(),
         "Daily PnL uses UTC unix days (timestamp / 86400).".into(),
@@ -322,12 +332,14 @@ pub fn preflight(
     }
     // Capture V2 is the only replay source. `classify` refuses a V1 `l2_capture` tape;
     // the V1 segment catalog is not consulted.
-    let _ = catalog;
     match crate::historical_backtest::v2_source::classify(sources) {
         Err(message) => reasons.push(message),
         Ok(crate::historical_backtest::v2_source::ReplaySource::V2Only) => {
             reasons.extend(crate::historical_backtest::v2_source::explain(
-                sources, markets, coverage,
+                Some(catalog),
+                sources,
+                markets,
+                coverage,
             ));
         }
     }
@@ -416,6 +428,8 @@ where
         audit_envelopes,
         None,
         None,
+        None,
+        None,
     )
 }
 
@@ -454,6 +468,8 @@ pub fn run_gdsm_with_records(
         audit_envelopes,
         Some(&mut integrity),
         None,
+        None,
+        None,
     )
 }
 
@@ -476,6 +492,8 @@ pub(crate) fn run_gdsm_sorted_iter<I>(
     audit_envelopes: &mut Option<Vec<StepAuditEnvelope>>,
     integrity_seed: Option<&mut super::replay_integrity::ReplayIntegrityReport>,
     memory: Option<&super::segment_stream::StreamBudget>,
+    warm: Option<WarmBooks>,
+    mut audit_sink: Option<&mut dyn FnMut(StepAuditEnvelope) -> Result<(), String>>,
 ) -> Result<RunOutput, String>
 where
     I: Iterator<Item = ReplayEvent>,
@@ -537,6 +555,7 @@ where
                 item.gaps,
                 item.integrity,
                 item.book_freshness,
+                item.initialization,
             )
         }
         None => (
@@ -551,6 +570,7 @@ where
             0,
             super::replay_integrity::ReplayIntegrityReport::default(),
             BookFreshnessCounters::default(),
+            ReplayInitialization::default(),
         ),
     };
     let (
@@ -565,6 +585,7 @@ where
         carried_gaps,
         carried_integrity,
         mut book_freshness,
+        mut initialization,
     ) = carried;
     let mut integrity = integrity_seed
         .cloned()
@@ -590,6 +611,26 @@ where
         snapshot.retain(|token, book| selected_tokens.contains(token.as_str()) || book.gap);
     }
     let history_window_ms = book_history_window_ms(spec);
+    initialization.markets_total = spec.markets.len() as u64;
+    if let Some(warm) = warm.filter(|_| snapshot_mode.is_none() && start == 0) {
+        // The books as they stood just before the window. They enter the history at
+        // their own time, so a run with latency does not see them early.
+        initialization.warmup_lookback_secs = warm.lookback_ms / 1000;
+        initialization.warmup_events = warm.events_applied;
+        initialization.initialized_at_start = spec
+            .markets
+            .iter()
+            .filter(|market| {
+                [&market.yes_token, &market.no_token]
+                    .into_iter()
+                    .all(|token| warm.books.get(token).is_some_and(TokenBook::is_valid))
+            })
+            .map(|market| market.condition_id.clone())
+            .collect();
+        books = warm.books;
+        books.retain(|token, _| selected_tokens.contains(token.as_str()));
+        history.push_back((warm.as_of_ms, books.clone()));
+    }
     let mut last_mid: BTreeMap<String, Decimal> = snapshot_mode
         .as_ref()
         .map(|snap| restore_decimals(&snap.last_mid))
@@ -721,6 +762,7 @@ where
                 book_freshness.expired += 1;
                 continue;
             }
+            initialization.market_steps += 1;
             let (Some(yes), Some(no)) = (
                 visible.get(&market.yes_token),
                 visible.get(&market.no_token),
@@ -734,10 +776,22 @@ where
             }
             match (yes.book_ts_ms(), no.book_ts_ms()) {
                 (Some(yes_ts), Some(no_ts)) => {
+                    // A valid book that has not changed for longer than the freshness
+                    // limit is still the venue's book: the recording was continuous (a
+                    // reconnect writes a gap for every token).
                     if second - yes_ts.min(no_ts) / 1000 > spec.config.book_stale_secs {
-                        book_freshness.stale += 1;
+                        book_freshness.quiet_confirmed += 1;
                     } else {
                         book_freshness.fresh += 1;
+                    }
+                    initialization.usable_market_steps += 1;
+                    if initialization
+                        .markets_with_valid_books
+                        .insert(market.condition_id.clone())
+                    {
+                        initialization
+                            .first_usable_ts
+                            .get_or_insert(second);
                     }
                 }
                 _ => book_freshness.waiting_snapshot += 1,
@@ -774,7 +828,16 @@ where
             ));
         }
         decisions.extend(report.audits.iter().cloned());
-        if let Some(envelopes) = audit_envelopes {
+        if let Some(sink) = audit_sink.as_deref_mut() {
+            // The caller keeps the audit outside the heap (a long replay's decisions
+            // are far larger than everything else the job holds).
+            sink(StepAuditEnvelope {
+                step_index: index as i64,
+                historical_ts: second,
+                triggers: triggers_from_rows(&rows),
+                decisions,
+            })?;
+        } else if let Some(envelopes) = audit_envelopes {
             envelopes.push(StepAuditEnvelope {
                 step_index: index as i64,
                 historical_ts: second,
@@ -967,6 +1030,7 @@ where
         assumptions: assumptions(),
         gaps,
         book_freshness,
+        initialization,
         stopped,
         next_step,
         integrity_notes: integrity.notes.clone(),
@@ -1201,9 +1265,15 @@ pub struct BookFreshnessCounters {
     /// Market-steps whose reconstructed book was valid and inside the freshness window.
     #[serde(default)]
     pub fresh: u64,
-    /// Market-steps whose book was valid but older than `book_stale_secs`.
+    /// Market-steps whose book was valid but older than `book_stale_secs` and unusable.
+    /// Always zero since quiet books are confirmed by the continuity of the recording
+    /// (`quiet_confirmed`); kept for reports written before that.
     #[serde(default)]
     pub stale: u64,
+    /// Market-steps whose book was valid, unchanged for longer than `book_stale_secs`,
+    /// and usable because no gap was recorded since its last change.
+    #[serde(default)]
+    pub quiet_confirmed: u64,
     /// Market-steps whose book was invalidated by a gap (waiting for a recovery snapshot).
     #[serde(default)]
     pub invalid_gap: u64,
@@ -1213,6 +1283,175 @@ pub struct BookFreshnessCounters {
     /// Market-steps excluded because the market had expired.
     #[serde(default)]
     pub expired: u64,
+}
+
+/// How a replay's books were initialised and how much of the window ran on usable books
+/// (`HistoricalReport::initialization`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReplayInitialization {
+    #[serde(default)]
+    pub markets_total: u64,
+    /// Markets whose YES and NO books were both rebuilt from the recording before the
+    /// window, so they were usable from its first step.
+    #[serde(default)]
+    pub initialized_at_start: BTreeSet<String>,
+    /// Markets whose YES and NO books were both valid in at least one step.
+    #[serde(default)]
+    pub markets_with_valid_books: BTreeSet<String>,
+    /// How far before the window the recording was read to rebuild books, seconds.
+    #[serde(default)]
+    pub warmup_lookback_secs: i64,
+    /// Book events applied before the window. None of them is stepped or traded on.
+    #[serde(default)]
+    pub warmup_events: u64,
+    /// Steps of markets that had not expired.
+    #[serde(default)]
+    pub market_steps: u64,
+    /// Of those, steps taken on a valid book of both outcomes.
+    #[serde(default)]
+    pub usable_market_steps: u64,
+    /// First step at which any market had a usable book.
+    #[serde(default)]
+    pub first_usable_ts: Option<i64>,
+}
+
+impl ReplayInitialization {
+    pub fn markets_initialized(&self) -> u64 {
+        self.initialized_at_start.len() as u64
+    }
+
+    /// Markets that entered the window without both books.
+    pub fn markets_without_initial_snapshot(&self) -> u64 {
+        self.markets_total
+            .saturating_sub(self.initialized_at_start.len() as u64)
+    }
+
+    /// Markets that never had both books in the window: they were not simulated at all.
+    pub fn markets_awaiting_snapshot(&self) -> u64 {
+        self.markets_total
+            .saturating_sub(self.markets_with_valid_books.len() as u64)
+    }
+
+    /// Share of market-steps simulated on usable books, 0..=1.
+    pub fn effective_coverage(&self) -> Decimal {
+        if self.market_steps == 0 {
+            return Decimal::ZERO;
+        }
+        (Decimal::from(self.usable_market_steps) / Decimal::from(self.market_steps)).round_dp(4)
+    }
+
+    /// The same figures as a flat object for reports and the API.
+    pub fn summary(&self) -> serde_json::Value {
+        serde_json::json!({
+            "markets_total": self.markets_total,
+            "markets_initialized": self.markets_initialized(),
+            "markets_without_initial_snapshot": self.markets_without_initial_snapshot(),
+            "markets_awaiting_snapshot": self.markets_awaiting_snapshot(),
+            "markets_with_valid_books": self.markets_with_valid_books.len(),
+            "both_outcomes_initialized": self.markets_with_valid_books.len(),
+            "warmup_lookback_secs": self.warmup_lookback_secs,
+            "warmup_events": self.warmup_events,
+            "market_steps": self.market_steps,
+            "usable_market_steps": self.usable_market_steps,
+            "effective_simulation_coverage": self.effective_coverage(),
+            "first_usable_ts": self.first_usable_ts,
+        })
+    }
+}
+
+/// Book state of a run's tokens just before its window, rebuilt from the recorded events
+/// that precede it: the last full snapshot of each token and every level change after it.
+/// Nothing in it comes from inside the window.
+#[derive(Default)]
+pub struct WarmBooks {
+    books: BTreeMap<String, TokenBook>,
+    /// Time the books are valid for: the last millisecond before the window.
+    pub as_of_ms: i64,
+    pub lookback_ms: i64,
+    pub events_applied: u64,
+}
+
+/// Lookbacks tried in turn until every market has both books. A token's last full
+/// snapshot is written when its stream (re)connects and when a trade changes its book, so
+/// most markets are found in the first pass; the rest are searched further back.
+pub const WARMUP_LOOKBACKS_MS: [i64; 3] = [3_600_000, 6 * 3_600_000, 24 * 3_600_000];
+
+/// Rebuilds the books of `spec`'s markets as of `start_ms - 1`. `read(from_ms, to_ms,
+/// conditions, sink)` must deliver the recorded events of those markets in tape order.
+/// Trades are ignored: nothing is stepped, quoted or filled before the window.
+pub fn warm_books<F>(spec: &RunSpec, start_ms: i64, mut read: F) -> Result<WarmBooks, String>
+where
+    F: FnMut(i64, i64, &[String], &mut dyn FnMut(ReplayEvent)) -> Result<(), String>,
+{
+    let mut warm = WarmBooks {
+        as_of_ms: start_ms - 1,
+        ..WarmBooks::default()
+    };
+    let mut missing: Vec<&MarketSpec> = spec.markets.iter().collect();
+    for (stage, lookback) in WARMUP_LOOKBACKS_MS.into_iter().enumerate() {
+        if missing.is_empty() {
+            break;
+        }
+        let tokens: BTreeSet<&str> = missing
+            .iter()
+            .flat_map(|market| [market.yes_token.as_str(), market.no_token.as_str()])
+            .collect();
+        let conditions: Vec<String> = missing
+            .iter()
+            .map(|market| market.condition_id.clone())
+            .collect();
+        let mut books: BTreeMap<String, TokenBook> = BTreeMap::new();
+        let mut applied = 0u64;
+        read(
+            start_ms.saturating_sub(lookback),
+            start_ms - 1,
+            &conditions,
+            &mut |event: ReplayEvent| {
+                if event.ts_ms >= start_ms {
+                    return;
+                }
+                if event.token_id.is_empty() && matches!(event.kind, ReplayKind::Gap { .. }) {
+                    books.values_mut().for_each(TokenBook::invalidate);
+                    return;
+                }
+                if !tokens.contains(event.token_id.as_str()) {
+                    return;
+                }
+                match &event.kind {
+                    ReplayKind::Trade { .. } => {}
+                    ReplayKind::Gap { .. } => {
+                        books.entry(event.token_id).or_default().invalidate();
+                    }
+                    other => {
+                        books
+                            .entry(event.token_id.clone())
+                            .or_default()
+                            .apply_book_event(other, event.ts_ms);
+                        applied += 1;
+                    }
+                }
+            },
+        )?;
+        warm.lookback_ms = lookback;
+        warm.events_applied += applied;
+        let last = stage + 1 == WARMUP_LOOKBACKS_MS.len();
+        missing.retain(|market| {
+            let ready = [&market.yes_token, &market.no_token]
+                .into_iter()
+                .all(|token| books.get(token).is_some_and(TokenBook::is_valid));
+            if ready || last {
+                // After the deepest pass a market keeps whatever was found: one valid
+                // book, or a recorded gap that still waits for its snapshot.
+                for token in [&market.yes_token, &market.no_token] {
+                    if let Some(book) = books.remove(token) {
+                        warm.books.insert(token.clone(), book);
+                    }
+                }
+            }
+            !ready
+        });
+    }
+    Ok(warm)
 }
 
 fn triggers_from_rows(rows: &[ReplayEvent]) -> Vec<EventTrigger> {
@@ -1449,7 +1688,14 @@ fn snaps_of(
                     .unwrap_or_default(),
                 data_ok,
                 book_ts,
-                venue_confirmed_ts: 0,
+                // The recording is the confirmation: every change of a subscribed book is
+                // on the tape and a lost stream writes a gap for each token. A valid book
+                // is therefore the venue's book at the time this step can see.
+                venue_confirmed_ts: if data_ok && book_ts > 0 {
+                    (now * 1000 - spec.latency_ms.max(0)).div_euclid(1000).max(book_ts)
+                } else {
+                    0
+                },
                 jump,
                 volatility,
                 neg_risk: false,
@@ -2158,39 +2404,54 @@ mod tests {
         assert!(out.state.capital.identity_ok());
     }
 
-    /// 13 (+3 end-to-end): a genuinely stale book still halts, and the trade that arrives in
-    /// between does not make it look fresh.
+    /// 13 (+3 end-to-end): a book that did not change for a minute, with no recorded gap,
+    /// is still the venue's book and stays usable. The trade in between does not count as a
+    /// book update, and a recorded gap still halts the market.
     #[test]
-    fn genuinely_stale_book_still_halts() {
+    fn a_quiet_book_without_a_gap_stays_usable_and_a_gap_still_halts() {
         let t0 = 1_000_000i64;
-        let events = vec![
+        let quiet = vec![
             replay_event(t0, "yes", book_kind("0.40", "0.42"), 0),
             replay_event(t0, "no", book_kind("0.58", "0.60"), 1),
-            // 60 s later only a trade arrives: freshness must not advance.
+            // 60 s later only a trade arrives: the book's own time does not advance.
             replay_event(t0 + 60_000, "yes", trade_kind(), 2),
         ];
         let spec = freshness_spec(15);
         let mut audits = Some(Vec::new());
         let mut records = None;
-        let out = super::run_gdsm_with_records(events, &spec, None, &mut records, &mut audits)
+        let out =
+            super::run_gdsm_with_records(quiet.clone(), &spec, None, &mut records, &mut audits)
+                .expect("replay runs");
+        assert_eq!(halt_count(&audits.unwrap_or_default()), 0);
+        let freshness = out.report.book_freshness;
+        assert_eq!(freshness.fresh, 1, "{freshness:?}");
+        assert_eq!(freshness.quiet_confirmed, 1, "{freshness:?}");
+        assert_eq!(freshness.stale, 0, "{freshness:?}");
+        assert_eq!(out.report.initialization.effective_coverage(), Decimal::ONE);
+
+        // The same minute with a recorded gap: the book is unusable until a new snapshot.
+        let mut broken = quiet;
+        broken.insert(
+            2,
+            replay_event(
+                t0 + 30_000,
+                "yes",
+                ReplayKind::Gap {
+                    reason: "websocket_disconnected".into(),
+                },
+                9,
+            ),
+        );
+        let mut spec = spec;
+        spec.integrity_mode = super::super::replay_integrity::ReplayIntegrityMode::Diagnostic;
+        let mut audits = Some(Vec::new());
+        let out = super::run_gdsm_with_records(broken, &spec, None, &mut None, &mut audits)
             .expect("replay runs");
-        let audits = audits.unwrap_or_default();
-        assert!(
-            halt_count(&audits) > 0,
-            "a stale book must still halt quoting with REGIME_DATA_HALT"
-        );
-        assert!(
-            out.report.book_freshness.stale >= 1,
-            "{:?}",
-            out.report.book_freshness
-        );
-        // The first step (t0) is genuinely fresh; the second (t0+60s) is stale, proving the
-        // trade did not refresh freshness.
-        assert!(
-            out.report.book_freshness.fresh >= 1,
-            "{:?}",
-            out.report.book_freshness
-        );
+        assert!(halt_count(&audits.unwrap_or_default()) > 0);
+        let freshness = out.report.book_freshness;
+        assert!(freshness.invalid_gap >= 1, "{freshness:?}");
+        assert_eq!(freshness.quiet_confirmed, 0, "{freshness:?}");
+        assert!(out.report.initialization.effective_coverage() < Decimal::ONE);
     }
 
     /// 11: replay output is deterministic for equal timestamps regardless of input order.

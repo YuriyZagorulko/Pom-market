@@ -724,7 +724,23 @@ pub async fn tick_replay_runs_with(
         return Ok(());
     };
     let run_id = claim.id;
-    if let Err(err) = process_claim(pool, &worker_id, claim, limits).await {
+    let outcome = process_claim(pool, &worker_id, claim, limits).await;
+    // Whatever the job built is freed by now, whether it completed, failed, was stopped
+    // or was ended by the memory guard. Hand the freed pages back so the next job's guard
+    // measures live memory, not the previous job's peak.
+    let held = super::memory::HeapUsage::read();
+    let (rss_before, rss_after) = super::memory::release_retained_memory();
+    tracing::info!(
+        run_id = %run_id,
+        ok = outcome.is_ok(),
+        rss_before_bytes = rss_before,
+        rss_after_bytes = rss_after,
+        heap_in_use_bytes = held.in_use_bytes,
+        heap_held_free_bytes = held.free_bytes,
+        memory_budget_bytes = limits.memory_budget_bytes,
+        "replay job memory released"
+    );
+    if let Err(err) = outcome {
         if replay_batch_error_is_cancelled(&err) {
             // Leave paused/stopped rows untouched; requeue a run that we cancelled
             // for any other reason (the release is fenced on our worker id).
@@ -971,6 +987,9 @@ async fn finish_v2_replay(
             from_ms,
             to_ms,
             &blocking_limits,
+            // The decision audit goes to a temporary file, not the heap: its size grows
+            // with the window and would otherwise decide the job's peak memory.
+            crate::historical_backtest::AuditStore::Disk,
         )
     })
     .await
@@ -992,6 +1011,20 @@ async fn finish_v2_replay(
         obj.insert("seals_read".into(), json!(replay.seals_read));
         obj.insert("root".into(), json!(root.display().to_string()));
         obj.insert("retention_guard".into(), json!(retention_hold.is_some()));
+        obj.insert(
+            "initialization_summary".into(),
+            replay.output.report.initialization.summary(),
+        );
+        obj.insert(
+            "memory".into(),
+            json!({
+                "peak_arrow_batch_bytes": replay.peak_arrow_batch_bytes,
+                "peak_stream_buffer_bytes": replay.peak_stream_buffer_bytes,
+                "peak_accounted_job_bytes": replay.peak_accounted_job_bytes,
+                "rss_at_result_bytes": process_rss_bytes(),
+                "budget_bytes": limits.memory_budget_bytes,
+            }),
+        );
     }
     let events = replay.events_loaded as u64;
     let mut progress = build_progress(&ProgressInput {
@@ -1005,7 +1038,18 @@ async fn finish_v2_replay(
         ..ProgressInput::default()
     });
     if let Some(obj) = progress.as_object_mut() {
-        obj.insert("decisions_evaluated".into(), json!(replay.audit.len()));
+        obj.insert(
+            "initialization".into(),
+            replay.output.report.initialization.summary(),
+        );
+        obj.insert(
+            "decisions_evaluated".into(),
+            json!(replay.audit_spool.as_ref().map_or(0, |spool| spool.decisions())),
+        );
+        obj.insert(
+            "decision_steps".into(),
+            json!(replay.audit_spool.as_ref().map_or(0, |spool| spool.steps())),
+        );
         obj.insert(
             "orders_generated".into(),
             json!(replay.output.report.orders),
@@ -1019,7 +1063,9 @@ async fn finish_v2_replay(
     // Decisions are keyed by (run_id, decision_id) and inserted ON CONFLICT DO NOTHING,
     // so a worker that dies after this point and replays the run again does not
     // duplicate them.
-    persist_decisions(pool, run_id, &replay.audit, limits).await?;
+    if let Some(spool) = replay.audit_spool.as_ref() {
+        persist_decisions(pool, run_id, spool.read()?, limits).await?;
+    }
     let journal_rows: Vec<(i64, i64, Value)> = replay
         .records
         .iter()
@@ -1093,42 +1139,50 @@ async fn finalize_analytics(
 async fn persist_decisions(
     pool: &PgPool,
     run_id: Uuid,
-    envelopes: &[crate::historical_backtest::StepAuditEnvelope],
+    envelopes: impl Iterator<Item = Result<crate::historical_backtest::StepAuditEnvelope, String>>,
     limits: &ReplayLimits,
 ) -> Result<(), String> {
-    // Keep one transactional decision write, but materialize only the payload
-    // being bound. Copying one envelope's triggers into every decision across
-    // the whole run can dwarf the replay engine itself.
-    let rows = envelopes.iter().flat_map(|envelope| {
-        envelope.decisions.iter().map(move |decision| {
+    // Keep one transactional decision write, but hold only one step's decisions at a
+    // time: the envelopes are read back from the replay's audit spool as they are bound.
+    let rows = envelopes.flat_map(|envelope| {
+        let step = envelope.and_then(|envelope| {
             limits.process_memory_ok()?;
-            let decision_id = format!(
-                "{}:{}:{}",
-                envelope.step_index, decision.seq, decision.action
-            );
-            let mut payload = serde_json::to_value(decision).map_err(|err| err.to_string())?;
-            if let Value::Object(ref mut map) = payload {
-                map.insert(
-                    "triggers".into(),
-                    serde_json::to_value(&envelope.triggers).map_err(|err| err.to_string())?,
-                );
-                map.insert("processing_ts".into(), json!(Utc::now().to_rfc3339()));
-                map.insert(
-                    "algorithm".into(),
-                    json!(crate::historical_backtest::STRATEGY_VERSION),
-                );
-                map.insert("audit_version".into(), json!(crate::gdsm::AUDIT_VERSION));
-            }
-            limits.process_memory_ok()?;
-            Ok((
-                decision_id,
-                envelope.step_index,
-                envelope.historical_ts,
-                decision.condition_id.as_str(),
-                decision.action.as_str(),
-                payload,
-            ))
-        })
+            let triggers =
+                serde_json::to_value(&envelope.triggers).map_err(|err| err.to_string())?;
+            envelope
+                .decisions
+                .iter()
+                .map(|decision| {
+                    let decision_id = format!(
+                        "{}:{}:{}",
+                        envelope.step_index, decision.seq, decision.action
+                    );
+                    let mut payload =
+                        serde_json::to_value(decision).map_err(|err| err.to_string())?;
+                    if let Value::Object(ref mut map) = payload {
+                        map.insert("triggers".into(), triggers.clone());
+                        map.insert("processing_ts".into(), json!(Utc::now().to_rfc3339()));
+                        map.insert(
+                            "algorithm".into(),
+                            json!(crate::historical_backtest::STRATEGY_VERSION),
+                        );
+                        map.insert("audit_version".into(), json!(crate::gdsm::AUDIT_VERSION));
+                    }
+                    Ok((
+                        decision_id,
+                        envelope.step_index,
+                        envelope.historical_ts,
+                        decision.condition_id.clone(),
+                        decision.action.clone(),
+                        payload,
+                    ))
+                })
+                .collect::<Result<Vec<_>, String>>()
+        });
+        match step {
+            Ok(rows) => rows.into_iter().map(Ok).collect::<Vec<_>>(),
+            Err(err) => vec![Err(err)],
+        }
     });
     store::append_decision_rows(pool, run_id, rows).await
 }

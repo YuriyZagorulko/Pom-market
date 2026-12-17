@@ -67,7 +67,7 @@ impl AdmissionState {
 pub fn snap_pre_entry(snap: &MarketSnap, cfg: &GdsmConfig, now: i64) -> PreEntry {
     match book_state(snap, cfg, now) {
         BookState::Active | BookState::QuietConfirmed => {}
-        BookState::MissingTimestamp => return PreEntry::MissingTimestamp,
+        BookState::NoData | BookState::MissingTimestamp => return PreEntry::MissingTimestamp,
         BookState::Incomplete => return PreEntry::IncompleteBook,
         BookState::InvalidTick | BookState::InvalidBook => return PreEntry::InvalidBook,
         BookState::StaleUnconfirmed | BookState::VenueEvidenceExpired => {

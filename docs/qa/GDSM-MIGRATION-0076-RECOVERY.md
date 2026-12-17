@@ -1,4 +1,4 @@
-# GDSM migrations 0076–0079: local recovery procedure
+# GDSM migrations 0076–0080: local recovery procedure
 
 This procedure is for an isolated local PostgreSQL database only. It documents a
 matched database/image recovery because migration 0076 archives portions of the
@@ -27,7 +27,7 @@ ledger verification and is not a supported recovery.
 
 1. Start the target API/migration application path against the isolated database
    using the matching target release images. Do not edit `_sqlx_migrations`.
-2. Confirm migrations 0076 through 0079 each appear once in the ledger with the expected checksum. Migration 0076 introduces engine history, 0077 adds the order page index and function, and 0078–0079 update the page function. Preserve the applied SQL files.
+2. Confirm migrations 0076 through 0080 each appear once in the ledger with the expected checksum. Migration 0076 introduces engine history, 0077 adds the order page index and function, 0078–0079 update the page function, and 0080 replaces `gdsm_archive_engine` / `gdsm_read_engine` so that diagnostic history (`hold_first.log`, `residual_log`, cancel details of finished orders) leaves the hot row; it changes no table and grants `DELETE` on `gdsm_engine_history` for the bounded logs. Preserve the applied SQL files.
 3. Run a local scenario that causes the first archival split. Compare before and
    after values for capital identity, inventory, active/cold orders, fills,
    merges, fill/merge/settlement dedup keys and journal sequence. Confirm a retry

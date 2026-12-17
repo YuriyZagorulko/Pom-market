@@ -872,6 +872,8 @@ pub fn execute_sell(
         placed_ts: now,
         cancel_effective_ts: None,
         cancel_requested_ts: None,
+        cancel_scheduled_effective_ts: None,
+        cancel_finalized_ts: None,
         queue_ahead: None,
         queue_estimated: false,
         order_type: OrderType::Limit,
@@ -1045,8 +1047,7 @@ pub fn request_cancels(
         {
             continue;
         }
-        order.status = OrderStatus::CancelPending;
-        order.cancel_effective_ts = Some(effective);
+        order.request_cancel(now, effective);
         order.updated_at = now;
         state
             .cancel_meta
@@ -1084,6 +1085,7 @@ pub fn settle_due_cancels(state: &mut EngineState, now: i64) -> usize {
         order.reserved_usd = Decimal::ZERO;
         order.status = OrderStatus::Cancelled;
         order.cancel_effective_ts = None;
+        order.cancel_finalized_ts = Some(now);
         order.updated_at = now;
         let reason = state
             .cancel_meta

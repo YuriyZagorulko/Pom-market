@@ -448,7 +448,14 @@ pub async fn load_engine_order_page(
             'engine', ((engine_state->'engine') - 'fills' - 'merges' - 'equity' - 'residual_log')
                 || jsonb_build_object(
                     'orders', page->'orders', 'fill_keys', '[]'::jsonb,
-                    'merge_keys', '[]'::jsonb, 'settle_keys', '[]'::jsonb),
+                    'merge_keys', '[]'::jsonb, 'settle_keys', '[]'::jsonb,
+                    'cancel_meta', COALESCE((
+                        SELECT jsonb_object_agg(h.key, h.payload)
+                        FROM gdsm_engine_history h
+                        WHERE h.strategy_id = gdsm_strategies.id AND h.kind = 'cancel_meta'
+                          AND h.key IN (
+                              SELECT o->>'id' FROM jsonb_array_elements(page->'orders') o)),
+                        '{}'::jsonb) || COALESCE(engine_state->'engine'->'cancel_meta', '{}'::jsonb)),
             'history_version', engine_state->'history_version')::jsonb,
             (page->>'total')::bigint
          FROM gdsm_strategies
@@ -814,6 +821,11 @@ pub(super) async fn apply_market_events(
     .map(|outcome| outcome.report)
 }
 
+/// A REST book counts as newer evidence than the state already acted on only when the venue
+/// served it at least this long after that state's clock. The stream and REST may be a
+/// moment apart.
+const REST_CONFIRMATION_MARGIN_SECS: i64 = 2;
+
 pub(super) struct AppliedEvents {
     pub(super) report: StepReport,
     pub(super) deferred: BTreeSet<String>,
@@ -829,6 +841,7 @@ pub(super) async fn apply_live_market_events(
     complete_tapes: &BTreeMap<String, i64>,
     books: &super::event_books::SharedBooks,
     ws_sources: &BTreeSet<String>,
+    safety: &BTreeSet<String>,
     technical_reduce_only: bool,
 ) -> Result<AppliedEvents, String> {
     apply_observations(
@@ -839,7 +852,7 @@ pub(super) async fn apply_live_market_events(
         snaps,
         Utc::now().timestamp(),
         Some(complete_tapes),
-        Some((books, ws_sources, technical_reduce_only)),
+        Some((books, ws_sources, safety, technical_reduce_only)),
     )
     .await
 }
@@ -852,7 +865,12 @@ async fn apply_observations(
     snaps: &[MarketSnap],
     now: i64,
     complete_tapes: Option<&BTreeMap<String, i64>>,
-    live_books: Option<(&super::event_books::SharedBooks, &BTreeSet<String>, bool)>,
+    live_books: Option<(
+        &super::event_books::SharedBooks,
+        &BTreeSet<String>,
+        &BTreeSet<String>,
+        bool,
+    )>,
 ) -> Result<AppliedEvents, String> {
     let transaction_started = Instant::now();
     let mut tx = begin_as(pool, user_id, role)
@@ -946,6 +964,7 @@ async fn apply_observations(
     let orphan_obligation = complete_tapes.is_some() && has_orphan_obligation(&persisted);
     let mut deferred = BTreeSet::new();
     let mut book_age_ms = Vec::new();
+    let mut held_back = 0usize;
     let live_snaps;
     let (snaps, now) = if complete_tapes.is_some() {
         let obligations = obligation_ids(&persisted.engine);
@@ -976,7 +995,9 @@ async fn apply_observations(
                 }
                 let mut snap = original.clone();
                 let mut book_ms = snap.book_ts.saturating_mul(1000);
-                if let Some((books, ws_sources, _)) = live_books {
+                let mut from_websocket = false;
+                if let Some((books, ws_sources, _, _)) = live_books {
+                    from_websocket = ws_sources.contains(&snap.condition_id);
                     if let Some((yes, no, latest_ms)) = super::event_runtime::current_ws_pair(
                         books,
                         &snap.yes_token,
@@ -990,6 +1011,7 @@ async fn apply_observations(
                             snap.venue_confirmed_ts = 0;
                             snap.data_ok = true;
                             book_ms = latest_ms;
+                            from_websocket = true;
                         }
                     } else if ws_sources.contains(&snap.condition_id) {
                         snap.data_ok = false;
@@ -1007,12 +1029,46 @@ async fn apply_observations(
                     .map_or(Decimal::ZERO, |(old, mid)| (mid - *old).abs());
                 snap.volatility = snap.jump;
                 let decision_at = Utc::now();
-                let regressed = persisted
+                let previous = persisted
                     .engine
                     .last_book_ts
                     .get(&snap.condition_id)
-                    .is_some_and(|previous| snap.book_ts < *previous);
-                if regressed || super::engine::book_unusable(&snap, &cfg, decision_at.timestamp()) {
+                    .copied()
+                    .filter(|previous| snap.book_ts < *previous);
+                let mut regressed = previous.is_some();
+                if let Some(previous) = previous.filter(|_| live_books.is_some() && snap.data_ok) {
+                    // `book_ts` is the time the book last changed, as its source reports it.
+                    // The stream and REST do not share that clock, and a new stream
+                    // connection starts from a snapshot stamped with the book's last change.
+                    // Neither is an older book when the evidence itself is newer than the
+                    // state already acted on: the stream delivers in order within a
+                    // connection, and REST carries the venue's own serve time. The book is
+                    // then current and unchanged since `previous`.
+                    let confirmed_later = snap.venue_confirmed_ts
+                        >= previous.saturating_add(REST_CONFIRMATION_MARGIN_SECS);
+                    if from_websocket || confirmed_later {
+                        snap.book_ts = previous;
+                        regressed = false;
+                        super::event_runtime::note_book_clock_reconciled();
+                    }
+                }
+                let unusable = regressed
+                    || super::engine::book_unusable(&snap, &cfg, decision_at.timestamp());
+                let acts_on_unusable = live_books
+                    .is_none_or(|(_, _, safety, _)| safety.contains(&snap.condition_id));
+                if unusable && !acts_on_unusable {
+                    // Not a safety observation: the book stopped being confirmed between
+                    // its read and this transaction, or REST answered with an older book.
+                    // Nothing is decided on it. The runtime keeps the market in its bounded
+                    // recovery window and sends a safety observation if that runs out.
+                    if regressed {
+                        super::event_runtime::note_stale_snapshot_rejected();
+                    }
+                    deferred.insert(snap.condition_id.clone());
+                    held_back += 1;
+                    return None;
+                }
+                if unusable {
                     if !snap.trades.is_empty() {
                         deferred.insert(snap.condition_id.clone());
                     }
@@ -1027,6 +1083,18 @@ async fn apply_observations(
                 Some(snap)
             })
             .collect::<Vec<_>>();
+        if live_snaps.is_empty() && held_back > 0 {
+            // Every observation was held back for recovery. Nothing changed: the
+            // transaction is dropped and the observations return to the runtime.
+            return Ok(AppliedEvents {
+                report: super::engine::empty_report(persisted.engine.regime),
+                deferred,
+                book_age_ms,
+                db_work_ms: transaction_started.elapsed().as_millis().min(u64::MAX as u128)
+                    as u64,
+                commit_ms: 0,
+            });
+        }
         if live_snaps.is_empty() {
             return Err("gdsm market observations no longer belong to this strategy".into());
         }
@@ -1049,7 +1117,7 @@ async fn apply_observations(
             control,
             tapes,
             orphan_obligation
-                || live_books.is_some_and(|(_, _, technical_reduce_only)| technical_reduce_only),
+                || live_books.is_some_and(|(_, _, _, technical_reduce_only)| technical_reduce_only),
         ),
         None => step_controlled(&mut persisted.engine, input, control),
     };

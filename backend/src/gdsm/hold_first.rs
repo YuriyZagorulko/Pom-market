@@ -674,8 +674,7 @@ pub fn cancel_exit_asks(
         }
         let id = o.id.clone();
         let placed_ts = o.placed_ts;
-        state.orders[index].status = OrderStatus::CancelPending;
-        state.orders[index].cancel_effective_ts = Some(now + cfg.cancel_delay_secs);
+        state.orders[index].request_cancel(now, now + cfg.cancel_delay_secs);
         state.orders[index].cancellation_reason = Some(reason.clone());
         state.orders[index].updated_at = now;
         state.cancel_meta.insert(
@@ -808,6 +807,11 @@ pub fn record_step(
         let prev = state.hold_first.records.get(&cid).cloned();
         let heavy = inventory_excess_leg(&inv);
         let snap = by.get(cid.as_str()).copied();
+        // An event step carries only the markets that changed. A position whose market is
+        // not in this step keeps its last decision; it is evaluated when its market is.
+        if state.scoped_execution && snap.is_none() && prev.is_some() {
+            continue;
+        }
         let placed: Vec<&super::engine::RestingOrder> = report
             .placed
             .iter()

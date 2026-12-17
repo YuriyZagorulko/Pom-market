@@ -64,7 +64,11 @@ async fn archive_task<T: Send + 'static>(
     let permit = ARCHIVE_SCAN.acquire().await.map_err(|err| bad(err.to_string()))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        task()
+        let result = task();
+        // An archive scan allocates and frees in bulk; do not keep those pages resident
+        // in the process that also serves health checks and trading views.
+        crate::historical_replay::release_retained_memory();
+        result
     })
     .await
     .map_err(|err| bad(err.to_string()))?

@@ -359,7 +359,7 @@ async fn the_release_migration_never_creates_the_capture_v2_catalog() {
         .expect("second migrate is idempotent");
     assert_no_capture_v2_catalog(&fresh_pool).await;
     assert_eq!(ledger(&fresh_pool).await, release_versions());
-    assert_eq!(*release_versions().last().unwrap(), 79);
+    assert_eq!(*release_versions().last().unwrap(), 80);
     assert!(relation_exists(&fresh_pool, "clob_capture_segments").await);
     assert!(relation_exists(&fresh_pool, "worker_leases").await);
     pommarket::db::verify_migration_ledger(&fresh_pool)
@@ -393,7 +393,7 @@ async fn the_release_migration_never_creates_the_capture_v2_catalog() {
     assert_eq!(
         applied,
         release_versions(),
-        "0069, 0070, 0072-0079 applied; 0071 not"
+        "0069, 0070, 0072-0080 applied; 0071 not"
     );
     assert_no_capture_v2_catalog(&upgrade_pool).await;
     let kept: (i64, String) = sqlx::query_as(
@@ -417,12 +417,13 @@ async fn the_release_migration_never_creates_the_capture_v2_catalog() {
     let refused = previous
         .run(&upgrade_pool)
         .await
-        .expect_err("previous image must fail closed on migrations 0076-0079");
+        .expect_err("previous image must fail closed on migrations 0076-0080");
     assert!(
         refused.to_string().contains("76")
             || refused.to_string().contains("77")
             || refused.to_string().contains("78")
-            || refused.to_string().contains("79"),
+            || refused.to_string().contains("79")
+            || refused.to_string().contains("80"),
         "{refused}"
     );
     upgrade_pool.close().await;

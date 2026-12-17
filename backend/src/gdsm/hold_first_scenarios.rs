@@ -884,6 +884,85 @@ fn l1_identical_steps_and_a_restart_do_not_repeat_decisions_or_orders() {
 }
 
 #[test]
+fn l1b_an_event_step_for_another_market_writes_nothing_for_this_one() {
+    // The event runtime steps one market at a time. A held position on a market outside
+    // the batch has no book in that step: it keeps its record and logs nothing.
+    let (c, mut st, _) = placed_at_055();
+    hybrid(&mut st, &c, T0 + 30, snap_no(T0 + 30, "0.55", "0.57"));
+    let record_before = record(&st, "c1");
+    let log_before = st.hold_first.log.clone();
+    let counts_before = st.hold_first.stats.decision_counts.clone();
+    let residual_before = st.residual_log.len();
+    for k in 1..=50 {
+        let now = T0 + 30 + k * 2;
+        let mut other = mk("c2", now, bk("0.38", "0.40", "0.01"), bk("0.55", "0.57", "0.01"));
+        other.event_group = "g2".into();
+        let report = step_market_events(
+            &mut st,
+            StepInput {
+                now,
+                mode: QuoteMode::Hybrid,
+                sim: SimMode::Conservative,
+                config: &c,
+                snaps: &[other],
+            },
+            AccountControl::Run,
+            &std::collections::BTreeMap::from([("c2".into(), now)]),
+            false,
+        );
+        assert!(report.notes.iter().all(|note| !note.starts_with("c1 hold-first")));
+        assert!(st.capital.identity_ok());
+    }
+    assert_eq!(record(&st, "c1"), record_before);
+    assert_eq!(st.hold_first.log, log_before);
+    assert_eq!(st.hold_first.stats.decision_counts, counts_before);
+    assert!(st.residual_log.len() <= residual_before + 2, "one entry per change of decision");
+    // The bid on the held market is untouched.
+    assert_eq!(resting_buys(&st, "c1", Leg::No).len(), 1);
+
+    // Its own next observation is evaluated as usual.
+    let now = T0 + 200;
+    step_market_events(
+        &mut st,
+        StepInput {
+            now,
+            mode: QuoteMode::Hybrid,
+            sim: SimMode::Conservative,
+            config: &c,
+            snaps: &[snap_no(now, "0.55", "0.57")],
+        },
+        AccountControl::Run,
+        &std::collections::BTreeMap::from([("c1".into(), now)]),
+        false,
+    );
+    assert_eq!(record(&st, "c1").ts, now);
+}
+
+#[test]
+fn l1c_repeated_residual_evaluations_are_logged_once_and_the_latest_is_kept() {
+    let (c, mut st, _) = placed_at_055();
+    for k in 1..=200 {
+        let now = T0 + 10 + k * 5;
+        hybrid(&mut st, &c, now, snap_no(now, "0.55", "0.57"));
+    }
+    let entries = st.residual_log.iter().filter(|e| e.condition_id == "c1").count();
+    assert!(entries <= 3, "{entries} residual entries for an unchanged decision");
+    // The same decision again: the latest evaluation replaces the stored one, the log
+    // does not grow. A different decision is logged.
+    let mut next = st.markets["c1"].last_residual.clone().expect("latest evaluation kept");
+    let before = st.residual_log.len();
+    next.ts += 1_000;
+    crate::gdsm::residual::record_evaluation(&mut st, next.clone());
+    assert_eq!(st.residual_log.len(), before);
+    assert_eq!(st.markets["c1"].last_residual.as_ref().unwrap().ts, next.ts);
+    next.ts += 1;
+    next.rejection_reason = "a different reason".into();
+    crate::gdsm::residual::record_evaluation(&mut st, next.clone());
+    assert_eq!(st.residual_log.len(), before + 1);
+    assert_eq!(st.residual_log.last().unwrap().ts, next.ts);
+}
+
+#[test]
 fn l2_an_older_engine_state_without_hold_first_loads() {
     let (_, st, _) = placed_at_055();
     let mut v = serde_json::to_value(&st).unwrap();

@@ -232,8 +232,7 @@ fn cancel_buys_for_market(
             continue;
         }
         let effective = now + cfg.cancel_delay_secs;
-        state.orders[index].status = OrderStatus::CancelPending;
-        state.orders[index].cancel_effective_ts = Some(effective);
+        state.orders[index].request_cancel(now, effective);
         report.cancelled.push(order.id.clone());
         state
             .pending_replaces
@@ -442,8 +441,7 @@ pub fn cancel_adaptive_exit_asks(
         }
         let id = order.id.clone();
         let placed_ts = order.placed_ts;
-        state.orders[index].status = OrderStatus::CancelPending;
-        state.orders[index].cancel_effective_ts = Some(now + cfg.cancel_delay_secs);
+        state.orders[index].request_cancel(now, now + cfg.cancel_delay_secs);
         state.orders[index].cancellation_reason = Some(reason.clone());
         state.orders[index].updated_at = now;
         state.cancel_meta.insert(
@@ -489,8 +487,7 @@ pub fn quote_residual_review(
         if !matches!(order.status, OrderStatus::Open | OrderStatus::Partial) {
             continue;
         }
-        state.orders[index].status = OrderStatus::CancelPending;
-        state.orders[index].cancel_effective_ts = Some(now + cfg.cancel_delay_secs);
+        state.orders[index].request_cancel(now, now + cfg.cancel_delay_secs);
         state.orders[index].cancellation_reason = Some(reason.into());
         state.cancel_meta.insert(
             order.id.clone(),

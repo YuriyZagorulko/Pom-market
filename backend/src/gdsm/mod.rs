@@ -16,6 +16,8 @@ mod event_runtime;
 #[cfg(test)]
 mod quiet_book;
 #[cfg(test)]
+mod cancel_lifecycle_scenarios;
+#[cfg(test)]
 mod stale_isolation;
 pub use event_runtime::{
     admission_snapshot, run_event_execution, EventExecutionSettings, DEFAULT_TECHNICAL_MAX_MARKETS,
