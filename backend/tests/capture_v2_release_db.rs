@@ -266,44 +266,58 @@ fn release_versions() -> Vec<i64> {
     v
 }
 
-fn pg_tool_password() -> String {
-    std::env::var("DISPOSABLE_PG_PASSWORD")
-        .unwrap_or_else(|_| "pommarket_dev_password".into())
-}
+/// The container `scripts/test-trading-safety-db.sh` starts on port 5542.
+const DISPOSABLE_PG_CONTAINER: &str = "pom-rc-pg";
 
+/// `pg_dump` and `pg_restore` run inside the disposable container, so the client always has
+/// the server's major version. A newer host client writes settings an older server refuses
+/// (`pg_dump` 17 emits `SET transaction_timeout`, which PostgreSQL 16 rejects on restore).
 fn pg_dump_database(database: &str, backup: &Path) {
-    let port = std::env::var("DISPOSABLE_PG_PORT").unwrap_or_else(|_| "5542".into());
-    let status = Command::new("pg_dump")
+    let file = std::fs::File::create(backup).expect("create disposable backup file");
+    let status = Command::new("docker")
+        .args(["exec", DISPOSABLE_PG_CONTAINER, "pg_dump"])
         .args([
-            "--host=127.0.0.1",
             "--username=pommarket",
             "--format=custom",
             "--no-owner",
             "--no-acl",
         ])
-        .arg(format!("--port={port}"))
-        .arg(format!("--file={}", backup.display()))
         .arg(database)
-        .env("PGPASSWORD", pg_tool_password())
+        .stdout(file)
         .status()
         .expect("start disposable pg_dump");
     assert!(status.success(), "disposable pg_dump failed");
 }
 
-fn pg_restore_database(database: &str, backup: &Path) {
-    let port = std::env::var("DISPOSABLE_PG_PORT").unwrap_or_else(|_| "5542".into());
-    let status = Command::new("pg_restore")
+fn pg_restore_list(backup: &Path) -> String {
+    let file = std::fs::File::open(backup).expect("open disposable backup file");
+    let output = Command::new("docker")
         .args([
-            "--host=127.0.0.1",
+            "exec",
+            "-i",
+            DISPOSABLE_PG_CONTAINER,
+            "pg_restore",
+            "--list",
+        ])
+        .stdin(file)
+        .output()
+        .expect("list disposable backup archive");
+    assert!(output.status.success(), "backup archive is unreadable");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn pg_restore_database(database: &str, backup: &Path) {
+    let file = std::fs::File::open(backup).expect("open disposable backup file");
+    let status = Command::new("docker")
+        .args(["exec", "-i", DISPOSABLE_PG_CONTAINER, "pg_restore"])
+        .args([
             "--username=pommarket",
             "--no-owner",
             "--no-acl",
             "--exit-on-error",
         ])
-        .arg(format!("--port={port}"))
         .arg(format!("--dbname={database}"))
-        .arg(backup)
-        .env("PGPASSWORD", pg_tool_password())
+        .stdin(file)
         .status()
         .expect("start disposable pg_restore");
     assert!(status.success(), "disposable pg_restore failed");
@@ -420,7 +434,10 @@ async fn the_release_migration_never_creates_the_capture_v2_catalog() {
     .fetch_one(&upgrade_after_refusal)
     .await
     .unwrap();
-    assert_eq!(unchanged, 42, "previous-image refusal changed database state");
+    assert_eq!(
+        unchanged, 42,
+        "previous-image refusal changed database state"
+    );
     upgrade_after_refusal.close().await;
 
     let backup_source = "pommarket_rc_backup_source";
@@ -450,13 +467,7 @@ async fn the_release_migration_never_creates_the_capture_v2_catalog() {
     std::fs::create_dir(&backup_dir).unwrap();
     let backup = backup_dir.join("pommarket_rc_backup.dump");
     pg_dump_database(backup_source, &backup);
-    let backup_list = Command::new("pg_restore")
-        .arg("--list")
-        .arg(&backup)
-        .output()
-        .expect("list disposable backup archive");
-    assert!(backup_list.status.success(), "backup archive is unreadable");
-    assert!(String::from_utf8_lossy(&backup_list.stdout).contains("clob_capture_segments"));
+    assert!(pg_restore_list(&backup).contains("clob_capture_segments"));
 
     recreate(restored_name).await;
     pg_restore_database(restored_name, &backup);
