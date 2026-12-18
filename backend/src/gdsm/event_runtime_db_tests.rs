@@ -43,7 +43,7 @@ fn print(id: &str, leg: Leg, ts: i64, size: u64) -> Print {
 
 async fn load(pool: &PgPool, strategy: Uuid) -> Persisted {
     sqlx::query_scalar::<_, sqlx::types::Json<Persisted>>(
-        "SELECT gdsm_read_engine(id, engine_state) FROM gdsm_strategies WHERE id = $1",
+        "SELECT gdsm_read_engine(id, gdsm_state_doc(id, engine_state)) FROM gdsm_strategies WHERE id = $1",
     )
     .bind(strategy)
     .fetch_one(pool)
@@ -67,12 +67,25 @@ async fn apply(pool: &PgPool, id: Uuid, snaps: &[MarketSnap], overload: bool) ->
         // Every observation is a safety one: an unusable book cancels at once.
         &snaps.iter().map(|snap| snap.condition_id.clone()).collect(),
         overload,
+        // No state is kept between calls: every call is one transaction.
+        &mut store::StepCache::default(),
     )
     .await
     .unwrap()
 }
 
 use store::AppliedEvents;
+
+/// A test edits the whole state document in place. A strategy the event writer saved is
+/// stored per market, so it is folded back into one document first; the next event save
+/// splits it again.
+async fn fold(pool: &PgPool, id: Uuid) {
+    sqlx::query("SELECT gdsm_fold_state_parts($1)")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
 
 #[tokio::test]
 #[ignore = "requires a disposable, passwordless PostgreSQL on 127.0.0.1:5558"]
@@ -232,6 +245,7 @@ async fn scoped_restart_orphan_late_fill_merge_and_sibling_cancel() {
         target_shares: Some(pending.remaining()),
         replaces_order_id: Some(pending.id.clone()),
     };
+    fold(&pool, id).await;
     sqlx::query(
         "UPDATE gdsm_strategies
          SET engine_state = jsonb_set(
@@ -283,6 +297,7 @@ async fn scoped_restart_orphan_late_fill_merge_and_sibling_cancel() {
 
     // Make the event hold old enough to resume second-leg quoting while the
     // original cancel grace still protects the remaining first-leg reservation.
+    fold(&pool, id).await;
     sqlx::query(
         "UPDATE gdsm_strategies SET engine_state = engine_state #- '{engine,event_group_holds,event}'
          WHERE id = $1",
@@ -378,6 +393,7 @@ async fn scoped_restart_orphan_late_fill_merge_and_sibling_cancel() {
     store::add_market(&pool, owner, id, listed(&missing_route_candidate))
         .await
         .unwrap();
+    fold(&pool, id).await;
     sqlx::query(
         "UPDATE gdsm_strategies SET engine_state = jsonb_set(
             engine_state #- '{engine,obligation_routes,sibling}', '{universe}',
@@ -427,6 +443,7 @@ async fn scoped_restart_orphan_late_fill_merge_and_sibling_cancel() {
     .execute(&mut *tx)
     .await
     .unwrap();
+    fold(&pool, id).await;
     sqlx::query(
         "UPDATE gdsm_strategies
          SET engine_state = jsonb_set(
@@ -669,6 +686,7 @@ async fn observe(pool: &PgPool, id: Uuid, snaps: &[MarketSnap], safety: &[&str])
         &BTreeSet::new(),
         &safety.iter().map(|id| (*id).to_string()).collect(),
         false,
+        &mut store::StepCache::default(),
     )
     .await
     .unwrap()
@@ -676,7 +694,7 @@ async fn observe(pool: &PgPool, id: Uuid, snaps: &[MarketSnap], safety: &[&str])
 
 async fn hot_engine(pool: &PgPool, strategy: Uuid) -> serde_json::Value {
     sqlx::query_scalar::<_, serde_json::Value>(
-        "SELECT engine_state->'engine' FROM gdsm_strategies WHERE id = $1",
+        "SELECT gdsm_state_doc(id, engine_state)->'engine' FROM gdsm_strategies WHERE id = $1",
     )
     .bind(strategy)
     .fetch_one(pool)
@@ -908,6 +926,7 @@ async fn book_recovery_keeps_orders_and_diagnostic_history_leaves_the_hot_row() 
         history_rows(&pool, id, "residual_log").await,
         history_rows(&pool, id, "cancel_meta").await,
     );
+    fold(&pool, id).await;
     sqlx::query(
         "UPDATE gdsm_strategies SET engine_state = jsonb_set(jsonb_set(jsonb_set(engine_state,
             '{engine,hold_first,log}',
@@ -932,7 +951,7 @@ async fn book_recovery_keeps_orders_and_diagnostic_history_leaves_the_hot_row() 
         let pool = pool.clone();
         async move {
             sqlx::query_scalar::<_, i32>(
-                "SELECT octet_length(engine_state::text) FROM gdsm_strategies WHERE id = $1",
+                "SELECT octet_length(gdsm_state_doc(id, engine_state)::text) FROM gdsm_strategies WHERE id = $1",
             )
             .bind(id)
             .fetch_one(&pool)

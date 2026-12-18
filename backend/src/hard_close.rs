@@ -736,7 +736,7 @@ pub(crate) async fn finalize_operation(pool: &PgPool, op_id: Uuid) -> anyhow::Re
     // the operation is complete only when the engines hold no shares at all.
     let gdsm_open_left: i64 = if strategy_id.is_none() {
         let states: Vec<serde_json::Value> = sqlx::query_scalar(
-            "SELECT engine_state FROM gdsm_strategies WHERE trading_account_id = $1",
+            "SELECT gdsm_state_doc(id, engine_state) FROM gdsm_strategies WHERE trading_account_id = $1",
         )
         .bind(account_id)
         .fetch_all(&mut *tx)

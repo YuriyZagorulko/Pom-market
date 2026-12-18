@@ -684,12 +684,13 @@ async fn tick_strategy_scope(
     let mut tx = crate::db::begin_as(pool, None, "worker")
         .await
         .map_err(|e| e.to_string())?;
-    let raw: Option<Value> =
-        sqlx::query_scalar("SELECT engine_state FROM gdsm_strategies WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+    let raw: Option<Value> = sqlx::query_scalar(
+        "SELECT gdsm_state_doc(id, engine_state) FROM gdsm_strategies WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
     let Some(raw) = raw else { return Ok(()) };
     let mut persisted: Persisted = serde_json::from_value(raw).map_err(|e| e.to_string())?;

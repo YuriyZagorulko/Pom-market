@@ -20,6 +20,9 @@ use super::engine::{
     screen_meta, step_controlled, AccountControl, EngineState, GdsmConfig, MarketSnap, QuoteMode,
     SelectionMode, SimMode, StepInput, StepReport,
 };
+use super::state_parts;
+pub(super) use super::step_cache::StepCache;
+use super::step_cache::{self, CachedStrategy, DeferredNote, METRICS};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ListedMarket {
@@ -35,6 +38,7 @@ pub struct ListedMarket {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Persisted {
     pub engine: EngineState,
     pub universe: Vec<ListedMarket>,
@@ -217,7 +221,7 @@ pub async fn list_admin(pool: &PgPool) -> Result<Vec<StrategyRow>, String> {
     let rows = sqlx::query_as(
         "SELECT id, user_id, trading_account_id, name, profile, status, quote_mode, sim_mode, config,
                 bankroll_usd, available_cash_usd, reserved_cash_usd, invested_capital_usd,
-                realized_pnl_usd, peak_equity_usd, max_drawdown_usd, gdsm_read_engine(id, engine_state) AS engine_state
+                realized_pnl_usd, peak_equity_usd, max_drawdown_usd, gdsm_read_engine(id, gdsm_state_doc(id, engine_state)) AS engine_state
          FROM gdsm_strategies WHERE deleted_at IS NULL ORDER BY created_at DESC",
     )
     .fetch_all(&mut *tx)
@@ -234,7 +238,7 @@ pub async fn list_strategies(pool: &PgPool, user_id: Uuid) -> Result<Vec<Strateg
     let rows = sqlx::query_as(
         "SELECT id, user_id, trading_account_id, name, profile, status, quote_mode, sim_mode, config,
                 bankroll_usd, available_cash_usd, reserved_cash_usd, invested_capital_usd,
-                realized_pnl_usd, peak_equity_usd, max_drawdown_usd, gdsm_read_engine(id, engine_state) AS engine_state
+                realized_pnl_usd, peak_equity_usd, max_drawdown_usd, gdsm_read_engine(id, gdsm_state_doc(id, engine_state)) AS engine_state
          FROM gdsm_strategies WHERE user_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC",
     )
     .bind(user_id)
@@ -254,7 +258,7 @@ pub async fn load_selection_context(
         .await
         .map_err(|e| e.to_string())?;
     let row: Option<(Value, Value)> = sqlx::query_as(
-        "SELECT config, gdsm_read_engine(id, engine_state) AS engine_state FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
+        "SELECT config, gdsm_read_engine(id, gdsm_state_doc(id, engine_state)) AS engine_state FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
     )
     .bind(id)
     .bind(user_id)
@@ -282,7 +286,8 @@ pub(crate) async fn get_live_strategy(
     let mut strategy: Option<StrategyRow> = sqlx::query_as(
         "SELECT id, user_id, trading_account_id, name, profile, status, quote_mode, sim_mode, config,
                 bankroll_usd, available_cash_usd, reserved_cash_usd, invested_capital_usd,
-                realized_pnl_usd, peak_equity_usd, max_drawdown_usd, engine_state
+                realized_pnl_usd, peak_equity_usd, max_drawdown_usd,
+                gdsm_state_doc(id, engine_state) AS engine_state
          FROM gdsm_strategies WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL",
     ).bind(id).bind(user_id).fetch_optional(&mut *tx).await.map_err(|err| err.to_string())?;
     let Some(mut strategy) = strategy.take() else {
@@ -328,7 +333,7 @@ pub async fn get_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<Valu
     let row: Option<StrategyRow> = sqlx::query_as(
         "SELECT id, user_id, trading_account_id, name, profile, status, quote_mode, sim_mode, config,
                 bankroll_usd, available_cash_usd, reserved_cash_usd, invested_capital_usd,
-                realized_pnl_usd, peak_equity_usd, max_drawdown_usd, gdsm_read_engine(id, engine_state) AS engine_state
+                realized_pnl_usd, peak_equity_usd, max_drawdown_usd, gdsm_read_engine(id, gdsm_state_doc(id, engine_state)) AS engine_state
          FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
     )
     .bind(id)
@@ -402,10 +407,11 @@ pub async fn load_engine_view(
         .await
         .map_err(|e| e.to_string())?;
     let raw: Option<sqlx::types::Json<Persisted>> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('universe', engine_state->'universe', 'engine',
-                   ((gdsm_read_engine(id, engine_state, true)->'engine') - 'fills' - 'merges' - 'equity' - 'residual_log')
+        "SELECT jsonb_build_object('universe', doc.state->'universe', 'engine',
+                   ((gdsm_read_engine(id, doc.state, true)->'engine') - 'fills' - 'merges' - 'equity' - 'residual_log')
                    || jsonb_build_object('fill_keys', '[]'::jsonb, 'merge_keys', '[]'::jsonb, 'settle_keys', '[]'::jsonb))
                  FROM gdsm_strategies
+                 CROSS JOIN LATERAL (SELECT gdsm_state_doc(id, engine_state) AS state OFFSET 0) doc
           WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
     )
     .bind(id)
@@ -444,8 +450,8 @@ pub async fn load_engine_order_page(
         .map_err(|e| e.to_string())?;
     let raw: Option<(sqlx::types::Json<Persisted>, i64)> = sqlx::query_as(
         "SELECT jsonb_build_object(
-            'universe', engine_state->'universe',
-            'engine', ((engine_state->'engine') - 'fills' - 'merges' - 'equity' - 'residual_log')
+            'universe', doc.state->'universe',
+            'engine', ((doc.state->'engine') - 'fills' - 'merges' - 'equity' - 'residual_log')
                 || jsonb_build_object(
                     'orders', page->'orders', 'fill_keys', '[]'::jsonb,
                     'merge_keys', '[]'::jsonb, 'settle_keys', '[]'::jsonb,
@@ -455,11 +461,12 @@ pub async fn load_engine_order_page(
                         WHERE h.strategy_id = gdsm_strategies.id AND h.kind = 'cancel_meta'
                           AND h.key IN (
                               SELECT o->>'id' FROM jsonb_array_elements(page->'orders') o)),
-                        '{}'::jsonb) || COALESCE(engine_state->'engine'->'cancel_meta', '{}'::jsonb)),
-            'history_version', engine_state->'history_version')::jsonb,
+                        '{}'::jsonb) || COALESCE(doc.state->'engine'->'cancel_meta', '{}'::jsonb)),
+            'history_version', doc.state->'history_version')::jsonb,
             (page->>'total')::bigint
          FROM gdsm_strategies
-         CROSS JOIN LATERAL gdsm_read_order_page(id, engine_state, $3, $4) page
+         CROSS JOIN LATERAL (SELECT gdsm_state_doc(id, engine_state) AS state OFFSET 0) doc
+         CROSS JOIN LATERAL gdsm_read_order_page(id, doc.state, $3, $4) page
          WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
     )
     .bind(id)
@@ -487,7 +494,7 @@ pub async fn get_archived_strategy(
     let row: Option<StrategyRow> = sqlx::query_as(
         "SELECT id, user_id, trading_account_id, name, profile, status, quote_mode, sim_mode, config,
                 bankroll_usd, available_cash_usd, reserved_cash_usd, invested_capital_usd,
-                realized_pnl_usd, peak_equity_usd, max_drawdown_usd, gdsm_read_engine(id, engine_state) AS engine_state
+                realized_pnl_usd, peak_equity_usd, max_drawdown_usd, gdsm_read_engine(id, gdsm_state_doc(id, engine_state)) AS engine_state
          FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NOT NULL",
     )
     .bind(id)
@@ -644,8 +651,9 @@ pub async fn set_status(
     let mut tx = begin_as(pool, Some(user_id), "user")
         .await
         .map_err(|e| e.to_string())?;
+    lock_strategy_row(&mut tx, id, user_id).await?;
     let row: Option<(String, Value, Value)> = sqlx::query_as(
-        "SELECT status, config, gdsm_read_engine(id, engine_state) AS engine_state FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL FOR UPDATE",
+        "SELECT status, config, gdsm_read_engine(id, gdsm_state_doc(id, engine_state)) AS engine_state FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL FOR UPDATE",
     )
     .bind(id)
     .bind(user_id)
@@ -796,7 +804,7 @@ pub async fn apply_snaps(
     snaps: &[MarketSnap],
     now: i64,
 ) -> Result<StepReport, String> {
-    apply_observations(pool, user_id, role, id, snaps, now, None, None)
+    apply_observations(pool, user_id, role, id, snaps, now, None, None, None)
         .await
         .map(|outcome| outcome.report)
 }
@@ -816,6 +824,7 @@ pub(super) async fn apply_market_events(
         Utc::now().timestamp(),
         Some(complete_tapes),
         None,
+        None,
     )
     .await
     .map(|outcome| outcome.report)
@@ -834,6 +843,13 @@ pub(super) struct AppliedEvents {
     pub(super) commit_ms: u64,
 }
 
+type LiveBooks<'a> = (
+    &'a super::event_books::SharedBooks,
+    &'a BTreeSet<String>,
+    &'a BTreeSet<String>,
+    bool,
+);
+
 pub(super) async fn apply_live_market_events(
     pool: &PgPool,
     id: Uuid,
@@ -843,6 +859,7 @@ pub(super) async fn apply_live_market_events(
     ws_sources: &BTreeSet<String>,
     safety: &BTreeSet<String>,
     technical_reduce_only: bool,
+    cache: &mut StepCache,
 ) -> Result<AppliedEvents, String> {
     apply_observations(
         pool,
@@ -850,120 +867,136 @@ pub(super) async fn apply_live_market_events(
         "worker",
         id,
         snaps,
-        Utc::now().timestamp(),
+        step_clock().timestamp(),
         Some(complete_tapes),
         Some((books, ws_sources, safety, technical_reduce_only)),
+        Some(cache),
     )
     .await
 }
 
-async fn apply_observations(
-    pool: &PgPool,
-    user_id: Option<Uuid>,
-    role: &str,
-    id: Uuid,
+/// The wall clock of a step. Tests of the persistence path pin it, so that two runs of
+/// one scenario decide at the same times and can be compared field by field.
+pub(super) fn step_clock() -> chrono::DateTime<Utc> {
+    #[cfg(test)]
+    if let Some(pinned) = test_clock::get() {
+        return pinned;
+    }
+    Utc::now()
+}
+
+#[cfg(test)]
+pub(super) mod test_clock {
+    use chrono::{DateTime, Utc};
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    static PINNED_MS: AtomicI64 = AtomicI64::new(i64::MIN);
+
+    pub(in crate::gdsm) fn set(at: Option<DateTime<Utc>>) {
+        PINNED_MS.store(
+            at.map_or(i64::MIN, |at| at.timestamp_millis()),
+            Ordering::SeqCst,
+        );
+    }
+
+    pub(super) fn get() -> Option<DateTime<Utc>> {
+        match PINNED_MS.load(Ordering::SeqCst) {
+            i64::MIN => None,
+            ms => DateTime::from_timestamp_millis(ms),
+        }
+    }
+}
+
+const NOT_RUNNING: &str = "strategy is not running";
+const FOREIGN_OBSERVATIONS: &str = "gdsm market observations no longer belong to this strategy";
+
+/// One engine step over a batch of observations, in memory.
+enum StepRun {
+    /// Every observation was held back for book recovery. Nothing was decided.
+    HeldBack {
+        deferred: BTreeSet<String>,
+        book_age_ms: Vec<u64>,
+        counters: BookCounters,
+    },
+    /// No observation belongs to the strategy any more.
+    Foreign,
+    Done {
+        report: StepReport,
+        deferred: BTreeSet<String>,
+        book_age_ms: Vec<u64>,
+        now: i64,
+        counters: BookCounters,
+    },
+}
+
+/// Book-clock diagnostics of one run. A step can run twice (in memory, then again under
+/// the row lock); only the run that decides is counted.
+#[derive(Default)]
+struct BookCounters {
+    clocks_reconciled: u32,
+    stale_snapshots_rejected: u32,
+}
+
+impl BookCounters {
+    fn record(&self) {
+        for _ in 0..self.clocks_reconciled {
+            super::event_runtime::note_book_clock_reconciled();
+        }
+        for _ in 0..self.stale_snapshots_rejected {
+            super::event_runtime::note_stale_snapshot_rejected();
+        }
+    }
+}
+
+/// Idempotency keys of the prints that could fill a live order in this batch.
+fn fill_key_candidates(engine: &EngineState, snaps: &[MarketSnap]) -> Vec<String> {
+    let orders: BTreeMap<_, Vec<_>> = engine.orders.iter().filter(|order| order.live()).fold(
+        BTreeMap::new(),
+        |mut groups, order| {
+            groups
+                .entry((order.condition_id.as_str(), order.leg))
+                .or_default()
+                .push(order);
+            groups
+        },
+    );
+    let mut keys = Vec::new();
+    for snap in snaps {
+        for print in &snap.trades {
+            if let Some(active) = orders.get(&(snap.condition_id.as_str(), print.leg)) {
+                keys.extend(
+                    active
+                        .iter()
+                        .map(|order| super::engine::fill_match_key(print, order)),
+                );
+            }
+        }
+    }
+    keys
+}
+
+/// Prepare the observations and run the engine on `persisted`. Pure with respect to
+/// PostgreSQL: the same code decides in memory and under the row lock.
+#[allow(clippy::too_many_arguments)]
+fn run_step(
+    persisted: &mut Persisted,
+    cfg: &GdsmConfig,
+    quote_mode: QuoteMode,
+    sim_mode: SimMode,
+    control: AccountControl,
     snaps: &[MarketSnap],
     now: i64,
     complete_tapes: Option<&BTreeMap<String, i64>>,
-    live_books: Option<(
-        &super::event_books::SharedBooks,
-        &BTreeSet<String>,
-        &BTreeSet<String>,
-        bool,
-    )>,
-) -> Result<AppliedEvents, String> {
-    let transaction_started = Instant::now();
-    let mut tx = begin_as(pool, user_id, role)
-        .await
-        .map_err(|e| e.to_string())?;
-    crate::worker_lease::ensure_held(&mut tx).await?;
-    // Account lock first (share), then the strategy row: the same order as every API path.
-    let account = super::control::lock_account_for_strategy(&mut tx, id).await?;
-    let owner = lock_owner(&mut tx, id).await?;
-    if user_id.is_some_and(|u| u != owner) {
-        return Err("strategy not found".into());
+    live_books: Option<LiveBooks<'_>>,
+    already_archived: &BTreeSet<String>,
+) -> StepRun {
+    if !already_archived.is_empty() {
+        persisted.engine.fill_keys.clone_from(already_archived);
     }
-    let (status, quote_mode, sim_mode, cfg, mut persisted) =
-        lock_parts_for_step(&mut tx, id, complete_tapes.is_some()).await?;
-    if status != "running" {
-        return Err("strategy is not running".into());
-    }
-    super::replacement::log_applied_settings(id, &cfg);
-    let mut control = super::control::effective_control(
-        &account.state,
-        account.global_kill,
-        account.reconciliation_failed(),
-        &cfg,
-    );
-    let failures = super::control::pretrade_failures(&persisted.engine, control, now);
-    if !failures.is_empty() {
-        tracing::error!(
-            strategy = %id,
-            account = %account.account_id,
-            failures = ?failures,
-            "gdsm pre-trade reconciliation failed: new buys blocked for the account"
-        );
-        super::control::mark_reconciliation_failed(&mut tx, &account, id, &failures).await?;
-        if control == AccountControl::Run
-            || matches!(
-                control,
-                AccountControl::ReduceOnly {
-                    complete_second_leg: true
-                }
-            )
-        {
-            control = AccountControl::ReduceOnly {
-                complete_second_leg: false,
-            };
-        }
-    }
-    // Owner-wide exposure: serialise this owner's strategy steps, then read the others'
-    // committed state. Never persisted; the engine compares it with its own on placement.
-    persisted.engine.shared_exposure = load_shared_exposure(&mut tx, owner, id).await?;
-    let mut already_archived = std::collections::BTreeSet::new();
-    if complete_tapes.is_some() {
-        let orders: std::collections::BTreeMap<_, Vec<_>> = persisted
-            .engine
-            .orders
-            .iter()
-            .filter(|order| order.live())
-            .fold(std::collections::BTreeMap::new(), |mut groups, order| {
-                groups
-                    .entry((order.condition_id.as_str(), order.leg))
-                    .or_default()
-                    .push(order);
-                groups
-            });
-        let mut keys = Vec::new();
-        for snap in snaps {
-            for print in &snap.trades {
-                if let Some(active) = orders.get(&(snap.condition_id.as_str(), print.leg)) {
-                    keys.extend(
-                        active
-                            .iter()
-                            .map(|order| super::engine::fill_match_key(print, order)),
-                    );
-                }
-            }
-        }
-        if !keys.is_empty() {
-            already_archived = sqlx::query_scalar(
-                "SELECT key FROM gdsm_engine_history
-                 WHERE strategy_id = $1 AND kind = 'fill_keys' AND key = ANY($2)",
-            )
-            .bind(id)
-            .bind(&keys)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|err| err.to_string())?
-            .into_iter()
-            .collect();
-            persisted.engine.fill_keys.clone_from(&already_archived);
-        }
-    }
-    let orphan_obligation = complete_tapes.is_some() && has_orphan_obligation(&persisted);
+    let orphan_obligation = complete_tapes.is_some() && has_orphan_obligation(persisted);
     let mut deferred = BTreeSet::new();
     let mut book_age_ms = Vec::new();
+    let mut counters = BookCounters::default();
     let mut held_back = 0usize;
     let live_snaps;
     let (snaps, now) = if complete_tapes.is_some() {
@@ -1028,7 +1061,7 @@ async fn apply_observations(
                     .zip(snap.yes.microprice())
                     .map_or(Decimal::ZERO, |(old, mid)| (mid - *old).abs());
                 snap.volatility = snap.jump;
-                let decision_at = Utc::now();
+                let decision_at = step_clock();
                 let previous = persisted
                     .engine
                     .last_book_ts
@@ -1049,20 +1082,20 @@ async fn apply_observations(
                     if from_websocket || confirmed_later {
                         snap.book_ts = previous;
                         regressed = false;
-                        super::event_runtime::note_book_clock_reconciled();
+                        counters.clocks_reconciled += 1;
                     }
                 }
-                let unusable = regressed
-                    || super::engine::book_unusable(&snap, &cfg, decision_at.timestamp());
-                let acts_on_unusable = live_books
-                    .is_none_or(|(_, _, safety, _)| safety.contains(&snap.condition_id));
+                let unusable =
+                    regressed || super::engine::book_unusable(&snap, cfg, decision_at.timestamp());
+                let acts_on_unusable =
+                    live_books.is_none_or(|(_, _, safety, _)| safety.contains(&snap.condition_id));
                 if unusable && !acts_on_unusable {
                     // Not a safety observation: the book stopped being confirmed between
-                    // its read and this transaction, or REST answered with an older book.
+                    // its read and this step, or REST answered with an older book.
                     // Nothing is decided on it. The runtime keeps the market in its bounded
                     // recovery window and sends a safety observation if that runs out.
                     if regressed {
-                        super::event_runtime::note_stale_snapshot_rejected();
+                        counters.stale_snapshots_rejected += 1;
                     }
                     deferred.insert(snap.condition_id.clone());
                     held_back += 1;
@@ -1072,7 +1105,7 @@ async fn apply_observations(
                     if !snap.trades.is_empty() {
                         deferred.insert(snap.condition_id.clone());
                     }
-                } else if super::engine::book_active(&snap, &cfg, decision_at.timestamp()) {
+                } else if super::engine::book_active(&snap, cfg, decision_at.timestamp()) {
                     book_age_ms.push(
                         decision_at
                             .timestamp_millis()
@@ -1084,21 +1117,16 @@ async fn apply_observations(
             })
             .collect::<Vec<_>>();
         if live_snaps.is_empty() && held_back > 0 {
-            // Every observation was held back for recovery. Nothing changed: the
-            // transaction is dropped and the observations return to the runtime.
-            return Ok(AppliedEvents {
-                report: super::engine::empty_report(persisted.engine.regime),
+            return StepRun::HeldBack {
                 deferred,
                 book_age_ms,
-                db_work_ms: transaction_started.elapsed().as_millis().min(u64::MAX as u128)
-                    as u64,
-                commit_ms: 0,
-            });
+                counters,
+            };
         }
         if live_snaps.is_empty() {
-            return Err("gdsm market observations no longer belong to this strategy".into());
+            return StepRun::Foreign;
         }
-        (live_snaps.as_slice(), Utc::now().timestamp())
+        (live_snaps.as_slice(), step_clock().timestamp())
     } else {
         (snaps, now)
     };
@@ -1107,7 +1135,7 @@ async fn apply_observations(
         now,
         mode: quote_mode,
         sim: sim_mode,
-        config: &cfg,
+        config: cfg,
         snaps,
     };
     let report = match complete_tapes {
@@ -1127,99 +1155,860 @@ async fn apply_observations(
             .fill_keys
             .retain(|key| !already_archived.contains(key));
     }
-    if complete_tapes.is_some() && !report.new_merges.is_empty() {
-        // A persisted merge watermark normally makes replay impossible. An
-        // inconsistent import must also fail closed before spending collateral.
-        let merge_ids = report
-            .new_merges
-            .iter()
-            .map(|record| record.id.as_str())
-            .collect::<Vec<_>>();
-        let duplicate: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM gdsm_engine_history
-                  WHERE strategy_id = $1 AND kind = 'merge_keys' AND key = ANY($2))",
-        )
-        .bind(id)
-        .bind(&merge_ids)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|err| err.to_string())?;
-        if duplicate {
-            return Err("gdsm merge conflicts with durable history".into());
-        }
+    StepRun::Done {
+        report,
+        deferred,
+        book_age_ms,
+        now,
+        counters,
     }
-    let journal = report
-        .new_fills
-        .iter()
-        .map(|fill| ("fill", format!("{id}:{}", fill.id), json!(fill)))
-        .chain(
-            report
-                .new_merges
-                .iter()
-                .map(|merge| ("merge", format!("{id}:{}", merge.id), json!(merge))),
-        )
-        .collect::<Vec<_>>();
-    for batch in journal.chunks(500).filter(|_| complete_tapes.is_none()) {
-        let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-            "INSERT INTO gdsm_journal (user_id, strategy_id, kind, idempotency_key, payload) ",
-        );
-        query.push_values(batch, |mut row, (kind, key, payload)| {
-            row.push_bind(owner)
-                .push_bind(id)
-                .push_bind(*kind)
-                .push_bind(key)
-                .push_bind(payload);
-        });
-        query.push(" ON CONFLICT (idempotency_key) DO NOTHING");
-        query
-            .build()
-            .execute(&mut *tx)
-            .await
-            .map_err(|err| err.to_string())?;
-    }
-    if !report.notes.is_empty() || !report.placed.is_empty() || !report.cancelled.is_empty() {
-        let key = format!("step:{id}:{now}:{}", persisted.engine.seq);
-        insert_journal(
-            &mut tx,
-            owner,
-            id,
-            "step",
-            &key,
+}
+
+fn step_journal_payload(report: &StepReport) -> Option<Value> {
+    (!report.notes.is_empty() || !report.placed.is_empty() || !report.cancelled.is_empty()).then(
+        || {
             json!({
                 "regime": report.regime,
                 "placed": report.placed,
                 "cancelled": report.cancelled,
                 "notes": report.notes,
-            }),
-        )
-        .await?;
+            })
+        },
+    )
+}
+
+fn trading_decision(report: &StepReport) -> bool {
+    !report.placed.is_empty()
+        || !report.cancelled.is_empty()
+        || !report.new_fills.is_empty()
+        || !report.new_merges.is_empty()
+        || !report.order_events.is_empty()
+}
+
+fn elapsed_ms(since: Instant) -> u64 {
+    since.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+/// What a step reads besides its own row, read without locks.
+struct StepProbe {
+    rev: i64,
+    running: bool,
+    lease_held: bool,
+    account: super::control::AccountContext,
+    siblings: String,
+    shared_exposure: Option<super::exposure::SharedExposure>,
+}
+
+/// Read-only: the strategy's revision, its account control and the lease. No row lock,
+/// no WAL. `known_siblings` saves reading the other strategies again while none changed.
+async fn probe_step(
+    pool: &PgPool,
+    id: Uuid,
+    owner: Uuid,
+    known_siblings: Option<&str>,
+) -> Result<Option<StepProbe>, String> {
+    let mut tx = begin_as(pool, None, "worker")
+        .await
+        .map_err(|e| e.to_string())?;
+    let identity = crate::worker_lease::identity();
+    let row: Option<(
+        i64,
+        String,
+        bool,
+        Uuid,
+        Uuid,
+        String,
+        String,
+        Option<String>,
+        bool,
+        String,
+        bool,
+    )> = sqlx::query_as(
+        "SELECT g.state_rev, g.status, g.deleted_at IS NOT NULL,
+                a.id, a.user_id, a.account_type, a.trading_control_state, r.reconciliation_status,
+                COALESCE((SELECT (value->>'enabled')::boolean FROM system_settings
+                          WHERE key = 'global_kill_switch'), false),
+                COALESCE((SELECT string_agg(s.id::text || ':' || s.state_rev, ',' ORDER BY s.id)
+                          FROM gdsm_strategies s
+                          WHERE s.user_id = g.user_id AND s.id <> g.id
+                            AND s.status = 'running' AND s.deleted_at IS NULL), ''),
+                $2::text IS NULL OR EXISTS (
+                    SELECT 1 FROM worker_leases
+                    WHERE lease_name = $2 AND instance_id = $3
+                      AND released_at IS NULL AND expires_at > clock_timestamp())
+         FROM gdsm_strategies g
+         JOIN trading_accounts a ON a.id = g.trading_account_id
+         LEFT JOIN account_trading_runtime r ON r.trading_account_id = a.id
+         WHERE g.id = $1",
+    )
+    .bind(id)
+    .bind(identity.map(|_| crate::worker_lease::TRADING_LEASE))
+    .bind(identity.map(|who| who.instance_id.clone()))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((
+        rev,
+        status,
+        deleted,
+        account_id,
+        user_id,
+        account_type,
+        state,
+        reconciliation_status,
+        global_kill,
+        siblings,
+        lease_held,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let shared_exposure = if siblings.is_empty() {
+        Some(super::exposure::SharedExposure::default())
+    } else if known_siblings == Some(siblings.as_str()) {
+        None
+    } else {
+        Some(read_shared_exposure(&mut tx, owner, id).await?)
+    };
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(Some(StepProbe {
+        rev,
+        running: status == "running" && !deleted,
+        lease_held,
+        account: super::control::AccountContext {
+            account_id,
+            user_id,
+            account_type,
+            state,
+            global_kill,
+            reconciliation_status,
+        },
+        siblings,
+        shared_exposure,
+    }))
+}
+
+enum InMemory {
+    /// Nothing durable changed: no transaction. The flag tells whether a step ran (it
+    /// did not when every observation was held back).
+    Done(
+        Box<CachedStrategy>,
+        AppliedEvents,
+        Option<DeferredNote>,
+        bool,
+    ),
+    /// The step needs its transaction. The state is as it was before the step.
+    Persist(Box<CachedStrategy>, &'static str),
+    /// The row moved on, or the strategy stopped: read it again under the lock.
+    Stale,
+}
+
+async fn step_in_memory(
+    pool: &PgPool,
+    id: Uuid,
+    mut cached: Box<CachedStrategy>,
+    snaps: &[MarketSnap],
+    complete_tapes: &BTreeMap<String, i64>,
+    live_books: Option<LiveBooks<'_>>,
+    waiting_notes: usize,
+    started: Instant,
+) -> Result<InMemory, String> {
+    let known = cached.siblings.as_ref().map(|(revs, _)| revs.as_str());
+    let Some(probe) = probe_step(pool, id, cached.owner, known).await? else {
+        return Ok(InMemory::Stale);
+    };
+    if probe.rev != cached.rev || !probe.running || !probe.lease_held {
+        return Ok(InMemory::Stale);
     }
-    save_locked_state(
+    if let Some(exposure) = probe.shared_exposure {
+        cached.siblings = Some((probe.siblings, exposure));
+    }
+    let account = probe.account;
+    let control = super::control::effective_control(
+        &account.state,
+        account.global_kill,
+        account.reconciliation_failed(),
+        &cached.cfg,
+    );
+    let now = step_clock().timestamp();
+    if !super::control::pretrade_failures(&cached.persisted.engine, control, now).is_empty() {
+        return Ok(InMemory::Persist(cached, "pretrade_reconciliation"));
+    }
+    if cached.observed.0 != account.state || cached.observed.1 != control.label() {
+        return Ok(InMemory::Persist(cached, "account_control"));
+    }
+    if cached
+        .dirty_since
+        .is_some_and(|since| step_cache::waited(since) >= step_cache::flush_interval())
+        || waiting_notes >= step_cache::MAX_DEFERRED_NOTES / 2
+    {
+        return Ok(InMemory::Persist(cached, "flush"));
+    }
+    if !fill_key_candidates(&cached.persisted.engine, snaps).is_empty() {
+        // A print on the leg of a live order: its fill key is decided against the
+        // durable history, under the lock.
+        return Ok(InMemory::Persist(cached, "print_on_live_order"));
+    }
+    let mut next = cached.persisted.clone();
+    next.engine.shared_exposure = cached
+        .siblings
+        .as_ref()
+        .map(|(_, exposure)| exposure.clone())
+        .unwrap_or_default();
+    let run = run_step(
+        &mut next,
+        &cached.cfg,
+        cached.quote_mode,
+        cached.sim_mode,
+        control,
+        snaps,
+        now,
+        Some(complete_tapes),
+        live_books,
+        &BTreeSet::new(),
+    );
+    match run {
+        StepRun::Foreign => Err(FOREIGN_OBSERVATIONS.into()),
+        StepRun::HeldBack {
+            deferred,
+            book_age_ms,
+            counters,
+        } => {
+            counters.record();
+            let report = super::engine::empty_report(cached.persisted.engine.regime);
+            Ok(InMemory::Done(
+                cached,
+                AppliedEvents {
+                    report,
+                    deferred,
+                    book_age_ms,
+                    db_work_ms: elapsed_ms(started),
+                    commit_ms: 0,
+                },
+                None,
+                false,
+            ))
+        }
+        StepRun::Done {
+            report,
+            deferred,
+            book_age_ms,
+            now,
+            counters,
+        } => {
+            if trading_decision(&report) {
+                return Ok(InMemory::Persist(cached, "trading_decision"));
+            }
+            if let Some(field) = step_cache::durable_change(&cached.persisted.engine, &next.engine)
+            {
+                return Ok(InMemory::Persist(cached, field));
+            }
+            counters.record();
+            let note = step_journal_payload(&report).map(|payload| DeferredNote {
+                key: format!("step:{id}:{now}:{}", next.engine.seq),
+                payload,
+                created_at: step_clock(),
+            });
+            next.engine.shared_exposure = Default::default();
+            cached.persisted = next;
+            cached.dirty_since.get_or_insert_with(step_clock);
+            Ok(InMemory::Done(
+                cached,
+                AppliedEvents {
+                    report,
+                    deferred,
+                    book_age_ms,
+                    db_work_ms: elapsed_ms(started),
+                    commit_ms: 0,
+                },
+                note,
+                true,
+            ))
+        }
+    }
+}
+
+/// The hot state a later read would return, for the writer's cache. `None` when it must
+/// be read from PostgreSQL instead.
+fn cached_state(hot: Option<Value>) -> Option<Persisted> {
+    let persisted: Persisted = serde_json::from_value(hot?).ok()?;
+    // A hot read hydrates archived orders that still hold a reservation
+    // (`lock_parts_for_step`). Such a ledger is read from PostgreSQL every time.
+    (persisted.engine.capital.reserved <= persisted.engine.order_reserved_total())
+        .then_some(persisted)
+}
+
+struct Transacted {
+    outcome: AppliedEvents,
+    /// The state to keep in memory after this transaction, if any.
+    cached: Option<Box<CachedStrategy>>,
+    /// The transaction committed (it does not when every observation was held back).
+    committed: bool,
+}
+
+/// One step under the strategy's row lock, saved in one transaction. With `base`, the
+/// row is not read again when its revision is still the cached one. `flush_only` saves
+/// the cached state and the waiting notes without running a step.
+#[allow(clippy::too_many_arguments)]
+async fn step_in_transaction(
+    pool: &PgPool,
+    user_id: Option<Uuid>,
+    role: &str,
+    id: Uuid,
+    snaps: &[MarketSnap],
+    now: i64,
+    complete_tapes: Option<&BTreeMap<String, i64>>,
+    live_books: Option<LiveBooks<'_>>,
+    base: Option<Box<CachedStrategy>>,
+    notes: &[DeferredNote],
+    keep_in_memory: bool,
+    flush_only: bool,
+    transaction_started: Instant,
+    clocks: Option<&StepCache>,
+) -> Result<Transacted, String> {
+    let mut tx = begin_as(pool, user_id, role)
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::worker_lease::ensure_held(&mut tx).await?;
+    // Account lock first (share), then the strategy row: the same order as every API path.
+    let account = super::control::lock_account_for_strategy(&mut tx, id).await?;
+    let owner = lock_owner(&mut tx, id).await?;
+    if user_id.is_some_and(|u| u != owner) {
+        return Err("strategy not found".into());
+    }
+    let hot = complete_tapes.is_some();
+    let base = match base {
+        Some(cached) => {
+            // The row is locked (`lock_owner`): its revision cannot move any more.
+            let row: Option<(i64, String, bool)> = sqlx::query_as(
+                "SELECT state_rev, status, deleted_at IS NOT NULL FROM gdsm_strategies WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            match row {
+                Some((rev, status, false)) if rev == cached.rev && status == "running" => {
+                    Some(cached)
+                }
+                _ => {
+                    step_cache::add(&METRICS.reloads, 1);
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    if flush_only && base.is_none() {
+        // Nothing of ours to save: the row is newer than the state in memory.
+        write_deferred_notes(&mut tx, owner, id, notes).await?;
+        let db_work_ms = elapsed_ms(transaction_started);
+        let commit_started = Instant::now();
+        tx.commit().await.map_err(|e| e.to_string())?;
+        return Ok(Transacted {
+            outcome: AppliedEvents {
+                report: super::engine::empty_report(super::engine::Regime::Quiet),
+                deferred: BTreeSet::new(),
+                book_age_ms: Vec::new(),
+                db_work_ms,
+                commit_ms: elapsed_ms(commit_started),
+            },
+            cached: None,
+            committed: true,
+        });
+    }
+    // Revision, unsaved-since and recorded control of the state taken from memory.
+    let mut memory = None;
+    let (quote_mode, sim_mode, cfg, mut persisted, stored_parts) = match base {
+        Some(cached) => {
+            let cached = *cached;
+            memory = Some((
+                cached.rev,
+                cached.dirty_since,
+                cached.observed,
+                cached.siblings,
+            ));
+            (
+                cached.quote_mode,
+                cached.sim_mode,
+                cached.cfg,
+                cached.persisted,
+                cached.parts,
+            )
+        }
+        None => {
+            let (status, quote_mode, sim_mode, cfg, mut persisted) =
+                lock_parts_for_step(&mut tx, id, hot).await?;
+            if status != "running" {
+                return Err(NOT_RUNNING.into());
+            }
+            // The row may hold older book clocks than this writer has already seen.
+            if let Some(cache) = clocks {
+                cache.restore_clocks(id, &mut persisted.engine);
+            }
+            (quote_mode, sim_mode, cfg, persisted, None)
+        }
+    };
+    super::replacement::log_applied_settings(id, &cfg);
+    let mut control = super::control::effective_control(
+        &account.state,
+        account.global_kill,
+        account.reconciliation_failed(),
+        &cfg,
+    );
+    let mut outcome = AppliedEvents {
+        report: super::engine::empty_report(persisted.engine.regime),
+        deferred: BTreeSet::new(),
+        book_age_ms: Vec::new(),
+        db_work_ms: 0,
+        commit_ms: 0,
+    };
+    let mut step_now = now;
+    if !flush_only {
+        let failures = super::control::pretrade_failures(&persisted.engine, control, now);
+        if !failures.is_empty() {
+            tracing::error!(
+                strategy = %id,
+                account = %account.account_id,
+                failures = ?failures,
+                "gdsm pre-trade reconciliation failed: new buys blocked for the account"
+            );
+            super::control::mark_reconciliation_failed(&mut tx, &account, id, &failures).await?;
+            if control == AccountControl::Run
+                || matches!(
+                    control,
+                    AccountControl::ReduceOnly {
+                        complete_second_leg: true
+                    }
+                )
+            {
+                control = AccountControl::ReduceOnly {
+                    complete_second_leg: false,
+                };
+            }
+        }
+        // Owner-wide exposure: serialise this owner's strategy steps, then read the others'
+        // committed state. Never persisted; the engine compares it with its own on placement.
+        persisted.engine.shared_exposure = load_shared_exposure(&mut tx, owner, id).await?;
+        let mut already_archived = BTreeSet::new();
+        if hot {
+            let keys = fill_key_candidates(&persisted.engine, snaps);
+            if !keys.is_empty() {
+                already_archived = sqlx::query_scalar(
+                    "SELECT key FROM gdsm_engine_history
+                     WHERE strategy_id = $1 AND kind = 'fill_keys' AND key = ANY($2)",
+                )
+                .bind(id)
+                .bind(&keys)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|err| err.to_string())?
+                .into_iter()
+                .collect();
+            }
+        }
+        let before = memory.is_some().then(|| persisted.engine.clone());
+        let run = run_step(
+            &mut persisted,
+            &cfg,
+            quote_mode,
+            sim_mode,
+            control,
+            snaps,
+            now,
+            complete_tapes,
+            live_books,
+            &already_archived,
+        );
+        let (report, deferred, book_age_ms, decided_at) = match run {
+            StepRun::Foreign => return Err(FOREIGN_OBSERVATIONS.into()),
+            StepRun::HeldBack {
+                deferred,
+                book_age_ms,
+                counters,
+            } => {
+                // Every observation was held back for recovery. Nothing changed: the
+                // transaction is dropped and the observations return to the runtime.
+                counters.record();
+                let report = super::engine::empty_report(persisted.engine.regime);
+                // The state taken from memory is as it was: its revision was just
+                // confirmed under the lock, and this transaction writes nothing.
+                let cached = match (memory, before) {
+                    (Some((rev, dirty_since, observed, siblings)), Some(engine))
+                        if keep_in_memory =>
+                    {
+                        persisted.engine = engine;
+                        Some(Box::new(CachedStrategy {
+                            rev,
+                            owner,
+                            quote_mode,
+                            sim_mode,
+                            cfg,
+                            persisted,
+                            parts: stored_parts,
+                            dirty_since,
+                            observed,
+                            siblings,
+                        }))
+                    }
+                    _ => None,
+                };
+                return Ok(Transacted {
+                    outcome: AppliedEvents {
+                        report,
+                        deferred,
+                        book_age_ms,
+                        db_work_ms: elapsed_ms(transaction_started),
+                        commit_ms: 0,
+                    },
+                    cached,
+                    committed: false,
+                });
+            }
+            StepRun::Done {
+                report,
+                deferred,
+                book_age_ms,
+                now,
+                counters,
+            } => {
+                counters.record();
+                (report, deferred, book_age_ms, now)
+            }
+        };
+        step_now = decided_at;
+        step_cache::add(&METRICS.steps, 1);
+        if trading_decision(&report) {
+            step_cache::add(&METRICS.trading_decisions, 1);
+        }
+        if hot && !report.new_merges.is_empty() {
+            // A persisted merge watermark normally makes replay impossible. An
+            // inconsistent import must also fail closed before spending collateral.
+            let merge_ids = report
+                .new_merges
+                .iter()
+                .map(|record| record.id.as_str())
+                .collect::<Vec<_>>();
+            let duplicate: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM gdsm_engine_history
+                      WHERE strategy_id = $1 AND kind = 'merge_keys' AND key = ANY($2))",
+            )
+            .bind(id)
+            .bind(&merge_ids)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|err| err.to_string())?;
+            if duplicate {
+                return Err("gdsm merge conflicts with durable history".into());
+            }
+        }
+        let journal = report
+            .new_fills
+            .iter()
+            .map(|fill| ("fill", format!("{id}:{}", fill.id), json!(fill)))
+            .chain(
+                report
+                    .new_merges
+                    .iter()
+                    .map(|merge| ("merge", format!("{id}:{}", merge.id), json!(merge))),
+            )
+            .collect::<Vec<_>>();
+        for batch in journal.chunks(500).filter(|_| !hot) {
+            let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+                "INSERT INTO gdsm_journal (user_id, strategy_id, kind, idempotency_key, payload) ",
+            );
+            query.push_values(batch, |mut row, (kind, key, payload)| {
+                row.push_bind(owner)
+                    .push_bind(id)
+                    .push_bind(*kind)
+                    .push_bind(key)
+                    .push_bind(payload);
+            });
+            query.push(" ON CONFLICT (idempotency_key) DO NOTHING");
+            query
+                .build()
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| err.to_string())?;
+        }
+        // Notes of earlier steps first: the journal keeps the order the steps ran in.
+        write_deferred_notes(&mut tx, owner, id, notes).await?;
+        if let Some(payload) = step_journal_payload(&report) {
+            let key = format!("step:{id}:{decided_at}:{}", persisted.engine.seq);
+            insert_journal(&mut tx, owner, id, "step", &key, payload).await?;
+        }
+        outcome.report = report;
+        outcome.deferred = deferred;
+        outcome.book_age_ms = book_age_ms;
+    } else {
+        write_deferred_notes(&mut tx, owner, id, notes).await?;
+    }
+    let saved = save_state(
         &mut tx,
         owner,
         id,
         &persisted,
         "running",
-        complete_tapes.is_some(),
+        hot,
+        stored_parts.as_ref(),
+        keep_in_memory,
     )
     .await?;
-    super::residuals::sync_from_engine(&mut tx, owner, account.account_id, id, &persisted, now)
-        .await?;
+    super::residuals::sync_from_engine(
+        &mut tx,
+        owner,
+        account.account_id,
+        id,
+        &persisted,
+        step_now,
+    )
+    .await?;
     super::control::record_observation(&mut tx, &account, control).await?;
-    let db_work_ms = transaction_started
-        .elapsed()
-        .as_millis()
-        .min(u64::MAX as u128) as u64;
+    outcome.db_work_ms = elapsed_ms(transaction_started);
     let commit_started = Instant::now();
     tx.commit().await.map_err(|e| e.to_string())?;
-    let commit_ms = commit_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-    Ok(AppliedEvents {
-        report,
-        deferred,
-        book_age_ms,
-        db_work_ms,
-        commit_ms,
+    outcome.commit_ms = elapsed_ms(commit_started);
+    // Only now is the state in memory the committed state.
+    let cached = match saved {
+        Some(saved) if keep_in_memory => cached_state(saved.hot).map(|persisted| {
+            Box::new(CachedStrategy {
+                rev: saved.rev,
+                owner,
+                quote_mode,
+                sim_mode,
+                cfg,
+                persisted,
+                parts: saved.parts,
+                dirty_since: None,
+                observed: (account.state.clone(), control.label()),
+                siblings: None,
+            })
+        }),
+        _ => None,
+    };
+    Ok(Transacted {
+        outcome,
+        cached,
+        committed: true,
     })
+}
+
+/// Journal rows of steps that changed nothing durable, with the time each step ran.
+async fn write_deferred_notes(
+    tx: &mut crate::db::Tx<'_>,
+    owner: Uuid,
+    id: Uuid,
+    notes: &[DeferredNote],
+) -> Result<(), String> {
+    if notes.is_empty() {
+        return Ok(());
+    }
+    let rows = notes
+        .iter()
+        .map(
+            |note| json!({"key": note.key, "payload": note.payload, "created_at": note.created_at}),
+        )
+        .collect::<Vec<_>>();
+    sqlx::query(
+        "INSERT INTO gdsm_journal (user_id, strategy_id, kind, idempotency_key, payload, created_at)
+         SELECT $1, $2, 'step', note.key, note.payload, note.created_at
+         FROM jsonb_to_recordset($3) note(key text, payload jsonb, created_at timestamptz)
+         ON CONFLICT (idempotency_key) DO NOTHING",
+    )
+    .bind(owner)
+    .bind(id)
+    .bind(json!(rows))
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    step_cache::add(&METRICS.notes_written, notes.len());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_observations(
+    pool: &PgPool,
+    user_id: Option<Uuid>,
+    role: &str,
+    id: Uuid,
+    snaps: &[MarketSnap],
+    now: i64,
+    complete_tapes: Option<&BTreeMap<String, i64>>,
+    live_books: Option<LiveBooks<'_>>,
+    cache: Option<&mut StepCache>,
+) -> Result<AppliedEvents, String> {
+    let transaction_started = Instant::now();
+    step_cache::add(&METRICS.events, snaps.len());
+    let mut cache = cache.filter(|_| step_cache::cache_enabled() && complete_tapes.is_some());
+    let mut base = None;
+    let mut reason = "state_not_in_memory";
+    if let (Some(cache), Some(tapes)) = (cache.as_deref_mut(), complete_tapes) {
+        if let Some(cached) = cache.strategies.remove(&id) {
+            let waiting = cache.notes.get(&id).map_or(0, Vec::len);
+            // An error drops the state held in memory: the next step reads the row again.
+            match step_in_memory(
+                pool,
+                id,
+                Box::new(cached),
+                snaps,
+                tapes,
+                live_books,
+                waiting,
+                transaction_started,
+            )
+            .await?
+            {
+                InMemory::Done(cached, outcome, note, stepped) => {
+                    cache.note_clocks(id, &cached.persisted.engine);
+                    cache.strategies.insert(id, *cached);
+                    if stepped {
+                        step_cache::add(&METRICS.steps, 1);
+                        step_cache::add(&METRICS.noop_steps, 1);
+                        step_cache::add(&METRICS.transactions_skipped, 1);
+                    }
+                    if let Some(note) = note {
+                        step_cache::add(&METRICS.notes_deferred, 1);
+                        cache.push_note(id, note);
+                    }
+                    return Ok(outcome);
+                }
+                InMemory::Persist(cached, why) => {
+                    base = Some(cached);
+                    reason = why;
+                }
+                InMemory::Stale => {
+                    step_cache::add(&METRICS.reloads, 1);
+                    reason = "row_changed";
+                }
+            }
+        }
+    }
+    let notes = cache
+        .as_deref()
+        .and_then(|cache| cache.notes.get(&id).cloned())
+        .unwrap_or_default();
+    let result = step_in_transaction(
+        pool,
+        user_id,
+        role,
+        id,
+        snaps,
+        now,
+        complete_tapes,
+        live_books,
+        base,
+        &notes,
+        cache.is_some(),
+        false,
+        transaction_started,
+        cache.as_deref(),
+    )
+    .await;
+    match result {
+        Ok(done) => {
+            if done.committed {
+                step_cache::add(&METRICS.transactions_committed, 1);
+                if reason == "flush" {
+                    step_cache::add(&METRICS.flushes, 1);
+                } else {
+                    step_cache::add(&METRICS.durable_changes, 1);
+                }
+                step_cache::note_reason(reason);
+            }
+            if let Some(cache) = cache {
+                if done.committed {
+                    cache.notes.remove(&id);
+                }
+                if let Some(cached) = done.cached {
+                    cache.note_clocks(id, &cached.persisted.engine);
+                    cache.strategies.insert(id, *cached);
+                }
+            }
+            Ok(done.outcome)
+        }
+        Err(error) => {
+            if error != NOT_RUNNING && error != FOREIGN_OBSERVATIONS {
+                step_cache::add(&METRICS.transactions_failed, 1);
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Save what the event writer still holds only in memory: reconstructible state that has
+/// waited [`step_cache::flush_interval`], and the step notes of strategies without it.
+/// Called by the writer when no event arrives; a busy writer flushes with its next step.
+///
+/// `everything` (shutdown) saves all of it regardless of how long it has waited. Returns
+/// false when a flush failed.
+pub(super) async fn flush_step_cache(
+    pool: &PgPool,
+    cache: &mut StepCache,
+    everything: bool,
+) -> bool {
+    let interval = if everything {
+        std::time::Duration::ZERO
+    } else {
+        step_cache::flush_interval()
+    };
+    let mut due = cache.due(interval);
+    for (id, notes) in &cache.notes {
+        let waited = notes
+            .first()
+            .is_some_and(|note| step_cache::waited(note.created_at) >= interval);
+        if waited && !due.contains(id) {
+            due.push(*id);
+        }
+    }
+    let mut ok = true;
+    for id in due {
+        let base = cache.strategies.remove(&id).map(Box::new);
+        let notes = cache.notes.get(&id).cloned().unwrap_or_default();
+        let had_state = base.is_some();
+        match step_in_transaction(
+            pool,
+            None,
+            "worker",
+            id,
+            &[],
+            Utc::now().timestamp(),
+            Some(&BTreeMap::new()),
+            None,
+            base,
+            &notes,
+            true,
+            true,
+            Instant::now(),
+            None,
+        )
+        .await
+        {
+            Ok(done) => {
+                step_cache::add(&METRICS.transactions_committed, 1);
+                step_cache::add(&METRICS.flushes, 1);
+                step_cache::note_reason(if had_state {
+                    "idle_flush"
+                } else {
+                    "notes_flush"
+                });
+                cache.notes.remove(&id);
+                if let Some(cached) = done.cached {
+                    cache.strategies.insert(id, *cached);
+                }
+            }
+            Err(error) => {
+                step_cache::add(&METRICS.transactions_failed, 1);
+                if error == "strategy not found" {
+                    cache.notes.remove(&id);
+                    cache.book_clocks.remove(&id);
+                }
+                ok = false;
+                tracing::warn!(strategy = %id, error = %crate::security::redact(&error),
+                    "gdsm state flush failed; the row is read again on the next step");
+            }
+        }
+    }
+    ok
 }
 
 /// First-leg exposure of the owner's *other* running GDSM strategies (2026-12-10).
@@ -1244,20 +2033,31 @@ pub async fn load_shared_exposure(
     .execute(&mut **tx)
     .await
     .map_err(|e| e.to_string())?;
+    read_shared_exposure(tx, owner, id).await
+}
+
+/// The read of [`load_shared_exposure`] without the owner lock: what a step that writes
+/// nothing compares itself with.
+async fn read_shared_exposure(
+    tx: &mut crate::db::Tx<'_>,
+    owner: Uuid,
+    id: Uuid,
+) -> Result<super::exposure::SharedExposure, String> {
     let rows: Vec<(Uuid, Value, Value, Value)> = sqlx::query_as(
         "SELECT s.id,
-                COALESCE(s.engine_state->'engine'->'markets', '{}'::jsonb),
+                COALESCE(doc.state->'engine'->'markets', '{}'::jsonb),
                 COALESCE((
                     SELECT jsonb_agg(o)
-                    FROM jsonb_array_elements(COALESCE(s.engine_state->'engine'->'orders', '[]'::jsonb)) o
+                    FROM jsonb_array_elements(COALESCE(doc.state->'engine'->'orders', '[]'::jsonb)) o
                     WHERE o->>'status' IN ('pending_submission', 'open', 'partial', 'cancel_pending')
                 ), '[]'::jsonb),
                 COALESCE((
                     SELECT jsonb_object_agg(m->>'condition_id', m->>'event_group')
-                    FROM jsonb_array_elements(COALESCE(s.engine_state->'universe', '[]'::jsonb)) m
+                    FROM jsonb_array_elements(COALESCE(doc.state->'universe', '[]'::jsonb)) m
                     WHERE m ? 'condition_id' AND m ? 'event_group'
                 ), '{}'::jsonb)
          FROM gdsm_strategies s
+         CROSS JOIN LATERAL (SELECT gdsm_state_doc(s.id, s.engine_state) AS state OFFSET 0) doc
          WHERE s.user_id = $1 AND s.id <> $2 AND s.status = 'running' AND s.deleted_at IS NULL",
     )
     .bind(owner)
@@ -1393,7 +2193,7 @@ async fn load_row(
     let row: Option<StrategyRow> = sqlx::query_as(
         "SELECT id, user_id, trading_account_id, name, profile, status, quote_mode, sim_mode, config,
                 bankroll_usd, available_cash_usd, reserved_cash_usd, invested_capital_usd,
-                realized_pnl_usd, peak_equity_usd, max_drawdown_usd, gdsm_read_engine(id, engine_state) AS engine_state
+                realized_pnl_usd, peak_equity_usd, max_drawdown_usd, gdsm_read_engine(id, gdsm_state_doc(id, engine_state)) AS engine_state
          FROM gdsm_strategies WHERE id = $1",
     )
     .bind(id)
@@ -1418,13 +2218,50 @@ pub(super) async fn lock_owner(tx: &mut crate::db::Tx<'_>, id: Uuid) -> Result<U
         .ok_or_else(|| "strategy not found".into())
 }
 
+/// Lock a strategy row before a statement reads its state. The state is put together
+/// from several tables: a read that had to wait for the lock inside the reading statement
+/// depends on that statement being evaluated again for the new row version. Locking
+/// first makes every later statement of the transaction start from the committed state.
+pub(super) async fn lock_strategy_row(
+    tx: &mut crate::db::Tx<'_>,
+    id: Uuid,
+    user_id: Uuid,
+) -> Result<(), String> {
+    sqlx::query("SELECT 1 FROM gdsm_strategies WHERE id = $1 AND user_id = $2 FOR UPDATE")
+        .bind(id)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// [`lock_strategy_row`] for every strategy of an account, in id order.
+pub(super) async fn lock_account_strategies(
+    tx: &mut crate::db::Tx<'_>,
+    account_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), String> {
+    sqlx::query(
+        "SELECT 1 FROM gdsm_strategies WHERE trading_account_id = $1 AND user_id = $2
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(account_id)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 async fn lock_state(
     tx: &mut crate::db::Tx<'_>,
     user_id: Uuid,
     id: Uuid,
 ) -> Result<Persisted, String> {
+    lock_strategy_row(tx, id, user_id).await?;
     let raw: Option<Value> = sqlx::query_scalar(
-        "SELECT gdsm_read_engine(id, engine_state) AS engine_state FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL FOR UPDATE",
+        "SELECT gdsm_read_engine(id, gdsm_state_doc(id, engine_state)) AS engine_state FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL FOR UPDATE",
     )
     .bind(id)
     .bind(user_id)
@@ -1467,12 +2304,19 @@ async fn lock_parts_for_step(
         .await
         .map_err(|err| err.to_string())?;
     }
+    // The row is locked before its state is read (see `lock_strategy_row`).
+    sqlx::query("SELECT 1 FROM gdsm_strategies WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
     let sql = if hot {
-        "SELECT status, quote_mode, sim_mode, config, engine_state, deleted_at
+        "SELECT status, quote_mode, sim_mode, config,
+             gdsm_state_doc(id, engine_state) AS engine_state, deleted_at
          FROM gdsm_strategies WHERE id = $1 FOR UPDATE"
     } else {
         "SELECT status, quote_mode, sim_mode, config,
-             gdsm_read_engine(id, engine_state) AS engine_state, deleted_at
+             gdsm_read_engine(id, gdsm_state_doc(id, engine_state)) AS engine_state, deleted_at
          FROM gdsm_strategies WHERE id = $1 FOR UPDATE"
     };
     let row: Option<(
@@ -1561,6 +2405,39 @@ async fn save_locked_state(
     status: &str,
     hot: bool,
 ) -> Result<(), String> {
+    save_state(tx, user_id, id, persisted, status, hot, None, false)
+        .await
+        .map(|_| ())
+}
+
+/// What a save stored, for a writer that keeps the state in memory.
+struct SavedState {
+    /// `gdsm_strategies.state_rev` after the save.
+    rev: i64,
+    /// The part rows now stored; `None` when the strategy is not split.
+    parts: Option<BTreeMap<String, String>>,
+    /// The hot document a read returns now (only when asked for).
+    hot: Option<Value>,
+}
+
+/// Save `persisted` under the strategy's row lock.
+///
+/// A strategy with archived history (`history_version`) is stored as a core row plus one
+/// row per market (`state_parts`). `stored` is what the caller knows the part rows to
+/// hold at the locked revision: only rows that differ are written. Without it every row
+/// is sent and PostgreSQL skips the unchanged ones. Returns `None` when the strategy row
+/// is gone or archived, as the single-statement save did.
+#[allow(clippy::too_many_arguments)]
+async fn save_state(
+    tx: &mut crate::db::Tx<'_>,
+    user_id: Uuid,
+    id: Uuid,
+    persisted: &Persisted,
+    status: &str,
+    hot: bool,
+    stored: Option<&BTreeMap<String, String>>,
+    want_hot: bool,
+) -> Result<Option<SavedState>, String> {
     let cap = &persisted.engine.capital;
     if !cap.identity_ok() {
         return Err(
@@ -1592,7 +2469,132 @@ async fn save_locked_state(
         state["engine"]["obligation_routes"] =
             serde_json::to_value(routes).map_err(|e| e.to_string())?;
     }
-    let sql = "UPDATE gdsm_strategies SET
+    // The row is already locked by this transaction.
+    let format: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT engine_state ? 'parts_version', engine_state ? 'history_version'
+         FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((split, archived)) = format else {
+        return Ok(None);
+    };
+    let archive = hot || archived;
+    if !(split || (archive && step_cache::parts_enabled())) {
+        let sql = "UPDATE gdsm_strategies SET
+                status = $3,
+                available_cash_usd = $4,
+                reserved_cash_usd = $5,
+                invested_capital_usd = $6,
+                realized_pnl_usd = $7,
+                peak_equity_usd = $8,
+                max_drawdown_usd = $9,
+                engine_state = CASE WHEN $11 OR engine_state ? 'history_version'
+                    THEN gdsm_archive_engine(id, user_id, $10, $11)
+                    ELSE $10 END,
+                state_rev = state_rev + 1,
+                updated_at = now()
+             WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL
+             RETURNING state_rev, CASE WHEN $12 THEN engine_state END";
+        let row: Option<(i64, Option<Value>)> = sqlx::query_as(sql)
+            .bind(id)
+            .bind(user_id)
+            .bind(status)
+            .bind(cap.available)
+            .bind(cap.reserved)
+            .bind(cap.invested)
+            .bind(cap.realized)
+            .bind(persisted.engine.peak_equity)
+            .bind(persisted.engine.max_drawdown)
+            .bind(state)
+            .bind(hot)
+            .bind(want_hot && archive)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(row.map(|(rev, hot)| SavedState {
+            rev,
+            parts: None,
+            hot,
+        }));
+    }
+
+    // Cold history first. The archive function never reads the per-market maps, so it
+    // works on the document without them.
+    let maps = state_parts::take_market_maps(&mut state);
+    let archived: Value = sqlx::query_scalar("SELECT gdsm_archive_engine($1, $2, $3, $4)")
+        .bind(id)
+        .bind(user_id)
+        .bind(state)
+        .bind(hot)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    let hot_doc = want_hot.then(|| state_parts::with_market_maps(&archived, &maps));
+    let next = state_parts::split(archived, maps)?;
+    let (upserts, removed, unchanged) = match stored {
+        Some(stored) => {
+            let delta = state_parts::delta(stored, &next.parts);
+            (delta.upserts, Some(delta.removed), delta.unchanged)
+        }
+        None => (next.parts.clone(), None, 0),
+    };
+    if !upserts.is_empty() {
+        let keys: Vec<&str> = upserts.keys().map(String::as_str).collect();
+        let payloads: Vec<&str> = upserts.values().map(String::as_str).collect();
+        // A row whose content is already what is sent is left alone: no new row version.
+        let written = sqlx::query(
+            "INSERT INTO gdsm_strategy_state_parts (strategy_id, user_id, part_key, payload)
+             SELECT $1, $2, part.key, part.payload::jsonb
+             FROM unnest($3::text[], $4::text[]) AS part(key, payload)
+             ON CONFLICT (strategy_id, part_key) DO UPDATE
+                 SET payload = EXCLUDED.payload, updated_at = now()
+             WHERE gdsm_strategy_state_parts.payload IS DISTINCT FROM EXCLUDED.payload",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(&keys)
+        .bind(&payloads)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?
+        .rows_affected();
+        step_cache::add(&METRICS.parts_written, written as usize);
+        step_cache::add(
+            &METRICS.parts_unchanged,
+            unchanged + upserts.len().saturating_sub(written as usize),
+        );
+    } else {
+        step_cache::add(&METRICS.parts_unchanged, unchanged);
+    }
+    let deleted = match &removed {
+        Some(removed) if removed.is_empty() => 0,
+        Some(removed) => sqlx::query(
+            "DELETE FROM gdsm_strategy_state_parts WHERE strategy_id = $1 AND part_key = ANY($2)",
+        )
+        .bind(id)
+        .bind(removed)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?
+        .rows_affected(),
+        None => sqlx::query(
+            "DELETE FROM gdsm_strategy_state_parts
+             WHERE strategy_id = $1 AND NOT (part_key = ANY($2))",
+        )
+        .bind(id)
+        .bind(next.parts.keys().map(String::as_str).collect::<Vec<_>>())
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?
+        .rows_affected(),
+    };
+    step_cache::add(&METRICS.parts_removed, deleted as usize);
+    let rev: Option<i64> = sqlx::query_scalar(
+        "UPDATE gdsm_strategies SET
             status = $3,
             available_cash_usd = $4,
             reserved_cash_usd = $5,
@@ -1600,27 +2602,30 @@ async fn save_locked_state(
             realized_pnl_usd = $7,
             peak_equity_usd = $8,
             max_drawdown_usd = $9,
-            engine_state = CASE WHEN $11 OR engine_state ? 'history_version'
-                THEN gdsm_archive_engine(id, user_id, $10, $11)
-                ELSE $10 END,
+            engine_state = $10,
+            state_rev = state_rev + 1,
             updated_at = now()
-         WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL";
-    sqlx::query(&sql)
-        .bind(id)
-        .bind(user_id)
-        .bind(status)
-        .bind(cap.available)
-        .bind(cap.reserved)
-        .bind(cap.invested)
-        .bind(cap.realized)
-        .bind(persisted.engine.peak_equity)
-        .bind(persisted.engine.max_drawdown)
-        .bind(state)
-        .bind(hot)
-        .execute(&mut **tx)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
+         WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL
+         RETURNING state_rev",
+    )
+    .bind(id)
+    .bind(user_id)
+    .bind(status)
+    .bind(cap.available)
+    .bind(cap.reserved)
+    .bind(cap.invested)
+    .bind(cap.realized)
+    .bind(persisted.engine.peak_equity)
+    .bind(persisted.engine.max_drawdown)
+    .bind(&next.core)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(rev.map(|rev| SavedState {
+        rev,
+        parts: Some(next.parts),
+        hot: hot_doc,
+    }))
 }
 
 pub(super) async fn insert_journal(
@@ -1711,6 +2716,7 @@ pub async fn delete_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<(
         return Err("strategy delete already in progress".into());
     }
 
+    lock_strategy_row(&mut tx, id, user_id).await?;
     let row: Option<(
         Option<chrono::DateTime<chrono::Utc>>,
         Value,
@@ -1718,7 +2724,7 @@ pub async fn delete_strategy(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<(
         String,
         Value,
     )> = sqlx::query_as(
-        "SELECT g.deleted_at, gdsm_read_engine(g.id, g.engine_state) AS engine_state, a.account_type, g.status, COALESCE(g.selection_lifecycle, '{}'::jsonb)
+        "SELECT g.deleted_at, gdsm_read_engine(g.id, gdsm_state_doc(g.id, g.engine_state)) AS engine_state, a.account_type, g.status, COALESCE(g.selection_lifecycle, '{}'::jsonb)
          FROM gdsm_strategies g
          JOIN trading_accounts a ON a.id = g.trading_account_id AND a.user_id = g.user_id
          WHERE g.id = $1 AND g.user_id = $2
@@ -1809,6 +2815,7 @@ pub async fn launch_three_market_paper(
     let mut tx = begin_as(pool, Some(user_id), "user")
         .await
         .map_err(|e| e.to_string())?;
+    lock_strategy_row(&mut tx, id, user_id).await?;
     let row: Option<(
         String,
         Option<chrono::DateTime<Utc>>,
@@ -1824,7 +2831,7 @@ pub async fn launch_three_market_paper(
     )> = sqlx::query_as(
         "SELECT g.status, g.deleted_at, g.bankroll_usd, g.available_cash_usd, g.reserved_cash_usd,
                 g.invested_capital_usd, g.realized_pnl_usd, a.account_type, a.operating_mode,
-                g.config, gdsm_read_engine(g.id, g.engine_state) AS engine_state
+                g.config, gdsm_read_engine(g.id, gdsm_state_doc(g.id, g.engine_state)) AS engine_state
          FROM gdsm_strategies g
          JOIN trading_accounts a ON a.id = g.trading_account_id AND a.user_id = g.user_id
          WHERE g.id = $1 AND g.user_id = $2
@@ -2050,7 +3057,7 @@ impl SelectionContextCache {
             }
         }
         let row: Option<(String, Value, Value)> = sqlx::query_as(
-            "SELECT xmin::text, config, engine_state FROM gdsm_strategies WHERE id = $1 AND status = 'running' AND deleted_at IS NULL",
+            "SELECT xmin::text, config, gdsm_state_doc(id, engine_state) FROM gdsm_strategies WHERE id = $1 AND status = 'running' AND deleted_at IS NULL",
         )
         .bind(strategy_id)
         .fetch_optional(&mut *tx)
@@ -2089,7 +3096,7 @@ pub async fn load_selection_context_worker(
         .await
         .map_err(|e| e.to_string())?;
     let row: Option<(Value, Value)> = sqlx::query_as(
-        "SELECT config, gdsm_read_engine(id, engine_state) AS engine_state FROM gdsm_strategies WHERE id = $1 AND status = 'running' AND deleted_at IS NULL",
+        "SELECT config, gdsm_read_engine(id, gdsm_state_doc(id, engine_state)) AS engine_state FROM gdsm_strategies WHERE id = $1 AND status = 'running' AND deleted_at IS NULL",
     )
     .bind(strategy_id)
     .fetch_optional(&mut *tx)
@@ -2828,10 +3835,12 @@ pub async fn get_selection_status(pool: &PgPool, user_id: Uuid, id: Uuid) -> Res
         sqlx::types::Json<BTreeMap<String, i64>>,
         Value,
     )> = sqlx::query_as(
-        "SELECT status, config, engine_state->'universe',
-                COALESCE(engine_state #> '{engine,rotation_draining}', '{}'::jsonb),
+        "SELECT status, config, doc.state->'universe',
+                COALESCE(doc.state #> '{engine,rotation_draining}', '{}'::jsonb),
                 selection_lifecycle
-         FROM gdsm_strategies WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
+         FROM gdsm_strategies
+         CROSS JOIN LATERAL (SELECT gdsm_state_doc(id, engine_state) AS state OFFSET 0) doc
+         WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
     )
     .bind(id)
     .bind(user_id)
@@ -3169,3 +4178,7 @@ mod delete_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "state_persistence_db_tests.rs"]
+mod persistence_db_tests;

@@ -400,13 +400,19 @@ pub async fn list(
         return Err(format!("unknown status filter {status}"));
     }
     let rows: Vec<ResidualDbRow> = sqlx::query_as(
-        "SELECT r.id, r.status, r.source, r.reason, r.engine_phase, r.market_title, r.condition_id,
+        // The state of each strategy is put together once, not once per residual row.
+        "WITH g AS MATERIALIZED (
+             SELECT id, name, gdsm_state_doc(id, engine_state)->'engine'->'marks' AS marks
+             FROM gdsm_strategies
+             WHERE user_id = $1 AND ($3::uuid IS NULL OR id = $3)
+         )
+         SELECT r.id, r.status, r.source, r.reason, r.engine_phase, r.market_title, r.condition_id,
                 r.strategy_id, g.name AS strategy_name, r.trading_account_id AS account_id, a.name AS account_name,
                 r.yes_shares, r.no_shares, r.cost_usd, r.opened_at, r.live_orders,
                 r.acknowledged_at, r.resolved_at,
-                COALESCE(g.engine_state->'engine'->'marks'->r.condition_id, 'null'::jsonb) AS mark
+                COALESCE(g.marks->r.condition_id, 'null'::jsonb) AS mark
          FROM gdsm_residuals r
-         JOIN gdsm_strategies g ON g.id = r.strategy_id
+         JOIN g ON g.id = r.strategy_id
          JOIN trading_accounts a ON a.id = r.trading_account_id
          WHERE r.user_id = $1
            AND ($2::uuid IS NULL OR r.trading_account_id = $2)
@@ -531,7 +537,7 @@ async fn load(pool: &PgPool, user_id: Uuid, rid: Uuid) -> Result<Loaded, String>
         Value,
     )> = sqlx::query_as(
         "SELECT to_jsonb(r), r.strategy_id, r.trading_account_id, r.condition_id,
-                    g.name, g.status, a.name, a.trading_control_state, g.config, gdsm_read_engine(g.id, g.engine_state) AS engine_state
+                    g.name, g.status, a.name, a.trading_control_state, g.config, gdsm_read_engine(g.id, gdsm_state_doc(g.id, g.engine_state)) AS engine_state
              FROM gdsm_residuals r
              JOIN gdsm_strategies g ON g.id = r.strategy_id
              JOIN trading_accounts a ON a.id = r.trading_account_id

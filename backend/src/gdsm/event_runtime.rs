@@ -733,14 +733,14 @@ async fn routes(pool: &PgPool) -> Result<BTreeMap<String, MarketRoute>, String> 
         bool,
     );
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT id, COALESCE(engine_state->'universe','[]'::jsonb),
-            COALESCE(engine_state->'engine'->'obligation_routes','{}'::jsonb),
+        "SELECT id, COALESCE(doc.state->'universe','[]'::jsonb),
+            COALESCE(doc.state->'engine'->'obligation_routes','{}'::jsonb),
             ARRAY(
-              SELECT key FROM jsonb_each(COALESCE(engine_state->'engine'->'markets','{}'::jsonb))
+              SELECT key FROM jsonb_each(COALESCE(doc.state->'engine'->'markets','{}'::jsonb))
               WHERE COALESCE((value->>'yes_shares')::numeric,0) > 0
                  OR COALESCE((value->>'no_shares')::numeric,0) > 0
               UNION
-              SELECT o->>'condition_id' FROM jsonb_array_elements(COALESCE(engine_state->'engine'->'orders','[]'::jsonb)) o
+              SELECT o->>'condition_id' FROM jsonb_array_elements(COALESCE(doc.state->'engine'->'orders','[]'::jsonb)) o
               WHERE (o->>'status' IN ('open','partial','cancel_pending','pending_submission')
                      AND COALESCE((o->>'original_shares')::numeric,0) > COALESCE((o->>'filled_shares')::numeric,0))
                  OR COALESCE((o->>'reserved_usd')::numeric,0) > 0
@@ -750,12 +750,14 @@ async fn routes(pool: &PgPool) -> Result<BTreeMap<String, MarketRoute>, String> 
                 AND COALESCE((h.payload->>'reserved_usd')::numeric,0) > 0
                 AND reserved_cash_usd > (
                     SELECT COALESCE(sum((o->>'reserved_usd')::numeric),0)
-                    FROM jsonb_array_elements(COALESCE(engine_state#>'{engine,orders}','[]'::jsonb)) o
+                    FROM jsonb_array_elements(COALESCE(doc.state#>'{engine,orders}','[]'::jsonb)) o
                 )
               UNION
-              SELECT p->>'condition_id' FROM jsonb_array_elements(COALESCE(engine_state->'engine'->'pending_replaces','[]'::jsonb)) p
+              SELECT p->>'condition_id' FROM jsonb_array_elements(COALESCE(doc.state->'engine'->'pending_replaces','[]'::jsonb)) p
             ), COALESCE(config->>'selection_mode','manual') = 'automatic'
-         FROM gdsm_strategies WHERE status = 'running' AND deleted_at IS NULL ORDER BY id",
+         FROM gdsm_strategies
+         CROSS JOIN LATERAL (SELECT gdsm_state_doc(id, engine_state) AS state OFFSET 0) doc
+         WHERE status = 'running' AND deleted_at IS NULL ORDER BY id",
     ).fetch_all(&mut *tx).await.map_err(|err| err.to_string())?;
     tx.commit().await.map_err(|err| err.to_string())?;
     let mut routes = BTreeMap::<String, MarketRoute>::new();
@@ -1056,6 +1058,9 @@ async fn writer(
     let mut queue = Vec::with_capacity(WRITE_BATCH);
     let mut quantum = 0;
     let mut last_books = BTreeMap::<(Uuid, String), Instant>::new();
+    // Strategy state between transactions. Only this task reads or writes it.
+    let mut state_cache = store::StepCache::default();
+    let flush_interval = super::step_cache::flush_interval();
     loop {
         // Give fills and safety work the first opportunity, but reserve one
         // turn for position/quote work under a continuous P0 burst.
@@ -1070,13 +1075,48 @@ async fn writer(
             .or_else(|_| quotes.try_recv());
         let first = match first {
             Ok(event) => event,
-            Err(_) => tokio::select! {
-                biased;
-                Some(event) = fills.recv() => event,
-                Some(event) = positions.recv() => event,
-                Some(event) = quotes.recv() => event,
-                else => break,
-            },
+            Err(_) => {
+                // No event is waiting. What the writer still holds only in memory is
+                // saved once it has waited the flush interval, also on a quiet stream.
+                let idle = state_cache
+                    .next_flush_in(flush_interval)
+                    .unwrap_or(Duration::from_secs(3600));
+                tokio::select! {
+                    biased;
+                    // A queue that is closed and drained is left out, and a queue that
+                    // closes while the writer waits here sends it round the loop: once
+                    // all three are gone the timer is left out too and the loop ends.
+                    // The timer alone would keep the writer alive after shutdown.
+                    event = fills.recv(), if !(fills.is_closed() && fills.is_empty()) => {
+                        match event {
+                            Some(event) => event,
+                            None => continue,
+                        }
+                    }
+                    event = positions.recv(), if !(positions.is_closed() && positions.is_empty()) => {
+                        match event {
+                            Some(event) => event,
+                            None => continue,
+                        }
+                    }
+                    event = quotes.recv(), if !(quotes.is_closed() && quotes.is_empty()) => {
+                        match event {
+                            Some(event) => event,
+                            None => continue,
+                        }
+                    }
+                    _ = time::sleep(idle), if !(fills.is_closed()
+                        && positions.is_closed()
+                        && quotes.is_closed()) => {
+                        if !store::flush_step_cache(&db.get(), &mut state_cache, false).await {
+                            // PostgreSQL is not taking the flush: do not spin on it.
+                            time::sleep(Duration::from_secs(1)).await;
+                        }
+                        continue;
+                    }
+                    else => break,
+                }
+            }
         };
         quantum += 1;
         let mut first = first;
@@ -1228,6 +1268,7 @@ async fn writer(
                 &ws_sources,
                 &safety,
                 technical_reduce_only(),
+                &mut state_cache,
             )
             .await
             {
@@ -1317,6 +1358,8 @@ async fn writer(
             }
         }
     }
+    // The queues are closed (shutdown): save what is still held only in memory.
+    store::flush_step_cache(&db.get(), &mut state_cache, true).await;
 }
 
 pub async fn run_event_execution(
@@ -1399,6 +1442,7 @@ pub async fn run_event_execution(
                     deferred_print_markets = work.values().filter(|market| !market.tape.is_empty()).count(),
                     cpu_quota_fraction = resources.cpu, memory_limit_fraction = resources.memory,
                     queue_metrics = %serde_json::to_string(&queue_metrics).unwrap_or_default(),
+                    persistence = %super::step_cache::metrics_snapshot(),
                     reject_new_risk = capacity.reject_new_risk,
                     gaps = cache.gaps, reconnects = cache.reconnects,
                     recovering = work.values().filter(|market| market.recovering_since.is_some()).count(),
@@ -2091,6 +2135,36 @@ mod tests {
             assert_eq!(snapshot.lost, 0);
             assert_eq!(metrics.lane(lane).enqueued.load(Ordering::Relaxed), 1);
         }
+    }
+
+    /// Shutdown closes the three queues. The idle flush timer must not keep the writer
+    /// alive after that: the runtime awaits this task before it returns.
+    #[tokio::test]
+    async fn writer_ends_when_its_queues_are_closed() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let (fills_tx, fills) = mpsc::channel::<Observation>(1);
+        let (positions_tx, positions) = mpsc::channel::<Observation>(1);
+        let (quotes_tx, quotes) = mpsc::channel::<Observation>(1);
+        let (feedback, _results) = mpsc::channel(1);
+        let task = tokio::spawn(writer(
+            LivePool::fixed(pool),
+            SharedBooks::default(),
+            fills,
+            positions,
+            quotes,
+            feedback,
+            Arc::new(QueueMetrics::new()),
+        ));
+        // The writer is idle, waiting on its queues and the flush timer.
+        time::sleep(Duration::from_millis(50)).await;
+        assert!(!task.is_finished());
+        drop((fills_tx, positions_tx, quotes_tx));
+        time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("the writer kept running after its queues were closed")
+            .unwrap();
     }
 }
 

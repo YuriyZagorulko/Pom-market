@@ -57,6 +57,15 @@ Before any change touching GDSM (backend `gdsm/`, `gdsm_http.rs`, worker paper l
 
 PAPER worker event execution, technical limits and local verification are documented in [GDSM event execution](docs/GDSM-EVENT-EXECUTION.md). Preserve per-market progress when another market's data request stalls.
 
+**GDSM state persistence** ([docs/GDSM-STATE-PERSISTENCE.md](docs/GDSM-STATE-PERSISTENCE.md), migration 0081). Keep these rules in every change:
+
+- Market events are processed in memory. A step that changes no durable state must not open a PostgreSQL transaction.
+- A change is saved at the smallest level that holds it: a change in one market must not rewrite the state of the whole strategy or of other markets (`gdsm_strategy_state_parts`: per market one state row and one small row of book observations).
+- Mandatory financial data (capital, orders, fills, merges, execution keys, inventory) is saved atomically and durably in the transaction of the step that changed it, under the existing lease → account → strategy locks. Do not make it eventually consistent and do not weaken PostgreSQL durability settings.
+- Every new `EngineState` field is classified in `step_cache::durable_change`; when in doubt it is durable. A field the next step reads for a decision before rewriting it (like `last_yes_mid`) is durable. SQL reads a strategy's state only through `gdsm_state_doc`.
+- Diagnostics must not load the trading path: persistence counters stay in process memory and the periodic log.
+- Rolling back past 0081 needs `docs/deployment/0081_gdsm_state_parts_rollback.sql` before the older image; an image-only rollback is not enough.
+
 ## Historical Data Recording
 
 CLOB capture, Parquet archive, Capture Supervisor, gaps, retention, and Historical Replay are documented in the project skill:

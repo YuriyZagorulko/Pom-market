@@ -67,7 +67,7 @@ fn snap(cid: &str, now: i64, trades: Vec<Print>) -> MarketSnap {
 
 async fn load(pool: &PgPool, id: Uuid) -> Persisted {
     let raw: serde_json::Value = sqlx::query_scalar(
-        "SELECT gdsm_read_engine(id, engine_state) FROM gdsm_strategies WHERE id = $1",
+        "SELECT gdsm_read_engine(id, gdsm_state_doc(id, engine_state)) FROM gdsm_strategies WHERE id = $1",
     )
     .bind(id)
     .fetch_one(pool)

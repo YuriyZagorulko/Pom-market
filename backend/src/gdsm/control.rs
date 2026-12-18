@@ -272,8 +272,18 @@ pub async fn reconcile_account(
         .map_err(|e| e.to_string())?;
     let ctx = lock_account(&mut tx, account_id, user_id).await?;
     let now = Utc::now();
+    // The rows are locked before their state is read: a statement that waits for a row
+    // lock would compose the new row with the per-market rows of its older snapshot.
+    sqlx::query(
+        "SELECT 1 FROM gdsm_strategies WHERE trading_account_id = $1 AND deleted_at IS NULL
+         ORDER BY id FOR SHARE",
+    )
+    .bind(account_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
     let rows: Vec<(Uuid, String, String, Value, Value)> = sqlx::query_as(
-        "SELECT id, name, status, config, gdsm_read_engine(id, engine_state) AS engine_state FROM gdsm_strategies
+        "SELECT id, name, status, config, gdsm_read_engine(id, gdsm_state_doc(id, engine_state)) AS engine_state FROM gdsm_strategies
          WHERE trading_account_id = $1 AND deleted_at IS NULL
          ORDER BY id FOR SHARE",
     )
@@ -390,8 +400,9 @@ pub async fn apply_account_control_now(
         .await
         .map_err(|e| e.to_string())?;
     let ctx = lock_account(&mut tx, account_id, Some(user_id)).await?;
+    super::store::lock_account_strategies(&mut tx, account_id, user_id).await?;
     let rows: Vec<(Uuid, String, Value, Value)> = sqlx::query_as(
-        "SELECT id, status, config, gdsm_read_engine(id, engine_state) AS engine_state FROM gdsm_strategies
+        "SELECT id, status, config, gdsm_read_engine(id, gdsm_state_doc(id, engine_state)) AS engine_state FROM gdsm_strategies
          WHERE trading_account_id = $1 AND user_id = $2 AND deleted_at IS NULL
          ORDER BY id FOR UPDATE",
     )

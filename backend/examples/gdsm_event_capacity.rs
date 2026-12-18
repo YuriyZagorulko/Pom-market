@@ -957,7 +957,7 @@ async fn opening_order_markets(pool: &PgPool, id: Uuid) -> i64 {
     sqlx::query_scalar(
         "SELECT count(DISTINCT o->>'condition_id')
          FROM gdsm_strategies s,
-              jsonb_array_elements(gdsm_read_engine(s.id, s.engine_state)->'engine'->'orders') o
+              jsonb_array_elements(gdsm_read_engine(s.id, gdsm_state_doc(s.id, s.engine_state))->'engine'->'orders') o
          WHERE s.id=$1 AND o->>'status'='open' AND o->>'leg_role'='first_leg'",
     )
     .bind(id)
@@ -968,7 +968,7 @@ async fn opening_order_markets(pool: &PgPool, id: Uuid) -> i64 {
 
 async fn admitted_universe_size(pool: &PgPool, id: Uuid) -> usize {
     let state: Value = sqlx::query_scalar(
-        "SELECT gdsm_read_engine(id, engine_state) FROM gdsm_strategies WHERE id=$1",
+        "SELECT gdsm_read_engine(id, gdsm_state_doc(id, engine_state)) FROM gdsm_strategies WHERE id=$1",
     )
     .bind(id)
     .fetch_one(pool)
@@ -1092,9 +1092,9 @@ struct CycleStats {
 
 async fn cycle_stats(pool: &PgPool, id: Uuid) -> CycleStats {
     let (universe, first_leg_markets, fills, merges): (i32, i64, i64, i64) = sqlx::query_as(
-        "SELECT jsonb_array_length(COALESCE(s.engine_state->'universe','[]'::jsonb)),
+        "SELECT jsonb_array_length(COALESCE(gdsm_state_doc(s.id, s.engine_state)->'universe','[]'::jsonb)),
             (SELECT count(DISTINCT o->>'condition_id')
-               FROM jsonb_array_elements(COALESCE(s.engine_state#>'{engine,orders}','[]'::jsonb)) o
+               FROM jsonb_array_elements(COALESCE(gdsm_state_doc(s.id, s.engine_state)#>'{engine,orders}','[]'::jsonb)) o
               WHERE o->>'leg_role'='first_leg' AND o->>'status' IN ('open','partial')),
             (SELECT count(*) FROM gdsm_journal j WHERE j.strategy_id=s.id AND j.kind='fill'),
             (SELECT count(*) FROM gdsm_journal j WHERE j.strategy_id=s.id AND j.kind='merge')
@@ -1111,7 +1111,7 @@ async fn cycle_stats(pool: &PgPool, id: Uuid) -> CycleStats {
 async fn new_first_legs(pool: &PgPool, id: Uuid, from: usize, since: i64) -> i64 {
     sqlx::query_scalar(
         "SELECT count(DISTINCT o->>'condition_id') FROM gdsm_strategies s,
-            jsonb_array_elements(COALESCE(s.engine_state#>'{engine,orders}','[]'::jsonb)) o
+            jsonb_array_elements(COALESCE(gdsm_state_doc(s.id, s.engine_state)#>'{engine,orders}','[]'::jsonb)) o
          WHERE s.id=$1 AND o->>'leg_role'='first_leg' AND o->>'status' IN ('open','partial')
            AND o->>'condition_id' >= $2 AND (o->>'placed_ts')::bigint >= $3",
     )
@@ -1126,7 +1126,7 @@ async fn new_first_legs(pool: &PgPool, id: Uuid, from: usize, since: i64) -> i64
 async fn first_legs_placed_after(pool: &PgPool, id: Uuid, since: i64) -> i64 {
     sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM gdsm_strategies s,
-                    jsonb_array_elements(COALESCE(s.engine_state#>'{engine,orders}','[]'::jsonb)) o
+                    jsonb_array_elements(COALESCE(gdsm_state_doc(s.id, s.engine_state)#>'{engine,orders}','[]'::jsonb)) o
                   WHERE s.id=$1 AND o->>'leg_role'='first_leg' AND (o->>'placed_ts')::bigint > $2)
               + (SELECT count(*) FROM gdsm_engine_history h
                   WHERE h.strategy_id=$1 AND h.kind='order' AND h.payload->>'leg_role'='first_leg'
@@ -1218,7 +1218,7 @@ async fn overload_cycle(
     // 2-5. Overload: new risk pauses, capacity shrinks, obligations are served.
     let first_legs: Vec<(String, String)> = sqlx::query_as(
         "SELECT o->>'condition_id', o->>'leg' FROM gdsm_strategies s,
-            jsonb_array_elements(s.engine_state#>'{engine,orders}') o
+            jsonb_array_elements(gdsm_state_doc(s.id, s.engine_state)#>'{engine,orders}') o
          WHERE s.id=$1 AND o->>'leg_role'='first_leg' AND o->>'condition_id' < $2",
     )
     .bind(id)
@@ -1267,7 +1267,7 @@ async fn overload_cycle(
         assert_eq!(under_overload.universe as usize, BASE, "a market was admitted during overload");
         let seconds: Vec<(String, String, i64)> = sqlx::query_as(
             "SELECT o->>'condition_id', o->>'leg', (o->>'placed_ts')::bigint FROM gdsm_strategies s,
-                jsonb_array_elements(s.engine_state#>'{engine,orders}') o
+                jsonb_array_elements(gdsm_state_doc(s.id, s.engine_state)#>'{engine,orders}') o
              WHERE s.id=$1 AND o->>'leg_role'='second_leg' AND o->>'status' IN ('open','partial')",
         )
         .bind(id)
@@ -1284,7 +1284,7 @@ async fn overload_cycle(
         if safety_cancel_ms.is_none() {
             let pending: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM gdsm_strategies s,
-                    jsonb_array_elements(s.engine_state#>'{engine,orders}') o
+                    jsonb_array_elements(gdsm_state_doc(s.id, s.engine_state)#>'{engine,orders}') o
                   WHERE s.id=$1 AND o->>'condition_id'=$2 AND o->>'status'='cancel_pending')",
             )
             .bind(id)
@@ -1455,7 +1455,7 @@ async fn jump_probe(pool: &PgPool, id: Uuid, n: usize, mock: &Arc<Mock>) -> Valu
         sqlx::query_as::<_, (String, String, String, i64, Option<i64>, String, String)>(
             "SELECT o->>'condition_id', o->>'id', o->>'leg', (o->>'placed_ts')::bigint,
                     (o->>'cancel_effective_ts')::bigint, o->>'reserved_usd', o->>'limit'
-             FROM gdsm_strategies s, jsonb_array_elements(s.engine_state#>'{engine,orders}') o
+             FROM gdsm_strategies s, jsonb_array_elements(gdsm_state_doc(s.id, s.engine_state)#>'{engine,orders}') o
              WHERE s.id=$1 AND o->>'status'=$2 ORDER BY 1",
         )
         .bind(id)
@@ -1532,7 +1532,7 @@ async fn jump_probe(pool: &PgPool, id: Uuid, n: usize, mock: &Arc<Mock>) -> Valu
         assert_eq!(original.5, order.5, "unrelated reserve changed");
     }
     let state: sqlx::types::Json<Persisted> =
-        sqlx::query_scalar("SELECT gdsm_read_engine(id, engine_state) FROM gdsm_strategies WHERE id=$1")
+        sqlx::query_scalar("SELECT gdsm_read_engine(id, gdsm_state_doc(id, engine_state)) FROM gdsm_strategies WHERE id=$1")
             .bind(id)
             .fetch_one(pool)
             .await
@@ -1618,7 +1618,7 @@ async fn main() {
     let admission = mode == "admit" || mode == "admit-auto" || overload;
     let admission_auto = mode == "admit-auto" || overload;
     let trace = trace_multiplier(mode).map(|multiplier| {
-        assert!((100..=200).contains(&n), "Capture V2 profile market count out of range");
+        assert!((20..=200).contains(&n), "Capture V2 profile market count out of range");
         let path = args
             .get(5)
             .expect("Capture V2 profile JSONL path is required");
@@ -1638,8 +1638,8 @@ async fn main() {
         assert_eq!(n, 1);
         if orphan {
             let (listed, routed): (i32, bool) = sqlx::query_as(
-                "SELECT jsonb_array_length(COALESCE(engine_state->'universe','[]'::jsonb)),
-                        engine_state#>'{engine,obligation_routes}' ? 'event-bench-0000'
+                "SELECT jsonb_array_length(COALESCE(gdsm_state_doc(id, engine_state)->'universe','[]'::jsonb)),
+                        gdsm_state_doc(id, engine_state)#>'{engine,obligation_routes}' ? 'event-bench-0000'
                  FROM gdsm_strategies WHERE id=$1",
             ).bind(active[0].0).fetch_one(&pool).await.unwrap();
             assert_eq!(listed, 0, "the orphan scenario needs the market removed from the Universe");
@@ -1732,7 +1732,7 @@ async fn main() {
     .await
     .unwrap();
     let initial_hot_bytes: i32 = sqlx::query_scalar(
-        "SELECT octet_length(engine_state::text) FROM gdsm_strategies WHERE id=$1",
+        "SELECT octet_length(gdsm_state_doc(id, engine_state)::text) FROM gdsm_strategies WHERE id=$1",
     )
     .bind(id)
     .fetch_one(&pool)
@@ -1935,7 +1935,7 @@ async fn main() {
         if safety {
             let cancelled: Vec<String> = sqlx::query_scalar(
                 "SELECT o->>'condition_id' FROM gdsm_strategies s,
-                 jsonb_array_elements(s.engine_state #> '{engine,orders}') o
+                 jsonb_array_elements(gdsm_state_doc(s.id, s.engine_state) #> '{engine,orders}') o
                  WHERE s.id=$1 AND o->>'status'='cancel_pending'",
             )
             .bind(id)
@@ -1968,14 +1968,14 @@ async fn main() {
         .await
         .unwrap();
         let order_rows: Vec<String>=sqlx::query_scalar("SELECT o->>'condition_id' FROM gdsm_strategies s,
-            jsonb_array_elements(s.engine_state->'engine'->'orders') o WHERE s.id=$1 AND o->>'leg_role'='second_leg'")
+            jsonb_array_elements(gdsm_state_doc(s.id, s.engine_state)->'engine'->'orders') o WHERE s.id=$1 AND o->>'leg_role'='second_leg'")
             .bind(id).fetch_all(&pool).await.unwrap();
         observer_query_ms.push(query_started.elapsed().as_secs_f64() * 1_000.0);
         if orphan {
             if !orphan_print {
                 let second_leg: Option<(String, i64)> = sqlx::query_as(
                     "SELECT o->>'leg', (o->>'placed_ts')::bigint FROM gdsm_strategies s,
-                        jsonb_array_elements(s.engine_state#>'{engine,orders}') o
+                        jsonb_array_elements(gdsm_state_doc(s.id, s.engine_state)#>'{engine,orders}') o
                      WHERE s.id=$1 AND o->>'leg_role'='second_leg' AND o->>'status'='open'",
                 ).bind(id).fetch_optional(&pool).await.unwrap();
                 if let Some((leg, placed)) = second_leg {
@@ -2000,7 +2000,7 @@ async fn main() {
         if crash && !fill_rows.is_empty() {
             let partial: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM gdsm_strategies s,
-                   jsonb_array_elements(s.engine_state #> '{engine,orders}') o
+                   jsonb_array_elements(gdsm_state_doc(s.id, s.engine_state) #> '{engine,orders}') o
                    WHERE s.id=$1 AND o->>'status'='partial')",
             )
             .bind(id)
@@ -2088,7 +2088,7 @@ async fn main() {
         }
     }
     let persisted: sqlx::types::Json<Persisted> =
-        sqlx::query_scalar("SELECT engine_state FROM gdsm_strategies WHERE id=$1")
+        sqlx::query_scalar("SELECT gdsm_state_doc(id, engine_state) FROM gdsm_strategies WHERE id=$1")
             .bind(id)
             .fetch_one(&pool)
             .await
@@ -2096,11 +2096,11 @@ async fn main() {
     let count = observed_fill_rows as i64;
     let hydrate_start = Instant::now();
     let classic_bytes: i32 = sqlx::query_scalar(
-        "SELECT octet_length(gdsm_read_engine(id, engine_state)::text) FROM gdsm_strategies WHERE id=$1",
+        "SELECT octet_length(gdsm_read_engine(id, gdsm_state_doc(id, engine_state))::text) FROM gdsm_strategies WHERE id=$1",
     ).bind(id).fetch_one(&pool).await.unwrap();
     let history_read_ms = hydrate_start.elapsed().as_secs_f64() * 1000.0;
     let hot_bytes: i32 = sqlx::query_scalar(
-        "SELECT octet_length(engine_state::text) FROM gdsm_strategies WHERE id=$1",
+        "SELECT octet_length(gdsm_state_doc(id, engine_state)::text) FROM gdsm_strategies WHERE id=$1",
     )
     .bind(id)
     .fetch_one(&pool)
@@ -2199,6 +2199,7 @@ async fn main() {
         "initial_hot_bytes":initial_hot_bytes,"hot_bytes":hot_bytes,"hydrated_bytes":classic_bytes,
         "history_read_ms":history_read_ms,
         "wal_bytes":wal_bytes,"cash_identity":persisted.engine.capital.identity_ok(),
+        "persistence":pommarket::gdsm::step_cache::metrics_snapshot(),
         "response_to_commit_p50_p95_p99_ms":pcts(elapsed(&first)),
         "response_to_second_leg_p50_p95_p99_ms":pcts(elapsed(&second)), "observer_queries_p50_p95_p99_ms":pcts(observer_query_ms),
         "wall_s":started.elapsed().as_secs_f64()})
@@ -2214,7 +2215,7 @@ async fn main() {
         ).bind(id).fetch_one(&pool).await.unwrap();
         assert_eq!(fills, unique, "duplicate fill or merge in the overload cycle");
         let state: sqlx::types::Json<Persisted> = sqlx::query_scalar(
-            "SELECT gdsm_read_engine(id, engine_state) FROM gdsm_strategies WHERE id=$1",
+            "SELECT gdsm_read_engine(id, gdsm_state_doc(id, engine_state)) FROM gdsm_strategies WHERE id=$1",
         ).bind(id).fetch_one(&pool).await.unwrap();
         assert_eq!(state.engine.capital.reserved, state.engine.order_reserved_total());
     } else if jump {
