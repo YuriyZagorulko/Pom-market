@@ -359,7 +359,7 @@ async fn the_release_migration_never_creates_the_capture_v2_catalog() {
         .expect("second migrate is idempotent");
     assert_no_capture_v2_catalog(&fresh_pool).await;
     assert_eq!(ledger(&fresh_pool).await, release_versions());
-    assert_eq!(*release_versions().last().unwrap(), 80);
+    assert_eq!(*release_versions().last().unwrap(), 81);
     assert!(relation_exists(&fresh_pool, "clob_capture_segments").await);
     assert!(relation_exists(&fresh_pool, "worker_leases").await);
     pommarket::db::verify_migration_ledger(&fresh_pool)
