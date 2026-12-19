@@ -376,8 +376,15 @@ async fn api_remove_racing_a_confirmed_fill_keeps_the_market_and_obligation() {
     tick(&app, user, id, now).await;
     tick(&app, user, id, now + 1).await;
     let before = load(&migration, id).await;
-    let order = before.engine.orders.iter()
-        .find(|order| order.condition_id == cid && order.status == OrderStatus::Open && order.side == OrderSide::Buy)
+    let order = before
+        .engine
+        .orders
+        .iter()
+        .find(|order| {
+            order.condition_id == cid
+                && order.status == OrderStatus::Open
+                && order.side == OrderSide::Buy
+        })
         .expect("resting buy before the removal race");
     let mut snap = rich_snap(now + 2);
     snap.trades = vec![pommarket::gdsm::Print {
@@ -393,10 +400,16 @@ async fn api_remove_racing_a_confirmed_fill_keeps_the_market_and_obligation() {
         pommarket::gdsm::remove_market(&app, user, id, &cid),
         apply_snaps(&worker, None, "worker", id, &snapshots, now + 2),
     );
-    assert!(remove.is_err(), "removal discarded a live order or filled inventory");
+    assert!(
+        remove.is_err(),
+        "removal discarded a live order or filled inventory"
+    );
     fill.expect("the competing fill must commit");
     let after = load(&migration, id).await;
-    assert!(after.universe.iter().any(|market| market.condition_id == cid));
+    assert!(after
+        .universe
+        .iter()
+        .any(|market| market.condition_id == cid));
     assert!(after.engine.capital.identity_ok());
     let fills: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM gdsm_journal WHERE strategy_id=$1 AND kind='fill'",
@@ -430,7 +443,9 @@ async fn legacy_manual_and_worker_admission_share_the_200_market_cap() {
         if n % 2 == 0 {
             add_market(&app, user, id, market(n)).await.unwrap();
         } else {
-            pommarket::gdsm::add_market_worker(&worker, id, market(n)).await.unwrap();
+            pommarket::gdsm::add_market_worker(&worker, id, market(n), None)
+                .await
+                .unwrap();
         }
         if [100, 150, 200].contains(&n) {
             let state = load(&migration, id).await;
@@ -439,7 +454,7 @@ async fn legacy_manual_and_worker_admission_share_the_200_market_cap() {
         }
     }
     let api = add_market(&app, user, id, market(201)).await.unwrap_err();
-    let worker = pommarket::gdsm::add_market_worker(&worker, id, market(201))
+    let worker = pommarket::gdsm::add_market_worker(&worker, id, market(201), None)
         .await
         .unwrap_err();
     assert!(api.contains("technical market cap"));

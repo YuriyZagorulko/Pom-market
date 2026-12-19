@@ -52,6 +52,8 @@ pub mod slots;
 /// Retention of the detailed selection journal (`gdsm_selection_decisions`).
 pub use selection::retention as selection_retention;
 mod state_parts;
+#[doc(hidden)]
+pub mod bench_probe;
 pub mod step_cache;
 mod store;
 

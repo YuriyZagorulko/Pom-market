@@ -64,10 +64,14 @@ async fn revalidate_rejects_partial_tape_on_wiremock() {
                 "timestamp": now - 10,
                 "transaction_hash": "0xabc1"
             },
+            // A NO buyer: through a MINT match it is one more seller into YES bids
+            // (YES at 0.55), never a way out. A NO *seller* at 0.45 would be a buyer of
+            // YES at 0.55 through a MERGE match, i.e. an exit, and would make the tape a
+            // whole cycle (2026-12-19).
             {
                 "condition_id": market.condition_id,
                 "token_id": market.no_token,
-                "side": "SELL",
+                "side": "BUY",
                 "price": "0.45",
                 "size": "10",
                 "timestamp": now - 5,

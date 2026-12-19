@@ -56,10 +56,12 @@ pub async fn revalidate_auto_add(
     if let Some(miss) = collected.misses.first() {
         return fail(codes::APPLY_REVALIDATE_CLOB, miss.error.clone());
     }
-    let Some(snap) = collected.snaps.first() else {
+    let Some(mut snap) = collected.snaps.into_iter().next() else {
         return fail(codes::APPLY_REVALIDATE_CLOB, "no snap".into());
     };
-    revalidate_snap(snap, cfg, state, now)
+    crate::gdsm::runtime::extend_candidate_tape(client.http_client(), data_api, &mut snap, now)
+        .await;
+    revalidate_snap(&snap, cfg, state, now)
 }
 
 pub fn revalidate_snap(
@@ -78,8 +80,10 @@ pub fn revalidate_snap(
         return fail(codes::SCREEN_FAILED, detail);
     }
 
+    // One leg with a post-only bid is enough to buy; the other leg is needed only by
+    // MERGE, and MERGE is not a condition of a purchase.
     let econ = resting_pair_economics(snap, cfg, state, Regime::Quiet);
-    if econ.yes_bid.is_none() || econ.no_bid.is_none() {
+    if econ.yes_bid.is_none() && econ.no_bid.is_none() {
         return fail(codes::ECON_NO_POST_ONLY, "no post-only bids".into());
     }
 

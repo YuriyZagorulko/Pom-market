@@ -25,7 +25,9 @@ pair inside `max_pair_cost`. That rule is removed, together with everything buil
 | passive completion path for every first leg | expected value over SELL, MERGE and HOLD (`maker_quote::EntryScenarios`) |
 | entry price bounded by `max_pair_cost − opposite bid` | `max_pair_cost` binds only a bid that completes a pair |
 | first leg = the cheaper leg, or a pair-economics score | both legs valued; the more efficient one, or both when their bids close a pair |
-| pair budget, liquidity fraction, completion reserve | one order size, adjusted by inventory skew and adverse selection; exposure limits |
+| pair budget, liquidity fraction, completion reserve | an adaptive size around one base order (`maker_quote::entry_size`, 2026-12-19), adjusted by inventory skew and adverse selection; exposure limits |
+| `$50` of bid depth on both legs (2026-12-19) | depth of the leg bought; MERGE needs the other leg as well |
+| neg-risk markets excluded (2026-12-19) | neg-risk outcomes traded as binary markets, BUY → SELL and HOLD only |
 | quote modes simultaneous / asymmetric / sequential | one mode |
 | residual policies, timed review, controlled unwind | the exit engine: SELL at a profit, MERGE, or HOLD |
 
@@ -149,6 +151,11 @@ of the entry, probability and value of the exits, adverse selection, capital and
 - A wide spread without trades earns nothing.
 - A pair that can be completed earns nothing by itself.
 - No category, tag or market name enters the score.
+- The candidate is judged on 24 hours of prints, with the other leg's prints mirrored
+  (MINT and MERGE matches), not on the last 15 minutes; the estimate it makes is stored
+  as the market's first flow observation at admission. A refusal is journaled with its
+  reason (`opportunity_reason_no_flow`, `_no_exit`, `_negative_ev`, ...) and the numbers
+  behind it. Neg-risk candidates have their own funnel counts (`neg_risk` in the scan stats).
 
 ## The profile
 
@@ -158,7 +165,9 @@ of the entry, probability and value of the exits, adverse selection, capital and
 | Setting | Value |
 |---|---|
 | Cash reserve | 30 % ($7,000 deployable) |
-| One order | $50 (0.5 % of the bankroll), minimum $4 |
+| One order (base) | $50 (0.5 % of the bankroll), minimum $4 |
+| Adaptive size | $15 to $250 around the base, by expected result, inside every limit below |
+| Neg-risk outcomes | traded (BUY → SELL, HOLD); "Other" placeholder excluded |
 | Exposure limits | market 5 % ($500), event group 7.5 % ($750), total 21 % ($2,100) |
 | Market slots / waiting / watched | 42 / 21 / 84 |
 | Open orders | 126 |

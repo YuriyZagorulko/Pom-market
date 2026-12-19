@@ -85,6 +85,7 @@ fn snap(cid: &str, now: i64) -> MarketSnap {
         tags: vec!["geopolitics".into()],
         binary: true,
         signed_flow: Decimal::ZERO,
+        tape_since: 0,
     }
 }
 

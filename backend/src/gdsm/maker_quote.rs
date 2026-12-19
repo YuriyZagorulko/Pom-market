@@ -57,7 +57,7 @@ pub const CANCEL_ADVERSE_SELECTION: &str = "CANCEL_ADVERSE_SELECTION";
 /// Most markouts of one market waiting for their horizons.
 const MAX_PENDING_MARKOUTS: usize = 16;
 /// Most fill predictions of one market waiting for their outcome.
-const MAX_PREDICTIONS: usize = 8;
+const MAX_PREDICTIONS: usize = 16;
 /// A stored decision is refreshed at least this often while its price is unchanged.
 const DIAG_REFRESH_SECS: i64 = 60;
 const FAST_VAR_SECS: f64 = 300.0;
@@ -105,9 +105,6 @@ pub struct MakerQuotingConfig {
     pub cycle_horizon_secs: i64,
     /// Half-life of the trade-flow counters.
     pub flow_half_life_secs: i64,
-    /// Fewer decayed prints than this on the leg: the estimate is uncertain and the
-    /// best bid is used.
-    pub min_flow_samples: Decimal,
     /// Another price replaces the best bid only when its efficiency is better by
     /// this many percent.
     pub min_advantage_pct: Decimal,
@@ -146,6 +143,21 @@ pub struct MakerQuotingConfig {
     /// profitable SELL or MERGE inside the cycle horizon: a bid with no observed way out
     /// is a directional purchase and is refused.
     pub min_exit_probability: Decimal,
+    /// Adaptive order size (2026-12-19, [`entry_size`]): a first purchase is sized between
+    /// `size_min_usd` and `size_max_usd` around the base `GdsmConfig::max_clip_usd` by its
+    /// expected net result. Off: every first purchase is the base order (the former rule).
+    pub adaptive_size: bool,
+    /// Smallest size the sizing considers, dollars.
+    pub size_min_usd: Decimal,
+    /// Largest size, dollars (at most 500).
+    pub size_max_usd: Decimal,
+    /// Decayed prints behind the trade rate at which the whole range above the base is
+    /// open. Below 4 (relative standard error above 50 %) the base is the ceiling; between
+    /// 4 and this the ceiling rises linearly.
+    pub size_confident_samples: Decimal,
+    /// An order never holds more shares than this share of the leg's displayed bid depth:
+    /// a position larger than the book it would be sold into is hard to leave.
+    pub size_max_depth_share: Decimal,
 }
 
 impl MakerQuotingConfig {
@@ -161,6 +173,7 @@ impl MakerQuotingConfig {
             complete_initial_entry: false,
             waiting_max_markets: 0,
             refuse_negative_ev: false,
+            adaptive_size: false,
             ..Self::default()
         }
     }
@@ -183,7 +196,6 @@ impl Default for MakerQuotingConfig {
             decision_horizon_secs: 900,
             cycle_horizon_secs: 86_400,
             flow_half_life_secs: 3600,
-            min_flow_samples: dec("5"),
             min_advantage_pct: dec("25"),
             min_reprice_advantage_pct: dec("50"),
             reprice_min_age_secs: 120,
@@ -202,6 +214,11 @@ impl Default for MakerQuotingConfig {
             flow_prior_prints: dec("2"),
             require_merge_path: false,
             min_exit_probability: dec("0.05"),
+            adaptive_size: true,
+            size_min_usd: dec("15"),
+            size_max_usd: dec("250"),
+            size_confident_samples: dec("16"),
+            size_max_depth_share: one(),
         }
     }
 }
@@ -257,9 +274,6 @@ pub fn validate(cfg: &GdsmConfig) -> Result<(), String> {
     {
         return Err("maker_quoting: durations must not be negative".into());
     }
-    if m.min_flow_samples < one() {
-        return Err("maker_quoting.min_flow_samples must be at least 1".into());
-    }
     if m.min_advantage_pct < zero() || m.min_reprice_advantage_pct < m.min_advantage_pct {
         return Err(
             "maker_quoting needs 0 <= min_advantage_pct <= min_reprice_advantage_pct".into(),
@@ -283,6 +297,15 @@ pub fn validate(cfg: &GdsmConfig) -> Result<(), String> {
     if m.flow_prior_prints < zero() || m.flow_prior_prints > dec("100") {
         return Err("maker_quoting.flow_prior_prints must be between 0 and 100".into());
     }
+    if m.size_min_usd <= zero() || m.size_max_usd < m.size_min_usd || m.size_max_usd > dec("500") {
+        return Err("maker_quoting needs 0 < size_min_usd <= size_max_usd <= 500".into());
+    }
+    if m.size_confident_samples < dec("4") || m.size_confident_samples > dec("1000") {
+        return Err("maker_quoting.size_confident_samples must be between 4 and 1000".into());
+    }
+    if m.size_max_depth_share <= zero() || m.size_max_depth_share > dec("10") {
+        return Err("maker_quoting.size_max_depth_share must be above 0 and at most 10".into());
+    }
     if m.waiting_max_markets > 500 {
         return Err("maker_quoting.waiting_max_markets must be at most 500".into());
     }
@@ -296,6 +319,14 @@ fn r6(x: f64) -> f64 {
         return 0.0;
     }
     (x * 1e6).round() / 1e6
+}
+
+/// Twelve significant digits: small rates kept in the saved state read back unchanged.
+fn sig12(x: f64) -> f64 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    format!("{x:.11e}").parse().unwrap_or(0.0)
 }
 
 fn f(d: Decimal) -> f64 {
@@ -319,6 +350,16 @@ fn is_zero_u(x: &u32) -> bool {
 }
 
 /// Decayed print counters of one leg. Values are as of `ts`.
+///
+/// Every print of the market is counted on both legs, each in its own frame
+/// ([`super::engine::print_for_order`]): a taker BUY of NO at `q` is, for YES, a SELL at
+/// `1 − q`, because it consumes the YES bids through the complementary (MINT) match. So
+/// `sell_*` of a leg is the whole flow that can fill a resting bid on it and `buy_*` the
+/// whole flow that can fill a resting ask.
+///
+/// Two time scales (2026-12-19): the base half-life (`flow_half_life_secs`, 1 h) and a
+/// long one (six times longer, 6 h). The long scale is the liquidity of the
+/// market, the base one its current activity ([`LegFlow::estimate`]).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct LegFlow {
@@ -331,15 +372,53 @@ pub struct LegFlow {
     /// Volumes over a twelve times shorter half-life, for the imbalance.
     pub sell_fast: f64,
     pub buy_fast: f64,
+    /// The same counts over the long half-life.
+    #[serde(skip_serializing_if = "is_zero_f")]
+    pub sell_n_long: f64,
+    #[serde(skip_serializing_if = "is_zero_f")]
+    pub sell_vol_long: f64,
+    #[serde(skip_serializing_if = "is_zero_f")]
+    pub buy_n_long: f64,
+    #[serde(skip_serializing_if = "is_zero_f")]
+    pub buy_vol_long: f64,
+    /// Newest print of each side, for the silence since it.
+    #[serde(skip_serializing_if = "is_zero_i")]
+    pub last_sell_ts: i64,
+    #[serde(skip_serializing_if = "is_zero_i")]
+    pub last_buy_ts: i64,
     /// Time the counters are decayed to.
     pub ts: i64,
-    /// Start of the observation (the oldest print seen first, or the first step).
+    /// Start of the observation: the start of the first tape read (never later than its
+    /// oldest print). Before 2026-12-19 it was the oldest print itself, which shortened the
+    /// window and overstated the rate of a market seen for the first time.
     pub since: i64,
     /// Newest print time counted, and how many prints of that second were counted.
     pub mark_ts: i64,
     pub mark_n: u32,
     /// Consecutive prints of one side: positive sells, negative buys.
     pub run: i32,
+}
+
+/// The trade rate of one aggressor side of a leg and where it comes from.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct FlowEstimate {
+    /// Prints per second.
+    pub rate: f64,
+    /// Mean print size, shares.
+    pub mean: f64,
+    /// Decayed prints the rate rests on (its relative standard error is `1/√samples`).
+    pub samples: f64,
+    /// Rate of the base (1 h) and the long (6 h) scale, prints per second.
+    pub short_rate: f64,
+    pub long_rate: f64,
+    /// Seconds since the newest print of this side (the observed time without one).
+    pub silence_secs: f64,
+    /// Seconds of observation behind the counters.
+    pub observed_secs: f64,
+    /// `long`: the long-run rate; `recent_higher`: the current activity is confidently
+    /// above it; `silence_cap`: a silence this long is not compatible with the long-run
+    /// rate and caps it; `none`: no print.
+    pub basis: String,
 }
 
 impl LegFlow {
@@ -362,32 +441,164 @@ impl LegFlow {
         }
         let slow = 0.5f64.powf(dt / half_life);
         let fast = 0.5f64.powf(dt / (half_life / 12.0));
+        let long = 0.5f64.powf(dt / long_half_life(half_life));
         self.sell_n = r6(self.sell_n * slow);
         self.sell_vol = r6(self.sell_vol * slow);
         self.buy_n = r6(self.buy_n * slow);
         self.buy_vol = r6(self.buy_vol * slow);
         self.sell_fast = r6(self.sell_fast * fast);
         self.buy_fast = r6(self.buy_fast * fast);
+        self.sell_n_long = r6(self.sell_n_long * long);
+        self.sell_vol_long = r6(self.sell_vol_long * long);
+        self.buy_n_long = r6(self.buy_n_long * long);
+        self.buy_vol_long = r6(self.buy_vol_long * long);
         self.ts = now;
     }
 
-    /// `(prints per second, mean print size, decayed print count)` of one aggressor side.
-    pub fn rate(&self, side: Aggressor, half_life: f64) -> (f64, f64, f64) {
-        let (n, vol) = match side {
-            Aggressor::Sell => (self.sell_n, self.sell_vol),
-            _ => (self.buy_n, self.buy_vol),
+    /// The trade rate of one side from both scales.
+    ///
+    /// * The base is the long-run rate (6 h half-life): what the market trades, not what it
+    ///   happened to trade in the last minutes. A quiet quarter of an hour does not make a
+    ///   liquid market unfit, and a few prints do not make a quiet one liquid.
+    /// * When the current activity (1 h half-life) is above it even at its lower bound
+    ///   (`rate·(1 − 1/√n)`, n ≥ 2), the current rate is used: the market is busier now.
+    /// * A silence is evidence too: with no print for `s` seconds, a rate above `3/s` (the
+    ///   95 % upper bound of a rate after zero events in `s`) is not believed, so old flow
+    ///   is never taken as proof of current liquidity.
+    ///
+    /// The uncertainty of the result is carried by `samples`: the fill estimate uses the
+    /// lower rate `rate·(1 − 1/√samples)`, so a thin history lowers the fill probability
+    /// instead of being cut off by a fixed count of prints.
+    pub fn estimate(&self, side: Aggressor, half_life: f64) -> FlowEstimate {
+        let (n_s, vol_s, n_l, vol_l, last) = match side {
+            Aggressor::Sell => (
+                self.sell_n,
+                self.sell_vol,
+                self.sell_n_long,
+                self.sell_vol_long,
+                self.last_sell_ts,
+            ),
+            _ => (
+                self.buy_n,
+                self.buy_vol,
+                self.buy_n_long,
+                self.buy_vol_long,
+                self.last_buy_ts,
+            ),
         };
-        if n <= 0.0 {
-            return (0.0, 0.0, 0.0);
-        }
-        let tau = half_life / std::f64::consts::LN_2;
         let seen = (self.ts - self.since).max(0) as f64;
         // A decayed counter that has run for `seen` seconds holds the prints of
         // `tau * (1 - exp(-seen / tau))` seconds.
-        let window = (tau * (1.0 - (-seen / tau).exp())).max(60.0);
-        (n / window, vol / n, n)
+        let window = |half: f64| {
+            let tau = half / std::f64::consts::LN_2;
+            (tau * (1.0 - (-seen / tau).exp())).max(60.0)
+        };
+        let short_rate = if n_s > 0.0 {
+            n_s / window(half_life)
+        } else {
+            0.0
+        };
+        // A state saved before the long scale existed has only the base counters.
+        let (n_l, vol_l) = if n_l > 0.0 {
+            (n_l, vol_l)
+        } else {
+            (n_s, vol_s)
+        };
+        let long_rate = if n_l > 0.0 {
+            n_l / window(long_half_life(half_life))
+        } else {
+            0.0
+        };
+        let silence = if last > 0 {
+            (self.ts - last).max(0) as f64
+        } else {
+            seen
+        };
+        let mut out = FlowEstimate {
+            short_rate: r6(short_rate),
+            long_rate: r6(long_rate),
+            silence_secs: silence,
+            observed_secs: seen,
+            ..FlowEstimate::default()
+        };
+        if n_l <= 0.0 && n_s <= 0.0 {
+            out.basis = "none".into();
+            return out;
+        }
+        let (mut rate, mut mean, samples, mut basis) =
+            (long_rate, vol_l / n_l.max(1e-9), n_l, "long");
+        let short_low = if n_s >= 2.0 {
+            short_rate * (1.0 - 1.0 / n_s.sqrt())
+        } else {
+            0.0
+        };
+        let samples = if short_low > rate {
+            rate = short_rate;
+            mean = vol_s / n_s;
+            basis = "recent_higher";
+            n_s
+        } else {
+            samples
+        };
+        if silence > 60.0 && rate * silence > 3.0 {
+            rate = 3.0 / silence;
+            basis = "silence_cap";
+        }
+        out.rate = rate;
+        out.mean = mean;
+        out.samples = samples;
+        out.basis = basis.into();
+        out
+    }
+
+    /// `(prints per second, mean print size, decayed print count)` of one aggressor side
+    /// ([`LegFlow::estimate`]).
+    pub fn rate(&self, side: Aggressor, half_life: f64) -> (f64, f64, f64) {
+        let e = self.estimate(side, half_life);
+        (e.rate, e.mean, e.samples)
     }
 }
+
+/// The flow estimate a decision uses: the leg's own ([`LegFlow::estimate`]), or, while the
+/// leg is watched for less than [`PRIOR_MIN_OBSERVED_SECS`], shrunk towards the
+/// strategy-wide average (`basis` `strategy_prior`).
+pub fn flow_estimate(
+    state: &EngineState,
+    m: &MakerMarket,
+    leg: Leg,
+    side: Aggressor,
+    mq: &MakerQuotingConfig,
+) -> FlowEstimate {
+    let flow = m.flow(leg);
+    let mut e = flow.estimate(side, half_life(mq));
+    if !flow.known() {
+        let (rate, mean, n) =
+            state
+                .maker_stats
+                .prior
+                .blend(flow, side, half_life(mq), f(mq.flow_prior_prints));
+        if (rate, mean, n) != (e.rate, e.mean, e.samples) {
+            e.rate = rate;
+            e.mean = mean;
+            e.samples = n;
+            e.basis = "strategy_prior".into();
+        }
+    }
+    e
+}
+
+/// Half-life of the long flow scale: six base half-lives (6 h with the 1 h default).
+/// Long enough to carry a day of tape, short enough that a market that has stopped
+/// trading loses its old flow within a day.
+const LONG_HALF_LIFE_FACTOR: f64 = 6.0;
+
+fn long_half_life(half_life: f64) -> f64 {
+    LONG_HALF_LIFE_FACTOR * half_life
+}
+
+/// Seconds of tape a snapshot holds when it does not say (`MarketSnap::tape_since` 0):
+/// the paper loop reads the last 15 minutes (`runtime::TRADE_LOOKBACK_SECS`).
+pub const DEFAULT_TAPE_SECS: i64 = 900;
 
 /// Signed markout of fills: against the fill price and against the mid at the fill.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -424,12 +635,38 @@ pub struct PendingMarkout {
     pub next: u8,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+/// What the estimator said when an order was placed, and what then happened to it.
+///
+/// The outcome is recorded on the prediction itself as events arrive (a fill, the order
+/// leaving the book), so it survives the order leaving the hot state and a restart (the
+/// prediction is saved with the market's observation). It is scored once: at the end of
+/// its horizon, or earlier when the order leaves the book.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct FillPrediction {
     pub order_id: String,
-    /// Predicted probability of any fill inside the decision horizon.
+    /// Predicted probability of any fill inside the horizon (central trade rate).
     pub p: f64,
+    /// The same at the lower trade rate, and the probability of a complete fill.
+    pub p_low: f64,
+    pub p_full: f64,
+    /// End of the horizon (`placed + decision_horizon_secs`).
     pub due: i64,
+    pub placed: i64,
+    pub sell: bool,
+    pub shares: f64,
+    pub queue: f64,
+    /// Prints behind the trade rate (its uncertainty).
+    pub samples: f64,
+    /// First fill and shares filled inside the horizon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_fill_ts: Option<i64>,
+    #[serde(skip_serializing_if = "is_zero_f")]
+    pub filled: f64,
+    /// When the order left the book (cancel effective, expiry, replacement) before its
+    /// horizon ended. A full fill is not an exit: it is the event itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_ts: Option<i64>,
 }
 
 /// One price the decision looked at.
@@ -481,6 +718,12 @@ pub struct EntryScenarios {
     /// Expected days from the order to the end of the cycle.
     pub cycle_days: f64,
     pub carry: f64,
+    /// Expected share of the position each exit order fills inside the cycle (lower rate).
+    /// Unlike `p_sell`/`p_merge` (any fill), these fall as the position grows.
+    #[serde(skip_serializing_if = "is_zero_f")]
+    pub sell_fraction: f64,
+    #[serde(skip_serializing_if = "is_zero_f")]
+    pub merge_fraction: f64,
 }
 
 /// Strategy-wide average trade flow of one market leg (`observe`).
@@ -550,6 +793,12 @@ pub struct QuoteDiag {
     pub samples: f64,
     pub uncertain: bool,
     pub candidates: Vec<Candidate>,
+    /// Where the trade rate behind the decision comes from ([`FlowEstimate::basis`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub flow_basis: String,
+    /// The size of the order placed on this decision ([`entry_size`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<SizeDecision>,
 }
 
 /// What the engine has observed of one market. Bounded; an observation, not a ledger.
@@ -618,13 +867,55 @@ impl MakerMarket {
     }
 }
 
-/// Predicted against realised fills, by predicted probability.
+/// Predicted against realised fills, by predicted probability of any fill.
+///
+/// Survival methodology (2026-12-19). An order is watched from its placement to the end
+/// of its horizon. Three outcomes:
+///
+/// * **filled** inside the horizon (even if it was cancelled later): an event, `n` and
+///   `filled` count it whatever happened after;
+/// * **survived** the whole horizon unfilled: a non-event, counted in `n`;
+/// * **censored**: it left the book unfilled before the horizon ended (cancelled,
+///   replaced, expired). It is not a non-event: it was watched only for part of the
+///   horizon. It is counted apart (`censored`), with the probability the model gave to a
+///   fill inside the part it was watched (`censored_expected`, a constant hazard over the
+///   horizon: `1 − (1 − p)^(watched / horizon)`).
+///
+/// `n`/`predicted`/`filled` compare complete observations only. `expected`/`events` add
+/// the censored ones with their partial exposure: the overall ratio `events / expected`
+/// is the calibration of the hazard, unbiased by early cancels.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct CalibrationBucket {
+    /// Complete observations, the sum of their predicted probabilities, and how many
+    /// had any fill inside the horizon.
     pub n: u32,
     pub predicted: f64,
     pub filled: u32,
+    /// Complete observations with a complete fill inside the horizon, and the sum of the
+    /// predicted probabilities of a complete fill.
+    #[serde(skip_serializing_if = "is_zero_u")]
+    pub filled_full: u32,
+    #[serde(skip_serializing_if = "is_zero_f")]
+    pub predicted_full: f64,
+    /// Observations cut short by the order leaving the book unfilled.
+    #[serde(skip_serializing_if = "is_zero_u")]
+    pub censored: u32,
+    #[serde(skip_serializing_if = "is_zero_f")]
+    pub censored_expected: f64,
+    /// Seconds from placement to the first fill, summed over the filled ones.
+    #[serde(skip_serializing_if = "is_zero_f")]
+    pub wait_secs: f64,
+    /// Sum of the lower-rate predictions of complete observations.
+    #[serde(skip_serializing_if = "is_zero_f")]
+    pub predicted_low: f64,
+}
+
+impl CalibrationBucket {
+    /// Fills expected over everything watched (complete and censored).
+    pub fn expected(&self) -> f64 {
+        self.predicted + self.censored_expected
+    }
 }
 
 /// Aggregates of the whole strategy. Counters only.
@@ -636,9 +927,12 @@ pub struct MakerStats {
     pub buy_markout: Vec<MarkoutAgg>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sell_markout: Vec<MarkoutAgg>,
-    /// Five buckets of predicted fill probability: 0–20 %, …, 80–100 %.
+    /// Five buckets of predicted fill probability of bids: 0–20 %, …, 80–100 %.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub calibration: Vec<CalibrationBucket>,
+    /// The same for exit asks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub calibration_sell: Vec<CalibrationBucket>,
     #[serde(skip_serializing_if = "FlowPrior::is_empty")]
     pub prior: FlowPrior,
     #[serde(skip_serializing_if = "is_zero_u")]
@@ -659,12 +953,30 @@ pub struct MakerStats {
     pub sell_standard: u32,
     #[serde(skip_serializing_if = "is_zero_u")]
     pub sell_adaptive: u32,
+    /// Second-leg bids priced at the touch (2026-12-19).
+    #[serde(default, skip_serializing_if = "is_zero_u")]
+    pub second_leg_standard: u32,
+    /// Second-leg bids priced away from the touch by their expected merge result.
+    #[serde(default, skip_serializing_if = "is_zero_u")]
+    pub second_leg_adaptive: u32,
+    /// Take-profit asks (HOLD) priced above the profit floor by their expected result.
+    #[serde(default, skip_serializing_if = "is_zero_u")]
+    pub take_profit_adaptive: u32,
     #[serde(skip_serializing_if = "is_zero_u")]
     pub adverse_pauses: u32,
     #[serde(skip_serializing_if = "is_zero_u")]
     pub adverse_cancels: u32,
     #[serde(skip_serializing_if = "is_zero_u")]
     pub size_reductions: u32,
+    /// Adaptive sizes above, at and below the base order, and purchases refused for size.
+    #[serde(skip_serializing_if = "is_zero_u")]
+    pub size_above_base: u32,
+    #[serde(skip_serializing_if = "is_zero_u")]
+    pub size_at_base: u32,
+    #[serde(skip_serializing_if = "is_zero_u")]
+    pub size_below_base: u32,
+    #[serde(skip_serializing_if = "is_zero_u")]
+    pub size_refused: u32,
     #[serde(skip_serializing_if = "is_zero_u")]
     pub entry_completions: u32,
     #[serde(skip_serializing_if = "is_zero_u")]
@@ -806,6 +1118,30 @@ pub fn poisson_fill(mu: f64, mean: f64, queue: f64, size: f64) -> (f64, f64) {
     (any.min(1.0), frac.min(1.0))
 }
 
+/// Probability that an order of `size` behind `queue` is filled completely when `mu`
+/// prints of `mean` shares are expected (the same model as [`poisson_fill`]).
+pub fn poisson_full(mu: f64, mean: f64, queue: f64, size: f64) -> f64 {
+    if mu <= 0.0 || mean <= 0.0 || size <= 0.0 {
+        return 0.0;
+    }
+    let needed = ((queue + size) / mean).ceil().max(1.0);
+    if mu > 200.0 {
+        return if mu >= needed { 1.0 } else { 0.0 };
+    }
+    let top = (mu + 10.0 * mu.sqrt() + 20.0).ceil() as usize;
+    let mut pk = (-mu).exp();
+    let mut full = 0.0;
+    for k in 0..=top {
+        if k > 0 {
+            pk *= mu / k as f64;
+        }
+        if k as f64 >= needed {
+            full += pk;
+        }
+    }
+    full.min(1.0)
+}
+
 /// Fill estimate from one side's flow. `rate`, `mean`, `samples` come from
 /// [`LegFlow::rate`]. The lower rate is the central one less one standard error
 /// (`rate / sqrt(samples)`).
@@ -855,22 +1191,54 @@ fn half_life(cfg: &MakerQuotingConfig) -> f64 {
     cfg.flow_half_life_secs.max(60) as f64
 }
 
+/// Every print of the snapshot in `leg`'s own frame: the prints of `leg` as they are,
+/// the prints of the other leg mirrored (`super::engine::mirror_print`). A print whose
+/// aggressor is unknown is kept only on its own leg.
+pub fn leg_prints(snap: &MarketSnap, leg: Leg) -> Vec<super::engine::Print> {
+    snap.trades
+        .iter()
+        .filter_map(|p| {
+            if p.leg == leg {
+                Some(p.clone())
+            } else if p.aggressor != Aggressor::Unknown {
+                Some(super::engine::mirror_print(p))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Start of the tape a snapshot holds: its own statement, else the standard read window,
+/// never later than its oldest print.
+fn tape_start(snap: &MarketSnap, now: i64) -> i64 {
+    let oldest = snap.trades.iter().map(|p| p.ts).filter(|ts| *ts > 0).min();
+    let start = if snap.tape_since > 0 {
+        snap.tape_since
+    } else {
+        now - DEFAULT_TAPE_SECS
+    };
+    oldest.map_or(start, |o| o.min(start)).min(now)
+}
+
 fn observe_prints(m: &mut MakerMarket, snap: &MarketSnap, now: i64, half: f64) {
+    let start = tape_start(snap, now);
+    let long = long_half_life(half);
     for leg in [Leg::Yes, Leg::No] {
+        let all = leg_prints(snap, leg);
         let flow = m.flow_mut(leg);
-        let mut prints: Vec<_> = snap
-            .trades
+        let mut prints: Vec<_> = all
             .iter()
-            .filter(|p| p.leg == leg && p.size > zero() && p.ts > 0 && p.ts <= now)
+            .filter(|p| p.size > zero() && p.ts > 0 && p.ts <= now)
             .collect();
         if flow.since == 0 {
-            flow.since = prints.iter().map(|p| p.ts).min().unwrap_or(now).min(now);
+            flow.since = start;
         }
         flow.decay_to(now, half);
         if prints.is_empty() {
             continue;
         }
-        prints.sort_by_key(|p| p.ts);
+        prints.sort_by(|a, b| (a.ts, &a.id).cmp(&(b.ts, &b.id)));
         let mut at_mark = 0u32;
         let mut newest = flow.mark_ts;
         let mut newest_n = flow.mark_n;
@@ -892,18 +1260,25 @@ fn observe_prints(m: &mut MakerMarket, snap: &MarketSnap, now: i64, half: f64) {
             let age = (now - p.ts).max(0) as f64;
             let slow = 0.5f64.powf(age / half);
             let fast = 0.5f64.powf(age / (half / 12.0));
+            let slow_long = 0.5f64.powf(age / long);
             let size = f(p.size);
             match p.aggressor {
                 Aggressor::Sell => {
                     flow.sell_n = r6(flow.sell_n + slow);
                     flow.sell_vol = r6(flow.sell_vol + size * slow);
                     flow.sell_fast = r6(flow.sell_fast + size * fast);
+                    flow.sell_n_long = r6(flow.sell_n_long + slow_long);
+                    flow.sell_vol_long = r6(flow.sell_vol_long + size * slow_long);
+                    flow.last_sell_ts = flow.last_sell_ts.max(p.ts);
                     flow.run = if flow.run >= 0 { flow.run + 1 } else { 1 };
                 }
                 Aggressor::Buy => {
                     flow.buy_n = r6(flow.buy_n + slow);
                     flow.buy_vol = r6(flow.buy_vol + size * slow);
                     flow.buy_fast = r6(flow.buy_fast + size * fast);
+                    flow.buy_n_long = r6(flow.buy_n_long + slow_long);
+                    flow.buy_vol_long = r6(flow.buy_vol_long + size * slow_long);
+                    flow.last_buy_ts = flow.last_buy_ts.max(p.ts);
                     flow.run = if flow.run <= 0 { flow.run - 1 } else { -1 };
                 }
                 Aggressor::Unknown => {}
@@ -912,6 +1287,22 @@ fn observe_prints(m: &mut MakerMarket, snap: &MarketSnap, now: i64, half: f64) {
         flow.mark_ts = newest;
         flow.mark_n = newest_n;
     }
+}
+
+/// The observation of a market built from one snapshot alone: its tape (as long as the
+/// snapshot holds) and its book. Discovery values a market with it, and admission stores
+/// it so the engine starts from the day of tape that discovery has read.
+pub fn seed_market(cfg: &GdsmConfig, snap: &MarketSnap, now: i64) -> MakerMarket {
+    let mq = settings(cfg);
+    let mut m = MakerMarket::default();
+    observe_prints(&mut m, snap, now, half_life(mq));
+    observe_book(&mut m, snap, now);
+    // One snapshot carries no volatility history: use the snapshot's own measure.
+    let tick = valid_tick(snap.yes.tick_size).map(f).unwrap_or(0.01);
+    let per_step = f(snap.volatility) / tick;
+    m.var_slow = r6(per_step * per_step / 3600.0);
+    m.var_fast = m.var_slow;
+    m
 }
 
 fn observe_book(m: &mut MakerMarket, snap: &MarketSnap, now: i64) {
@@ -1027,34 +1418,99 @@ fn observe_markouts(
     m.pending.retain(|p| (p.next as usize) < horizons.len());
 }
 
+/// Bring the outcome of every pending prediction of a market up to date and score the
+/// ones that are finished: past their horizon, or their order has left the book.
 fn observe_predictions(state: &mut EngineState, condition_id: &str, now: i64) {
-    let Some(m) = state.maker_markets.get_mut(condition_id) else {
+    let Some(m) = state.maker_markets.get(condition_id) else {
         return;
     };
-    if m.predictions.iter().all(|p| p.due > now) {
+    if m.predictions.is_empty() {
         return;
     }
-    let due: Vec<FillPrediction> = m
+    // When each order left the book, if it has (a full fill is the event, not an exit).
+    let ended: Vec<Option<i64>> = m
         .predictions
         .iter()
-        .filter(|p| p.due <= now)
-        .cloned()
+        .map(|p| match state.orders.iter().find(|o| o.id == p.order_id) {
+            Some(o) if o.live() => None,
+            Some(o) if o.status == OrderStatus::Filled => None,
+            Some(o) => Some(o.cancel_effective_ts.unwrap_or(o.updated_at).min(now)),
+            // Gone from the hot state without a recorded exit: ended at the latest now.
+            None => Some(now),
+        })
         .collect();
-    m.predictions.retain(|p| p.due > now);
-    if state.maker_stats.calibration.len() != 5 {
-        state.maker_stats.calibration = vec![CalibrationBucket::default(); 5];
+    let m = state.maker_markets.get_mut(condition_id).expect("present");
+    let mut finished = Vec::new();
+    let mut keep = Vec::new();
+    for (mut p, end) in m.predictions.drain(..).zip(ended) {
+        if p.ended_ts.is_none() {
+            p.ended_ts = end.filter(|t| *t < p.due);
+        }
+        if now >= p.due || p.ended_ts.is_some() {
+            finished.push(p);
+        } else {
+            keep.push(p);
+        }
     }
-    for p in due {
-        // An order that has left the hot state cannot be scored any more.
-        let Some(order) = state.orders.iter().find(|o| o.id == p.order_id) else {
-            continue;
-        };
-        let bucket = ((p.p * 5.0).floor() as usize).min(4);
-        let b = &mut state.maker_stats.calibration[bucket];
-        b.n += 1;
-        b.predicted = r6(b.predicted + p.p);
-        if order.filled_shares > zero() {
-            b.filled += 1;
+    m.predictions = keep;
+    for p in finished {
+        score_prediction(&mut state.maker_stats, &p);
+    }
+}
+
+/// Count one finished prediction in its calibration bucket (see [`CalibrationBucket`]).
+fn score_prediction(stats: &mut MakerStats, p: &FillPrediction) {
+    let table = if p.sell {
+        &mut stats.calibration_sell
+    } else {
+        &mut stats.calibration
+    };
+    if table.len() != 5 {
+        *table = vec![CalibrationBucket::default(); 5];
+    }
+    let b = &mut table[((p.p * 5.0).floor().max(0.0) as usize).min(4)];
+    let filled = p.first_fill_ts.is_some_and(|t| t <= p.due);
+    let horizon = (p.due - p.placed).max(1) as f64;
+    match p.ended_ts {
+        Some(end) if !filled && end < p.due => {
+            let watched = ((end - p.placed).max(0) as f64 / horizon).min(1.0);
+            b.censored += 1;
+            b.censored_expected = r6(b.censored_expected + 1.0 - (1.0 - p.p).powf(watched));
+        }
+        _ => {
+            b.n += 1;
+            b.predicted = r6(b.predicted + p.p);
+            b.predicted_low = r6(b.predicted_low + p.p_low);
+            b.predicted_full = r6(b.predicted_full + p.p_full);
+            if filled {
+                b.filled += 1;
+                if let Some(t) = p.first_fill_ts {
+                    b.wait_secs = r6(b.wait_secs + (t - p.placed).max(0) as f64);
+                }
+                if p.shares > 0.0 && p.filled >= p.shares - 1e-6 {
+                    b.filled_full += 1;
+                }
+            }
+        }
+    }
+}
+
+/// A fill of an order with a pending prediction: its first fill time and the shares
+/// filled inside the horizon.
+fn note_prediction_fill(state: &mut EngineState, rec: &super::engine::FillRecord) {
+    let Some(m) = state.maker_markets.get_mut(&rec.condition_id) else {
+        return;
+    };
+    if let Some(p) = m
+        .predictions
+        .iter_mut()
+        .find(|p| p.order_id == rec.order_id)
+    {
+        if rec.ts <= p.due {
+            if p.first_fill_ts.is_none() {
+                p.first_fill_ts = Some(rec.ts);
+            }
+            p.filled = r6(p.filled + f(rec.shares));
         }
     }
 }
@@ -1152,13 +1608,13 @@ fn refresh_prior(state: &mut EngineState, mq: &MakerQuotingConfig, now: i64) {
     let mean = |vol: f64, n: f64| if n > 0.0 { r6(vol / n) } else { 0.0 };
     state.maker_stats.prior = FlowPrior {
         sell_rate: if legs > 0 {
-            sell_rate / legs as f64
+            sig12(sell_rate / legs as f64)
         } else {
             0.0
         },
         sell_mean: mean(sell_vol, sell_n),
         buy_rate: if legs > 0 {
-            buy_rate / legs as f64
+            sig12(buy_rate / legs as f64)
         } else {
             0.0
         },
@@ -1176,6 +1632,7 @@ pub fn note_fill(
     side: OrderSide,
 ) {
     let mq = settings(cfg);
+    note_prediction_fill(state, rec);
     let through = rec.print_price.is_some_and(|print| match side {
         OrderSide::Buy => print < rec.price,
         OrderSide::Sell => print > rec.price,
@@ -1540,14 +1997,17 @@ fn entry_scenarios(inp: &BuyInputs<'_>, price: Decimal, horizon: i64) -> EntrySc
                     horizon,
                 );
                 sc.p_sell = est.p_decision_low;
+                sc.sell_fraction = est.fraction_low;
                 sc.sell_price = f(exit);
                 sc.sell_net = f(sell_net(cfg, exit));
                 sell_secs = est.wait_secs;
             }
         }
     }
-    // BUY → second leg → MERGE. Needs cash for the second leg.
-    if let Some(second) = merge_bid(cfg, snap, leg, price) {
+    // BUY → second leg → MERGE. Needs cash for the second leg, a tradable other leg, and a
+    // market that is merged here (not neg-risk).
+    let merge_route = !snap.neg_risk && super::engine::leg_tradable(snap, cfg, leg.other()).is_ok();
+    if let Some(second) = merge_bid(cfg, snap, leg, price).filter(|_| merge_route) {
         let (rate, mean, n) = inp
             .prior
             .blend(m.flow(leg.other()), Aggressor::Sell, half, weight);
@@ -1561,6 +2021,7 @@ fn entry_scenarios(inp: &BuyInputs<'_>, price: Decimal, horizon: i64) -> EntrySc
             horizon,
         );
         sc.p_merge = est.p_decision_low;
+        sc.merge_fraction = est.fraction_low;
         sc.merge_bid = f(second);
         sc.merge_capital = f(second + fee_on(second, cfg.fee_bps));
         merge_secs = est.wait_secs;
@@ -1716,6 +2177,8 @@ fn empty_diag(
         samples: 0.0,
         uncertain: true,
         candidates: vec![],
+        flow_basis: String::new(),
+        size: None,
     }
 }
 
@@ -1806,9 +2269,17 @@ pub fn decide_buy(
         shares: entry_reference_shares(state, cfg, standard),
         tox: tox.score,
     };
-    let samples = m.flow(leg).rate(Aggressor::Sell, half_life(mq)).2;
-    let uncertain = samples < f(mq.min_flow_samples);
-    let adaptive = mq.adaptive_price && !uncertain;
+    let leg_ok = super::engine::leg_tradable(snap, cfg, leg);
+    let flow_est = flow_estimate(state, m, leg, Aggressor::Sell, mq);
+    let samples = flow_est.samples;
+    // Uncertainty is priced, not cut off: every price is valued with the lower trade rate
+    // `rate·(1 − 1/√samples)`, so a thin history lowers the expected fill of an improved
+    // bid as much as of the best bid. Only a leg with no usable estimate at all (one print
+    // or none: the lower rate is zero) never improves. `uncertain` reports a relative
+    // standard error above 50 % (fewer than four prints behind the rate).
+    let uncertain = samples < 4.0;
+    let no_estimate = samples <= 1.0;
+    let adaptive = mq.adaptive_price;
 
     let mut prices: Vec<(String, Decimal)> = vec![("best_bid".into(), bid)];
     if mq.adaptive_price {
@@ -1855,10 +2326,12 @@ pub fn decide_buy(
             ))
         } else if price > bid && elevated {
             Some("no improvement under an elevated adverse-selection score".into())
-        } else if price > bid && uncertain {
-            Some("no improvement without prints of this market".into())
+        } else if price > bid && no_estimate {
+            Some("no improvement without a trade-rate estimate (one print or none)".into())
         } else if price > bid && own_leads && incumbent.is_some_and(|o| price > o.limit) {
             Some("the resting bid already leads the touch: it is not raised again".into())
+        } else if let Err(why) = &leg_ok {
+            Some(format!("this leg is not tradable: {why}"))
         } else if mq.require_merge_path && !merge_path_at_touch(cfg, snap, leg, price) {
             Some("research rule: no profitable pair at the opposite best bid".into())
         } else {
@@ -1920,7 +2393,10 @@ pub fn decide_buy(
     let (chosen, code, reason): (Option<Decimal>, &str, String) = match reference {
         None => (None, "no_price", "no allowed price for this leg".into()),
         Some(reference) => {
-            let pick = if adaptive {
+            // Without a trade-rate estimate every price values the same (nothing would
+            // fill at the lower rate): the standard quote is followed, and a resting bid
+            // behind it is not kept on a comparison that cannot tell prices apart.
+            let pick = if adaptive && !no_estimate {
                 let best = candidates
                     .iter()
                     .filter(|c| c.eligible)
@@ -1936,15 +2412,23 @@ pub fn decide_buy(
                 } else {
                     reference
                 };
+                // The reprice margin protects a resting bid's place in the queue. A bid
+                // the market left behind the standard quote has no place worth keeping:
+                // it stays only while it is valued at least as high as the choice.
+                let behind = resting.is_some_and(|r| r.price < reference.price);
                 match resting {
                     Some(r)
                         if r.price != pick.price
                             && (young
-                                || !better(
-                                    pick.efficiency_pct_day,
-                                    r.efficiency_pct_day,
-                                    mq.min_reprice_advantage_pct,
-                                )) =>
+                                || if behind {
+                                    r.efficiency_pct_day >= pick.efficiency_pct_day
+                                } else {
+                                    !better(
+                                        pick.efficiency_pct_day,
+                                        r.efficiency_pct_day,
+                                        mq.min_reprice_advantage_pct,
+                                    )
+                                }) =>
                     {
                         r
                     }
@@ -2014,9 +2498,10 @@ pub fn decide_buy(
                         "adaptive pricing is off: the best bid, after skew and risk".into()
                     } else if uncertain {
                         format!(
-                            "{samples:.1} prints of this market (fewer than {}): the best bid, \
-                             valued with the strategy-wide flow",
-                            super::audit::dec_str(mq.min_flow_samples)
+                            "{samples:.1} prints behind the trade rate ({}): the best bid, \
+                             no other price better by {}% at the lower rate",
+                            flow_est.basis,
+                            super::audit::dec_str(mq.min_advantage_pct)
                         )
                     } else {
                         format!(
@@ -2057,6 +2542,332 @@ pub fn decide_buy(
         samples: r6(samples),
         uncertain,
         candidates,
+        flow_basis: flow_est.basis.clone(),
+        size: None,
+    }
+}
+
+// ---- adaptive size ---------------------------------------------------------------------
+
+/// One size the sizing valued.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SizeOption {
+    pub usd: Decimal,
+    pub shares: Decimal,
+    /// Expected share of the order filled inside the decision horizon (lower rate).
+    pub fill_fraction: f64,
+    /// Expected share of the bought position exited inside the cycle (SELL or MERGE).
+    pub exit_fraction: f64,
+    /// Expected net result of the order, dollars.
+    pub ev_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
+}
+
+/// How a first purchase was sized ([`entry_size`]).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SizeDecision {
+    /// The base order (`GdsmConfig::max_clip_usd`).
+    pub base_usd: Decimal,
+    /// The chosen size, dollars, and its shares at the limit.
+    pub usd: Decimal,
+    pub shares: Decimal,
+    /// The highest size allowed by the uncertainty of the trade rate, the displayed depth
+    /// and the room left in cash and the exposure limits.
+    pub ceiling_usd: Decimal,
+    /// Multiplier of adverse selection and inventory skew applied to the chosen size.
+    pub risk_multiplier: Decimal,
+    pub samples: f64,
+    pub reasons: Vec<String>,
+    pub options: Vec<SizeOption>,
+    /// Why no size is placed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// Size a first purchase of `leg` at `price` (2026-12-19).
+///
+/// `room_usd` is what cash and `max_deployed_usd` still allow. The sizes considered are
+/// the base order (`max_clip_usd`), half and 1.5, 2, 3, 4, 5 times it, and the configured
+/// smallest and largest (`size_min_usd`, `size_max_usd`). For each size `S` (shares `s` at
+/// the limit `p`):
+///
+/// * `F = s · fill(s)` — shares expected to be bought inside the decision horizon at the
+///   lower trade rate, behind the displayed queue: a larger order fills a smaller share of
+///   itself, and the fill probability of a small order is never used for a large one;
+/// * `x = 1 − (1 − sell(F)) · (1 − merge(F))` — the share of that position expected to be
+///   left by a profitable maker SELL (buy-aggressor flow of the leg) or a MERGE, inside
+///   the cycle: a larger position takes longer to leave;
+/// * `V = F · [x · (exit − adverse − p) + (1 − x) · (hold − p) − carry]` — the expected
+///   net dollars, where `hold` is the mid less the adverse move and `risk_aversion` price
+///   standard deviations (the cost of the shares that are not left).
+///
+/// The size with the largest `V` is chosen, the smaller one on a tie; none with a positive
+/// `V` refuses the purchase. Then:
+///
+/// * **uncertainty**: below 4 prints behind the rate the base is the ceiling; between 4 and
+///   `size_confident_samples` the ceiling rises linearly to `size_max_usd`;
+/// * **depth**: at most `size_max_depth_share` of the leg's displayed bid shares;
+/// * **limits**: at most the room in cash, `max_deployed_usd`, and the unpaired limits of
+///   the market, the event group and the strategy (`hold_first::unpaired_room`);
+/// * **risk**: the chosen size times the adverse-selection and inventory-skew multiplier
+///   ([`size_multiplier`], at most 1).
+///
+/// A larger order is not assumed to earn more: it is chosen only when its own fill and
+/// exit fractions still leave a larger expected result. A held leg is never sized here.
+pub fn entry_size(
+    state: &EngineState,
+    cfg: &GdsmConfig,
+    snap: &MarketSnap,
+    leg: Leg,
+    price: Decimal,
+    room_usd: Decimal,
+) -> SizeDecision {
+    let mq = settings(cfg);
+    let base = cfg.max_clip_usd;
+    let mut out = SizeDecision {
+        base_usd: base,
+        usd: base,
+        risk_multiplier: one(),
+        ..SizeDecision::default()
+    };
+    if price <= zero() {
+        out.refused = Some("no price".into());
+        return out;
+    }
+    let shares_of = |usd: Decimal| (usd / price).floor();
+    if !mq.adaptive_size {
+        out.shares = shares_of(base);
+        out.ceiling_usd = base;
+        out.reasons
+            .push("adaptive size is off: the base order".into());
+        return out;
+    }
+    let unobserved = MakerMarket::default();
+    let m = state
+        .maker_markets
+        .get(&snap.condition_id)
+        .unwrap_or(&unobserved);
+    let own = book(snap, leg);
+    let e = flow_estimate(state, m, leg, Aggressor::Sell, mq);
+    out.samples = r6(e.samples);
+
+    // Ceilings.
+    let max = mq.size_max_usd.max(base);
+    let mut ceiling = if e.samples < 4.0 {
+        out.reasons.push(format!(
+            "{:.1} prints behind the trade rate: no size above the base",
+            e.samples
+        ));
+        base
+    } else {
+        let span = (f(mq.size_confident_samples) - 4.0).max(1.0);
+        let open = clamp01((e.samples - 4.0) / span);
+        if open < 1.0 {
+            out.reasons.push(format!(
+                "{:.1} prints behind the trade rate: {:.0}% of the range above the base",
+                e.samples,
+                open * 100.0
+            ));
+        }
+        base + (max - base) * d4(open)
+    };
+    let depth_shares: Decimal = own
+        .bids
+        .iter()
+        .filter(|l| l.size > zero())
+        .map(|l| l.size)
+        .sum();
+    let depth_cap = depth_shares * mq.size_max_depth_share * price;
+    if depth_cap < ceiling {
+        out.reasons.push(format!(
+            "displayed bid depth {} shares caps the order at ${}",
+            super::audit::dec_str(depth_shares.round_dp(2)),
+            super::audit::dec_str(depth_cap.round_dp(2))
+        ));
+        ceiling = depth_cap;
+    }
+    let keep = one() + Decimal::from(cfg.fee_bps) / Decimal::from(10_000);
+    let room = room_usd.min(super::hold_first::unpaired_room(state, cfg, snap)) / keep;
+    if room < ceiling {
+        out.reasons.push(format!(
+            "cash and exposure limits leave ${}",
+            super::audit::dec_str(room.round_dp(2))
+        ));
+        ceiling = room;
+    }
+    out.ceiling_usd = ceiling.round_dp(2);
+
+    // Sizes.
+    let mut sizes: Vec<Decimal> = vec![mq.size_min_usd, base / dec("2"), base];
+    for k in ["1.5", "2", "3", "4", "5"] {
+        sizes.push(base * dec(k));
+    }
+    sizes.push(max);
+    if ceiling < mq.size_min_usd && ceiling >= cfg.min_clip_usd {
+        sizes.push(ceiling.round_dp(2));
+    }
+    sizes.retain(|v| *v >= cfg.min_clip_usd.min(mq.size_min_usd) && *v <= max);
+    sizes.sort();
+    sizes.dedup();
+    let above = |usd: Decimal| usd > ceiling + dec("0.0000001");
+    let blocked = |usd: Decimal| SizeOption {
+        usd,
+        shares: shares_of(usd),
+        block: Some(format!(
+            "above the ceiling ${}",
+            super::audit::dec_str(ceiling.round_dp(2))
+        )),
+        ..SizeOption::default()
+    };
+    // Nothing fits under the ceiling: the refusal is known without valuing a size. A size
+    // above the ceiling can never be chosen, so it is listed, not valued (2026-12-19: with
+    // the limits full every market valued all nine sizes each step, 2.6 × the step time).
+    if sizes.iter().all(|usd| above(*usd)) {
+        out.options = sizes.into_iter().map(blocked).collect();
+        out.refused = Some(format!(
+            "no size fits: the ceiling is ${} (smallest order ${})",
+            super::audit::dec_str(ceiling.round_dp(2)),
+            super::audit::dec_str(cfg.min_clip_usd)
+        ));
+        out.usd = zero();
+        return out;
+    }
+
+    let tox = if mq.adverse_selection {
+        toxicity(m, snap, leg).score
+    } else {
+        0.0
+    };
+    let p = f(price);
+    let to_end = if snap.end_ts > m.mid_ts {
+        snap.end_ts - m.mid_ts
+    } else {
+        mq.cycle_horizon_secs
+    };
+    let horizon = mq.cycle_horizon_secs.min(to_end).max(60);
+    let queue = bid_queue(own, price);
+    let mut best: Option<(f64, usize)> = None;
+    for usd in sizes {
+        if above(usd) {
+            out.options.push(blocked(usd));
+            continue;
+        }
+        let shares = shares_of(usd);
+        let mut opt = SizeOption {
+            usd,
+            shares,
+            ..SizeOption::default()
+        };
+        if shares <= zero() {
+            opt.block = Some("rounds to zero shares".into());
+            out.options.push(opt);
+            continue;
+        }
+        let s = f(shares);
+        let est = estimate_fill(
+            e.rate,
+            e.mean,
+            e.samples,
+            queue,
+            s,
+            &[],
+            mq.decision_horizon_secs,
+        );
+        let bought = s * est.fraction_low;
+        let inp = BuyInputs {
+            cfg,
+            mq,
+            snap,
+            m,
+            prior: &state.maker_stats.prior,
+            leg,
+            shares: bought.max(1.0),
+            tox,
+        };
+        let sc = entry_scenarios(&inp, price, horizon);
+        let exit = 1.0 - (1.0 - sc.sell_fraction) * (1.0 - sc.merge_fraction);
+        let weight = sc.sell_fraction + sc.merge_fraction;
+        let exit_net = if weight > 0.0 {
+            (sc.sell_fraction * sc.sell_net + sc.merge_fraction * sc.merge_net) / weight
+        } else {
+            0.0
+        };
+        let days = sc.cycle_days + est.wait_secs / 86_400.0;
+        let carry = f(mq.opportunity_cost_bps_per_day) / 10_000.0 * p * days;
+        let per_share =
+            exit * (exit_net - sc.adverse_cost - p) + (1.0 - exit) * (sc.hold_value - p) - carry;
+        opt.fill_fraction = r6(est.fraction_low);
+        opt.exit_fraction = r6(exit);
+        // Cash held by the unfilled part of the bid while it waits is not free either.
+        let idle = f(mq.opportunity_cost_bps_per_day) / 10_000.0
+            * p
+            * (s - bought).max(0.0)
+            * est.wait_secs
+            / 86_400.0;
+        opt.ev_usd = r6(bought * per_share - idle);
+        if opt.ev_usd > 0.0 && best.is_none_or(|(v, _)| opt.ev_usd > v + 1e-9) {
+            best = Some((opt.ev_usd, out.options.len()));
+        }
+        out.options.push(opt);
+    }
+    let Some((_, at)) = best else {
+        out.refused = Some(if out.options.iter().all(|o| o.block.is_some()) {
+            format!(
+                "no size fits: the ceiling is ${} (smallest order ${})",
+                super::audit::dec_str(ceiling.round_dp(2)),
+                super::audit::dec_str(cfg.min_clip_usd)
+            )
+        } else {
+            "no size has a positive expected result".into()
+        });
+        out.usd = zero();
+        return out;
+    };
+    let chosen = out.options[at].usd;
+    let mult = size_multiplier(state, cfg, snap, leg);
+    out.risk_multiplier = mult;
+    let usd = if mult < one() {
+        out.reasons.push(format!(
+            "adverse selection and inventory skew: ×{}",
+            super::audit::dec_str(mult)
+        ));
+        (chosen * mult).round_dp(2)
+    } else {
+        chosen
+    };
+    out.reasons.push(format!(
+        "${} has the largest expected result (${:.4})",
+        super::audit::dec_str(chosen),
+        out.options[at].ev_usd
+    ));
+    out.usd = usd;
+    out.shares = shares_of(usd);
+    out
+}
+
+/// Keep a sizing on the market's bid decision (for the interface) and count it.
+pub fn note_size(state: &mut EngineState, condition_id: &str, leg: Leg, decision: SizeDecision) {
+    let stats = &mut state.maker_stats;
+    if decision.refused.is_some() {
+        stats.size_refused += 1;
+    } else if decision.usd > decision.base_usd {
+        stats.size_above_base += 1;
+    } else if decision.usd < decision.base_usd {
+        stats.size_below_base += 1;
+        if decision.risk_multiplier < one() {
+            stats.size_reductions += 1;
+        }
+    } else {
+        stats.size_at_base += 1;
+    }
+    if let Some(diag) = state
+        .maker_markets
+        .get_mut(condition_id)
+        .and_then(|m| m.buy.as_mut())
+        .filter(|d| d.leg == leg)
+    {
+        diag.size = Some(decision);
     }
 }
 
@@ -2123,7 +2934,7 @@ pub fn decide_entry(
     let yes = decide_buy(state, cfg, snap, Leg::Yes, shade, observed, full);
     let no = decide_buy(state, cfg, snap, Leg::No, shade, observed, full);
     let pair = match (yes.chosen, no.chosen) {
-        (Some(y), Some(n)) if pair_ok(cfg, y, n) => Some((y, n)),
+        (Some(y), Some(n)) if !snap.neg_risk && pair_ok(cfg, y, n) => Some((y, n)),
         _ => None,
     };
     let prefer_no = match (resting(Leg::Yes), resting(Leg::No)) {
@@ -2311,7 +3122,8 @@ pub fn decide_sell(
         }
     }
     let samples = m.flow(leg).rate(Aggressor::Buy, half_life(mq)).2;
-    let uncertain = samples < f(mq.min_flow_samples);
+    let uncertain = samples < 4.0;
+    let no_estimate = samples <= 1.0;
     let find = |price: Decimal| candidates.iter().find(|c| c.price == price && c.eligible);
     let reference = find(standard);
     let resting = incumbent.and_then(|o| find(o.limit));
@@ -2322,7 +3134,7 @@ pub fn decide_sell(
             "standard",
             "the standard ask is the only allowed price".into(),
         ),
-        Some(reference) if uncertain || !mq.adaptive_price => match resting {
+        Some(reference) if no_estimate || !mq.adaptive_price => match resting {
             Some(r) => (
                 Some(r.price),
                 "keep_resting",
@@ -2330,7 +3142,7 @@ pub fn decide_sell(
             ),
             None => (
                 Some(reference.price),
-                if uncertain {
+                if no_estimate {
                     "uncertain_standard"
                 } else {
                     "standard"
@@ -2404,6 +3216,8 @@ pub fn decide_sell(
         samples: r6(samples),
         uncertain,
         candidates,
+        flow_basis: m.flow(leg).estimate(Aggressor::Buy, half_life(mq)).basis,
+        size: None,
     }
 }
 
@@ -2415,6 +3229,235 @@ pub fn sell_price_of(cfg: &GdsmConfig, diag: &QuoteDiag, standard: Decimal) -> D
         diag.chosen.unwrap_or(standard)
     } else {
         standard
+    }
+}
+
+/// Decide the price of a second-leg bid on `leg`: it completes unpaired shares of the other
+/// leg, bought at `avg_other`, for a MERGE. `touch` is the standard price (the unshaded best
+/// bid, already at or below `cap`, the most the pair allows).
+///
+/// Every price is valued by the pair it locks (`merge net − avg_other` per share) over the
+/// capital it ties up and the expected wait for the fill, from the sell-aggressor flow of the
+/// leg (its own sellers and, mirrored, the buyers of the held leg). Candidates: the touch,
+/// up to `max_improve_ticks` above it (still below the ask and the cap), and up to
+/// `max_passive_ticks` below it. Like an exit ask: another price replaces the touch only
+/// when better by `min_advantage_pct`, a resting bid is kept unless the new price is better
+/// by `min_reprice_advantage_pct` and the bid is older than `reprice_min_age_secs`, and with
+/// no estimate of the flow the bid joins the touch. A bid that already leads the public
+/// book is never raised again.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_second_leg(
+    state: &EngineState,
+    cfg: &GdsmConfig,
+    snap: &MarketSnap,
+    leg: Leg,
+    touch: Decimal,
+    cap: Decimal,
+    avg_other: Decimal,
+    shares: Decimal,
+) -> QuoteDiag {
+    let mq = settings(cfg);
+    let own = book(snap, leg);
+    let (Some(tick), Some(bid), Some(m)) = (
+        valid_tick(own.tick_size),
+        own.best_bid().map(|l| l.price),
+        state.maker_markets.get(&snap.condition_id),
+    ) else {
+        return empty_diag(
+            OrderSide::Buy,
+            leg,
+            Some(touch),
+            "second_leg_uncertain",
+            "the market has not been observed yet: the second leg joins the best bid",
+        );
+    };
+    let now = m.mid_ts;
+    let size = f(shares).max(1.0);
+    let incumbent = state.orders.iter().find(|o| {
+        o.condition_id == snap.condition_id
+            && o.leg == leg
+            && o.side == OrderSide::Buy
+            && matches!(o.status, OrderStatus::Open | OrderStatus::Partial)
+    });
+    let own_leads = incumbent.is_some_and(|o| o.limit > bid);
+    let mut prices: Vec<(String, Decimal)> = vec![("standard".into(), touch)];
+    if mq.adaptive_price {
+        if !own_leads {
+            for k in 1..=mq.max_improve_ticks {
+                prices.push((format!("best_bid+{k}"), touch + Decimal::from(k) * tick));
+            }
+        }
+        for k in 1..=mq.max_passive_ticks {
+            prices.push((format!("best_bid-{k}"), touch - Decimal::from(k) * tick));
+        }
+    }
+    let (rate, mean, n) = m.flow(leg).rate(Aggressor::Sell, half_life(mq));
+    let value = |label: &str, price: Decimal, queue_override: Option<f64>| {
+        let queue = queue_override.unwrap_or_else(|| bid_queue(own, price));
+        let est = estimate_fill(
+            rate,
+            mean,
+            n,
+            queue,
+            size,
+            &mq.fill_horizons_secs,
+            mq.decision_horizon_secs,
+        );
+        let capital = f(price + fee_on(price, cfg.fee_bps));
+        let pnl = f(merge_net(cfg, price) - avg_other);
+        let days = (est.wait_secs / 86_400.0).max(1.0 / 1440.0);
+        let block = if price <= zero() || super::engine::buy_on_tick(own, price) != Some(price) {
+            Some("not a post-only price".to_string())
+        } else if price > cap {
+            Some(format!(
+                "above the second-leg cap {}",
+                super::audit::dec_str(cap)
+            ))
+        } else {
+            None
+        };
+        Candidate {
+            label: label.to_string(),
+            price,
+            queue: r6(queue),
+            p_fill: est.p,
+            p_fill_low: est.p_decision_low,
+            fill_fraction: est.fraction_low,
+            ev_per_share: r6(pnl),
+            efficiency_pct_day: r6(if capital > 0.0 {
+                est.fraction_low * pnl / capital / days * 100.0
+            } else {
+                0.0
+            }),
+            eligible: block.is_none(),
+            block,
+            scenarios: None,
+        }
+    };
+    let mut candidates: Vec<Candidate> = prices
+        .iter()
+        .map(|(label, price)| value(label, *price, None))
+        .collect();
+    if let Some(o) = incumbent {
+        let fresh = value("resting", o.limit, o.queue_ahead.map(f));
+        match candidates.iter_mut().find(|c| c.price == o.limit) {
+            Some(c) => {
+                let (eligible, block) = (c.eligible, c.block.clone());
+                *c = fresh;
+                c.eligible = eligible;
+                c.block = block;
+            }
+            None => {
+                // A resting bid that leads the public book is not on the public tick grid
+                // of a crossing check (it is our own best bid): only the cap binds it.
+                let mut c = fresh;
+                c.eligible = o.limit > zero()
+                    && o.limit <= cap
+                    && own.best_ask().is_some_and(|a| o.limit < a.price);
+                if !c.eligible {
+                    c.block = Some("the resting bid is outside the allowed prices".into());
+                }
+                candidates.push(c);
+            }
+        }
+    }
+    let samples = n;
+    let uncertain = samples < 4.0;
+    let no_estimate = samples <= 1.0;
+    let find = |price: Decimal| candidates.iter().find(|c| c.price == price && c.eligible);
+    let reference = find(touch);
+    let resting = incumbent.and_then(|o| find(o.limit));
+    let young = incumbent.is_some_and(|o| now - o.placed_ts < mq.reprice_min_age_secs);
+    let (chosen, code, reason): (Option<Decimal>, &str, String) = match reference {
+        None => (
+            Some(touch),
+            "second_leg_standard",
+            "the touch is the only allowed price".into(),
+        ),
+        Some(reference) if no_estimate || !mq.adaptive_price => match resting {
+            Some(r) => (
+                Some(r.price),
+                "second_leg_keep",
+                "the resting second leg is kept: no confident fill estimate to move it on".into(),
+            ),
+            None => (
+                Some(reference.price),
+                if no_estimate {
+                    "second_leg_uncertain"
+                } else {
+                    "second_leg_standard"
+                },
+                format!("{samples:.1} decayed sell prints on this leg: the bid joins the touch"),
+            ),
+        },
+        Some(reference) => {
+            let best = candidates
+                .iter()
+                .filter(|c| c.eligible)
+                .max_by(|a, b| a.efficiency_pct_day.total_cmp(&b.efficiency_pct_day))
+                .unwrap_or(reference);
+            let pick = if best.price != reference.price
+                && better(
+                    best.efficiency_pct_day,
+                    reference.efficiency_pct_day,
+                    mq.min_advantage_pct,
+                ) {
+                best
+            } else {
+                reference
+            };
+            let pick = match resting {
+                Some(r)
+                    if r.price != pick.price
+                        && (young
+                            || !better(
+                                pick.efficiency_pct_day,
+                                r.efficiency_pct_day,
+                                mq.min_reprice_advantage_pct,
+                            )) =>
+                {
+                    r
+                }
+                _ => pick,
+            };
+            let code = if resting.is_some_and(|r| r.price == pick.price) {
+                "second_leg_keep"
+            } else if pick.price == reference.price {
+                "second_leg_standard"
+            } else {
+                "second_leg_adaptive"
+            };
+            (
+                Some(pick.price),
+                code,
+                format!(
+                    "{} at {}: {:.3}%/day on the capital of the pair against {:.3}%/day at the touch {}",
+                    pick.label,
+                    super::audit::dec_str(pick.price),
+                    pick.efficiency_pct_day,
+                    reference.efficiency_pct_day,
+                    super::audit::dec_str(reference.price)
+                ),
+            )
+        }
+    };
+    QuoteDiag {
+        ts: now,
+        side: OrderSide::Buy,
+        leg,
+        standard: Some(touch),
+        chosen,
+        code: code.to_string(),
+        reason,
+        size_multiplier: 1.0,
+        toxicity: 0.0,
+        toxicity_parts: vec![],
+        utilisation: 0.0,
+        samples: r6(samples),
+        uncertain,
+        candidates,
+        flow_basis: m.flow(leg).estimate(Aggressor::Sell, half_life(mq)).basis,
+        size: None,
     }
 }
 
@@ -2481,11 +3524,19 @@ pub fn record(state: &mut EngineState, condition_id: &str, mut diag: QuoteDiag, 
         (OrderSide::Buy, "negative_ev") => stats.buy_refused_ev += 1,
         (OrderSide::Sell, "adaptive") => stats.sell_adaptive += 1,
         (OrderSide::Sell, "standard" | "uncertain_standard") => stats.sell_standard += 1,
+        (OrderSide::Sell, "take_profit_adaptive") => stats.take_profit_adaptive += 1,
+        (OrderSide::Buy, "second_leg_adaptive") => stats.second_leg_adaptive += 1,
+        (OrderSide::Buy, "second_leg_standard" | "second_leg_uncertain") => {
+            stats.second_leg_standard += 1
+        }
         _ => {}
     }
 }
 
-/// A first-leg bid was placed: remember what the estimator predicted for it.
+/// An order was placed: remember what the estimator predicted for it (a bid from the
+/// sell-aggressor flow of its leg, an ask from the buy-aggressor flow), with its size and
+/// queue. Kept per market, at most [`MAX_PREDICTIONS`]; one pushed out early is scored as
+/// censored at that moment, never dropped.
 pub fn note_order_placed(
     state: &mut EngineState,
     cfg: &GdsmConfig,
@@ -2497,30 +3548,53 @@ pub fn note_order_placed(
     let Some(order) = state.orders.iter().find(|o| o.id == order_id) else {
         return;
     };
-    if order.side != OrderSide::Buy {
-        return;
-    }
-    let (leg, queue, size) = (
+    let (leg, queue, size, sell) = (
         order.leg,
         order.queue_ahead.map(f).unwrap_or(0.0),
         f(order.original_shares),
+        order.side == OrderSide::Sell,
     );
-    let Some(m) = state.maker_markets.get_mut(&snap.condition_id) else {
+    let side = if sell {
+        Aggressor::Buy
+    } else {
+        Aggressor::Sell
+    };
+    let Some(m) = state.maker_markets.get(&snap.condition_id) else {
         return;
     };
-    let (rate, mean, n) = m.flow(leg).rate(Aggressor::Sell, half_life(mq));
-    if n < 1.0 {
-        return;
-    }
-    let est = estimate_fill(rate, mean, n, queue, size, &[], mq.decision_horizon_secs);
-    if m.predictions.len() >= MAX_PREDICTIONS {
-        m.predictions.remove(0);
-    }
-    m.predictions.push(FillPrediction {
+    let e = flow_estimate(state, m, leg, side, mq);
+    let h = mq.decision_horizon_secs;
+    let est = estimate_fill(e.rate, e.mean, e.samples, queue, size, &[], h);
+    let mean = if e.mean > 0.0 { e.mean } else { size.max(1.0) };
+    let prediction = FillPrediction {
         order_id: order_id.to_string(),
         p: est.p_decision,
-        due: now + mq.decision_horizon_secs,
-    });
+        p_low: est.p_decision_low,
+        p_full: r6(poisson_full(e.rate * h as f64, mean, queue, size)),
+        due: now + h,
+        placed: now,
+        sell,
+        shares: r6(size),
+        queue: r6(queue),
+        samples: r6(e.samples),
+        ..FillPrediction::default()
+    };
+    let mut evicted = None;
+    let m = state
+        .maker_markets
+        .get_mut(&snap.condition_id)
+        .expect("present");
+    if m.predictions.len() >= MAX_PREDICTIONS {
+        let mut old = m.predictions.remove(0);
+        if old.ended_ts.is_none() && old.first_fill_ts.is_none() {
+            old.ended_ts = Some(now.min(old.due));
+        }
+        evicted = Some(old);
+    }
+    m.predictions.push(prediction);
+    if let Some(old) = evicted {
+        score_prediction(&mut state.maker_stats, &old);
+    }
 }
 
 // ---- completing the first purchase -----------------------------------------------------
@@ -2767,14 +3841,7 @@ pub fn opportunity(
             ..Opportunity::default()
         };
     }
-    let mut m = MakerMarket::default();
-    observe_prints(&mut m, snap, now, half_life(mq));
-    observe_book(&mut m, snap, now);
-    // One snapshot carries no volatility history: use the snapshot's own measure.
-    let tick = valid_tick(snap.yes.tick_size).map(f).unwrap_or(0.01);
-    let per_step = f(snap.volatility) / tick;
-    m.var_slow = r6(per_step * per_step / 3600.0);
-    m.var_fast = m.var_slow;
+    let m = seed_market(cfg, snap, now);
     let decision = decide_entry(state, cfg, snap, 0, Some(&m), false);
     let diag = decision.diag();
     let picked = diag
@@ -2942,19 +4009,42 @@ pub fn summary(state: &EngineState, cfg: &GdsmConfig, now: i64) -> serde_json::V
             })
             .collect()
     };
-    let calibration: Vec<serde_json::Value> = st
-        .calibration
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            json!({
-                "range_pct": [i * 20, (i + 1) * 20],
-                "orders": b.n,
-                "predicted_pct": (b.n > 0).then(|| r6(b.predicted / b.n as f64 * 100.0)),
-                "filled_pct": (b.n > 0).then(|| r6(b.filled as f64 / b.n as f64 * 100.0)),
+    let calibration = |table: &[CalibrationBucket]| -> serde_json::Value {
+        let rows: Vec<serde_json::Value> = table
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let n = b.n as f64;
+                json!({
+                    "range_pct": [i * 20, (i + 1) * 20],
+                    "orders": b.n,
+                    "predicted_pct": (b.n > 0).then(|| r6(b.predicted / n * 100.0)),
+                    "predicted_low_pct": (b.n > 0).then(|| r6(b.predicted_low / n * 100.0)),
+                    "filled_pct": (b.n > 0).then(|| r6(b.filled as f64 / n * 100.0)),
+                    "predicted_full_pct": (b.n > 0).then(|| r6(b.predicted_full / n * 100.0)),
+                    "filled_full_pct": (b.n > 0).then(|| r6(b.filled_full as f64 / n * 100.0)),
+                    "censored": b.censored,
+                    "censored_expected": r6(b.censored_expected),
+                    "mean_wait_secs": (b.filled > 0).then(|| r6(b.wait_secs / b.filled as f64)),
+                })
             })
+            .collect();
+        let events: u32 = table.iter().map(|b| b.filled).sum();
+        let expected: f64 = table.iter().map(CalibrationBucket::expected).sum();
+        let complete: u32 = table.iter().map(|b| b.n).sum();
+        let censored: u32 = table.iter().map(|b| b.censored).sum();
+        json!({
+            "buckets": rows,
+            "complete": complete,
+            "censored": censored,
+            "fills": events,
+            "expected_fills": r6(expected),
+            // Observed over expected fills, censoring included; 1 is calibrated.
+            "ratio": (expected > 0.0).then(|| r6(events as f64 / expected)),
+            // Fewer than 30 scored orders: the ratio is not evidence either way.
+            "sufficient": complete + censored >= 30,
         })
-        .collect();
+    };
     let h = &state.hybrid.stats;
     let realized = state.capital.realized;
     let merge = state.stats.merge_pnl;
@@ -2981,10 +4071,17 @@ pub fn summary(state: &EngineState, cfg: &GdsmConfig, now: i64) -> serde_json::V
                 "buy_uncertain": st.buy_uncertain, "buy_refused_expected_value": st.buy_refused_ev,
                 "buy_refused_adverse_selection": st.buy_refused_adverse,
                 "sell_standard": st.sell_standard, "sell_adaptive": st.sell_adaptive,
+                "take_profit_adaptive": st.take_profit_adaptive,
+                "second_leg_standard": st.second_leg_standard,
+                "second_leg_adaptive": st.second_leg_adaptive,
             },
             "protection": {
                 "adverse_pauses": st.adverse_pauses, "adverse_cancels": st.adverse_cancels,
                 "size_reductions": st.size_reductions,
+            },
+            "sizing": {
+                "above_base": st.size_above_base, "at_base": st.size_at_base,
+                "below_base": st.size_below_base, "refused": st.size_refused,
             },
             "inventory": {
                 "entry_completions": st.entry_completions,
@@ -2999,7 +4096,8 @@ pub fn summary(state: &EngineState, cfg: &GdsmConfig, now: i64) -> serde_json::V
             },
             "buy_markout": markout(&st.buy_markout),
             "sell_markout": markout(&st.sell_markout),
-            "fill_probability_calibration": calibration,
+            "fill_probability_calibration": calibration(&st.calibration),
+            "fill_probability_calibration_sell": calibration(&st.calibration_sell),
         },
         "performance": performance(state),
         "pnl_by_mechanism": {
@@ -3090,6 +4188,7 @@ mod tests {
             tags: vec![],
             binary: true,
             signed_flow: zero(),
+            tape_since: 0,
         };
         let mut m = MakerMarket::default();
         observe_prints(&mut m, &snap, 100, 3600.0);
@@ -3108,5 +4207,244 @@ mod tests {
         // An hour later half of it is left.
         m.yes.decay_to(160 + 3600, 3600.0);
         assert!((m.yes.buy_n - 0.5).abs() < 1e-6);
+    }
+
+    // ---- 2026-12-19: prediction lifecycle, flow start, adaptive size ----------------------
+
+    fn open_bid(id: &str, placed: i64) -> super::super::engine::RestingOrder {
+        super::super::engine::RestingOrder {
+            id: id.into(),
+            condition_id: "c1".into(),
+            leg: Leg::Yes,
+            side: OrderSide::Buy,
+            limit: dec("0.40"),
+            original_shares: dec("100"),
+            status: OrderStatus::Open,
+            placed_ts: placed,
+            updated_at: placed,
+            ..Default::default()
+        }
+    }
+
+    fn predicted(id: &str, p: f64, placed: i64, horizon: i64) -> FillPrediction {
+        FillPrediction {
+            order_id: id.into(),
+            p,
+            p_low: p / 2.0,
+            p_full: p / 3.0,
+            due: placed + horizon,
+            placed,
+            shares: 100.0,
+            ..FillPrediction::default()
+        }
+    }
+
+    fn with_prediction(pred: FillPrediction) -> EngineState {
+        let mut st = EngineState::new(dec("10000"));
+        let placed = pred.placed;
+        st.orders.push(open_bid(&pred.order_id, placed));
+        st.maker_markets
+            .entry("c1".into())
+            .or_default()
+            .predictions
+            .push(pred);
+        st
+    }
+
+    fn bucket(st: &EngineState, p: f64) -> CalibrationBucket {
+        st.maker_stats.calibration[((p * 5.0).floor() as usize).min(4)].clone()
+    }
+
+    #[test]
+    fn a_filled_order_keeps_its_prediction_until_the_horizon_and_counts_as_a_fill() {
+        let mut st = with_prediction(predicted("o1", 0.5, 1_000, 900));
+        // Filled at +100: the order leaves the book, the prediction stays.
+        st.orders[0].status = OrderStatus::Filled;
+        st.orders[0].filled_shares = dec("100");
+        let p = &mut st.maker_markets.get_mut("c1").unwrap().predictions[0];
+        p.first_fill_ts = Some(1_100);
+        p.filled = 100.0;
+        observe_predictions(&mut st, "c1", 1_200);
+        assert_eq!(
+            st.maker_markets["c1"].predictions.len(),
+            1,
+            "kept until due"
+        );
+        assert!(st.maker_stats.calibration.is_empty());
+        observe_predictions(&mut st, "c1", 1_900);
+        assert!(st.maker_markets["c1"].predictions.is_empty());
+        let b = bucket(&st, 0.5);
+        assert_eq!((b.n, b.filled, b.filled_full, b.censored), (1, 1, 1, 0));
+        assert!((b.predicted - 0.5).abs() < 1e-9);
+        assert!((b.wait_secs - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_cancelled_order_is_a_censored_observation_not_a_miss() {
+        let mut st = with_prediction(predicted("o1", 0.5, 1_000, 900));
+        // Withdrawn unfilled after a third of its horizon.
+        st.orders[0].status = OrderStatus::Cancelled;
+        st.orders[0].cancel_effective_ts = Some(1_300);
+        observe_predictions(&mut st, "c1", 1_310);
+        let b = bucket(&st, 0.5);
+        assert_eq!(
+            (b.n, b.filled, b.censored),
+            (0, 0, 1),
+            "not a complete miss"
+        );
+        let expected = 1.0 - (0.5f64).powf(300.0 / 900.0);
+        assert!((b.censored_expected - expected).abs() < 1e-5, "{b:?}");
+        assert!((b.expected() - expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn an_order_that_runs_to_its_horizon_unfilled_is_a_complete_miss() {
+        let mut st = with_prediction(predicted("o1", 0.3, 1_000, 900));
+        observe_predictions(&mut st, "c1", 1_950);
+        let b = bucket(&st, 0.3);
+        assert_eq!((b.n, b.filled, b.censored), (1, 0, 0));
+    }
+
+    #[test]
+    fn a_short_tape_is_not_read_as_a_burst_of_flow() {
+        let cfg = crate::gdsm::profiles::adaptive_maker_inventory_config(dec("10000"));
+        let now = 100_000;
+        let mut snap = crate::gdsm::selection::fixtures::rich_snap(now);
+        // Three sellers in the last minute of a 15-minute read.
+        snap.trades = (0..3)
+            .map(|k| super::super::engine::Print {
+                id: format!("p{k}"),
+                leg: Leg::Yes,
+                price: dec("0.40"),
+                size: dec("10"),
+                ts: now - 30 + k,
+                aggressor: Aggressor::Sell,
+            })
+            .collect();
+        let m = seed_market(&cfg, &snap, now);
+        let e = m.yes.estimate(Aggressor::Sell, half_life(settings(&cfg)));
+        assert!((e.observed_secs - 900.0).abs() < 1.0, "{e:?}");
+        // Three prints over the 900 s read, never three over the 30 s since the first.
+        assert!(e.rate <= 3.0 / 800.0, "{e:?}");
+        // A day of tape behind the same prints lowers the rate further.
+        snap.tape_since = now - 86_400;
+        let day = seed_market(&cfg, &snap, now);
+        let e_day = day.yes.estimate(Aggressor::Sell, half_life(settings(&cfg)));
+        assert!(e_day.rate < e.rate, "{e_day:?} vs {e:?}");
+    }
+
+    #[test]
+    fn a_merged_tape_counts_each_print_once() {
+        let now = 100_000;
+        let mut snap = crate::gdsm::selection::fixtures::rich_snap(now);
+        let older = vec![
+            snap.trades[0].clone(),
+            super::super::engine::Print {
+                id: "old".into(),
+                leg: Leg::No,
+                price: dec("0.52"),
+                size: dec("5"),
+                ts: now - 40_000,
+                aggressor: Aggressor::Sell,
+            },
+            super::super::engine::Print {
+                id: "too-old".into(),
+                leg: Leg::No,
+                price: dec("0.52"),
+                size: dec("5"),
+                ts: now - 90_000,
+                aggressor: Aggressor::Sell,
+            },
+        ];
+        super::super::runtime::merge_tape(&mut snap, &older, now - 86_400);
+        assert_eq!(
+            snap.trades.len(),
+            3,
+            "p1, p2 and old; p1 once, too-old dropped"
+        );
+        assert_eq!(snap.tape_since, now - 86_400);
+        assert!(snap.trades.windows(2).all(|w| w[0].ts <= w[1].ts));
+    }
+
+    fn sized_state(cfg: &GdsmConfig, snap: &MarketSnap, now: i64, prints: usize) -> EngineState {
+        let mut st = EngineState::new(dec("10000"));
+        let mut s = snap.clone();
+        s.tape_since = now - 86_400;
+        s.trades = (0..prints)
+            .flat_map(|k| {
+                let ts = now - 80_000 + (k as i64) * (80_000 / prints.max(1) as i64);
+                [
+                    super::super::engine::Print {
+                        id: format!("s{k}"),
+                        leg: Leg::Yes,
+                        price: dec("0.40"),
+                        size: dec("400"),
+                        ts,
+                        aggressor: Aggressor::Sell,
+                    },
+                    super::super::engine::Print {
+                        id: format!("b{k}"),
+                        leg: Leg::Yes,
+                        price: dec("0.43"),
+                        size: dec("400"),
+                        ts,
+                        aggressor: Aggressor::Buy,
+                    },
+                ]
+            })
+            .collect();
+        st.maker_markets
+            .insert(s.condition_id.clone(), seed_market(cfg, &s, now));
+        st
+    }
+
+    #[test]
+    fn size_grows_only_with_evidence_and_stays_inside_every_ceiling() {
+        let mut cfg = crate::gdsm::profiles::adaptive_maker_inventory_config(dec("10000"));
+        cfg.fee_bps = 0;
+        let now = 100_000;
+        let mut snap = crate::gdsm::selection::fixtures::rich_snap(now);
+        // 400 shares displayed at the bid: a queue the day's flow clears, and a depth
+        // ceiling of $160.
+        snap.yes.bids[0].size = dec("400");
+        let base = cfg.max_clip_usd;
+
+        // A busy day: more than the base, never more than the configured maximum.
+        let st = sized_state(&cfg, &snap, now, 200);
+        let busy = entry_size(&st, &cfg, &snap, Leg::Yes, dec("0.40"), dec("5000"));
+        assert!(busy.refused.is_none(), "{busy:?}");
+        assert!(busy.usd > base, "{busy:?}");
+        assert!(busy.usd <= settings(&cfg).size_max_usd, "{busy:?}");
+        assert!(busy.usd <= cfg.max_unpaired_per_market_usd);
+
+        // Two prints behind the rate: the base is the ceiling.
+        let thin = sized_state(&cfg, &snap, now, 1);
+        let small = entry_size(&thin, &cfg, &snap, Leg::Yes, dec("0.40"), dec("5000"));
+        assert!(small.refused.is_some() || small.usd <= base, "{small:?}");
+
+        // Little room left: the order shrinks to it, or is refused below the minimum.
+        let tight = entry_size(&st, &cfg, &snap, Leg::Yes, dec("0.40"), dec("30"));
+        assert!(tight.refused.is_none(), "{tight:?}");
+        assert!(tight.usd <= dec("30"), "{tight:?}");
+        let none = entry_size(&st, &cfg, &snap, Leg::Yes, dec("0.40"), dec("1"));
+        assert!(none.refused.is_some(), "{none:?}");
+
+        // A thin displayed book caps the order at the depth it shows.
+        let mut shallow = snap.clone();
+        shallow.yes.bids[0].size = dec("150");
+        let capped = entry_size(&st, &cfg, &shallow, Leg::Yes, dec("0.40"), dec("5000"));
+        assert!(capped.usd <= dec("60"), "{capped:?}");
+    }
+
+    #[test]
+    fn no_size_is_bought_without_flow() {
+        let cfg = crate::gdsm::profiles::adaptive_maker_inventory_config(dec("10000"));
+        let now = 100_000;
+        let mut snap = crate::gdsm::selection::fixtures::rich_snap(now);
+        snap.trades.clear();
+        let st = EngineState::new(dec("10000"));
+        let out = entry_size(&st, &cfg, &snap, Leg::Yes, dec("0.40"), dec("5000"));
+        assert!(out.refused.is_some(), "{out:?}");
+        assert_eq!(out.usd, Decimal::ZERO);
     }
 }

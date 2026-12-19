@@ -1574,9 +1574,13 @@ mod tests {
             event.tick_size = Some("0.01".into());
             if book {
                 // A month later YES trades higher: selling the unpaired YES then pays more
-                // than completing the pair.
+                // than completing the pair. The NO book moves with it (YES 0.55/0.57 is NO
+                // 0.43/0.45): a YES bid 0.55 next to a NO bid 0.50 would sum above 1, a book
+                // the exchange cannot show because a MINT match would cross it at once.
                 let (bid, ask) = if token == "yes" && second > 86_400 {
                     ("0.55", "0.57")
+                } else if second > 86_400 {
+                    ("0.43", "0.45")
                 } else if token == "yes" {
                     ("0.40", "0.42")
                 } else {

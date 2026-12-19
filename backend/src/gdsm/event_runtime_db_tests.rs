@@ -187,10 +187,12 @@ async fn scoped_restart_orphan_late_fill_merge_and_sibling_cancel() {
     capacity.observe(true, false, start);
     publish(&capacity);
     assert!(technical_reduce_only());
-    assert!(store::add_market_worker(&pool, id, listed(&candidate))
-        .await
-        .unwrap_err()
-        .contains("technical admission"));
+    assert!(
+        store::add_market_worker(&pool, id, listed(&candidate), None)
+            .await
+            .unwrap_err()
+            .contains("technical admission")
+    );
     capacity.observe(true, true, start);
     capacity.observe(true, true, start + CAPACITY_PRESSURE_HOLD);
     publish(&capacity);
@@ -380,7 +382,7 @@ async fn scoped_restart_orphan_late_fill_merge_and_sibling_cancel() {
     store::add_market(&pool, owner, id, listed(&sibling))
         .await
         .unwrap();
-    store::add_market_worker(&pool, id, listed(&candidate))
+    store::add_market_worker(&pool, id, listed(&candidate), None)
         .await
         .unwrap();
     candidate.book_ts = Utc::now().timestamp();
@@ -601,6 +603,7 @@ async fn worker_admission_leaves_cold_history_out_of_the_row_lock() {
         &pool,
         id,
         listed(&market("admission-worker", "worker", now)),
+        None,
     )
     .await
     .unwrap();
@@ -659,6 +662,7 @@ async fn worker_admission_leaves_cold_history_out_of_the_row_lock() {
         &pool,
         legacy,
         listed(&market("legacy-worker", "legacy-worker", now)),
+        None,
     )
     .await
     .unwrap();

@@ -3,7 +3,9 @@ import {
   MAKER_DEFAULTS,
   MAKER_NUMBERS,
   activeComponents,
+  calibrationOf,
   cents,
+  flowBasisLabel,
   decisionLabel,
   entryScenarioLine,
   horizonLabel,
@@ -28,6 +30,7 @@ describe("maker settings block", () => {
       "adverse-selection protection",
       "opportunity scoring",
       "first-purchase completion",
+      "adaptive size",
     ]);
     expect(makerHeadline(stored)).toMatch(/^On: adaptive price/);
   });
@@ -40,6 +43,7 @@ describe("maker settings block", () => {
       adverse_selection: false,
       opportunity_scoring: false,
       complete_initial_entry: false,
+      adaptive_size: false,
     };
     expect(activeComponents(off)).toEqual([]);
     expect(makerHeadline(off)).toMatch(/^Every component is off/);
@@ -91,6 +95,14 @@ describe("maker settings validation", () => {
     expect(
       makerConfigError({ ...MAKER_DEFAULTS, toxicity_reduce_at: "0.7", toxicity_pause_at: "0.6" }),
     ).toMatch(/ordered/);
+    expect(makerConfigError({ ...MAKER_DEFAULTS, size_min_usd: "300", size_max_usd: "250" })).toMatch(/smallest order/);
+    expect(makerConfigError({ ...MAKER_DEFAULTS, size_max_usd: "600" })).toMatch(/between 0.01 and 500/);
+    expect(makerConfigError({ ...MAKER_DEFAULTS, size_confident_samples: "2" })).toMatch(/between 4 and 1000/);
+  });
+
+  it("no longer carries the removed confidence threshold", () => {
+    expect("min_flow_samples" in MAKER_DEFAULTS).toBe(false);
+    expect(MAKER_NUMBERS.some((f) => (f.key as string) === "min_flow_samples")).toBe(false);
   });
 
   it("has a bound for every editable number", () => {
@@ -152,5 +164,37 @@ describe("maker diagnostics formatting", () => {
     expect(slotState({ ...base, in_slot: true })).toBe("Active slot");
     expect(slotState({ ...base, waiting: true })).toBe("Waiting inventory (no slot)");
     expect(slotState(base)).toBe("Watched");
+  });
+});
+
+describe("fill-probability calibration and flow basis", () => {
+  it("reads the calibration block with censored orders and its ratio", () => {
+    const cal = calibrationOf({
+      buckets: [{ range_pct: [0, 20], orders: 10, predicted_pct: 12, filled_pct: 10, censored: 4, censored_expected: 0.2 }],
+      complete: 10,
+      censored: 4,
+      fills: 1,
+      expected_fills: 1.4,
+      ratio: 0.714,
+      sufficient: false,
+    });
+    expect(cal.censored).toBe(4);
+    expect(cal.ratio).toBeCloseTo(0.714);
+    expect(cal.sufficient).toBe(false);
+  });
+
+  it("reads an older bare list of buckets and an absent block", () => {
+    const cal = calibrationOf([{ range_pct: [0, 20], orders: 40, predicted_pct: 10, filled_pct: 8 }]);
+    expect(cal.complete).toBe(40);
+    expect(cal.sufficient).toBe(true);
+    expect(cal.ratio).toBeNull();
+    expect(calibrationOf(undefined).buckets).toEqual([]);
+  });
+
+  it("labels where the trade rate comes from", () => {
+    expect(flowBasisLabel("long")).toMatch(/long-run/);
+    expect(flowBasisLabel("silence_cap")).toMatch(/silence/);
+    expect(flowBasisLabel("other")).toBe("other");
+    expect(flowBasisLabel(undefined)).toBe("—");
   });
 });

@@ -19,12 +19,12 @@ limit on buying or selling.
 | MERGE | second-leg bid at the opposite touch, inside `max_second_leg_price`, then merge | `1 − merge fee − bid − fee` | `bid + fee` |
 | HOLD | none; optionally an ask at the profit floor | — | none |
 
-Both routes are maker orders at the touch. Neither is assumed to fill.
+Both routes are maker orders at the touch. Neither is assumed to fill. An exit ask is filled by a buyer of its leg or, by a MERGE match, by a seller of the other leg at `1 − ask` or less.
 
 - SELL is allowed when the best ask is at or above the profit floor:
   `(average cost + max(min_profit_per_share, average cost × min_profit_roi)) / (1 − fee)`,
   rounded up to the tick.
-- MERGE is allowed when the opposite touch is inside the normal second-leg cap.
+- MERGE is allowed when the opposite touch is inside the normal second-leg cap. Never in a neg-risk market (2026-12-19): there the position is sold or held, no second-leg bid rests and nothing is merged or converted.
 - The higher net wins. A tie goes to SELL, which needs no cash and returns it at once.
 - The route chosen on the previous step is kept unless the other is better by more than
   one tick, so two routes of nearly equal value do not cancel each other's orders.
@@ -32,6 +32,41 @@ Both routes are maker orders at the touch. Neither is assumed to fill.
 The held leg is never bought below its cost, the second leg never rests above its cap,
 and a bid the touch left behind is withdrawn. A sale of part of a position and a merge of
 part of it are normal: the rest goes to the next decision.
+
+### Adaptive exit prices (2026-12-19)
+
+- **SELL** at the touch: `maker_quote::decide_sell` values the best ask, up to
+  `sell_improve_ticks` below it and up to `max_passive_ticks` above it, never below the
+  profit floor or into the bid.
+- **Take-profit ask on HOLD**: the same decision with the profit floor as the standard
+  price. Only prices at or above the floor are allowed; a higher one is chosen when the
+  leg's buy flow makes it pay more per day (code `take_profit_adaptive`).
+- **Second leg** (MERGE): `maker_quote::decide_second_leg` values the touch, up to
+  `max_improve_ticks` above it and up to `max_passive_ticks` below it, by
+  `fill share × (merge net − held average) / capital / days of the wait`. Never above the
+  cap or at the ask. With one print or none on the leg it joins the touch. A resting bid
+  is kept unless a new price is better by `min_reprice_advantage_pct` and the bid is older
+  than `reprice_min_age_secs`. The size is the unpaired remainder less what live asks
+  claim; the first purchase's adaptive size is not a limit on it.
+
+### No second-leg bid below a touch above its cap
+
+Example: 100 NO bought at 0.74, YES 0.30 / 0.33. The pair needs YES at 0.24 or less
+(`0.98 − 0.74`). The engine does not rest a YES bid at 0.24. It rests the take-profit ask
+on NO at 0.76 (floor `0.74 + 0.02`). That ask is the same order seen from the other token:
+a YES seller at 0.24 or less fills it through a MERGE match, a NO buyer at 0.76 fills it
+directly, and it locks the same 0.02 a share without cash tied up in a YES bid or a merge
+fee. A YES bid at 0.24 would be filled by exactly the same takers, so resting both would
+only reserve cash and risk two fills for one position. When the YES touch falls to the
+cap, the MERGE route is priced at the touch as usual (scenario `x1`).
+
+### SELL and the second leg at the same time
+
+With `sell_fraction` below 1 an ask and a second-leg bid rest together on different
+shares. One print can reach both (a seller of the missing leg fills our bid directly and
+our ask through MERGE); it fills them from its one size, and the claim rule above keeps
+their sum at or below the unpaired shares (scenario `x3`). Nothing relies on cancelling
+one order after the other fills.
 
 ## Shares are claimed once
 

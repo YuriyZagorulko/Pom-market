@@ -268,6 +268,8 @@ async fn fetch_prints_observed(
             &market.yes_token,
             &market.no_token,
             discovery,
+            TRADE_LOOKBACK_SECS,
+            TRADE_MAX_PAGES,
         )
         .await;
         drop(permit);
@@ -1064,6 +1066,7 @@ fn snap_from_reads(
         tags: market.tags.clone(),
         binary: true,
         signed_flow,
+        tape_since: 0,
     }
 }
 
@@ -1271,6 +1274,7 @@ fn parse_print_page(
 
 /// Prints for one market. The third value says whether the failure is worth
 /// one retry (timeout, connection error, HTTP 429 or 5xx).
+#[allow(clippy::too_many_arguments)]
 async fn fetch_prints(
     http: &reqwest::Client,
     data_api: &str,
@@ -1278,14 +1282,16 @@ async fn fetch_prints(
     yes_token: &str,
     no_token: &str,
     discovery: bool,
+    lookback_secs: i64,
+    max_pages: usize,
 ) -> TradeFetch {
     let url = format!("{}/v2/trades", data_api.trim_end_matches('/'));
     let now = Utc::now().timestamp();
-    let since = now - TRADE_LOOKBACK_SECS;
+    let since = now - lookback_secs;
     let mut result = TradeFetch::default();
     let mut seen = BTreeSet::new();
     let mut cursor: Option<String> = None;
-    for page in 1..=TRADE_MAX_PAGES {
+    for page in 1..=max_pages {
         if page > 1 {
             if discovery {
                 discovery_trades_rate_slot().await;
@@ -1293,9 +1299,13 @@ async fn fetch_prints(
                 trades_rate_slot().await;
             }
         }
+        // One row per match, the taker's: a maker row of the same match would count the
+        // same trade twice (`taker_only` is the API default; it is stated so a change of
+        // default cannot double the tape).
         let mut query: Vec<(&str, String)> = vec![
             ("conditionId", condition.to_string()),
             ("limit", TRADE_PAGE_LIMIT.to_string()),
+            ("taker_only", "true".to_string()),
         ];
         if let Some(c) = &cursor {
             query.push(("cursor", c.clone()));
@@ -1338,14 +1348,7 @@ async fn fetch_prints(
         result.pages = page as u64;
         let next = page_next_cursor(&body);
         let oldest = page_oldest_ts(&body);
-        match trade_page_action(
-            rows,
-            next.as_deref(),
-            oldest,
-            since,
-            page as u64,
-            TRADE_MAX_PAGES,
-        ) {
+        match trade_page_action(rows, next.as_deref(), oldest, since, page as u64, max_pages) {
             TradePageAction::Done => return result,
             TradePageAction::Next => cursor = next,
             TradePageAction::Saturated => {
@@ -1356,6 +1359,91 @@ async fn fetch_prints(
     }
     result.saturated = true;
     result
+}
+
+/// Lookback of the tape a selection candidate is judged on.
+pub const CANDIDATE_TAPE_SECS: i64 = 86_400;
+const CANDIDATE_TAPE_PAGES: usize = 10;
+/// A candidate tape is read again after this long. Shorter than the paper read's own
+/// lookback (`TRADE_LOOKBACK_SECS`), so a cached tape and a fresh 15-minute read always
+/// overlap and leave no hole.
+const CANDIDATE_TAPE_TTL_SECS: i64 = 600;
+
+type CandidateTape = (i64, Vec<Print>, i64);
+static CANDIDATE_TAPES: std::sync::Mutex<BTreeMap<String, CandidateTape>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Merge `older` prints into a snapshot: the same print (same id) is counted once, and
+/// the tape start becomes `since`. Pure, for tests.
+pub fn merge_tape(snap: &mut MarketSnap, older: &[Print], since: i64) {
+    let known: BTreeSet<String> = snap.trades.iter().map(|p| p.id.clone()).collect();
+    snap.trades.extend(
+        older
+            .iter()
+            .filter(|p| p.ts >= since && !known.contains(&p.id))
+            .cloned(),
+    );
+    snap.trades
+        .sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
+    snap.tape_since = since;
+}
+
+/// Extend a selection candidate's tape (15 minutes from the paper read) to the last
+/// 24 hours, so the entry decision and the first trade-rate estimate rest on a day of
+/// trading, not on whether the last quarter of an hour happened to have prints. Cached
+/// per market for 10 minutes. A read that hit its page cap starts the tape at the oldest
+/// print read (so the rate is not diluted over hours that were not read). A failed read
+/// leaves the snapshot as it is.
+pub async fn extend_candidate_tape(
+    http: &reqwest::Client,
+    data_api: &str,
+    snap: &mut MarketSnap,
+    now: i64,
+) {
+    let cached = {
+        let guard = CANDIDATE_TAPES.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .get(&snap.condition_id)
+            .filter(|(at, _, _)| now - *at < CANDIDATE_TAPE_TTL_SECS)
+            .cloned()
+    };
+    let (prints, since) = match cached {
+        Some((_, prints, since)) => (prints, since),
+        None => {
+            let fetch = fetch_prints(
+                http,
+                data_api,
+                &snap.condition_id,
+                &snap.yes_token,
+                &snap.no_token,
+                true,
+                CANDIDATE_TAPE_SECS,
+                CANDIDATE_TAPE_PAGES,
+            )
+            .await;
+            if fetch.error.is_some() {
+                return;
+            }
+            let since = if fetch.saturated {
+                fetch
+                    .prints
+                    .iter()
+                    .map(|p| p.ts)
+                    .min()
+                    .unwrap_or(now - TRADE_LOOKBACK_SECS)
+            } else {
+                now - CANDIDATE_TAPE_SECS
+            };
+            let mut guard = CANDIDATE_TAPES.lock().unwrap_or_else(|p| p.into_inner());
+            guard.retain(|_, (at, _, _)| now - *at < CANDIDATE_TAPE_TTL_SECS);
+            guard.insert(
+                snap.condition_id.clone(),
+                (now, fetch.prints.clone(), since),
+            );
+            (fetch.prints, since)
+        }
+    };
+    merge_tape(snap, &prints, since);
 }
 
 fn json_id(v: Option<&Value>) -> String {
@@ -1994,6 +2082,16 @@ fn listed_from_gamma(
         .get("negRisk")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    // The placeholder outcome of an augmented neg-risk event ("Other") pays for whatever is
+    // not listed yet: its meaning changes as outcomes are added. Never traded.
+    if neg_risk
+        && market
+            .get("negRiskOther")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
+        return Err("neg risk placeholder outcome (Other) is excluded".into());
+    }
     let closed = market
         .get("closed")
         .and_then(|v| v.as_bool())
@@ -2170,6 +2268,37 @@ mod tests {
             snap_clock(Some(now + 121), Some(now - 1), now),
             (true, now - 1)
         );
+    }
+
+    #[test]
+    fn neg_risk_outcomes_are_listed_and_the_placeholder_is_not() {
+        let mut cfg = super::super::profiles::adaptive_maker_inventory_config(dec("10000"));
+        let now = 1_800_000_000;
+        let market = |other: bool| {
+            serde_json::json!({
+                "conditionId": "0xc1",
+                "question": "Will the rate be cut by 25 bps?",
+                "negRisk": true,
+                "negRiskOther": other,
+                "endDate": "2027-03-01T00:00:00Z",
+                "clobTokenIds": "[\"1\", \"2\"]",
+                "outcomes": "[\"Yes\", \"No\"]",
+            })
+        };
+        let tags = vec!["geopolitics".to_string()];
+        let (listed, _) = listed_from_gamma(&market(false), &tags, "fed-march", &cfg, now)
+            .expect("a named neg-risk outcome is a binary market");
+        assert!(listed.neg_risk);
+        assert_eq!(
+            listed.event_group, "fed-march",
+            "outcomes share their event's group"
+        );
+        let other = listed_from_gamma(&market(true), &tags, "fed-march", &cfg, now).unwrap_err();
+        assert!(other.contains("placeholder"), "{other}");
+        // With neg-risk trading off, every neg-risk outcome is excluded.
+        cfg.neg_risk_trading = false;
+        let off = listed_from_gamma(&market(false), &tags, "fed-march", &cfg, now).unwrap_err();
+        assert!(off.contains("neg risk"), "{off}");
     }
 
     #[test]

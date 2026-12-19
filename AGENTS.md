@@ -75,6 +75,10 @@ PAPER worker event execution, technical limits and local verification are docume
 - No purchase without an observed way out (`no_exit`): this is the guard against directional buying. Do not remove it to trade more.
 - Do not loosen the exposure limits (market 5 %, event group 7.5 %, total 21 % of the bankroll) without the owner's approval. Waiting inventory frees a market slot, never an exposure limit. The age of a position never blocks new purchases.
 - A touch is not a fill, and a displayed size that disappears is not a trade. Fill probability comes from prints and the queue ahead, with its uncertainty. No decision reads data later than its own step.
+- A resting order is filled by the CTF Exchange's three match types: a taker on its own leg (COMPLEMENTARY), a BUY taker on the other leg against a bid (MINT) and a SELL taker on the other leg against an ask (MERGE). The fill model, the flow estimate and selection see the other leg's prints mirrored (`engine::mirror_print`, `maker_quote::leg_prints`); a print is shared once in price-time priority and a transaction fills an order at most once. Do not go back to same-leg-only matching (2026-12-19).
+- Order size is adaptive (`maker_quote::entry_size`): above the base only with evidence (prints behind the rate), never above the displayed depth, cash or any exposure limit, never under high uncertainty, never to average down.
+- Depth is judged on the leg bought; MERGE as a route needs the other leg too. Neg-risk outcomes trade as binary markets (BUY → SELL, HOLD), never MERGE or conversion, inside the event-group limit; the "Other" placeholder is excluded.
+- A fill prediction lives until its horizon; an order withdrawn earlier is censored, not a miss.
 - Maker observations and decisions are reconstructible state, bounded per market, saved with the next transaction: never write the diagnostic state to PostgreSQL on every market event.
 - Do not tune the strategy to market categories or to the historical trades of one account.
 - Synthetic runs prove correctness and mechanics, not profitability. Do not recommend a configuration because it trades more.

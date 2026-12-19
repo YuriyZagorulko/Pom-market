@@ -212,6 +212,7 @@ async fn tick_strategy_selection(
             "analyzed": progress.evaluated,
             "rejected": progress.rejected,
             "skipped": progress.skipped,
+            "neg_risk": progress.neg_risk,
             "universe_metadata_updates": meta_updates,
             "adds_attempted": progress.entered.len(),
             "entered": progress.entered,
@@ -431,7 +432,7 @@ async fn apply_lifecycle_plan(
             .await?;
             continue;
         }
-        if let Err(err) = store::add_market_worker(pool, strategy_id, market.clone()).await {
+        if let Err(err) = store::add_market_worker(pool, strategy_id, market.clone(), None).await {
             tracing::info!(strategy = %strategy_id, market = %ev.condition_id, error = %err, "gdsm auto-add skipped");
         }
     }
@@ -519,6 +520,9 @@ struct ScanProgress {
     rotation_cooldown: BTreeMap<String, i64>,
     /// Markets the venue confirmed closed (`engine.closed_markets`): never re-admitted.
     closed_markets: std::collections::BTreeSet<String>,
+    /// The funnel of neg-risk candidates alone (`considered`, `analyzed`, `entered`); their
+    /// rejection reasons are in the journal (`detail.neg_risk`).
+    neg_risk: BTreeMap<String, u32>,
 }
 
 impl ScanProgress {
@@ -543,11 +547,16 @@ impl ScanProgress {
             rotation_candidates: Vec::new(),
             rotation_cooldown: BTreeMap::new(),
             closed_markets: std::collections::BTreeSet::new(),
+            neg_risk: BTreeMap::new(),
         }
     }
 
     fn bump(&mut self, reason: &str) {
         *self.rejected.entry(reason.to_string()).or_insert(0) += 1;
+    }
+
+    fn note_neg_risk(&mut self, stage: &str) {
+        *self.neg_risk.entry(stage.to_string()).or_insert(0) += 1;
     }
 
     fn note_skip(&mut self, reason: &str) {
@@ -596,8 +605,29 @@ fn snap_decision_detail(
 ) -> serde_json::Value {
     let econ = resting_pair_economics(snap, cfg, state, Regime::Quiet);
     let depth = snap.yes.bid_depth_usd().min(snap.no.bid_depth_usd());
+    let opportunity = crate::gdsm::maker_quote::opportunity(state, cfg, snap, now);
+    let tape_since = if snap.tape_since > 0 {
+        snap.tape_since
+    } else {
+        now - crate::gdsm::maker_quote::DEFAULT_TAPE_SECS
+    };
     let state = book_state(snap, cfg, now);
     json!({
+        "neg_risk": snap.neg_risk,
+        "tape_prints": snap.trades.len(),
+        "tape_secs": now.saturating_sub(tape_since),
+        "opportunity": {
+            "entry": opportunity.entry,
+            "code": opportunity.code,
+            "leg": opportunity.leg.map(|l| format!("{l:?}")),
+            "price": opportunity.price.map(|p| p.to_string()),
+            "fill_probability": opportunity.fill_probability,
+            "exit_probability": opportunity.exit_probability,
+            "ev_per_share": opportunity.ev_per_share,
+            "samples": opportunity.samples,
+            "uncertain": opportunity.uncertain,
+            "note": opportunity.note,
+        },
         "decision_ts": now,
         "book_ts": snap.book_ts,
         "book_age_secs": now.saturating_sub(snap.book_ts),
@@ -696,6 +726,9 @@ async fn consider_market(
             .await;
             return;
         }
+    }
+    if market.neg_risk {
+        progress.lock().await.note_neg_risk("considered");
     }
     let context = match context_cache.load(pool, strategy_id).await {
         Ok(loaded) => loaded,
@@ -804,8 +837,14 @@ async fn consider_market(
         &persisted.engine.last_yes_mid,
     )
     .await;
-    progress.lock().await.evaluated += 1;
-    let Some(snap) = collected.snaps.into_iter().next() else {
+    {
+        let mut guard = progress.lock().await;
+        guard.evaluated += 1;
+        if market.neg_risk {
+            guard.note_neg_risk("analyzed");
+        }
+    }
+    let Some(mut snap) = collected.snaps.into_iter().next() else {
         let reason = collected
             .misses
             .into_iter()
@@ -832,6 +871,8 @@ async fn consider_market(
     };
     let gate = snap_pre_entry(&snap, &cfg, now);
     if gate == PreEntry::Ready {
+        // The candidate is judged on a day of prints, not on the last 15 minutes.
+        runtime::extend_candidate_tape(client.http_client(), data_api, &mut snap, now).await;
         let ev = evaluate_candidate(EvaluateInput {
             market: &market,
             snap: Some(&snap),
@@ -1095,7 +1136,9 @@ async fn consider_market(
         .await;
         return;
     }
-    if let Err(err) = store::add_market_worker(pool, strategy_id, market.clone()).await {
+    let seed = crate::gdsm::maker_quote::seed_market(&cfg, &snap, now);
+    if let Err(err) = store::add_market_worker(pool, strategy_id, market.clone(), Some(seed)).await
+    {
         let mut guard = progress.lock().await;
         if err.contains("already") {
             guard.note_skip("duplicate");
@@ -1130,7 +1173,11 @@ async fn consider_market(
             json!({"order_id": null}),
         )
         .await;
-        progress.lock().await.entered.push(market.condition_id);
+        let mut guard = progress.lock().await;
+        if market.neg_risk {
+            guard.note_neg_risk("entered");
+        }
+        guard.entered.push(market.condition_id);
         return;
     }
     let note = match runtime::tick_admitted_market(
@@ -1191,6 +1238,9 @@ async fn consider_market(
     )
     .await;
     let mut guard = progress.lock().await;
+    if market.neg_risk {
+        guard.note_neg_risk("entered");
+    }
     guard.entered.push(market.condition_id.clone());
     guard.entry_notes.push(note);
 }

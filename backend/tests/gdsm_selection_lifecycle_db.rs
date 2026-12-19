@@ -339,10 +339,10 @@ async fn crash_duplicate_add_is_rejected() {
         neg_risk: false,
         closed: false,
     };
-    add_market_worker(&worker, strategy_id, market.clone())
+    add_market_worker(&worker, strategy_id, market.clone(), None)
         .await
         .unwrap();
-    let err = add_market_worker(&worker, strategy_id, market)
+    let err = add_market_worker(&worker, strategy_id, market, None)
         .await
         .unwrap_err();
     assert!(err.contains("already added"));

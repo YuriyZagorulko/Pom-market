@@ -991,7 +991,7 @@ fn fill_key_candidates(engine: &EngineState, snaps: &[MarketSnap]) -> Vec<String
         BTreeMap::new(),
         |mut groups, order| {
             groups
-                .entry((order.condition_id.as_str(), order.leg))
+                .entry(order.condition_id.as_str())
                 .or_default()
                 .push(order);
             groups
@@ -999,13 +999,15 @@ fn fill_key_candidates(engine: &EngineState, snaps: &[MarketSnap]) -> Vec<String
     );
     let mut keys = Vec::new();
     for snap in snaps {
+        let Some(active) = orders.get(snap.condition_id.as_str()) else {
+            continue;
+        };
         for print in &snap.trades {
-            if let Some(active) = orders.get(&(snap.condition_id.as_str(), print.leg)) {
-                keys.extend(
-                    active
-                        .iter()
-                        .map(|order| super::engine::fill_match_key(print, order)),
-                );
+            // A print reaches the orders of both legs (directly, or through MINT / MERGE).
+            for order in active {
+                if let Some((seen_as, _)) = super::engine::print_for_order(print, order) {
+                    keys.extend(super::engine::print_order_keys(&seen_as, order));
+                }
             }
         }
     }
@@ -3470,10 +3472,14 @@ pub async fn refresh_universe_metadata_worker(
     Ok(updates)
 }
 
+/// `seed`: the market's first trade-rate observation, made by selection from the day of
+/// prints the candidate was judged on (`maker_quote::seed_market`). Kept only when the
+/// engine has no observation of the market yet.
 pub async fn add_market_worker(
     pool: &PgPool,
     id: Uuid,
     market: ListedMarket,
+    seed: Option<super::maker_quote::MakerMarket>,
 ) -> Result<(), String> {
     let mut tx = begin_as(pool, None, "worker")
         .await
@@ -3531,6 +3537,13 @@ pub async fn add_market_worker(
     }
     if persisted.universe.len() >= super::selection::technical_market_cap(&cfg) {
         return Err("technical market cap reached".into());
+    }
+    if let Some(seed) = seed {
+        persisted
+            .engine
+            .maker_markets
+            .entry(market.condition_id.clone())
+            .or_insert(seed);
     }
     persisted.universe.push(market);
     save_locked_state(&mut tx, owner, id, &persisted, &status, split).await?;

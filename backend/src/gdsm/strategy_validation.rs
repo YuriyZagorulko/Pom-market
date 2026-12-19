@@ -297,6 +297,7 @@ fn snap_for(m: &mut Market, now: i64, seq: &mut u64, rng: &mut Lcg) -> MarketSna
         tags: vec!["geopolitics".into()],
         binary: true,
         signed_flow: zero(),
+        tape_since: 0,
     }
 }
 

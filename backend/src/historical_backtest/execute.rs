@@ -1705,6 +1705,7 @@ fn snaps_of(
                 tags: market.tags.clone(),
                 binary: true,
                 signed_flow: Decimal::ZERO,
+                tape_since: 0,
             })
         })
         .collect()

@@ -53,6 +53,7 @@ fn mk(now: i64, yes: (&str, &str), no: (&str, &str)) -> MarketSnap {
         tags: vec!["geopolitics".into()],
         binary: true,
         signed_flow: zero(),
+        tape_since: 0,
     }
 }
 
@@ -1373,4 +1374,309 @@ fn p4_soft_close_keeps_the_exit_and_an_emergency_stop_leaves_it_to_the_stop() {
         "EMERGENCY STOP cancels every order"
     );
     assert!(st.capital.identity_ok());
+}
+
+// =====================================================================================
+// Neg-risk markets (2026-12-19): BUY → SELL and HOLD only
+// =====================================================================================
+
+#[test]
+fn n1_a_neg_risk_position_is_never_merged_nor_completed_by_the_other_leg() {
+    let c = cfg();
+    let mut st = held("100", "40");
+    // The same mirrored books as h1: in an ordinary market MERGE nets as much as SELL.
+    let mut snap = mk(T0 + 10, ("0.44", "0.46"), ("0.54", "0.56"));
+    snap.neg_risk = true;
+    run(&mut st, &c, T0 + 10, snap.clone());
+    let dn = decision(&st);
+    assert_eq!(dn.action, ExitAction::Sell, "{dn:?}");
+    assert!(
+        dn.merge.as_ref().is_none_or(|m| !m.eligible),
+        "MERGE is not a route in a neg-risk market: {dn:?}"
+    );
+    assert_eq!(resting_asks(&st).len(), 1);
+    assert!(bids(&st, Leg::No).is_empty(), "no second-leg bid");
+    // Later steps, even with no profitable sale, never bid the other leg.
+    for k in 1..5 {
+        let now = T0 + 10 + k * 60;
+        let mut s = mk(now, ("0.30", "0.33"), ("0.62", "0.66"));
+        s.neg_risk = true;
+        run(&mut st, &c, now, s);
+        assert!(bids(&st, Leg::No).is_empty(), "step {k}");
+    }
+    assert_eq!(st.merges.len(), 0);
+}
+
+#[test]
+fn n2_a_paired_neg_risk_market_is_not_merged() {
+    let c = cfg();
+    let mut st = held("100", "40");
+    let inv = st.markets.get_mut("c1").unwrap();
+    inv.add(Leg::No, d("100"), d("50"), T0);
+    inv.neg_risk = true;
+    st.capital.available -= d("50");
+    st.capital.invested += d("50");
+    let mut snap = mk(T0 + 10, ("0.44", "0.46"), ("0.54", "0.56"));
+    snap.neg_risk = true;
+    run(&mut st, &c, T0 + 10, snap);
+    assert!(
+        st.merges.is_empty(),
+        "a neg-risk pair is sold or held, never merged"
+    );
+}
+
+#[test]
+fn n3_a_thin_other_leg_does_not_block_a_purchase_of_a_tradable_leg() {
+    let c = paper_10k();
+    let now = T0;
+    let mut snap = mk(now, ("0.44", "0.46"), ("0.54", "0.56"));
+    // NO: one share at the bid and a wide spread.
+    snap.no = Book {
+        bids: vec![Level {
+            price: d("0.40"),
+            size: d("1"),
+        }],
+        asks: vec![Level {
+            price: d("0.60"),
+            size: d("1"),
+        }],
+        tick_size: d("0.01"),
+    };
+    assert!(leg_tradable(&snap, &c, Leg::Yes).is_ok());
+    assert!(leg_tradable(&snap, &c, Leg::No).is_err());
+    let checks = screen_market_checks(&snap, &c, now);
+    assert!(
+        checks.iter().all(|k| k.passed),
+        "{:?}",
+        checks.iter().filter(|k| !k.passed).collect::<Vec<_>>()
+    );
+    // Both legs thin: the market is screened out.
+    snap.yes = snap.no.clone();
+    let checks = screen_market_checks(&snap, &c, now);
+    assert!(checks.iter().any(|k| !k.passed));
+}
+
+// =====================================================================================
+// Second leg before the touch reaches its cap, adaptive exits, SELL with MERGE (2026-12-19)
+// =====================================================================================
+
+/// `shares` of NO bought for `cost`.
+fn held_no(shares: &str, cost: &str) -> EngineState {
+    let mut st = EngineState::new(d("10000"));
+    let mut inv = Inventory::new("c1", "g1", "Hybrid exit fixture");
+    inv.add(Leg::No, d(shares), d(cost), T0);
+    inv.first_fill_ts = Some(T0);
+    st.markets.insert("c1".into(), inv);
+    st.capital.available -= d(cost);
+    st.capital.invested += d(cost);
+    st
+}
+
+fn thin_asks(mut snap: MarketSnap, leg: Leg, size: &str) -> MarketSnap {
+    let b = if leg == Leg::Yes {
+        &mut snap.yes
+    } else {
+        &mut snap.no
+    };
+    for l in &mut b.asks {
+        l.size = d(size);
+    }
+    snap
+}
+
+/// The owner's control case: 100 NO bought at 0.74, YES 0.30 / 0.33. A pair needs YES at
+/// 0.24 or less (0.98 − 0.74). No YES bid is reserved while the touch is 0.30; the take-
+/// profit ask on NO at 0.76 rests instead. It is the same order seen from the other token:
+/// a YES seller at 0.24 fills it through a MERGE match, and the pair's result (0.02 a
+/// share) is booked without any cash tied up in a YES bid.
+#[test]
+fn x1_the_early_second_leg_is_the_take_profit_ask_on_the_held_leg() {
+    let c = cfg();
+    let mut st = held_no("100", "74");
+    let snap = thin_asks(
+        mk(T0 + 10, ("0.30", "0.33"), ("0.67", "0.70")),
+        Leg::No,
+        "20",
+    );
+    run(&mut st, &c, T0 + 10, snap);
+    let dn = decision(&st);
+    assert_eq!(dn.action, ExitAction::Hold, "{dn:?}");
+    assert!(
+        bids(&st, Leg::Yes).is_empty(),
+        "no cash reserved for YES at 0.24"
+    );
+    let ask = resting_asks(&st);
+    assert_eq!(ask.len(), 1);
+    assert_eq!((ask[0].leg, ask[0].limit), (Leg::No, d("0.76")));
+    let reserved_before = st.capital.reserved;
+
+    // A YES seller at 0.25 is the NO buyer at 0.75: below the ask, nothing fills.
+    let mut s = thin_asks(
+        mk(T0 + 40, ("0.30", "0.33"), ("0.67", "0.70")),
+        Leg::No,
+        "20",
+    );
+    s.trades = vec![print(
+        "y25",
+        Leg::Yes,
+        "0.25",
+        "200",
+        T0 + 30,
+        Aggressor::Sell,
+    )];
+    run(&mut st, &c, T0 + 40, s);
+    assert_eq!(st.markets["c1"].no_shares, d("100"));
+
+    // YES falls to 0.24 and a seller of 200 trades there: through the MERGE match the NO
+    // ask at 0.76 is filled after the 20 shares displayed ahead of it.
+    let mut s = thin_asks(
+        mk(T0 + 70, ("0.23", "0.25"), ("0.75", "0.77")),
+        Leg::No,
+        "20",
+    );
+    s.trades = vec![print(
+        "y24",
+        Leg::Yes,
+        "0.24",
+        "200",
+        T0 + 60,
+        Aggressor::Sell,
+    )];
+    run(&mut st, &c, T0 + 70, s);
+    assert_eq!(st.markets["c1"].no_shares, zero(), "the position is closed");
+    assert!(st.stats.fills_merge_match >= 1);
+    assert_eq!(st.merges.len(), 0, "no second leg was bought");
+    assert!(st.capital.reserved <= reserved_before);
+    assert!(
+        (st.capital.realized - d("2")).abs() < d("0.0001"),
+        "0.02 a share: {}",
+        st.capital.realized
+    );
+}
+
+/// A second leg inside its cap is priced by `decide_second_leg`: without a flow estimate it
+/// joins the touch, and whatever it chooses stays at or below the cap and below the ask.
+#[test]
+fn x2_the_second_leg_is_priced_adaptively_and_never_above_its_cap() {
+    let c = cfg();
+    let mut st = held("100", "40");
+    // YES held at 0.40, the cap for NO is 0.58. NO 0.50 / 0.53: MERGE nets 0.50 a share,
+    // SELL at 0.46 nets less.
+    run(
+        &mut st,
+        &c,
+        T0 + 10,
+        mk(T0 + 10, ("0.44", "0.46"), ("0.50", "0.53")),
+    );
+    assert_eq!(decision(&st).action, ExitAction::Merge);
+    let b = resting_bids(&st, Leg::No);
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].limit, d("0.50"), "no flow estimate: the touch");
+    let diag = st.maker_markets["c1"]
+        .buy
+        .clone()
+        .expect("second-leg decision");
+    assert_eq!(diag.code, "second_leg_uncertain");
+    // NO sellers keep printing at the touch, behind the 5,000 displayed ahead of the bid:
+    // the flow is now estimated, and whatever price it picks stays inside the pair's cap
+    // and post-only.
+    let mut codes = vec![];
+    for k in 1..12 {
+        let now = T0 + 10 + k * 400;
+        let mut s = mk(now, ("0.44", "0.46"), ("0.50", "0.53"));
+        s.trades = vec![print(
+            &format!("n{k}"),
+            Leg::No,
+            "0.50",
+            "50",
+            now - 30,
+            Aggressor::Sell,
+        )];
+        run(&mut st, &c, now, s);
+        assert_eq!(decision(&st).action, ExitAction::Merge, "step {k}");
+        let live = resting_bids(&st, Leg::No);
+        assert!(live.len() <= 1, "step {k}: one second-leg bid");
+        for o in live {
+            assert!(o.limit <= d("0.58"), "step {k}: {} above the cap", o.limit);
+            assert!(o.limit < d("0.53"), "step {k}: crosses the ask");
+            assert!(
+                o.original_shares <= d("100"),
+                "step {k}: more than unpaired"
+            );
+        }
+        let diag = st.maker_markets["c1"].buy.clone().unwrap();
+        for cand in diag.candidates.iter().filter(|c| c.eligible) {
+            assert!(
+                cand.price <= d("0.58") && cand.price < d("0.53"),
+                "{cand:?}"
+            );
+        }
+        codes.push(diag.code.clone());
+    }
+    assert!(
+        codes.iter().any(|c| c != "second_leg_uncertain"),
+        "the estimate takes over once prints are observed: {codes:?}"
+    );
+}
+
+/// With `sell_fraction` 0.5 a SELL ask and a second-leg bid rest at the same time on
+/// different shares. One print that reaches both (a NO seller: our NO bid directly, our
+/// YES ask through MERGE) fills both from its one size, and never more YES is sold or NO
+/// bought than the unpaired 100.
+#[test]
+fn x3_a_sell_and_a_second_leg_never_claim_more_than_the_unpaired_shares() {
+    let c = with(&cfg(), |h| h.sell_fraction = d("0.5"));
+    let mut st = held("100", "40");
+    // SELL and MERGE equal: SELL (no edge for MERGE). Half is offered by the ask.
+    run(
+        &mut st,
+        &c,
+        T0 + 10,
+        mk(T0 + 10, ("0.44", "0.46"), ("0.54", "0.56")),
+    );
+    assert_eq!(decision(&st).action, ExitAction::Sell);
+    let sold = sell_claims(&st, "c1", Leg::Yes);
+    assert_eq!(sold, d("50"));
+    // NO moves to 0.50: MERGE becomes better; the free half goes to a second leg while the
+    // ask keeps its 50.
+    run(
+        &mut st,
+        &c,
+        T0 + 40,
+        mk(T0 + 40, ("0.44", "0.46"), ("0.50", "0.53")),
+    );
+    let asks_now = sell_claims(&st, "c1", Leg::Yes);
+    let bids_now = buy_claims(&st, "c1", Leg::No);
+    assert!(asks_now + bids_now <= d("100"), "{asks_now} + {bids_now}");
+    // A NO seller of 500 at 0.45 reaches every order at once.
+    let mut s = mk(T0 + 70, ("0.44", "0.46"), ("0.50", "0.53"));
+    s.trades = vec![print(
+        "ns",
+        Leg::No,
+        "0.45",
+        "500",
+        T0 + 60,
+        Aggressor::Sell,
+    )];
+    run(&mut st, &c, T0 + 70, s);
+    let inv = &st.markets["c1"];
+    let sold_yes: Decimal = st
+        .fills
+        .iter()
+        .filter(|f| {
+            st.orders
+                .iter()
+                .any(|o| o.id == f.order_id && o.side == OrderSide::Sell)
+        })
+        .map(|f| f.shares)
+        .sum();
+    let merged: Decimal = st.merges.iter().map(|m| m.shares).sum();
+    assert!(
+        sold_yes + merged <= d("100") + d("0.0000001"),
+        "sold {sold_yes} + merged {merged}"
+    );
+    assert!(
+        inv.no_shares <= inv.yes_shares + d("0.0000001"),
+        "no NO bought beyond the YES held"
+    );
 }

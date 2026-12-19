@@ -674,7 +674,6 @@ async fn adaptive_maker_quoting_trades_the_same_through_the_cached_writer() {
         // The session lasts minutes.
         waiting_after_secs: 60,
         flow_half_life_secs: 600,
-        min_flow_samples: Decimal::from(2),
         reprice_min_age_secs: 0,
         ..Default::default()
     });

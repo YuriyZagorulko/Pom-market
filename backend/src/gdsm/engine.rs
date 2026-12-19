@@ -318,9 +318,25 @@ pub struct GdsmConfig {
     pub event_jump: Decimal,
     pub trend_volatility: Decimal,
     pub categories: Vec<String>,
-    /// When set, the category list is not required. Neg-risk and non-binary markets stay out.
+    /// When set, the category list is not required. Non-binary markets stay out.
     #[serde(default)]
     pub all_binary: bool,
+    /// Trade the YES/NO tokens of neg-risk markets (2026-12-19). Each outcome of a neg-risk
+    /// event is a binary market with its own two books, matched by the venue like any other
+    /// (direct, MINT and MERGE matches, verified on its maker rows). Only BUY → SELL and
+    /// HOLD are used there: no MERGE, no pair entry, no second leg and no neg-risk
+    /// conversion. The placeholder outcome of an augmented event (`negRiskOther`, "Other")
+    /// stays excluded: what it pays changes when outcomes are added. Outcomes of one event
+    /// share its event group (the event slug), so the event-group limit bounds them
+    /// together. Off for a stored config without the field.
+    #[serde(default)]
+    pub neg_risk_trading: bool,
+    /// A leg whose bid side is below `min_depth_usd` is still tradable when it shows at
+    /// least this many times the smallest order in shares (and at least a fifth of
+    /// `min_depth_usd`): a cheap leg is thin in dollars and deep in shares. Valid 0..=100;
+    /// 0 keeps the dollar rule alone.
+    #[serde(default = "default_min_depth_order_multiple")]
+    pub min_depth_order_multiple: Decimal,
     /// 0 means no cap.
     #[serde(default)]
     pub max_open_orders: u32,
@@ -605,6 +621,9 @@ pub fn validate_settings(cfg: &GdsmConfig) -> Result<(), String> {
             return fail(format!("{name} must be above 0 and at most 1"));
         }
     }
+    if cfg.min_depth_order_multiple < zero() || cfg.min_depth_order_multiple > dec("100") {
+        return fail("min_depth_order_multiple must be between 0 and 100".into());
+    }
     if !(0..=10_000).contains(&cfg.fee_bps) || !(0..=10_000).contains(&cfg.capital_cost_bps) {
         return fail("fee_bps and capital_cost_bps must be between 0 and 10000".into());
     }
@@ -868,6 +887,8 @@ pub fn paper_10k() -> GdsmConfig {
             "politics".into(),
         ],
         all_binary: false,
+        neg_risk_trading: false,
+        min_depth_order_multiple: default_min_depth_order_multiple(),
         max_open_orders: 40,
         max_concurrent_markets: 20,
         technical_max_markets: None,
@@ -907,6 +928,67 @@ pub fn paper_10k() -> GdsmConfig {
 pub struct Level {
     pub price: Decimal,
     pub size: Decimal,
+}
+
+fn default_min_depth_order_multiple() -> Decimal {
+    dec("2")
+}
+
+/// Smallest share of `min_depth_usd` a leg tradable by its share depth must still show.
+const LEG_DEPTH_FLOOR_FRACTION: &str = "0.2";
+
+/// Whether a new purchase may be made on `leg`: its own spread within `max_spread` and its
+/// own bid side deep enough (`min_depth_usd`, or `min_depth_order_multiple` smallest orders
+/// in shares). The other leg is not looked at: a BUY → SELL cycle lives on one leg, and a
+/// MERGE route checks the other leg itself (2026-12-19; before, both legs had to be at
+/// least `min_depth_usd`, which kept out nearly every market with a cheap leg).
+pub fn leg_tradable(snap: &MarketSnap, cfg: &GdsmConfig, leg: Leg) -> Result<(), String> {
+    use super::audit::dec_str;
+    let (label, book) = match leg {
+        Leg::Yes => ("YES", &snap.yes),
+        Leg::No => ("NO", &snap.no),
+    };
+    let spread = book.spread();
+    if !spread.is_some_and(|value| value <= cfg.max_spread) {
+        return Err(format!(
+            "{label} spread {} above {}",
+            spread.map(dec_str).unwrap_or_else(|| "n/a".into()),
+            dec_str(cfg.max_spread)
+        ));
+    }
+    let depth = book.bid_depth_usd();
+    if depth >= cfg.min_depth_usd {
+        return Ok(());
+    }
+    let shares: Decimal = book
+        .bids
+        .iter()
+        .filter(|l| l.size > zero())
+        .map(|l| l.size)
+        .sum();
+    let smallest = match book.best_bid() {
+        Some(bid) if bid.price > zero() => {
+            (super::maker_quote::settings(cfg).size_min_usd / bid.price).ceil()
+        }
+        _ => zero(),
+    };
+    let needed = smallest * cfg.min_depth_order_multiple;
+    let floor = cfg.min_depth_usd * dec(LEG_DEPTH_FLOOR_FRACTION);
+    if cfg.min_depth_order_multiple > zero()
+        && needed > zero()
+        && shares >= needed
+        && depth >= floor
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "{label} depth ${} below ${} and {} shares below {} ({}× the smallest order)",
+        dec_str(depth.round_dp(2)),
+        dec_str(cfg.min_depth_usd),
+        dec_str(shares.round_dp(2)),
+        dec_str(needed),
+        dec_str(cfg.min_depth_order_multiple)
+    ))
 }
 
 /// A book read without tick metadata has tick 0: unknown, never assumed to be 0.01.
@@ -1138,6 +1220,11 @@ pub struct MarketSnap {
     pub tags: Vec<String>,
     pub binary: bool,
     pub signed_flow: Decimal,
+    /// Earliest time from which `trades` holds every print of the market (the start of the
+    /// read window, or the oldest print of a read that hit its page cap). 0: not known; the
+    /// flow estimator then assumes the standard tape window (`maker_quote::DEFAULT_TAPE_SECS`).
+    #[serde(default)]
+    pub tape_since: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1187,6 +1274,9 @@ pub struct Inventory {
     pub realized: Decimal,
     pub unpaired_since: Option<i64>,
     pub merged_shares: Decimal,
+    /// The market is neg-risk: its position is never merged (`GdsmConfig::neg_risk_trading`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub neg_risk: bool,
     #[serde(default = "default_inventory_phase")]
     pub phase: InventoryPhase,
     #[serde(default)]
@@ -1229,6 +1319,7 @@ impl Inventory {
             realized: zero(),
             unpaired_since: None,
             merged_shares: zero(),
+            neg_risk: false,
             phase: InventoryPhase::Normal,
             first_fill_ts: None,
             opposite_leg_first_fill_ts: None,
@@ -1596,6 +1687,24 @@ pub struct GdsmStats {
     /// the order's resting period any more.
     #[serde(default)]
     pub cancels_finalized_without_tape_proof: u64,
+    /// Fills by how the venue matched them (2026-12-19). `direct`: a taker on the order's own
+    /// token (SELL hits our bid, BUY lifts our ask). `mint`: a taker BUY of the other token at
+    /// or above `1 − our bid` (the exchange mints a set). `merge`: a taker SELL of the other
+    /// token at or below `1 − our ask` (the exchange merges a set).
+    #[serde(default)]
+    pub fills_direct: u64,
+    #[serde(default)]
+    pub fills_mint: u64,
+    #[serde(default)]
+    pub fills_merge_match: u64,
+    /// A second print of a transaction that already filled the same order (never filled twice).
+    #[serde(default)]
+    pub prints_duplicate_tx: u64,
+    /// Prints whose price is off the book's tick: the average of a taker that swept several
+    /// levels (the Data API reports one row per taker order at its volume-weighted price).
+    /// One that crossed a resting order's price fills it only past the queue ahead.
+    #[serde(default)]
+    pub prints_sweep_average: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -2031,7 +2140,7 @@ pub fn screen_meta(
     if closed || resolved {
         return Err("closed or resolved".into());
     }
-    if neg_risk {
+    if neg_risk && !cfg.neg_risk_trading {
         return Err("neg risk is excluded".into());
     }
     if !binary {
@@ -2132,14 +2241,24 @@ pub fn screen_market_checks(
         observed: Some(dec_str(snap.volatility)),
         limit: Some(dec_str(cfg.max_volatility)),
     });
-    for (label, book) in [("YES", &snap.yes), ("NO", &snap.no)] {
+    // Spread and depth are judged per leg (`leg_tradable`): the market passes when at
+    // least one leg can be bought. A leg that fails is reported as passed, with its reason,
+    // when the other leg carries the market; the entry engine still never buys it.
+    let tradable = [Leg::Yes, Leg::No].map(|leg| leg_tradable(snap, cfg, leg));
+    let any_leg = tradable.iter().any(Result::is_ok);
+    for ((label, book), verdict) in [("YES", &snap.yes), ("NO", &snap.no)]
+        .into_iter()
+        .zip(&tradable)
+    {
         let spread = book.spread();
         let spread_ok = spread.is_some_and(|value| value <= cfg.max_spread);
         checks.push(AuditCheck {
             name: format!("{label}_max_spread"),
-            passed: spread_ok,
+            passed: spread_ok || any_leg,
             explanation: if spread_ok {
                 format!("{label} spread within limit")
+            } else if any_leg {
+                format!("{label} spread (this leg is not bought; the other leg is tradable)")
             } else {
                 format!("{label} spread")
             },
@@ -2147,14 +2266,16 @@ pub fn screen_market_checks(
             limit: Some(dec_str(cfg.max_spread)),
         });
         let depth = book.bid_depth_usd();
-        let depth_ok = depth >= cfg.min_depth_usd;
+        let depth_ok = verdict.as_ref().err().is_none_or(|e| !e.contains("depth"));
         checks.push(AuditCheck {
             name: format!("{label}_min_depth_usd"),
-            passed: depth_ok,
-            explanation: if depth_ok {
-                format!("{label} depth sufficient")
-            } else {
-                format!("{label} depth")
+            passed: depth_ok || any_leg,
+            explanation: match verdict {
+                Ok(()) => format!("{label} depth sufficient"),
+                Err(e) if any_leg => {
+                    format!("{e} (this leg is not bought; the other leg is tradable)")
+                }
+                Err(e) => e.clone(),
             },
             observed: Some(dec_str(depth)),
             limit: Some(dec_str(cfg.min_depth_usd)),
@@ -3514,8 +3635,7 @@ fn step_guarded(
         // The screen gates new purchases. A position that is already held keeps its way
         // out: the second leg of its pair is still quoted on a market that would not be
         // entered today (too close to its end, too thin, too wide).
-        let holds_unpaired =
-            hybrid_inventory_filled_leg(state, &snap.condition_id).is_some();
+        let holds_unpaired = hybrid_inventory_filled_leg(state, &snap.condition_id).is_some();
         let screened_out = checks.iter().any(|check| !check.passed);
         if let Some(fail) = checks.iter().find(|check| !check.passed) {
             let reason = fail.explanation.clone();
@@ -4839,6 +4959,124 @@ pub(super) fn fill_match_key(print: &Print, order: &RestingOrder) -> String {
     format!("{}:{}", print.id, order.id)
 }
 
+/// The on-chain transaction of a Data API print (`<tx>:<asset>:…`), when the id carries one.
+/// One transaction is one taker order: two prints of it can never fill the same resting order
+/// twice, whichever token each is reported on.
+pub(super) fn print_tx(print: &Print) -> Option<&str> {
+    let (tx, rest) = print.id.split_once(':')?;
+    (tx.starts_with("0x") && tx.len() > 2 && !rest.is_empty()).then_some(tx)
+}
+
+pub(super) fn fill_tx_key(print: &Print, order: &RestingOrder) -> Option<String> {
+    print_tx(print).map(|tx| format!("tx:{tx}:{}", order.id))
+}
+
+/// How a print reaches a resting order of the same market.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchPath {
+    /// A taker on the order's own token.
+    Direct,
+    /// A taker BUY of the other token: the exchange mints a YES+NO set and our bid
+    /// receives its token (CTF Exchange match type MINT).
+    Mint,
+    /// A taker SELL of the other token: the exchange merges a set and our ask
+    /// delivers its token (CTF Exchange match type MERGE).
+    Merge,
+}
+
+/// The same print seen from the other token of a binary market: a taker that bought NO at
+/// `q` consumed the book side that holds YES bids at `1 − q`, and a taker that sold NO at `q`
+/// consumed the side holding YES asks at `1 − q`. The size (shares of a set) is unchanged.
+pub fn mirror_print(print: &Print) -> Print {
+    Print {
+        id: print.id.clone(),
+        leg: print.leg.other(),
+        price: Decimal::ONE - print.price,
+        size: print.size,
+        ts: print.ts,
+        aggressor: match print.aggressor {
+            Aggressor::Buy => Aggressor::Sell,
+            Aggressor::Sell => Aggressor::Buy,
+            Aggressor::Unknown => Aggressor::Unknown,
+        },
+    }
+}
+
+/// The print as the order's own token sees it, or `None` when it cannot reach the order.
+/// A print on the order's token is always returned (its rejections are recorded as before).
+/// A print on the other token is returned only when its mirror can trade against the order:
+/// a taker BUY of the other token for our bid (MINT), a taker SELL of it for our ask (MERGE).
+/// An unknown aggressor is never mirrored: the side it consumed is not known.
+pub fn print_for_order(print: &Print, order: &RestingOrder) -> Option<(Print, MatchPath)> {
+    if print.leg == order.leg {
+        return Some((print.clone(), MatchPath::Direct));
+    }
+    match (order.side, print.aggressor) {
+        (OrderSide::Buy, Aggressor::Buy) => Some((mirror_print(print), MatchPath::Mint)),
+        (OrderSide::Sell, Aggressor::Sell) => Some((mirror_print(print), MatchPath::Merge)),
+        _ => None,
+    }
+}
+
+/// The print as the matching rules judge it against `order`, on the order's own tick.
+///
+/// The Data API reports one row per taker order (one transaction), at the volume-weighted
+/// price of every level it swept: 421 of 1,401 transactions of six markets over 24 hours
+/// (2026-12-19) printed a price between ticks, such as 0.8268 for a buy that took 0.825
+/// to 0.828. That average is not a price anyone traded at.
+///
+/// * A price within 1 % of a tick is that tick (float noise of the API).
+/// * An average that does not cross our limit does not show that the sweep reached our
+///   price; it is left as it is and does not fill the order.
+/// * An average on the far side of our limit proves the sweep crossed our price, but not
+///   how much traded at or before it. It is judged as a print at our limit: the queue ahead
+///   is consumed first and only the excess fills (never a trade-through fill of the whole
+///   taker size, which would count volume taken at better levels as ours).
+///
+/// Only a Data API row (an id that carries its transaction, `print_tx`) is read this way.
+/// Other prints (the market socket, Historical Replay tapes and their configured slippage)
+/// carry the price of one match and are judged as they are.
+///
+/// Returns the print to judge and whether it was a sweep average.
+pub(super) fn print_on_tick(print: &Print, order: &RestingOrder, tick: Decimal) -> (Print, bool) {
+    if tick <= zero() || print_tx(print).is_none() {
+        return (print.clone(), false);
+    }
+    let steps = print.price / tick;
+    let nearest = steps.round();
+    if (steps - nearest).abs() <= dec("0.01") {
+        let mut p = print.clone();
+        p.price = nearest * tick;
+        return (p, false);
+    }
+    let crossed = match order.side {
+        OrderSide::Buy => print.price < order.limit,
+        OrderSide::Sell => print.price > order.limit,
+    };
+    let mut p = print.clone();
+    if crossed {
+        p.price = order.limit;
+    }
+    (p, true)
+}
+
+/// Whether the order is on the side of the book this print (in the order's own frame)
+/// consumes: a SELL aggressor consumes bids, a BUY aggressor consumes asks.
+fn consumes(order: &RestingOrder, print: &Print) -> bool {
+    matches!(
+        (order.side, print.aggressor),
+        (OrderSide::Buy, Aggressor::Sell) | (OrderSide::Sell, Aggressor::Buy)
+    )
+}
+
+/// Keys under which a print's decision against a live order is stored (fill key, and the
+/// transaction key when the print carries a transaction).
+pub(super) fn print_order_keys(print: &Print, order: &RestingOrder) -> Vec<String> {
+    let mut keys = vec![fill_match_key(print, order)];
+    keys.extend(fill_tx_key(print, order));
+    keys
+}
+
 fn apply_trades(
     state: &mut EngineState,
     cfg: &GdsmConfig,
@@ -4873,153 +5111,129 @@ fn apply_trades(
         let Some(by_leg) = active.get(&snap.condition_id) else {
             continue;
         };
-        for print in &snap.trades {
-            let Some(indices) = by_leg.get(&print.leg) else {
-                continue;
+        // Every print of one transaction describes the same taker order (one row per taker
+        // order with `taker_only`; with maker rows too, their sizes sum to the taker's). The
+        // orders it reaches share that one size, however many rows report it.
+        let mut tx_left: BTreeMap<&str, Decimal> = BTreeMap::new();
+        for p in &snap.trades {
+            if let Some(tx) = print_tx(p) {
+                let size = tx_left.entry(tx).or_insert(zero());
+                if p.size > *size {
+                    *size = p.size;
+                }
+            }
+        }
+        for original in &snap.trades {
+            let own_tick = valid_tick(match original.leg {
+                Leg::Yes => snap.yes.tick_size,
+                Leg::No => snap.no.tick_size,
+            });
+            if print_tx(original).is_some()
+                && own_tick.is_some_and(|t| {
+                    let steps = original.price / t;
+                    (steps - steps.round()).abs() > dec("0.01")
+                })
+            {
+                state.stats.prints_sweep_average += 1;
+            }
+            // A binary market has one book seen from two tokens: a YES bid at p is the NO ask
+            // at 1 − p. A print therefore reaches the orders of both legs: directly on its own
+            // token, and through the complementary match (MINT for bids, MERGE for asks) on
+            // the other one. Verified 2026-12-19 on the venue's maker rows (Data API
+            // `taker_only=false`): 57 % of maker volume in six markets was matched by MINT.
+            let mut candidates: Vec<(usize, Print, MatchPath)> = Vec::new();
+            for leg in [Leg::Yes, Leg::No] {
+                for &order_index in by_leg.get(&leg).map(Vec::as_slice).unwrap_or(&[]) {
+                    if let Some((print, path)) =
+                        print_for_order(original, &state.orders[order_index])
+                    {
+                        candidates.push((order_index, print, path));
+                    }
+                }
+            }
+            // One print is a single traded size on one side of that book. The orders it can
+            // trade with share it in price-time priority: the best price for the taker first
+            // (highest bid, lowest ask, in the order's own frame), then the earliest order.
+            candidates.sort_by(|(a, pa, _), (b, pb, _)| {
+                let (oa, ob) = (&state.orders[*a], &state.orders[*b]);
+                // Both legs are ranked in the print's own frame: a NO ask at a is a YES bid
+                // at 1 − a. A SELL taker consumes bids from the highest price down, a BUY
+                // taker consumes asks from the lowest price up.
+                let rank = |o: &RestingOrder, p: &Print| {
+                    if !consumes(o, p) {
+                        return (1u8, Decimal::ZERO);
+                    }
+                    let price = if o.leg == original.leg {
+                        o.limit
+                    } else {
+                        Decimal::ONE - o.limit
+                    };
+                    match original.aggressor {
+                        Aggressor::Sell => (0, -price),
+                        _ => (0, price),
+                    }
+                };
+                rank(oa, pa)
+                    .cmp(&rank(ob, pb))
+                    .then(oa.placed_ts.cmp(&ob.placed_ts))
+                    .then(a.cmp(b))
+            });
+            let tx = print_tx(original);
+            let mut left = match tx.and_then(|t| tx_left.get(t)) {
+                Some(rest) => min_d(original.size, *rest),
+                None => original.size,
             };
-            // One print is a single traded size. Later orders on the same leg
-            // only see what earlier live orders have not already taken.
-            let mut left = print.size;
-            for &order_index in indices {
+            let start = left;
+            for (order_index, effective, path) in candidates {
                 let order = &state.orders[order_index];
                 if !order.live() {
                     continue;
                 }
                 let order = order.clone();
+                let tick = valid_tick(match order.leg {
+                    Leg::Yes => snap.yes.tick_size,
+                    Leg::No => snap.no.tick_size,
+                })
+                .unwrap_or(zero());
+                let (judged, _) = print_on_tick(&effective, &order, tick);
+                let print = &judged;
                 let key = fill_match_key(print, &order);
                 if seen.contains(&key) {
                     continue;
                 }
-                if order.side == OrderSide::Sell {
-                    if apply_sell_print(
-                        state,
-                        cfg,
-                        sim,
-                        now,
-                        regime,
-                        snap,
-                        report,
-                        order_index,
-                        &order,
-                        print,
-                        &mut seen,
-                        &mut left,
-                        &mut produced,
-                    ) {
+                if let Some(tx_key) = fill_tx_key(print, &order) {
+                    if seen.contains(&tx_key) {
+                        // Another print of this transaction already traded with this order.
+                        state.stats.prints_duplicate_tx += 1;
+                        seen.insert(key);
                         continue;
                     }
                 }
-                // Strict: prices are stamped to the second and the placement is
-                // decided after the prints were read, so a print in the placement
-                // second may predate the order.
-                if print.ts <= order.placed_ts {
-                    fill_reject(
-                        state,
-                        cfg,
-                        snap,
-                        now,
-                        regime,
-                        report,
-                        &order,
-                        print,
-                        "REJECT_FILL_BEFORE_ORDER",
-                        "print ts is at or before order placement",
-                        vec![super::audit::AuditCheck {
-                            name: "print_ts".into(),
-                            passed: false,
-                            explanation: "print before order placed_ts".into(),
-                            observed: Some(format!(
-                                "print_ts={} placed_ts={}",
-                                print.ts, order.placed_ts
-                            )),
-                            limit: None,
-                        }],
-                    );
-                    seen.insert(key);
-                    continue;
-                }
-                if order.cancel_effective_ts.is_some_and(|t| print.ts >= t) {
-                    fill_reject(
-                        state,
-                        cfg,
-                        snap,
-                        now,
-                        regime,
-                        report,
-                        &order,
-                        print,
-                        "REJECT_FILL_ORDER_CANCELLED",
-                        "print arrived after cancel became effective",
-                        vec![super::audit::AuditCheck {
-                            name: "cancel_effective_ts".into(),
-                            passed: false,
-                            explanation: "order already pending cancel".into(),
-                            observed: order.cancel_effective_ts.map(|t| t.to_string()),
-                            limit: None,
-                        }],
-                    );
-                    state.stats.fills_after_effective_cancel += 1;
-                    seen.insert(key);
-                    continue;
-                }
-                if print.aggressor == Aggressor::Buy {
-                    fill_reject(
-                        state,
-                        cfg,
-                        snap,
-                        now,
-                        regime,
-                        report,
-                        &order,
-                        print,
-                        "REJECT_FILL_BUY_AGGRESSOR",
-                        "buy aggressor does not lift resting bid",
-                        vec![super::audit::AuditCheck {
-                            name: "aggressor".into(),
-                            passed: false,
-                            explanation: "resting bid needs sell-through print".into(),
-                            observed: Some("BUY".into()),
-                            limit: None,
-                        }],
-                    );
-                    seen.insert(key);
-                    continue;
-                }
-                // The fill is booked at the order's limit (see below), so the pair check
-                // must judge that price, not the cheaper print.
-                // A bid placed under a research loss grant is judged by the granted ceiling.
-                let granted = super::hybrid_exit::effective_config(state, cfg, &order.condition_id);
-                let pair_cfg = granted.as_ref().unwrap_or(cfg);
-                if pair_price_breaks(&state.markets, &order, order.limit, pair_cfg) {
-                    let inv = state.markets.get(&order.condition_id);
-                    let (yes, no) = match order.leg {
-                        Leg::Yes => (order.limit, inv.map(|m| m.avg(Leg::No)).unwrap_or(zero())),
-                        Leg::No => (inv.map(|m| m.avg(Leg::Yes)).unwrap_or(zero()), order.limit),
-                    };
-                    fill_reject(
-                        state,
-                        cfg,
-                        snap,
-                        now,
-                        regime,
-                        report,
-                        &order,
-                        print,
-                        "REJECT_FILL_PAIR_LIMIT",
-                        &format!("actual purchase breaks the pair limit at yes={yes} no={no}"),
-                        vec![super::audit::AuditCheck {
-                            name: "pair_economics".into(),
-                            passed: false,
-                            explanation: "marginal fill breaks pair_ok".into(),
-                            observed: Some(format!("yes={yes} no={no}")),
-                            limit: Some(super::audit::dec_str(cfg.max_pair_cost)),
-                        }],
-                    );
-                    seen.insert(key);
-                    continue;
-                }
-                let (take, quality) = match (sim, print.aggressor) {
-                    (SimMode::Conservative, Aggressor::Unknown) => {
+                let produced_before = produced.len();
+                'one: {
+                    if order.side == OrderSide::Sell {
+                        if apply_sell_print(
+                            state,
+                            cfg,
+                            sim,
+                            now,
+                            regime,
+                            snap,
+                            report,
+                            order_index,
+                            &order,
+                            print,
+                            &mut seen,
+                            &mut left,
+                            &mut produced,
+                        ) {
+                            break 'one;
+                        }
+                    }
+                    // Strict: prices are stamped to the second and the placement is
+                    // decided after the prints were read, so a print in the placement
+                    // second may predate the order.
+                    if print.ts <= order.placed_ts {
                         fill_reject(
                             state,
                             cfg,
@@ -5029,75 +5243,85 @@ fn apply_trades(
                             report,
                             &order,
                             print,
-                            "REJECT_FILL_MISSING_AGGRESSOR",
-                            "conservative mode ignores print with unknown aggressor",
+                            "REJECT_FILL_BEFORE_ORDER",
+                            "print ts is at or before order placement",
+                            vec![super::audit::AuditCheck {
+                                name: "print_ts".into(),
+                                passed: false,
+                                explanation: "print before order placed_ts".into(),
+                                observed: Some(format!(
+                                    "print_ts={} placed_ts={}",
+                                    print.ts, order.placed_ts
+                                )),
+                                limit: None,
+                            }],
+                        );
+                        seen.insert(key);
+                        break 'one;
+                    }
+                    if order.cancel_effective_ts.is_some_and(|t| print.ts >= t) {
+                        fill_reject(
+                            state,
+                            cfg,
+                            snap,
+                            now,
+                            regime,
+                            report,
+                            &order,
+                            print,
+                            "REJECT_FILL_ORDER_CANCELLED",
+                            "print arrived after cancel became effective",
+                            vec![super::audit::AuditCheck {
+                                name: "cancel_effective_ts".into(),
+                                passed: false,
+                                explanation: "order already pending cancel".into(),
+                                observed: order.cancel_effective_ts.map(|t| t.to_string()),
+                                limit: None,
+                            }],
+                        );
+                        state.stats.fills_after_effective_cancel += 1;
+                        seen.insert(key);
+                        break 'one;
+                    }
+                    if print.aggressor == Aggressor::Buy {
+                        fill_reject(
+                            state,
+                            cfg,
+                            snap,
+                            now,
+                            regime,
+                            report,
+                            &order,
+                            print,
+                            "REJECT_FILL_BUY_AGGRESSOR",
+                            "buy aggressor does not lift resting bid",
                             vec![super::audit::AuditCheck {
                                 name: "aggressor".into(),
                                 passed: false,
-                                explanation: "aggressor side is missing".into(),
-                                observed: Some("UNKNOWN".into()),
-                                limit: Some("conservative".into()),
+                                explanation: "resting bid needs sell-through print".into(),
+                                observed: Some("BUY".into()),
+                                limit: None,
                             }],
                         );
-                        state.stats.fills_rejected_conservative += 1;
-                        (zero(), FillQuality::EstimatedUnknownSide)
+                        seen.insert(key);
+                        break 'one;
                     }
-                    (_, aggressor) => {
-                        if print.price < order.limit {
-                            let quality = if aggressor == Aggressor::Sell {
-                                FillQuality::ConfirmedThrough
-                            } else {
-                                FillQuality::EstimatedUnknownSide
-                            };
-                            (min_d(order.remaining(), left), quality)
-                        } else if print.price == order.limit {
-                            // Displayed size ahead of us is not exchange priority. Volume at
-                            // our price consumes it; we are filled only by the excess. A
-                            // missing queue is unknown (conservative mode does not assume a
-                            // touch fill); a zero reached by consuming a tracked displayed
-                            // queue stays an estimate (`EstimatedQueue`), never confirmed.
-                            let quality = if aggressor == Aggressor::Sell {
-                                if order.queue_ahead.is_some() {
-                                    FillQuality::EstimatedQueue
-                                } else {
-                                    FillQuality::EstimatedUnknownQueue
-                                }
-                            } else {
-                                FillQuality::EstimatedUnknownSide
-                            };
-                            let after_queue = match order.queue_ahead {
-                                Some(ahead) => (left - ahead).max(zero()),
-                                None if sim == SimMode::Conservative => zero(),
-                                None => left,
-                            };
-                            (min_d(order.remaining(), after_queue), quality)
-                        } else {
-                            (zero(), FillQuality::ConfirmedThrough)
-                        }
-                    }
-                };
-                if print.price == order.limit
-                    && order.queue_ahead.is_some()
-                    && !matches!(
-                        (sim, print.aggressor),
-                        (SimMode::Conservative, Aggressor::Unknown)
-                    )
-                {
-                    let ahead = order.queue_ahead.unwrap_or(zero());
-                    state.orders[order_index].queue_estimated = true;
-                    state.orders[order_index].queue_ahead = Some((ahead - left).max(zero()));
-                }
-                if take <= zero() {
-                    if !matches!(
-                        (sim, print.aggressor),
-                        (SimMode::Conservative, Aggressor::Unknown)
-                    ) {
-                        let queue_unknown = print.price == order.limit
-                            && order.queue_ahead.is_none()
-                            && print.aggressor == Aggressor::Sell;
-                        if queue_unknown {
-                            state.stats.fills_rejected_conservative += 1;
-                        }
+                    // The fill is booked at the order's limit (see below), so the pair check
+                    // must judge that price, not the cheaper print.
+                    // A bid placed under a research loss grant is judged by the granted ceiling.
+                    let granted =
+                        super::hybrid_exit::effective_config(state, cfg, &order.condition_id);
+                    let pair_cfg = granted.as_ref().unwrap_or(cfg);
+                    if pair_price_breaks(&state.markets, &order, order.limit, pair_cfg) {
+                        let inv = state.markets.get(&order.condition_id);
+                        let (yes, no) = match order.leg {
+                            Leg::Yes => {
+                                (order.limit, inv.map(|m| m.avg(Leg::No)).unwrap_or(zero()))
+                            }
+                            Leg::No => {
+                                (inv.map(|m| m.avg(Leg::Yes)).unwrap_or(zero()), order.limit)
+                            }
+                        };
                         fill_reject(
                             state,
                             cfg,
@@ -5107,133 +5331,252 @@ fn apply_trades(
                             report,
                             &order,
                             print,
-                            if queue_unknown {
-                                "REJECT_FILL_QUEUE_UNKNOWN"
-                            } else {
-                                "REJECT_FILL_PRICE"
-                            },
-                            if queue_unknown {
-                                "queue ahead is unknown; conservative mode does not assume a touch fill"
-                            } else if print.price == order.limit {
-                                "print at the resting bid did not clear the estimated queue"
-                            } else {
-                                "print price is above the resting bid limit"
-                            },
+                            "REJECT_FILL_PAIR_LIMIT",
+                            &format!("actual purchase breaks the pair limit at yes={yes} no={no}"),
                             vec![super::audit::AuditCheck {
-                                name: "limit_price".into(),
+                                name: "pair_economics".into(),
                                 passed: false,
-                                explanation: if queue_unknown {
-                                    "queue ahead unknown at the limit".into()
-                                } else {
-                                    "no fill at this print".into()
-                                },
-                                observed: Some(format!(
-                                    "print={} limit={} queue={:?}",
-                                    print.price, order.limit, order.queue_ahead
-                                )),
-                                limit: Some(super::audit::dec_str(order.limit)),
+                                explanation: "marginal fill breaks pair_ok".into(),
+                                observed: Some(format!("yes={yes} no={no}")),
+                                limit: Some(super::audit::dec_str(cfg.max_pair_cost)),
                             }],
                         );
+                        seen.insert(key);
+                        break 'one;
                     }
-                    seen.insert(key);
-                    continue;
-                }
-                // Matching model: a resting bid is a maker order and trades at its own limit.
-                // A SELL aggressor that printed below our limit swept the book down through our
-                // price level, so the shares it took from us traded at `order.limit`, not at the
-                // lower price where its sweep ended. Booking the print price would understate
-                // cost (the 2026-12-10 retrospective measured 14% on 33 fills).
-                let exec_price = order.limit;
-                let notional = take * exec_price;
-                let fee = fee_on(notional, cfg.fee_bps);
-                let cost = notional + fee;
-                if cost > order.reserved_usd + dec("0.0000001") {
-                    fill_reject(
-                        state,
-                        cfg,
-                        snap,
-                        now,
-                        regime,
+                    let (take, quality) = match (sim, print.aggressor) {
+                        (SimMode::Conservative, Aggressor::Unknown) => {
+                            fill_reject(
+                                state,
+                                cfg,
+                                snap,
+                                now,
+                                regime,
+                                report,
+                                &order,
+                                print,
+                                "REJECT_FILL_MISSING_AGGRESSOR",
+                                "conservative mode ignores print with unknown aggressor",
+                                vec![super::audit::AuditCheck {
+                                    name: "aggressor".into(),
+                                    passed: false,
+                                    explanation: "aggressor side is missing".into(),
+                                    observed: Some("UNKNOWN".into()),
+                                    limit: Some("conservative".into()),
+                                }],
+                            );
+                            state.stats.fills_rejected_conservative += 1;
+                            (zero(), FillQuality::EstimatedUnknownSide)
+                        }
+                        (_, aggressor) => {
+                            if print.price < order.limit {
+                                let quality = if aggressor == Aggressor::Sell {
+                                    FillQuality::ConfirmedThrough
+                                } else {
+                                    FillQuality::EstimatedUnknownSide
+                                };
+                                (min_d(order.remaining(), left), quality)
+                            } else if print.price == order.limit {
+                                // Displayed size ahead of us is not exchange priority. Volume at
+                                // our price consumes it; we are filled only by the excess. A
+                                // missing queue is unknown (conservative mode does not assume a
+                                // touch fill); a zero reached by consuming a tracked displayed
+                                // queue stays an estimate (`EstimatedQueue`), never confirmed.
+                                let quality = if aggressor == Aggressor::Sell {
+                                    if order.queue_ahead.is_some() {
+                                        FillQuality::EstimatedQueue
+                                    } else {
+                                        FillQuality::EstimatedUnknownQueue
+                                    }
+                                } else {
+                                    FillQuality::EstimatedUnknownSide
+                                };
+                                let after_queue = match order.queue_ahead {
+                                    Some(ahead) => (left - ahead).max(zero()),
+                                    None if sim == SimMode::Conservative => zero(),
+                                    None => left,
+                                };
+                                (min_d(order.remaining(), after_queue), quality)
+                            } else {
+                                (zero(), FillQuality::ConfirmedThrough)
+                            }
+                        }
+                    };
+                    if print.price == order.limit
+                        && order.queue_ahead.is_some()
+                        && !matches!(
+                            (sim, print.aggressor),
+                            (SimMode::Conservative, Aggressor::Unknown)
+                        )
+                    {
+                        let ahead = order.queue_ahead.unwrap_or(zero());
+                        state.orders[order_index].queue_estimated = true;
+                        state.orders[order_index].queue_ahead = Some((ahead - left).max(zero()));
+                    }
+                    if take <= zero() {
+                        if !matches!(
+                            (sim, print.aggressor),
+                            (SimMode::Conservative, Aggressor::Unknown)
+                        ) {
+                            let queue_unknown = print.price == order.limit
+                                && order.queue_ahead.is_none()
+                                && print.aggressor == Aggressor::Sell;
+                            if queue_unknown {
+                                state.stats.fills_rejected_conservative += 1;
+                            }
+                            fill_reject(
+                                state,
+                                cfg,
+                                snap,
+                                now,
+                                regime,
+                                report,
+                                &order,
+                                print,
+                                if queue_unknown {
+                                    "REJECT_FILL_QUEUE_UNKNOWN"
+                                } else {
+                                    "REJECT_FILL_PRICE"
+                                },
+                                if queue_unknown {
+                                    "queue ahead is unknown; conservative mode does not assume a touch fill"
+                                } else if print.price == order.limit {
+                                    "print at the resting bid did not clear the estimated queue"
+                                } else {
+                                    "print price is above the resting bid limit"
+                                },
+                                vec![super::audit::AuditCheck {
+                                    name: "limit_price".into(),
+                                    passed: false,
+                                    explanation: if queue_unknown {
+                                        "queue ahead unknown at the limit".into()
+                                    } else {
+                                        "no fill at this print".into()
+                                    },
+                                    observed: Some(format!(
+                                        "print={} limit={} queue={:?}",
+                                        print.price, order.limit, order.queue_ahead
+                                    )),
+                                    limit: Some(super::audit::dec_str(order.limit)),
+                                }],
+                            );
+                        }
+                        seen.insert(key);
+                        break 'one;
+                    }
+                    // Matching model: a resting bid is a maker order and trades at its own limit.
+                    // A SELL aggressor that printed below our limit swept the book down through our
+                    // price level, so the shares it took from us traded at `order.limit`, not at the
+                    // lower price where its sweep ended. Booking the print price would understate
+                    // cost (the 2026-12-10 retrospective measured 14% on 33 fills).
+                    let exec_price = order.limit;
+                    let notional = take * exec_price;
+                    let fee = fee_on(notional, cfg.fee_bps);
+                    let cost = notional + fee;
+                    if cost > order.reserved_usd + dec("0.0000001") {
+                        fill_reject(
+                            state,
+                            cfg,
+                            snap,
+                            now,
+                            regime,
+                            report,
+                            &order,
+                            print,
+                            "REJECT_FILL_INSUFFICIENT_RESERVE",
+                            "fill notional exceeds order reserved collateral",
+                            vec![super::audit::AuditCheck {
+                                name: "reserved_usd".into(),
+                                passed: false,
+                                explanation: "notional+fee above order reserve".into(),
+                                observed: Some(format!(
+                                    "cost={cost} reserved={}",
+                                    order.reserved_usd
+                                )),
+                                limit: Some(super::audit::dec_str(order.reserved_usd)),
+                            }],
+                        );
+                        seen.insert(key);
+                        break 'one;
+                    }
+                    state.orders[order_index].filled_shares += take;
+                    state.orders[order_index].filled_notional += notional;
+                    state.orders[order_index].filled_cost += cost;
+                    state.orders[order_index].updated_at = now;
+                    state.orders[order_index].reserved_usd -= cost;
+                    let leftover = if state.orders[order_index].remaining() <= dec("0.0000001") {
+                        let left = state.orders[order_index].reserved_usd;
+                        state.orders[order_index].reserved_usd = zero();
+                        state.orders[order_index].status = OrderStatus::Filled;
+                        left
+                    } else if state.orders[order_index].status == OrderStatus::CancelPending {
+                        zero()
+                    } else {
+                        state.orders[order_index].status = OrderStatus::Partial;
+                        zero()
+                    };
+                    let filled_order = state.orders[order_index].clone();
+                    let kind = if filled_order.status == OrderStatus::Filled {
+                        "filled"
+                    } else {
+                        "partially_filled"
+                    };
+                    push_order_event(
                         report,
-                        &order,
-                        print,
-                        "REJECT_FILL_INSUFFICIENT_RESERVE",
-                        "fill notional exceeds order reserved collateral",
-                        vec![super::audit::AuditCheck {
-                            name: "reserved_usd".into(),
-                            passed: false,
-                            explanation: "notional+fee above order reserve".into(),
-                            observed: Some(format!("cost={cost} reserved={}", order.reserved_usd)),
-                            limit: Some(super::audit::dec_str(order.reserved_usd)),
-                        }],
+                        &filled_order,
+                        kind,
+                        now,
+                        Some(exec_price),
+                        Some(take),
+                        Some(&format!(
+                            "avg_fill={} print={}",
+                            super::audit::dec_str(filled_order.average_fill_price()),
+                            super::audit::dec_str(print.price)
+                        )),
                     );
-                    seen.insert(key);
-                    continue;
+                    sync_pending_replace_after_order(state, &filled_order);
+                    state.seq += 1;
+                    note_fill_quality_stats(state, quality, &order);
+                    note_trade_lag(state, cfg, now, print.ts);
+                    if order
+                        .cancel_effective_ts
+                        .is_some_and(|effective| print.ts < effective)
+                    {
+                        state.stats.fills_before_effective_cancel += 1;
+                    }
+                    let rec = FillRecord {
+                        id: format!("fill-{}", state.seq),
+                        order_id: order.id.clone(),
+                        condition_id: snap.condition_id.clone(),
+                        leg: order.leg,
+                        price: exec_price,
+                        shares: take,
+                        notional,
+                        fee,
+                        quality,
+                        ts: print.ts,
+                        print_price: Some(print.price),
+                        observed_ts: Some(now),
+                        cancel_effective_ts: order.cancel_effective_ts,
+                        cancel_requested_ts: order.cancel_requested_ts,
+                    };
+                    seen.insert(key.clone());
+                    left -= take;
+                    produced.push((leftover, rec, snap.event_group.clone(), key, OrderSide::Buy));
                 }
-                state.orders[order_index].filled_shares += take;
-                state.orders[order_index].filled_notional += notional;
-                state.orders[order_index].filled_cost += cost;
-                state.orders[order_index].updated_at = now;
-                state.orders[order_index].reserved_usd -= cost;
-                let leftover = if state.orders[order_index].remaining() <= dec("0.0000001") {
-                    let left = state.orders[order_index].reserved_usd;
-                    state.orders[order_index].reserved_usd = zero();
-                    state.orders[order_index].status = OrderStatus::Filled;
-                    left
-                } else if state.orders[order_index].status == OrderStatus::CancelPending {
-                    zero()
-                } else {
-                    state.orders[order_index].status = OrderStatus::Partial;
-                    zero()
-                };
-                let filled_order = state.orders[order_index].clone();
-                let kind = if filled_order.status == OrderStatus::Filled {
-                    "filled"
-                } else {
-                    "partially_filled"
-                };
-                push_order_event(
-                    report,
-                    &filled_order,
-                    kind,
-                    now,
-                    Some(exec_price),
-                    Some(take),
-                    Some(&format!(
-                        "avg_fill={} print={}",
-                        super::audit::dec_str(filled_order.average_fill_price()),
-                        super::audit::dec_str(print.price)
-                    )),
-                );
-                sync_pending_replace_after_order(state, &filled_order);
-                state.seq += 1;
-                note_fill_quality_stats(state, quality, &order);
-                note_trade_lag(state, cfg, now, print.ts);
-                if order
-                    .cancel_effective_ts
-                    .is_some_and(|effective| print.ts < effective)
-                {
-                    state.stats.fills_before_effective_cancel += 1;
+                if produced.len() > produced_before {
+                    match path {
+                        MatchPath::Direct => state.stats.fills_direct += 1,
+                        MatchPath::Mint => state.stats.fills_mint += 1,
+                        MatchPath::Merge => state.stats.fills_merge_match += 1,
+                    }
+                    if let Some(tx_key) = fill_tx_key(print, &order) {
+                        seen.insert(tx_key);
+                    }
                 }
-                let rec = FillRecord {
-                    id: format!("fill-{}", state.seq),
-                    order_id: order.id.clone(),
-                    condition_id: snap.condition_id.clone(),
-                    leg: order.leg,
-                    price: exec_price,
-                    shares: take,
-                    notional,
-                    fee,
-                    quality,
-                    ts: print.ts,
-                    print_price: Some(print.price),
-                    observed_ts: Some(now),
-                    cancel_effective_ts: order.cancel_effective_ts,
-                    cancel_requested_ts: order.cancel_requested_ts,
-                };
-                seen.insert(key.clone());
-                left -= take;
-                produced.push((leftover, rec, snap.event_group.clone(), key, OrderSide::Buy));
+            }
+            if let Some(rest) = tx.and_then(|t| tx_left.get_mut(t)) {
+                *rest = (*rest - (start - left)).max(zero());
             }
         }
     }
@@ -5251,10 +5594,14 @@ fn apply_trades(
             .find(|s| s.condition_id == rec.condition_id)
             .map(|s| s.title.clone())
             .unwrap_or_default();
+        let neg_risk = snaps
+            .iter()
+            .any(|s| s.condition_id == rec.condition_id && s.neg_risk);
         let inv = state
             .markets
             .entry(rec.condition_id.clone())
             .or_insert_with(|| Inventory::new(&rec.condition_id, &group, &title));
+        inv.neg_risk |= neg_risk;
         if side == OrderSide::Sell {
             let avg = inv.avg(rec.leg);
             let cost_removed = rec.shares * avg;
@@ -5379,6 +5726,17 @@ fn merge_plan(state: &EngineState, cfg: &GdsmConfig, condition: &str) -> MergePl
     let Some(inv) = state.markets.get(condition) else {
         return MergePlan::SkipNoInventory;
     };
+    if inv.neg_risk {
+        // Never merged here: a neg-risk set is merged through the neg-risk adapter, whose
+        // accounting this engine does not model. The paired shares settle at resolution.
+        return if inv.paired() > dec("0.0000001") {
+            MergePlan::RejectEconomics {
+                reason: "neg-risk market: MERGE is not used".into(),
+            }
+        } else {
+            MergePlan::SkipNoPaired
+        };
+    }
     let shares = inv.paired();
     if shares <= dec("0.0000001") {
         if inv.yes_shares > dec("0.0000001") || inv.no_shares > dec("0.0000001") {
@@ -5716,7 +6074,11 @@ fn manage_held_leg_bid(
             && matches!(o.status, OrderStatus::Open | OrderStatus::Partial)
     })?;
     let (id, limit) = (state.orders[index].id.clone(), state.orders[index].limit);
-    let own = if held == Leg::Yes { &snap.yes } else { &snap.no };
+    let own = if held == Leg::Yes {
+        &snap.yes
+    } else {
+        &snap.no
+    };
     let mq = &cfg.maker_quoting;
     let band = Decimal::from(mq.max_passive_ticks.max(mq.skew_max_ticks + 2))
         + cfg.order_replacement_hysteresis_ticks.max(zero());
@@ -6281,19 +6643,59 @@ fn quote(
         .is_none_or(|m| !has_inventory(m.yes_shares) && !has_inventory(m.no_shares));
     if let Some(filled) = held {
         let remainder = manage_held_leg_bid(state, cfg, now, snap, filled, regime, report);
+        // The other leg is bought only to merge, and a neg-risk market is never merged:
+        // there a held leg is closed by SELL or held, and no second-leg bid rests.
         let second = |leg: Leg, touch: Option<Decimal>| {
             if leg == filled {
                 remainder
+            } else if snap.neg_risk {
+                None
             } else {
                 adjust_bid_for_inventory(cfg, snap, state, leg, touch)
             }
         };
-        let yes_bid = second(Leg::Yes, yes_book);
-        let no_bid = second(Leg::No, no_book);
+        let mut yes_bid = second(Leg::Yes, yes_book);
+        let mut no_bid = second(Leg::No, no_book);
+        // The second leg is priced like an exit: the touch, or a nearby price whose pair
+        // pays more per dollar and day of the capital it ties up (`decide_second_leg`).
+        let missing = filled.other();
+        let touch = if missing == Leg::Yes { yes_bid } else { no_bid };
+        if let (Some(touch), Some(inv)) = (touch, state.markets.get(&snap.condition_id)) {
+            let avg = inv.avg(filled);
+            let unpaired = inv.unpaired(filled);
+            if let Some(cap) = max_second_leg_price(cfg, avg) {
+                let diag = super::maker_quote::decide_second_leg(
+                    state, cfg, snap, missing, touch, cap, avg, unpaired,
+                );
+                let chosen = diag.chosen.unwrap_or(touch);
+                super::maker_quote::record(state, &snap.condition_id, diag, now);
+                let book = if missing == Leg::Yes {
+                    &snap.yes
+                } else {
+                    &snap.no
+                };
+                let resting = state.orders.iter().any(|o| {
+                    o.condition_id == snap.condition_id
+                        && o.leg == missing
+                        && o.side == OrderSide::Buy
+                        && o.limit == chosen
+                        && matches!(o.status, OrderStatus::Open | OrderStatus::Partial)
+                });
+                if chosen <= cap && (resting || buy_on_tick(book, chosen) == Some(chosen)) {
+                    if missing == Leg::Yes {
+                        yes_bid = Some(chosen);
+                    } else {
+                        no_bid = Some(chosen);
+                    }
+                }
+            }
+        }
         reprice_resting_for_market(state, cfg, now, snap, yes_bid, no_bid, regime, report);
-        quote_second_leg(
-            state, cfg, now, snap, regime, report, filled, yes_bid, no_bid, yes_book, no_book,
-        );
+        if !snap.neg_risk {
+            quote_second_leg(
+                state, cfg, now, snap, regime, report, filled, yes_bid, no_bid, yes_book, no_book,
+            );
+        }
         return;
     }
     if !flat {
@@ -6302,8 +6704,8 @@ fn quote(
         return;
     }
     // The regime shades a new bid by whole ticks (a flat market has no inventory skew).
-    let shade = rust_decimal::prelude::ToPrimitive::to_i64(&shade_ticks(regime, zero(), flow))
-        .unwrap_or(0);
+    let shade =
+        rust_decimal::prelude::ToPrimitive::to_i64(&shade_ticks(regime, zero(), flow)).unwrap_or(0);
     let entry = super::maker_quote::decide_entry(state, cfg, snap, shade, None, false);
     reprice_resting_for_market(
         state,
@@ -6969,8 +7371,7 @@ fn apply_pending_replaces(
             });
             continue;
         }
-        let other_limit =
-            other_leg_target_for_replace(state, snap, req.leg, cfg, regime);
+        let other_limit = other_leg_target_for_replace(state, snap, req.leg, cfg, regime);
         if !placement_pair_economics_ok(cfg, state, snap, req.leg, limit, other_limit) {
             report.notes.push(format!(
                 "{} pending replace dropped: pair economics",
@@ -7673,6 +8074,10 @@ pub(crate) fn place_leg_internal(
     // A share budget marks a completing second leg only when the opposite leg holds
     // unpaired inventory; a replaced first-leg bid carries one too (its old remainder).
     let completing = share_budget.is_some() && !is_first_leg(state, snap, leg);
+    let adaptive_entry = !completing
+        && share_budget.is_none()
+        && is_first_leg(state, snap, leg)
+        && super::maker_quote::settings(cfg).adaptive_size;
     let mut clip = cfg.max_clip_usd;
     let mut shares;
     if completing {
@@ -7721,10 +8126,44 @@ pub(crate) fn place_leg_internal(
             return;
         }
     } else {
+        // Adaptive size (`maker_quote::entry_size`): a new first purchase is sized by its
+        // expected result inside the uncertainty, depth and limit ceilings. The base order
+        // is the reference, not the cap.
+        let mut ceiling = cfg.max_clip_usd;
+        if adaptive_entry {
+            let decision = super::maker_quote::entry_size(state, cfg, snap, leg, limit, room);
+            if let Some(why) = decision.refused.clone() {
+                super::maker_quote::note_size(state, &snap.condition_id, leg, decision);
+                place_reject(
+                    state,
+                    cfg,
+                    snap,
+                    now,
+                    regime,
+                    report,
+                    leg,
+                    super::maker_quote::REJECT_QUOTE_ADAPTIVE_SIZE,
+                    &format!("adaptive size: {why}"),
+                    super::audit::AuditCheck {
+                        name: "adaptive_size".into(),
+                        passed: false,
+                        explanation: why,
+                        observed: None,
+                        limit: None,
+                    },
+                );
+                return;
+            }
+            clip = decision.usd;
+            ceiling = super::maker_quote::settings(cfg)
+                .size_max_usd
+                .max(cfg.max_clip_usd);
+            super::maker_quote::note_size(state, &snap.condition_id, leg, decision);
+        }
         if regime == Regime::Trending {
             clip /= Decimal::from(2);
         }
-        clip = min_d(clip, cfg.max_clip_usd);
+        clip = min_d(clip, ceiling);
         if clip < cfg.min_clip_usd {
             clip = cfg.min_clip_usd;
         }
@@ -7806,7 +8245,7 @@ pub(crate) fn place_leg_internal(
     }
     // Adaptive maker quoting: inventory skew and adverse selection make a new first leg
     // smaller. Never a completing second leg, and never larger.
-    if !completing && share_budget.is_none() && is_first_leg(state, snap, leg) {
+    if !adaptive_entry && !completing && share_budget.is_none() && is_first_leg(state, snap, leg) {
         let mult = super::maker_quote::size_multiplier(state, cfg, snap, leg);
         if mult < one() {
             let reduced = (shares * mult).floor();
@@ -8350,6 +8789,7 @@ mod tests {
             tags: vec!["geopolitics".into()],
             binary: true,
             signed_flow: zero(),
+            tape_since: 0,
         }
     }
 
@@ -9335,7 +9775,10 @@ mod tests {
                 order.limit
             );
         }
-        assert!(live_orders(&seeded, Leg::Yes).is_empty(), "no add to the held leg");
+        assert!(
+            live_orders(&seeded, Leg::Yes).is_empty(),
+            "no add to the held leg"
+        );
         assert!(seeded.unpaired_total() <= cfg.max_unpaired_total_usd);
 
         // A flat market under a market limit smaller than the smallest order: nothing.
@@ -12467,12 +12910,15 @@ mod tests {
         assert!(report.new_fills.is_empty());
         assert!(state.capital.identity_ok());
     }
-
 }
 
 #[cfg(test)]
 #[path = "fill_scenarios.rs"]
 mod fill_scenarios;
+
+#[cfg(test)]
+#[path = "matching_scenarios.rs"]
+mod matching_scenarios;
 
 #[cfg(test)]
 #[path = "dust_closure_scenarios.rs"]

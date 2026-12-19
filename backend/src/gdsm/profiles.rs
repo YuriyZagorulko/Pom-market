@@ -122,10 +122,25 @@ pub fn adaptive_maker_inventory_config(bankroll: Decimal) -> GdsmConfig {
     cfg.max_daily_loss_usd = (bankroll * dec("0.05")).round_dp(2);
 
     cfg.hybrid_exit = HybridExitConfig::default();
+    // Adaptive size: from $15 (never above one order) to $250, and never above five
+    // orders or the market's own unpaired limit. The limits above still bind every order.
+    let defaults = MakerQuotingConfig::default();
+    let size_min = defaults.size_min_usd.min(order).max(cfg.min_clip_usd);
+    let size_max = defaults
+        .size_max_usd
+        .min(order * dec("5"))
+        .min(cfg.max_unpaired_per_market_usd.max(order))
+        .max(size_min);
     cfg.maker_quoting = MakerQuotingConfig {
         waiting_max_markets: waiting_markets_for(&cfg),
-        ..MakerQuotingConfig::default()
+        size_min_usd: size_min,
+        size_max_usd: size_max,
+        ..defaults
     };
+    // Neg-risk outcomes are traded as binary markets (BUY → SELL, HOLD), never merged or
+    // converted; every outcome of one event shares the event-group limit. The "Other"
+    // placeholder of an augmented event is excluded at listing.
+    cfg.neg_risk_trading = true;
     cfg
 }
 

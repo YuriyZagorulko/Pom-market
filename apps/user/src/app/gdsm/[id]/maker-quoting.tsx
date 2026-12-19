@@ -19,6 +19,9 @@ import {
   type MakerSummary,
   type MarkoutRow,
   type QuoteDiag,
+  type SizeDecision,
+  calibrationOf,
+  flowBasisLabel,
 } from "@/lib/gdsm-maker";
 
 type Props = {
@@ -54,6 +57,7 @@ function DecisionTable({ diag }: { diag: QuoteDiag }) {
       <div className="muted">
         Prints behind the estimate: {diag.samples.toFixed(1)}
         {diag.uncertain ? " (uncertain)" : ""}
+        {diag.flow_basis ? ` · trade rate: ${flowBasisLabel(diag.flow_basis)}` : ""}
         {diag.side === "buy" && (
           <>
             {" · "}adverse-selection score {diag.toxicity.toFixed(2)}
@@ -62,6 +66,7 @@ function DecisionTable({ diag }: { diag: QuoteDiag }) {
           </>
         )}
       </div>
+      {diag.side === "buy" && diag.size && <SizeTable size={diag.size} />}
       {diag.candidates.length > 0 && (
         <table className="data-table">
           <thead>
@@ -100,6 +105,87 @@ function DecisionTable({ diag }: { diag: QuoteDiag }) {
           </tbody>
         </table>
       )}
+    </div>
+  );
+}
+
+function SizeTable({ size }: { size: SizeDecision }) {
+  return (
+    <div>
+      <div className="muted">
+        Size: {size.refused ? `refused — ${size.refused}` : `${money(size.usd)} (${size.shares} shares)`} · base{" "}
+        {money(size.base_usd)} · ceiling {money(size.ceiling_usd)}
+        {Number(size.risk_multiplier) < 1 ? ` · adverse selection and skew ×${size.risk_multiplier}` : ""}
+      </div>
+      {size.reasons.length > 0 && <div className="muted">{size.reasons.join(" · ")}</div>}
+      {size.options.length > 0 && (
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>Size</th>
+              <th>Shares</th>
+              <th>Expected filled share</th>
+              <th>Exit by SELL or MERGE</th>
+              <th>Expected result</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {size.options.map((o) => (
+              <tr key={o.usd}>
+                <td>{money(o.usd)}</td>
+                <td>{o.shares}</td>
+                <td>{pct(o.fill_fraction)}</td>
+                <td>{pct(o.exit_fraction)}</td>
+                <td>{money(o.ev_usd)}</td>
+                <td>{o.block ?? (o.usd === size.usd ? "Chosen" : "Allowed")}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}
+
+function CalibrationTable({ title, raw }: { title: string; raw: Parameters<typeof calibrationOf>[0] }) {
+  const cal = calibrationOf(raw);
+  if (cal.complete + cal.censored === 0) return null;
+  return (
+    <div>
+      <h4>{title}</h4>
+      <p className="muted">
+        {cal.complete} orders watched to their horizon · {cal.censored} withdrawn earlier (censored) · {cal.fills} filled
+        against {cal.expected_fills.toFixed(1)} expected
+        {cal.ratio === null ? "" : ` · realised / predicted ${cal.ratio.toFixed(2)}`}
+        {cal.sufficient ? "" : " · fewer than 30 orders: not yet evidence"}
+      </p>
+      <table className="data-table">
+        <thead>
+          <tr>
+            <th>Predicted range</th>
+            <th>Orders</th>
+            <th>Mean predicted (any fill)</th>
+            <th>Filled</th>
+            <th>Predicted full fill</th>
+            <th>Filled in full</th>
+            <th>Censored</th>
+          </tr>
+        </thead>
+        <tbody>
+          {cal.buckets.map((b) => (
+            <tr key={b.range_pct[0]}>
+              <td>{b.range_pct[0]}–{b.range_pct[1]}%</td>
+              <td>{b.orders}</td>
+              <td>{b.predicted_pct == null ? "—" : `${b.predicted_pct.toFixed(0)}%`}</td>
+              <td>{b.filled_pct == null ? "—" : `${b.filled_pct.toFixed(0)}%`}</td>
+              <td>{b.predicted_full_pct == null ? "—" : `${b.predicted_full_pct.toFixed(0)}%`}</td>
+              <td>{b.filled_full_pct == null ? "—" : `${b.filled_full_pct.toFixed(0)}%`}</td>
+              <td>{b.censored ?? 0}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }
@@ -208,7 +294,9 @@ function Diagnostics({ summary }: { summary: MakerSummary }) {
         Bid decisions: {d.buy_standard ?? 0} at the best bid · {d.buy_adaptive ?? 0} adaptive ({d.buy_improved ?? 0} improved,{" "}
         {d.buy_passive ?? 0} passive) · {d.buy_uncertain ?? 0} at the best bid for lack of prints ·{" "}
         {d.buy_refused_expected_value ?? 0} refused on expected value · {d.buy_refused_adverse_selection ?? 0} refused
-        on adverse selection. Ask decisions: {d.sell_standard ?? 0} at the best ask · {d.sell_adaptive ?? 0} adaptive.
+        on adverse selection. Ask decisions: {d.sell_standard ?? 0} at the best ask · {d.sell_adaptive ?? 0} adaptive ·{" "}
+        {d.take_profit_adaptive ?? 0} take-profit asks above the profit floor. Second-leg bids: {d.second_leg_standard ?? 0}{" "}
+        at the touch · {d.second_leg_adaptive ?? 0} adaptive.
       </p>
       <p className="muted">
         Fills: {ex.fills.at_limit_after_queue} at the limit after the queue · {ex.fills.through_the_limit} through the
@@ -218,34 +306,14 @@ function Diagnostics({ summary }: { summary: MakerSummary }) {
         {ex.protection.size_reductions ?? 0} smaller orders. Inventory: {ex.inventory.entry_completions ?? 0}{" "}
         first-purchase completions · {ex.inventory.waiting_moves ?? 0} moved to waiting ·{" "}
         {ex.inventory.waiting_returns ?? 0} returned.
+        {ex.sizing
+          ? ` Sizes: ${ex.sizing.above_base} above the base order · ${ex.sizing.at_base} at it · ${ex.sizing.below_base} below · ${ex.sizing.refused} refused.`
+          : ""}
       </p>
       <MarkoutTable title="Signed markout after BUY fills" rows={ex.buy_markout} />
       <MarkoutTable title="Signed markout after SELL fills" rows={ex.sell_markout} />
-      {ex.fill_probability_calibration.some((b) => b.orders > 0) && (
-        <div>
-          <h4>Fill probability: predicted against realised</h4>
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>Predicted range</th>
-                <th>Orders</th>
-                <th>Mean predicted</th>
-                <th>Filled</th>
-              </tr>
-            </thead>
-            <tbody>
-              {ex.fill_probability_calibration.map((b) => (
-                <tr key={b.range_pct[0]}>
-                  <td>{b.range_pct[0]}–{b.range_pct[1]}%</td>
-                  <td>{b.orders}</td>
-                  <td>{b.predicted_pct === null ? "—" : `${b.predicted_pct.toFixed(0)}%`}</td>
-                  <td>{b.filled_pct === null ? "—" : `${b.filled_pct.toFixed(0)}%`}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+      <CalibrationTable title="Fill probability of bids: predicted against realised" raw={ex.fill_probability_calibration} />
+      <CalibrationTable title="Fill probability of asks: predicted against realised" raw={ex.fill_probability_calibration_sell} />
 
       <h3>Markets</h3>
       {summary.markets.length === 0 && <p className="muted">No market has been observed yet.</p>}

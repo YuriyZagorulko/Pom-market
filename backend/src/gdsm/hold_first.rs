@@ -26,7 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use super::engine::{
     dec, inventory_excess_leg, max_second_leg_price, zero, EngineState, GdsmConfig, Inventory,
-    InventoryPhase, Leg, MarketSnap, OrderLegRole, OrderSide, OrderStatus, StepReport,
+    InventoryPhase, Leg, MarketSnap, OrderLegRole, OrderSide, OrderStatus, RestingOrder,
+    StepReport,
 };
 
 pub const DEFAULT_STALE_BID_CANCEL_TICKS: u32 = 2;
@@ -345,20 +346,29 @@ pub fn second_leg_touch_bid(
 
 // ---- exposure -------------------------------------------------------------------------
 
+/// Live buy orders of every market, in the strategy's order. Built once for a sum over
+/// many markets, so the sum is one pass over the orders and not one per market (it is
+/// asked for on every sized order; with 200 markets the per-market scan was quadratic).
+fn live_buys_by_market(state: &EngineState) -> BTreeMap<&str, Vec<&RestingOrder>> {
+    let mut by: BTreeMap<&str, Vec<&RestingOrder>> = BTreeMap::new();
+    for o in state
+        .orders
+        .iter()
+        .filter(|o| o.live() && o.side == OrderSide::Buy)
+    {
+        by.entry(o.condition_id.as_str()).or_default().push(o);
+    }
+    by
+}
+
 /// Reserve of live buys on `leg` that would *add* unpaired inventory: first-leg orders, plus
-/// any part of a second-leg order larger than the deficit it completes.
-fn adding_reserve(
-    state: &EngineState,
-    inv: Option<&Inventory>,
-    condition_id: &str,
-    leg: Leg,
-) -> Decimal {
+/// any part of a second-leg order larger than the deficit it completes. `orders` are the
+/// market's live buys in the strategy's order.
+fn adding_reserve(inv: Option<&Inventory>, orders: &[&RestingOrder], leg: Leg) -> Decimal {
     let deficit = inv.map(|m| m.unpaired(leg.other())).unwrap_or(zero());
     let mut second_shares = zero();
     let mut total = zero();
-    for o in state.orders.iter().filter(|o| {
-        o.live() && o.side == OrderSide::Buy && o.condition_id == condition_id && o.leg == leg
-    }) {
+    for o in orders.iter().filter(|o| o.leg == leg) {
         if o.leg_role == OrderLegRole::SecondLeg {
             let rem = o.remaining();
             let completing = (deficit - second_shares).max(zero()).min(rem);
@@ -374,6 +384,23 @@ fn adding_reserve(
     total
 }
 
+fn commitment_of(
+    inv: Option<&Inventory>,
+    orders: &[&RestingOrder],
+    extra: Option<(Leg, Decimal)>,
+) -> Decimal {
+    let leg_total = |leg: Leg| {
+        let held = inv.map(|m| m.unpaired(leg) * m.avg(leg)).unwrap_or(zero());
+        let add = adding_reserve(inv, orders, leg);
+        let ext = match extra {
+            Some((l, r)) if l == leg => r,
+            _ => zero(),
+        };
+        held + add + ext
+    };
+    leg_total(Leg::Yes).max(leg_total(Leg::No))
+}
+
 /// Worst-case unpaired dollars a market can reach from what it holds and what rests:
 /// `max over legs (unpaired cost on the leg + adding reserve on the leg)`.
 ///
@@ -385,17 +412,12 @@ pub fn market_commitment(
     condition_id: &str,
     extra: Option<(Leg, Decimal)>,
 ) -> Decimal {
-    let inv = state.markets.get(condition_id);
-    let leg_total = |leg: Leg| {
-        let held = inv.map(|m| m.unpaired(leg) * m.avg(leg)).unwrap_or(zero());
-        let add = adding_reserve(state, inv, condition_id, leg);
-        let ext = match extra {
-            Some((l, r)) if l == leg => r,
-            _ => zero(),
-        };
-        held + add + ext
-    };
-    leg_total(Leg::Yes).max(leg_total(Leg::No))
+    let orders: Vec<&RestingOrder> = state
+        .orders
+        .iter()
+        .filter(|o| o.live() && o.side == OrderSide::Buy && o.condition_id == condition_id)
+        .collect();
+    commitment_of(state.markets.get(condition_id), &orders, extra)
 }
 
 fn group_of(state: &EngineState, condition_id: &str, fallback: &str) -> String {
@@ -422,10 +444,20 @@ pub fn event_commitment(
             ids.push(cid);
         }
     }
+    sum_commitments(state, &ids, extra)
+}
+
+fn sum_commitments(
+    state: &EngineState,
+    ids: &[&str],
+    extra: Option<(&str, Leg, Decimal)>,
+) -> Decimal {
+    let by = live_buys_by_market(state);
     ids.iter()
         .map(|cid| {
             let e = extra.and_then(|(c, l, r)| (c == *cid).then_some((l, r)));
-            market_commitment(state, cid, e)
+            let orders = by.get(cid).map(Vec::as_slice).unwrap_or(&[]);
+            commitment_of(state.markets.get(*cid), orders, e)
         })
         .sum()
 }
@@ -437,12 +469,7 @@ pub fn total_commitment(state: &EngineState, extra: Option<(&str, Leg, Decimal)>
             ids.push(cid);
         }
     }
-    ids.iter()
-        .map(|cid| {
-            let e = extra.and_then(|(c, l, r)| (c == *cid).then_some((l, r)));
-            market_commitment(state, cid, e)
-        })
-        .sum()
+    sum_commitments(state, &ids, extra)
 }
 
 /// A refused exposure check: code, label, observed, limit.
@@ -533,6 +560,18 @@ pub fn check_unpaired_limits(
         });
     }
     Ok(())
+}
+
+/// Dollars of new first-leg reserve (notional and fee) this market can still take before
+/// one of the unpaired limits (market, event group, strategy total) refuses it. Adaptive
+/// sizing shrinks an order to this room instead of letting the limit refuse it.
+pub fn unpaired_room(state: &EngineState, cfg: &GdsmConfig, snap: &MarketSnap) -> Decimal {
+    let cid = snap.condition_id.as_str();
+    let market = cfg.max_unpaired_per_market_usd - market_commitment(state, cid, None);
+    let total = cfg.max_unpaired_total_usd - total_commitment(state, None);
+    let group = group_of(state, cid, &snap.event_group);
+    let event = cfg.max_event_group_unpaired_usd - event_commitment(state, &group, None);
+    market.min(total).min(event).max(Decimal::ZERO)
 }
 
 // ---- order management -----------------------------------------------------------------

@@ -19,7 +19,6 @@ export type MakerConfig = {
   decision_horizon_secs: number;
   cycle_horizon_secs: number;
   flow_half_life_secs: number;
-  min_flow_samples: string;
   min_advantage_pct: string;
   min_reprice_advantage_pct: string;
   reprice_min_age_secs: number;
@@ -37,6 +36,11 @@ export type MakerConfig = {
   entry_completion_secs: number;
   flow_prior_prints: string;
   min_exit_probability: string;
+  adaptive_size: boolean;
+  size_min_usd: string;
+  size_max_usd: string;
+  size_confident_samples: string;
+  size_max_depth_share: string;
 };
 
 /** `MakerQuotingConfig::default()`: every component on. A config stored without the block reads as this. */
@@ -55,7 +59,6 @@ export const MAKER_DEFAULTS: Readonly<MakerConfig> = {
   decision_horizon_secs: 900,
   cycle_horizon_secs: 86_400,
   flow_half_life_secs: 3600,
-  min_flow_samples: "5",
   min_advantage_pct: "25",
   min_reprice_advantage_pct: "50",
   reprice_min_age_secs: 120,
@@ -73,6 +76,11 @@ export const MAKER_DEFAULTS: Readonly<MakerConfig> = {
   entry_completion_secs: 3600,
   flow_prior_prints: "2",
   min_exit_probability: "0.05",
+  adaptive_size: true,
+  size_min_usd: "15",
+  size_max_usd: "250",
+  size_confident_samples: "16",
+  size_max_depth_share: "1",
 };
 
 export type MakerSwitch =
@@ -81,7 +89,8 @@ export type MakerSwitch =
   | "adverse_selection"
   | "opportunity_scoring"
   | "complete_initial_entry"
-  | "refuse_negative_ev";
+  | "refuse_negative_ev"
+  | "adaptive_size";
 
 export const MAKER_SWITCHES: ReadonlyArray<{ key: MakerSwitch; label: string; help: string }> = [
   {
@@ -114,6 +123,11 @@ export const MAKER_SWITCHES: ReadonlyArray<{ key: MakerSwitch; label: string; he
     label: "Refuse non-positive expected value",
     help: "Place no new purchase whose expected value is not positive, or that has no observed way out by SELL or MERGE.",
   },
+  {
+    key: "adaptive_size",
+    label: "Adaptive order size",
+    help: "Size a new purchase by its expected result between the smallest and the largest size: above the base order only with enough prints behind the trade rate, never above the displayed depth or any exposure limit. Never adds below cost.",
+  },
 ];
 
 export type MakerNumber = {
@@ -136,7 +150,6 @@ export const MAKER_NUMBERS: ReadonlyArray<MakerNumber> = [
   { key: "decision_horizon_secs", label: "Entry horizon, seconds", min: 60, max: 2_592_000, step: "1" },
   { key: "cycle_horizon_secs", label: "Exit horizon, seconds", min: 60, max: 2_592_000, step: "1" },
   { key: "flow_half_life_secs", label: "Trade-flow half-life, seconds", min: 60, max: 2_592_000, step: "1" },
-  { key: "min_flow_samples", label: "Prints for a confident estimate", min: 1, max: 1000, step: "any", decimal: true },
   { key: "min_advantage_pct", label: "Advantage over standard, %", min: 0, max: 1000, step: "any", decimal: true },
   { key: "min_reprice_advantage_pct", label: "Advantage to move a resting order, %", min: 0, max: 1000, step: "any", decimal: true },
   { key: "reprice_min_age_secs", label: "Order age before a move, seconds", min: 0, max: 86_400, step: "1" },
@@ -152,6 +165,10 @@ export const MAKER_NUMBERS: ReadonlyArray<MakerNumber> = [
   { key: "entry_completion_secs", label: "First-purchase window, seconds", min: 0, max: 2_592_000, step: "1" },
   { key: "flow_prior_prints", label: "Weight of the strategy-wide trade flow, prints", min: 0, max: 100, step: "any", decimal: true },
   { key: "min_exit_probability", label: "Least probability of a profitable exit", min: 0, max: 1, step: "0.01", decimal: true },
+  { key: "size_min_usd", label: "Smallest order, $", min: 0.01, max: 500, step: "any", decimal: true },
+  { key: "size_max_usd", label: "Largest order, $", min: 0.01, max: 500, step: "any", decimal: true },
+  { key: "size_confident_samples", label: "Prints behind the rate for the largest order", min: 4, max: 1000, step: "any", decimal: true },
+  { key: "size_max_depth_share", label: "Largest order as a share of displayed bid depth", min: 0.01, max: 10, step: "any", decimal: true },
 ];
 
 type Cfg = Record<string, unknown>;
@@ -171,6 +188,7 @@ export function activeComponents(m: MakerConfig): string[] {
   if (m.adverse_selection) out.push("adverse-selection protection");
   if (m.opportunity_scoring) out.push("opportunity scoring");
   if (m.complete_initial_entry) out.push("first-purchase completion");
+  if (m.adaptive_size) out.push("adaptive size");
   if (m.waiting_max_markets > 0) out.push(`waiting inventory (${m.waiting_max_markets})`);
   return out;
 }
@@ -209,6 +227,9 @@ export function makerConfigError(m: MakerConfig): string | null {
   if (num("min_reprice_advantage_pct") < num("min_advantage_pct")) {
     return "The advantage to move a resting order must be at least the advantage over standard";
   }
+  if (num("size_min_usd") > num("size_max_usd")) {
+    return "The smallest order must not be above the largest order";
+  }
   if (num("toxicity_reduce_at") > num("toxicity_pause_at") || num("toxicity_pause_at") > num("toxicity_cancel_at")) {
     return "Adverse score thresholds must be ordered: reduce ≤ pause ≤ cancel";
   }
@@ -230,6 +251,31 @@ export type EntryScenarios = {
   adverse_cost: number;
   cycle_days: number;
   carry: number;
+  sell_fraction?: number;
+  merge_fraction?: number;
+};
+
+/** One size the adaptive sizing valued (`maker_quote::SizeOption`). */
+export type SizeOption = {
+  usd: string;
+  shares: string;
+  fill_fraction: number;
+  exit_fraction: number;
+  ev_usd: number;
+  block?: string | null;
+};
+
+/** How a new purchase was sized (`maker_quote::SizeDecision`). */
+export type SizeDecision = {
+  base_usd: string;
+  usd: string;
+  shares: string;
+  ceiling_usd: string;
+  risk_multiplier: string;
+  samples: number;
+  reasons: string[];
+  options: SizeOption[];
+  refused?: string | null;
 };
 
 export type Candidate = {
@@ -261,6 +307,9 @@ export type QuoteDiag = {
   samples: number;
   uncertain: boolean;
   candidates: Candidate[];
+  /** Where the trade rate comes from: long, recent_higher, silence_cap, strategy_prior, none. */
+  flow_basis?: string;
+  size?: SizeDecision | null;
 };
 
 export type MakerMarket = {
@@ -286,6 +335,57 @@ export type MarkoutRow = {
   missed: number;
 };
 
+export type CalibrationBucket = {
+  range_pct: [number, number];
+  /** Orders watched to their horizon (complete observations). */
+  orders: number;
+  predicted_pct: number | null;
+  predicted_low_pct?: number | null;
+  filled_pct: number | null;
+  predicted_full_pct?: number | null;
+  filled_full_pct?: number | null;
+  /** Orders withdrawn unfilled before their horizon, and the fills they were expected to have. */
+  censored?: number;
+  censored_expected?: number;
+  mean_wait_secs?: number | null;
+};
+
+/** Predicted against realised fills, censored orders included (`maker_quote::summary`). */
+export type Calibration = {
+  buckets: CalibrationBucket[];
+  complete: number;
+  censored: number;
+  fills: number;
+  expected_fills: number;
+  /** Fills over expected fills; 1 is calibrated. */
+  ratio: number | null;
+  /** At least 30 scored orders. */
+  sufficient: boolean;
+};
+
+/** The calibration block, also from a summary that still sends the bare bucket list. */
+export function calibrationOf(raw: Calibration | CalibrationBucket[] | null | undefined): Calibration {
+  if (!raw) return { buckets: [], complete: 0, censored: 0, fills: 0, expected_fills: 0, ratio: null, sufficient: false };
+  if (Array.isArray(raw)) {
+    const complete = raw.reduce((n, b) => n + b.orders, 0);
+    return { buckets: raw, complete, censored: 0, fills: 0, expected_fills: 0, ratio: null, sufficient: complete >= 30 };
+  }
+  return raw;
+}
+
+const FLOW_BASIS_LABELS: Readonly<Record<string, string>> = {
+  long: "long-run rate (6 h half-life)",
+  recent_higher: "recent rate, confidently above the long-run one",
+  silence_cap: "capped by the silence since the last print",
+  strategy_prior: "blended with the strategy-wide rate (leg watched briefly)",
+  none: "no prints",
+};
+
+export function flowBasisLabel(basis: string | undefined): string {
+  if (!basis) return "—";
+  return FLOW_BASIS_LABELS[basis] ?? basis;
+}
+
 export type MakerSummary = {
   enabled: boolean;
   config: MakerConfig | null;
@@ -307,7 +407,9 @@ export type MakerSummary = {
     fills: { at_limit_after_queue: number; through_the_limit: number; orders_with_a_fill: number; mean_wait_secs: number | null };
     buy_markout: MarkoutRow[];
     sell_markout: MarkoutRow[];
-    fill_probability_calibration: Array<{ range_pct: [number, number]; orders: number; predicted_pct: number | null; filled_pct: number | null }>;
+    sizing?: { above_base: number; at_base: number; below_base: number; refused: number };
+    fill_probability_calibration: Calibration | CalibrationBucket[];
+    fill_probability_calibration_sell?: Calibration | CalibrationBucket[];
   };
   performance: {
     realized_pnl: string;
@@ -333,6 +435,11 @@ const DECISION_LABELS: Readonly<Record<string, string>> = {
   no_flow: "No order: nothing trades here",
   no_exit: "No order: no observed way out by SELL or MERGE",
   no_price: "No allowed price",
+  second_leg_standard: "Second leg at the touch",
+  second_leg_adaptive: "Second leg at an adaptive price",
+  second_leg_keep: "Resting second leg kept",
+  second_leg_uncertain: "Second leg at the touch (too few prints for an estimate)",
+  take_profit_adaptive: "Take-profit ask above the profit floor",
 };
 
 /** The exit an entry mostly counts on, for the one-line reason of a purchase. */

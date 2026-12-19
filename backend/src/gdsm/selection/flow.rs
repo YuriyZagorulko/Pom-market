@@ -85,6 +85,7 @@ async fn fetch_tape(
         let mut query: Vec<(&str, String)> = vec![
             ("conditionId", condition_id.to_string()),
             ("limit", PAGE.to_string()),
+            ("taker_only", "true".to_string()),
         ];
         if let Some(c) = &cursor {
             query.push(("cursor", c.clone()));

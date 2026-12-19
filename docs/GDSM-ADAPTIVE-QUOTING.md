@@ -52,9 +52,23 @@ mechanics tests.
 A transparent statistical model, no machine learning.
 
 - Per market and leg the engine keeps exponentially decayed counters of sell-aggressor and
-  buy-aggressor prints (count and volume, half-life `flow_half_life_secs`, default one
-  hour). Each print is counted once: a watermark of the newest print time and how many
-  prints of that second were counted survives repeated tapes and restarts.
+  buy-aggressor prints (count and volume) over two half-lives: `flow_half_life_secs`
+  (default one hour) and six times that. Each print is counted once: a watermark of the
+  newest print time and how many prints of that second were counted survives repeated
+  tapes and restarts.
+- A leg's tape includes the other leg's prints mirrored (`maker_quote::leg_prints`): a
+  taker buying NO at `q` is matched against YES bids at `1 − q` or more by minting, and a
+  taker selling NO at `q` against YES asks at `1 − q` or less by merging. The CTF
+  Exchange runs all three match types (COMPLEMENTARY, MINT, MERGE), and the public tape
+  has one row per match, the taker's. On the bot's markets 72 % of maker BUY fills by
+  count (80 % by volume) were MINT matches (2026-12-19, Data API maker rows).
+- The rate (`LegFlow::estimate`) is the long-run rate; it is raised to the recent rate
+  only when the recent rate's lower bound is above it, and after a long silence it is
+  capped at three prints over the silence. The observation starts at the start of the
+  tape read (15 minutes for a paper read, 24 hours for a selection candidate,
+  `MarketSnap.tape_since`), never at the oldest print, so a few prints seen in the first
+  minute are not read as a burst. The diag reports the basis (`long`, `recent_higher`,
+  `silence_cap`, `strategy_prior`, `none`).
 - Fills of an order are modelled as a Poisson stream of prints of the mean observed size.
   An order fills only after the displayed size ahead of it at its price has traded. A bid
   inside the spread has no displayed queue.
@@ -62,13 +76,34 @@ A transparent statistical model, no machine learning.
   and 60 minutes). Decisions use the horizon `decision_horizon_secs` with the trade rate
   lowered by one standard error (`rate × (1 − 1/√n)`), so few prints mean a low
   probability, and one print means zero.
-- Fewer than `min_flow_samples` decayed prints on the leg: the estimate is marked
-  uncertain and the standard quote is used.
+- Fewer than four decayed prints on the leg: the estimate is marked uncertain; it is
+  still used, at its lower rate. With one print or none there is no usable estimate: no
+  improved price, and the standard quote is followed (`min_flow_samples` was removed on
+  2026-12-19).
 - A displayed size that disappears from the book is not a trade and changes nothing.
   Only prints move the counters.
-- Every placed first-leg bid stores its predicted probability; at the horizon the outcome
-  is counted in one of five calibration buckets (`maker_stats.calibration`), so predicted
-  and realised fill rates can be compared.
+- **Paper fills from a print (2026-12-19).** The Data API reports one row per taker order
+  (one transaction); its maker rows sum to the taker's size (1,401 of 1,401 transactions
+  of six markets over 24 hours). A taker that swept several levels is reported at its
+  volume-weighted price, between ticks (421 of those 1,401). `engine::print_on_tick`:
+  a price within 1 % of a tick is that tick; an average on the far side of a resting
+  order's limit fills it only past the queue ahead, as a print at the limit (never the
+  whole taker size as a trade-through); an average that does not cross the limit fills
+  nothing (counter `prints_sweep_average`). Every row of one transaction shares the
+  taker's one size across all orders it reaches, and one transaction fills an order once.
+  The rule applies only to a print identified by its transaction (`print_tx`, the Data API
+  id); a print without one (a replay trade, a fixture) keeps the earlier through/at-limit
+  rule, because its price may sit between ticks for another reason (replay slippage).
+- The second leg and the take-profit ask are priced by the same estimates
+  (`decide_second_leg`, `decide_sell`); see `docs/GDSM-HYBRID-EXIT.md`.
+- Every placed bid and exit ask stores its predicted any-fill and full-fill probability
+  (`FillPrediction`). The prediction lives until its horizon even when its order fills
+  earlier, and is then counted in one of five buckets (`maker_stats.calibration`,
+  `calibration_sell`). An order withdrawn unfilled before its horizon is a censored
+  observation: it counts `1 − (1 − p)^(watched / horizon)` expected fills, not a miss. The
+  summary reports realised over expected fills and whether at least 30 orders were
+  scored. Before 2026-12-19 a prediction was dropped when its order left the book, so only
+  slow fills and orders that ran to their horizon were scored.
 
 ## Adverse selection
 
@@ -122,13 +157,50 @@ efficiency   = expected filled share × EV per share / capital per share / days 
   the score times half the spread.
 - `carry` is `opportunity_cost_bps_per_day` on the capital for the length of the cycle.
 - A market without prints of its own starts from `flow_prior_prints` of the strategy's
-  average flow, so the first decision is not made from nothing. The estimate stays
-  uncertain until the market has `min_flow_samples` of its own. The average applies
+  average flow, so the first decision is not made from nothing. A market admitted by
+  selection starts from the day of prints it was judged on (`seed_market`). The average applies
   only to a leg watched for less than ten minutes (`PRIOR_MIN_OBSERVED_SECS`): a leg
   watched longer has its own rate, zero included. An observed silence is never replaced
   by the average, so an exit through a leg that does not trade is not counted
   (2026-12-19: before, a silent opposite leg made a MERGE exit look certain over the
   24-hour cycle and justified a directional purchase).
+
+## Adaptive size
+
+`maker_quote::entry_size` sizes a new first purchase (never a completing second leg, never
+a purchase below cost). Settings: `adaptive_size`, `size_min_usd` (15), `size_max_usd`
+(250, and in the profile at most five orders and the market's unpaired limit),
+`size_confident_samples` (16), `size_max_depth_share` (1).
+
+```
+for each size S on the grid  {min, base/2, base, 1.5, 2, 3, 4, 5 × base, max}:
+  F = shares(S) × fill share(S)            (lower-rate Poisson fill share inside the horizon)
+  x = 1 − (1 − P_sell(F)) × (1 − P_merge(F))
+  V = F × [x × (exit net − adverse − p) + (1 − x) × (hold − p) − carry]
+      − carry on the cash the unfilled part holds while it waits
+ceiling = min(uncertainty ceiling, displayed bid depth × size_max_depth_share × p,
+              cash, max_deployed_usd, market / event-group / total unpaired room)
+uncertainty ceiling = base below 4 prints; rising linearly to size_max_usd at 16
+size = argmax V among sizes ≤ ceiling with V > 0; then × the toxicity / skew multiplier (≤ 1)
+```
+
+A larger order fills a smaller share in the same time and needs more of the exit flow, so
+size stops growing where the expected result does. No positive size → no order
+(`REJECT_QUOTE_ADAPTIVE_SIZE`). The decision (base, chosen, ceiling, reasons and every
+option) is on the buy diag; counters `size_above_base`, `size_at_base`,
+`size_below_base`, `size_refused`.
+
+## Depth and neg-risk markets
+
+- Depth and spread are judged per leg (`engine::leg_tradable`): a leg trades when its
+  spread is at most `max_spread` and its bid holds `min_depth_usd`, or at least
+  `min_depth_order_multiple` smallest orders and 0.2 × `min_depth_usd`. A purchase needs
+  its own leg tradable; MERGE as a route also needs the other leg. A market is screened
+  out only when neither leg trades.
+- Neg-risk outcomes (`neg_risk_trading`, on in the profile) trade as binary markets:
+  BUY → SELL and HOLD. No MERGE, no second-leg bid, no conversion; every outcome of an
+  event shares the event-group limit. The "Other" placeholder of an augmented event
+  (`negRiskOther`) is excluded: what it pays for changes as outcomes are added.
 
 The choice is not "profit times fill probability": a bid a tick higher fills more often
 and earns a tick less on every share, and both enter the number.

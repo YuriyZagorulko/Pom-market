@@ -72,6 +72,7 @@ fn snap_with_no(cid: &str, now: i64, trades: Vec<Print>, no: Book) -> MarketSnap
         tags: vec!["geopolitics".into()],
         binary: true,
         signed_flow: Decimal::ZERO,
+        tape_since: 0,
     }
 }
 

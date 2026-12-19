@@ -310,6 +310,8 @@ pub fn evaluate_candidate(input: EvaluateInput<'_>) -> CandidateEvaluation {
     reason_codes.append(&mut extra_codes);
     if !opportunity.entry {
         reason_codes.push(codes::OPPORTUNITY_NEGATIVE.into());
+        // Why the entry engine would not bid: `no_flow`, `no_exit`, `negative_ev`, ...
+        reason_codes.push(format!("opportunity_reason_{}", opportunity.code));
     }
 
     let exec_pts = factors

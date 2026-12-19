@@ -66,6 +66,7 @@ fn mk(cid: &str, now: i64, yes: (&str, &str), no: (&str, &str)) -> MarketSnap {
         tags: vec!["geopolitics".into()],
         binary: true,
         signed_flow: zero(),
+        tape_since: 0,
     }
 }
 
@@ -377,7 +378,11 @@ fn a_resting_bid_follows_the_standard_quote_when_the_market_moves() {
                 (("0.43", "0.48"), ("0.49", "0.54"))
             };
             let mut snap = mk("c1", now, yes, no);
-            if with_prints {
+            // No prints in the minute of the move: a bid the move left above the touch
+            // would be crossed by a buyer of the other leg (a MINT match: a YES buyer at
+            // 0.48 fills a NO bid at 0.53), which is a fill, not a missed reprice. The
+            // stale bid is withdrawn before the next buyers arrive.
+            if with_prints && k != 20 {
                 // Buyers only: the estimate becomes confident and no bid fills.
                 for (leg, ask) in [(Leg::Yes, yes.1), (Leg::No, no.1)] {
                     for n in 0..2 {
@@ -948,7 +953,9 @@ fn a_wide_spread_without_trades_earns_no_opportunity_points() {
     let active = maker_quote::opportunity(&st, &c, &busy, T0);
     assert!(!active.uncertain, "{active:?}");
     assert!(active.entry, "{active:?}");
-    assert!(active.fill_probability > 0.0 && active.fill_probability < 1.0);
+    // Twelve sellers of 400 shares on each side (mirrored buyers of the other leg count
+    // too): the bid can be all but certain to fill.
+    assert!(active.fill_probability > 0.0 && active.fill_probability <= 1.0);
     assert!(active.exit_probability > 0.0 && active.exit_probability <= 1.0);
     assert!(active.points > 0 && active.points <= maker_quote::OPPORTUNITY_POINTS);
     // Scoring off: a neutral half of the points and no refusal.
@@ -1171,10 +1178,10 @@ fn the_control_entry_passes_on_a_passive_sale_without_a_merge_or_an_immediate_ex
         "the exit is a maker ask at the best ask"
     );
     assert!(sc.p_sell > 0.0, "{sc:?}");
-    assert_eq!(
-        sc.p_merge, 0.0,
-        "YES never traded: no merge route is assumed: {sc:?}"
-    );
+    // YES has no prints of its own, but every NO buyer at 0.77 can be matched against a
+    // YES bid at 0.23 by minting (CTF Exchange MINT match), so a YES bid at 0.24 does get
+    // filled: the MERGE route is observed through the mirror of the NO tape.
+    assert!(sc.p_merge > 0.0, "NO buyers mint against YES bids: {sc:?}");
     assert!(sc.sell_net > 0.74, "the sale is above the purchase");
     assert!(improved.ev_per_share > 0.0, "{improved:?}");
     assert!(

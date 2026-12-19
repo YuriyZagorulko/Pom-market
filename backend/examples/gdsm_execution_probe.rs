@@ -124,6 +124,7 @@ fn main() {
             tags: vec!["geopolitics".into()],
             binary: true,
             signed_flow: Decimal::ZERO,
+            tape_since: 0,
         };
         let listed = ListedMarket {
             condition_id: condition.clone(),

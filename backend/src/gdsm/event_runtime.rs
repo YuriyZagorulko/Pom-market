@@ -1015,6 +1015,7 @@ fn build_snap(route: &MarketRoute, work: &MarketWork, books: &SharedBooks) -> (M
             tags: m.tags.clone(),
             binary: true,
             signed_flow,
+            tape_since: 0,
         },
         ws_source,
     )
@@ -1882,7 +1883,13 @@ mod tests {
         );
         assert!(expired);
         assert_eq!(
-            recovery_action(&mut since, &mut expired, false, true, late + Duration::from_secs(60)),
+            recovery_action(
+                &mut since,
+                &mut expired,
+                false,
+                true,
+                late + Duration::from_secs(60)
+            ),
             RecoveryAction::Step
         );
         // A confirmed book ends the episode; the next loss gets a full window again.
@@ -1893,7 +1900,13 @@ mod tests {
         );
         assert_eq!((since, expired), (None, false));
         assert_eq!(
-            recovery_action(&mut since, &mut expired, false, true, back + Duration::from_secs(1)),
+            recovery_action(
+                &mut since,
+                &mut expired,
+                false,
+                true,
+                back + Duration::from_secs(1)
+            ),
             RecoveryAction::Hold
         );
     }
@@ -1907,7 +1920,13 @@ mod tests {
             RecoveryAction::Hold
         );
         assert_eq!(
-            recovery_action(&mut since, &mut expired, true, true, start + Duration::from_secs(4)),
+            recovery_action(
+                &mut since,
+                &mut expired,
+                true,
+                true,
+                start + Duration::from_secs(4)
+            ),
             RecoveryAction::Step
         );
         assert_eq!((since, expired), (None, false));

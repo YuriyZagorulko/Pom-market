@@ -231,6 +231,7 @@ fn corrections_validation_run() {
                     tags: vec!["geopolitics".into()],
                     binary: true,
                     signed_flow: Decimal::from(rng.below(12) as i64),
+                    tape_since: 0,
                 }
             })
             .collect();

@@ -673,6 +673,23 @@ fn plan(
             }
         }
     };
+    // A neg-risk market is never merged here (`GdsmConfig::neg_risk_trading`): its sets
+    // go through the neg-risk adapter, whose accounting the engine does not model.
+    let no_merge_alt = || ExitAlternative {
+        price: zero(),
+        net_per_share: zero(),
+        pnl_per_share: zero(),
+        capital_per_share: zero(),
+        eligible: false,
+        block: Some("neg-risk market: MERGE is not used".into()),
+    };
+    let merge_alt = |cfg_m: &GdsmConfig| {
+        if snap.neg_risk {
+            no_merge_alt()
+        } else {
+            merge_alt(cfg_m)
+        }
+    };
     let profit_merge = merge_alt(cfg);
 
     // The route that already has an order resting is kept while the other is not better by
@@ -911,15 +928,36 @@ fn plan(
         }
     }
 
-    // HOLD. The take-profit ask rests at the profit floor, above the market.
+    // HOLD. The take-profit ask rests at the profit floor, above the market, or higher when
+    // the buy flow of the leg makes a higher price pay more per day (`decide_sell` with the
+    // floor as the standard price; nothing below the floor is allowed).
+    //
+    // It is also the early order of the MERGE route: an ask on the held leg at `1 − b` is
+    // matched by the same takers as a second-leg bid at `b` (a seller of the other leg
+    // through a MERGE match, a buyer of the held leg directly), locks the same result and
+    // ties up no cash. A second-leg bid below a touch above its cap is therefore not placed:
+    // it would only duplicate this ask and reserve cash for it (2026-12-19).
+    let mut maker = None;
     let ask = match floor {
         Some(floor) if h.rest_take_profit && h.allow_sell => {
             sell_on_tick(held_book, floor).map(|px| {
-                (
-                    px,
-                    share_target(unpaired, h.sell_fraction, min_shares),
-                    OrderLegRole::HybridExit,
-                )
+                let target = share_target(unpaired, h.sell_fraction, min_shares);
+                let mut diag =
+                    super::maker_quote::decide_sell(state, cfg, snap, held, px, floor, target);
+                let chosen = super::maker_quote::sell_price_of(cfg, &diag, px);
+                let price = if chosen > px {
+                    sell_on_tick(held_book, chosen).unwrap_or(px)
+                } else {
+                    px
+                };
+                if price != px {
+                    diag.code = "take_profit_adaptive".into();
+                }
+                diag.reason = diag
+                    .reason
+                    .replace("at the best ask", "at the profit floor");
+                maker = Some(diag);
+                (price, target, OrderLegRole::HybridExit)
             })
         }
         _ => None,
@@ -940,7 +978,7 @@ fn plan(
         ),
         ask,
         grant: None,
-        maker: None,
+        maker,
     })
 }
 
@@ -1187,6 +1225,7 @@ pub fn manage(
             });
             report.placed.push(id.clone());
             state.hybrid.stats.asks_placed += 1;
+            super::maker_quote::note_order_placed(state, cfg, now, snap, &id);
             placed = Some(id);
         }
     }

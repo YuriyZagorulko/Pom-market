@@ -213,9 +213,9 @@ fn execution_points(
     weight: u32,
     tape_penalty: bool,
 ) -> (u32, String) {
-    let (Some(yes_bid), Some(no_bid)) = (econ.yes_bid, econ.no_bid) else {
+    if econ.yes_bid.is_none() && econ.no_bid.is_none() {
         return (0, "No resting bids for execution estimate".into());
-    };
+    }
     if snap.trades.is_empty() || tape_penalty {
         let pts = weight / 2;
         return (
@@ -223,7 +223,6 @@ fn execution_points(
             "Tape missing or empty; conservative execution score capped at 50%".into(),
         );
     }
-    let _ = (yes_bid, no_bid);
     let unit = match (
         cycle_confirmed(snap, econ, Leg::Yes),
         cycle_confirmed(snap, econ, Leg::No),
@@ -243,28 +242,30 @@ fn execution_points(
     )
 }
 
-/// A sell-aggressor print at or below the leg's resting bid: the flow that fills a bid.
+/// A print that fills a bid on `leg` at or below its resting bid: a seller on the leg, or
+/// a buyer of the other leg matched against it by minting (a taker BUY of the other leg
+/// at `q` fills a YES bid at `1 − q`). `maker_quote::leg_prints` puts both on the leg.
 fn entry_confirmed(snap: &MarketSnap, econ: &RestingPairEconomics, leg: Leg) -> bool {
     let bid = match leg {
         Leg::Yes => econ.yes_bid,
         Leg::No => econ.no_bid,
     };
     bid.is_some_and(|bid| {
-        snap.trades
+        crate::gdsm::maker_quote::leg_prints(snap, leg)
             .iter()
-            .any(|p| p.leg == leg && p.aggressor == Aggressor::Sell && p.price <= bid)
+            .any(|p| p.aggressor == Aggressor::Sell && p.price <= bid)
     })
 }
 
 /// The tape shows a whole cycle that starts on `leg`: a fill of its bid, and a way out —
-/// a buyer lifting the same leg (SELL), or a fill of the other leg's bid (MERGE).
+/// a buyer of the same leg, direct or by a merge of sellers (SELL), or a fill of the other
+/// leg's bid (MERGE; never in a neg-risk market, where MERGE is not used).
 fn cycle_confirmed(snap: &MarketSnap, econ: &RestingPairEconomics, leg: Leg) -> bool {
     entry_confirmed(snap, econ, leg)
-        && (snap
-            .trades
+        && (crate::gdsm::maker_quote::leg_prints(snap, leg)
             .iter()
-            .any(|p| p.leg == leg && p.aggressor == Aggressor::Buy)
-            || entry_confirmed(snap, econ, leg.other()))
+            .any(|p| p.aggressor == Aggressor::Buy)
+            || (!snap.neg_risk && entry_confirmed(snap, econ, leg.other())))
 }
 
 fn horizon_points(days: i64, min_d: i64, max_d: i64, weight: u32) -> u32 {
@@ -430,6 +431,7 @@ mod tests {
             tags: vec!["geopolitics".into()],
             binary: true,
             signed_flow: Decimal::ZERO,
+            tape_since: 0,
         }
     }
 

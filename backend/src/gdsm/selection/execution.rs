@@ -166,6 +166,7 @@ mod tests {
             tags: vec!["geopolitics".into()],
             binary: true,
             signed_flow: dec("0"),
+            tape_since: 0,
         }
     }
 

@@ -551,6 +551,7 @@ mod tests {
             tags: vec![],
             binary: true,
             signed_flow: zero(),
+            tape_since: 0,
         }
     }
 

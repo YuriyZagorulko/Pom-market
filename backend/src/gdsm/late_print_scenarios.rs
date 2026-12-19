@@ -532,6 +532,7 @@ fn snap_no(now: i64, no_bid: &str, no_ask: &str, trades: Vec<Print>) -> MarketSn
         tags: vec!["geopolitics".into()],
         binary: true,
         signed_flow: zero(),
+        tape_since: 0,
     }
 }
 

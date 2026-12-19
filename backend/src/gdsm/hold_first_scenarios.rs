@@ -59,6 +59,7 @@ fn mk(cid: &str, now: i64, yes: Book, no: Book) -> MarketSnap {
         tags: vec!["geopolitics".into()],
         binary: true,
         signed_flow: zero(),
+        tape_since: 0,
     }
 }
 
@@ -838,7 +839,12 @@ fn l1b_an_event_step_for_another_market_writes_nothing_for_this_one() {
     let residual_before = st.residual_log.len();
     for k in 1..=50 {
         let now = T0 + 30 + k * 2;
-        let mut other = mk("c2", now, bk("0.38", "0.40", "0.01"), bk("0.55", "0.57", "0.01"));
+        let mut other = mk(
+            "c2",
+            now,
+            bk("0.38", "0.40", "0.01"),
+            bk("0.55", "0.57", "0.01"),
+        );
         other.event_group = "g2".into();
         let report = step_market_events(
             &mut st,
@@ -853,13 +859,19 @@ fn l1b_an_event_step_for_another_market_writes_nothing_for_this_one() {
             &std::collections::BTreeMap::from([("c2".into(), now)]),
             false,
         );
-        assert!(report.notes.iter().all(|note| !note.starts_with("c1 hold-first")));
+        assert!(report
+            .notes
+            .iter()
+            .all(|note| !note.starts_with("c1 hold-first")));
         assert!(st.capital.identity_ok());
     }
     assert_eq!(record(&st, "c1"), record_before);
     assert_eq!(st.hold_first.log, log_before);
     assert_eq!(st.hold_first.stats.decision_counts, counts_before);
-    assert!(st.residual_log.len() <= residual_before + 2, "one entry per change of decision");
+    assert!(
+        st.residual_log.len() <= residual_before + 2,
+        "one entry per change of decision"
+    );
     // The bid on the held market is untouched.
     assert_eq!(resting_buys(&st, "c1", Leg::No).len(), 1);
 
@@ -1120,11 +1132,7 @@ fn x6_a_resting_completion_fills_only_at_its_own_touch_price() {
         let r = hybrid(&mut st, &c, now, f);
         // The second leg only: once the pair is merged the market is flat and may be
         // entered again.
-        if let Some(id) = r
-            .placed
-            .iter()
-            .find(|id| order(&st, id).leg == Leg::No)
-        {
+        if let Some(id) = r.placed.iter().find(|id| order(&st, id).leg == Leg::No) {
             placed = Some(order(&st, id).limit);
         }
     }

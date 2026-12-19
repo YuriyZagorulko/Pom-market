@@ -64,6 +64,7 @@ fn frame(now: i64, yes: Book) -> MarketSnap {
         tags: vec!["geopolitics".into()],
         binary: true,
         signed_flow: zero(),
+        tape_since: 0,
     }
 }
 
