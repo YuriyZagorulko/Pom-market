@@ -327,14 +327,20 @@ fn run_socket_with(
                 status.status.reconnects = reconnects;
                 status.set(Phase::Reconnecting, "collector returned before stop");
             }
-            Err(err) if transient_socket(&err) && !stop.load(Ordering::Relaxed) => {
-                reconnects = reconnects.saturating_add(reconnects_recorded(&err));
-                status.status.reconnects = reconnects;
-                status.sync_store(store.stats());
-                status.sync_maintenance(store.compaction_stats(), store.dedup_stats());
-                status.set(Phase::Reconnecting, err.to_string());
-            }
-            Err(err) => break Err(err),
+            Err(err) => match socket_error_outcome(&err, stop.load(Ordering::Relaxed)) {
+                SocketErrorOutcome::Retry => {
+                    reconnects = reconnects.saturating_add(reconnects_recorded(&err));
+                    status.status.reconnects = reconnects;
+                    status.sync_store(store.stats());
+                    status.sync_maintenance(store.compaction_stats(), store.dedup_stats());
+                    status.set(Phase::Reconnecting, err.to_string());
+                }
+                SocketErrorOutcome::Stopped => {
+                    reconnects = reconnects.saturating_add(reconnects_recorded(&err));
+                    break Ok(());
+                }
+                SocketErrorOutcome::Fail => break Err(err),
+            },
         }
     };
     // Stop path. No new frame is read after this point; everything already accepted is
@@ -381,6 +387,26 @@ fn run_socket_with(
     };
     status.write(true);
     result
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SocketErrorOutcome {
+    /// A socket failure while recording: start a new reconnect batch.
+    Retry,
+    /// A socket failure that ended a batch after a stop was requested: the collector does
+    /// not look at the stop flag before it reports an exhausted batch, so this is the
+    /// requested stop and not a recorder failure.
+    Stopped,
+    /// Anything else stops the recorder with an error.
+    Fail,
+}
+
+fn socket_error_outcome(err: &str, stopping: bool) -> SocketErrorOutcome {
+    match (transient_socket(err), stopping) {
+        (true, false) => SocketErrorOutcome::Retry,
+        (true, true) => SocketErrorOutcome::Stopped,
+        (false, _) => SocketErrorOutcome::Fail,
+    }
 }
 
 fn reconnects_recorded(err: &str) -> u64 {
@@ -488,6 +514,31 @@ mod tests {
         assert!(RECONNECT_BATCH < u32::MAX);
         assert_eq!(crate::collector::backoff_shift(0), 0);
         assert_eq!(crate::collector::backoff_shift(100), 5);
+    }
+
+    #[test]
+    fn a_socket_batch_that_ends_after_a_stop_request_is_a_clean_stop() {
+        let exhausted = "reconnect batch exhausted after 9 failures: URL error: Unable to connect to ws://127.0.0.1:1/";
+        assert_eq!(
+            socket_error_outcome(exhausted, false),
+            SocketErrorOutcome::Retry
+        );
+        assert_eq!(
+            socket_error_outcome(exhausted, true),
+            SocketErrorOutcome::Stopped
+        );
+        assert_eq!(
+            socket_error_outcome("connection refused", true),
+            SocketErrorOutcome::Stopped
+        );
+        assert_eq!(
+            socket_error_outcome("store open failed: disk", false),
+            SocketErrorOutcome::Fail
+        );
+        assert_eq!(
+            socket_error_outcome("store open failed: disk", true),
+            SocketErrorOutcome::Fail
+        );
     }
 
     #[test]
