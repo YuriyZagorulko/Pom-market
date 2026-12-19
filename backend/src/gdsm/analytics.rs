@@ -14,14 +14,6 @@ fn zero() -> Decimal {
     Decimal::ZERO
 }
 
-fn min_d(a: Decimal, b: Decimal) -> Decimal {
-    if a < b {
-        a
-    } else {
-        b
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 pub struct QuoteBlock {
     pub action: String,
@@ -285,21 +277,7 @@ pub fn snapshot(
         None
     };
 
-    let unwind_pnl: Decimal = state
-        .fills
-        .iter()
-        .filter(|f| {
-            state
-                .orders
-                .iter()
-                .any(|o| o.id == f.order_id && o.side == OrderSide::Sell)
-        })
-        .map(|f| {
-            // Approximate: sell notional already in realized via reduce.
-            zero()
-        })
-        .sum();
-    let _ = (buy_fills, unwind_pnl, friction(cfg, dec("0.5"), dec("0.5")));
+    let _ = (buy_fills, friction(cfg, dec("0.5"), dec("0.5")));
 
     let unreal_mid = if any_mark && mid_ok {
         Some(mid_sum - state.capital.invested)
@@ -512,7 +490,6 @@ pub fn operator_view(state: &EngineState, cfg: &GdsmConfig, now: i64) -> serde_j
         "performance": perf,
         "markets": markets,
         "quote_blocks": state.quote_blocks,
-        "residual_policy": cfg.residual_policy,
         "event_group_exposure": group_exposure,
         "last_cancellations": last_cancels,
         "open_orders": state.orders.iter().filter(|o| matches!(o.status, OrderStatus::Open | OrderStatus::Partial | OrderStatus::CancelPending)).count(),

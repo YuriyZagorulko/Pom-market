@@ -26,7 +26,7 @@ fn shared_spec(markets: Vec<MarketSpec>, capital: Decimal) -> RunSpec {
     RunSpec {
         capital,
         markets,
-        quote_mode: QuoteMode::Simultaneous,
+        quote_mode: QuoteMode::Hybrid,
         sim_mode: SimMode::Conservative,
         config,
         slippage_bps: 0,

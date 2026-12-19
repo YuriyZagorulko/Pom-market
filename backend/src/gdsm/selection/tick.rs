@@ -23,7 +23,7 @@ use super::incremental::{
     AdmissionState, PreEntry,
 };
 use super::lifecycle::{
-    auto_add_eligible_for, decision_idempotency_key, plan_lifecycle_with, LifecyclePlan,
+    auto_add_eligible, decision_idempotency_key, plan_lifecycle, LifecyclePlan,
 };
 use super::revalidate::revalidate_auto_add;
 use super::universe::check_universe_add_listed;
@@ -113,7 +113,6 @@ async fn tick_strategy_selection(
         // Cooldowns come from rotation and from idle-slot release; both are honoured whether or
         // not rotation itself is enabled.
         progress.lock().await.rotation_cooldown = rotation_state.cooldown_until.clone();
-        let admit_partial = cfg.admit_first_leg_on_partial_tape;
         let context_cache = Arc::new(store::SelectionContextCache::default());
         let scan = scan_gamma_detail_with(gamma_host, &cfg, {
             let pool = pool.clone();
@@ -134,7 +133,6 @@ async fn tick_strategy_selection(
                         &data_api,
                         strategy_id,
                         run_id,
-                        admit_partial,
                         market,
                         &progress,
                         &context_cache,
@@ -156,13 +154,7 @@ async fn tick_strategy_selection(
             tracing::info!(strategy = %strategy_id, updates = meta_updates, "gdsm universe metadata refreshed");
         }
         let (cfg, persisted) = store::load_selection_context_worker(pool, strategy_id).await?;
-        let plan = plan_lifecycle_with(
-            &[],
-            &persisted.universe,
-            &persisted.engine,
-            0,
-            cfg.admit_first_leg_on_partial_tape,
-        );
+        let plan = plan_lifecycle(&[], &persisted.universe, &persisted.engine, 0);
         let now = Utc::now().timestamp();
         apply_lifecycle_plan(
             pool,
@@ -343,7 +335,7 @@ async fn apply_lifecycle_plan(
         let Some(ev) = by_id.get(add.condition_id.as_str()) else {
             continue;
         };
-        if auto_add_eligible_for(ev, cfg.admit_first_leg_on_partial_tape).is_some() {
+        if auto_add_eligible(ev).is_some() {
             continue;
         }
         let Some(market) = market_by_id.get(add.condition_id.as_str()).copied() else {
@@ -363,7 +355,7 @@ async fn apply_lifecycle_plan(
             return Err("selection run superseded during auto-add".into());
         }
         let (_, fresh) = store::load_selection_context_worker(pool, strategy_id).await?;
-        if auto_add_eligible_for(ev, cfg.admit_first_leg_on_partial_tape).is_some() {
+        if auto_add_eligible(ev).is_some() {
             continue;
         }
         let deploy = check_universe_add_listed(&market, cfg, &fresh.engine, &fresh.universe);
@@ -672,7 +664,6 @@ async fn consider_market(
     data_api: &str,
     strategy_id: uuid::Uuid,
     run_id: uuid::Uuid,
-    admit_partial: bool,
     market: ListedMarket,
     progress: &tokio::sync::Mutex<ScanProgress>,
     context_cache: &store::SelectionContextCache,
@@ -850,7 +841,7 @@ async fn consider_market(
             universe: &persisted.universe,
             now,
         });
-        if let Some(skip) = auto_add_eligible_for(&ev, admit_partial) {
+        if let Some(skip) = auto_add_eligible(&ev) {
             progress.lock().await.bump(skip);
             let mut detail =
                 snap_decision_detail(&snap, &cfg, &persisted.engine, now, persisted.engine.regime);

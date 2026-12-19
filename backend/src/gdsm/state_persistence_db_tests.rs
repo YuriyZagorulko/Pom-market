@@ -177,6 +177,16 @@ struct Fixture {
 }
 
 async fn fixture(pool: &PgPool, name: &str, venues: &[Venue], start: i64) -> Fixture {
+    fixture_with(pool, name, venues, start, crate::gdsm::paper_10k()).await
+}
+
+async fn fixture_with(
+    pool: &PgPool,
+    name: &str,
+    venues: &[Venue],
+    start: i64,
+    config: GdsmConfig,
+) -> Fixture {
     let owner: Uuid = sqlx::query_scalar(
         "INSERT INTO users (email, display_name, password_hash, role, status, email_verified_at)
          VALUES ($1, $2, 'x', 'user', 'active', now()) RETURNING id",
@@ -204,7 +214,7 @@ async fn fixture(pool: &PgPool, name: &str, venues: &[Venue], start: i64) -> Fix
             quote_mode: QuoteMode::Hybrid,
             sim_mode: SimMode::Conservative,
             bankroll_usd: Decimal::from(10_000),
-            config: Some(crate::gdsm::paper_10k()),
+            config: Some(config),
         },
     )
     .await
@@ -490,6 +500,323 @@ async fn cached_writer_trades_exactly_like_one_transaction_per_event() {
     .await
     .unwrap();
     assert!(!reference_split && candidate_split);
+    test_clock::set(None);
+}
+
+/// The hybrid exit through the real writer: exit asks, second legs on the remaining
+/// shares, sales and merges. The cached writer with per-market rows must trade exactly
+/// like one transaction per event, which reloads the whole state from the row before
+/// every step, so every decision, grant-free ask and fill also survives a reload.
+#[tokio::test]
+#[ignore = "requires a disposable, passwordless PostgreSQL on 127.0.0.1:5558"]
+async fn the_hybrid_exit_trades_the_same_through_the_cached_writer() {
+    let pool = connect().await;
+    let start = Utc::now().timestamp();
+    let (venues, mut script) = scenario(20_261_218, 8, 420, start);
+    // Buyers lift the asks from time to time, so exit asks fill.
+    let mut rng = Rng(77);
+    for (index, step) in script.iter_mut().enumerate() {
+        for snap in step.snaps.iter_mut() {
+            if !rng.chance(40) {
+                continue;
+            }
+            let leg = if rng.chance(50) { Leg::Yes } else { Leg::No };
+            let ask = match leg {
+                Leg::Yes => snap.yes.best_ask().unwrap().price,
+                Leg::No => snap.no.best_ask().unwrap().price,
+            };
+            snap.trades.push(Print {
+                id: format!("lift-{index}-{}", snap.condition_id),
+                leg,
+                price: ask + Decimal::new(rng.below(3) as i64, 2),
+                size: Decimal::from(5 + rng.below(60)),
+                ts: step.now - 1,
+                aggressor: Aggressor::Buy,
+            });
+        }
+    }
+    let mut config = crate::gdsm::paper_10k();
+    // The session lasts minutes: without the late-print grace a withdrawn order frees
+    // its shares in time for the other route to use them.
+    config.late_print_grace_secs = 0;
+    config.hybrid_exit = (crate::gdsm::hybrid_exit::HybridExitConfig {
+        sell_fraction: Decimal::new(5, 1),
+        // The scripted books make the second leg much cheaper than an ask; the edge
+        // sends half of every position to the ask so both routes are exercised.
+        merge_preference_edge: Decimal::new(20, 2),
+        ..Default::default()
+    });
+    pin(start);
+    let reference = fixture_with(&pool, "Hybrid per-event", &venues, start, config.clone()).await;
+    let candidate = fixture_with(&pool, "Hybrid cached", &venues, start, config).await;
+    let mut cache = StepCache::default();
+    let mut in_memory = 0usize;
+    let (mut placed, mut fills, mut merges) = (0usize, 0usize, 0usize);
+    for (at, step) in script.iter().enumerate() {
+        let expected = deliver_per_event(&pool, reference.id, step).await.unwrap();
+        let before = revision(&pool, candidate.id).await;
+        let actual = deliver(&pool, candidate.id, step, &mut cache)
+            .await
+            .unwrap();
+        if revision(&pool, candidate.id).await == before {
+            in_memory += 1;
+        }
+        same_report(&expected.report, &actual.report, at);
+        placed += expected.report.placed.len();
+        fills += expected.report.new_fills.len();
+        merges += expected.report.new_merges.len();
+        if at == 200 {
+            // A restart of the writer: its memory is gone, the rows are the state.
+            assert!(flush_step_cache(&pool, &mut cache, true).await);
+            cache = StepCache::default();
+        }
+        if at % 60 == 59 || at + 1 == script.len() {
+            assert!(flush_step_cache(&pool, &mut cache, true).await);
+            assert_same_strategy(
+                &pool,
+                reference.id,
+                candidate.id,
+                &format!("hybrid, after step {at}"),
+            )
+            .await;
+        }
+    }
+    let state = whole(&pool, candidate.id).await.engine;
+    let stats = &state.hybrid.stats;
+    eprintln!(
+        "hybrid scenario: placed {placed}, fills {fills}, merges {merges}, exit asks {}, \
+         exit sales {} ({} shares, pnl {}), {in_memory} steps without a transaction",
+        stats.asks_placed, stats.profit_sell_fills, stats.profit_sell_shares, stats.profit_sell_pnl,
+    );
+    assert!(stats.asks_placed > 5, "no exit ask was placed");
+    assert!(stats.profit_sell_fills > 3, "no exit ask was filled");
+    assert!(stats.profit_sell_pnl > Decimal::ZERO);
+    assert!(merges > 2, "no pair was merged");
+    assert!(in_memory > 0, "no step was kept in memory");
+    assert_eq!(state.hybrid.loss_spent_usd, Decimal::ZERO);
+    assert!(state.capital.identity_ok());
+    // No ask and bid claim the same share, and no market holds both legs in excess.
+    for (id, inv) in &state.markets {
+        for leg in [Leg::Yes, Leg::No] {
+            let asks = crate::gdsm::hybrid_exit::sell_claims(&state, id, leg);
+            let bids = crate::gdsm::hybrid_exit::buy_claims(&state, id, leg.other());
+            assert!(
+                asks <= Decimal::ZERO || asks + bids <= inv.unpaired(leg),
+                "{id} {leg:?}: asks {asks} + bids {bids} over unpaired {}",
+                inv.unpaired(leg)
+            );
+        }
+    }
+    test_clock::set(None);
+}
+
+async fn wal_position(pool: &PgPool) -> i64 {
+    sqlx::query_scalar::<_, i64>("SELECT (pg_current_wal_lsn() - '0/0'::pg_lsn)::bigint")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Adaptive maker quoting through the real writer, every component on. The cached writer
+/// with per-market rows must trade exactly like one transaction per event; the flow
+/// observations, pricing decisions, pauses, waiting flags and first-purchase plans must
+/// survive a save, a reload and a restart of the writer, and a quiet step must still open
+/// no transaction. Also measures what the block adds to the stored rows.
+#[tokio::test]
+#[ignore = "requires a disposable, passwordless PostgreSQL on 127.0.0.1:5558"]
+async fn adaptive_maker_quoting_trades_the_same_through_the_cached_writer() {
+    let pool = connect().await;
+    let start = Utc::now().timestamp();
+    let (venues, mut script) = scenario(20_261_219, 8, 420, start);
+    // Two-sided flow at the touch so the fill estimator has prints on both sides.
+    let mut rng = Rng(91);
+    for (index, step) in script.iter_mut().enumerate() {
+        for snap in step.snaps.iter_mut() {
+            for leg in [Leg::Yes, Leg::No] {
+                if !rng.chance(35) {
+                    continue;
+                }
+                let book = match leg {
+                    Leg::Yes => &snap.yes,
+                    Leg::No => &snap.no,
+                };
+                let buy = rng.chance(50);
+                let price = if buy {
+                    book.best_ask().unwrap().price + Decimal::new(rng.below(2) as i64, 2)
+                } else {
+                    book.best_bid().unwrap().price
+                };
+                snap.trades.push(Print {
+                    id: format!("flow-{index}-{}-{leg:?}", snap.condition_id),
+                    leg,
+                    price,
+                    size: Decimal::from(5 + rng.below(60)),
+                    ts: step.now - 1,
+                    aggressor: if buy { Aggressor::Buy } else { Aggressor::Sell },
+                });
+            }
+        }
+    }
+    let mut config = crate::gdsm::paper_10k();
+    config.late_print_grace_secs = 0;
+    config.hybrid_exit = (crate::gdsm::hybrid_exit::HybridExitConfig {
+        sell_fraction: Decimal::new(5, 1),
+        merge_preference_edge: Decimal::new(20, 2),
+        ..Default::default()
+    });
+    config.maker_quoting = (crate::gdsm::maker_quote::MakerQuotingConfig {
+        adaptive_price: true,
+        inventory_skew: true,
+        adverse_selection: true,
+        opportunity_scoring: true,
+        complete_initial_entry: true,
+        waiting_max_markets: 4,
+        // The session lasts minutes.
+        waiting_after_secs: 60,
+        flow_half_life_secs: 600,
+        min_flow_samples: Decimal::from(2),
+        reprice_min_age_secs: 0,
+        ..Default::default()
+    });
+    crate::gdsm::maker_quote::validate(&config).unwrap();
+    pin(start);
+    let plain = {
+        let mut c = config.clone();
+        c.maker_quoting = crate::gdsm::maker_quote::MakerQuotingConfig::mechanics();
+        c
+    };
+    let reference = fixture_with(&pool, "Maker per-event", &venues, start, config.clone()).await;
+    let candidate = fixture_with(&pool, "Maker cached", &venues, start, config).await;
+    let baseline = fixture_with(&pool, "Maker off cached", &venues, start, plain).await;
+    let mut cache = StepCache::default();
+    let mut baseline_cache = StepCache::default();
+    let (mut in_memory, mut baseline_in_memory) = (0usize, 0usize);
+    // Write-ahead log written while each strategy's steps were delivered (the server is
+    // disposable and serves only this test, so the difference is the step's own writes).
+    let (mut wal_with, mut wal_without) = (0i64, 0i64);
+    let (mut placed, mut fills, mut merges) = (0usize, 0usize, 0usize);
+    for (at, step) in script.iter().enumerate() {
+        let expected = deliver_per_event(&pool, reference.id, step).await.unwrap();
+        let before = revision(&pool, candidate.id).await;
+        let lsn = wal_position(&pool).await;
+        let actual = deliver(&pool, candidate.id, step, &mut cache)
+            .await
+            .unwrap();
+        wal_with += wal_position(&pool).await - lsn;
+        if revision(&pool, candidate.id).await == before {
+            in_memory += 1;
+        }
+        let before = revision(&pool, baseline.id).await;
+        let lsn = wal_position(&pool).await;
+        deliver(&pool, baseline.id, step, &mut baseline_cache)
+            .await
+            .unwrap();
+        wal_without += wal_position(&pool).await - lsn;
+        if revision(&pool, baseline.id).await == before {
+            baseline_in_memory += 1;
+        }
+        same_report(&expected.report, &actual.report, at);
+        placed += expected.report.placed.len();
+        fills += expected.report.new_fills.len();
+        merges += expected.report.new_merges.len();
+        if at == 200 {
+            // A restart of the writer: its memory is gone, the rows are the state.
+            assert!(flush_step_cache(&pool, &mut cache, true).await);
+            cache = StepCache::default();
+        }
+        if at % 60 == 59 || at + 1 == script.len() {
+            assert!(flush_step_cache(&pool, &mut cache, true).await);
+            flush_step_cache(&pool, &mut baseline_cache, true).await;
+            assert_same_strategy(
+                &pool,
+                reference.id,
+                candidate.id,
+                &format!("maker quoting, after step {at}"),
+            )
+            .await;
+        }
+    }
+    let state = whole(&pool, candidate.id).await.engine;
+    let off = whole(&pool, baseline.id).await.engine;
+    let stats = &state.maker_stats;
+    // What the block costs in stored bytes: the observed rows of the two strategies.
+    let observed_bytes = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COALESCE(SUM(octet_length(payload::text)), 0)::bigint
+                 FROM gdsm_strategy_state_parts WHERE strategy_id = $1 AND part_key LIKE 'o:%'",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let (with_block, without_block) = (
+        observed_bytes(candidate.id).await,
+        observed_bytes(baseline.id).await,
+    );
+    eprintln!(
+        "maker scenario: placed {placed}, fills {fills}, merges {merges}; bids standard {} \
+         adaptive {} uncertain {}; asks standard {} adaptive {}; pauses {} cancels {} smaller {} \
+         completions {} waiting {}; steps without a transaction {in_memory} of {} \
+         (same session without the block: {baseline_in_memory}); observed rows {with_block} \
+         bytes against {without_block} bytes for {} markets; WAL {wal_with} bytes against \
+         {wal_without} bytes",
+        stats.buy_standard,
+        stats.buy_adaptive,
+        stats.buy_uncertain,
+        stats.sell_standard,
+        stats.sell_adaptive,
+        stats.adverse_pauses,
+        stats.adverse_cancels,
+        stats.size_reductions,
+        stats.entry_completions,
+        stats.waiting_moves,
+        script.len(),
+        venues.len(),
+    );
+    assert!(fills > 3, "the session must trade");
+    assert!(!state.maker_markets.is_empty(), "no market was observed");
+    // With every component off the market is still observed; nothing acts on it.
+    assert_eq!(
+        off.maker_stats.adverse_pauses
+            + off.maker_stats.size_reductions
+            + off.maker_stats.buy_adaptive,
+        0,
+        "a strategy with every component off acted on its observations"
+    );
+    assert!(
+        stats.buy_standard
+            + stats.buy_adaptive
+            + stats.buy_uncertain
+            + stats.sell_standard
+            + stats.sell_adaptive
+            > 0,
+        "no pricing decision was recorded"
+    );
+    assert!(
+        stats.adverse_pauses + stats.size_reductions + stats.entry_completions > 0,
+        "the block never acted"
+    );
+    assert!(stats.fills_at_limit + stats.fills_through > 0);
+    assert!(in_memory > 0, "no step was kept in memory");
+    assert!(state.capital.identity_ok());
+    for o in state.orders.iter().filter(|o| o.live()) {
+        assert!(o.post_only, "{} is not post-only", o.id);
+    }
+    for (id, inv) in &state.markets {
+        for leg in [Leg::Yes, Leg::No] {
+            let asks = crate::gdsm::hybrid_exit::sell_claims(&state, id, leg);
+            let bids = crate::gdsm::hybrid_exit::buy_claims(&state, id, leg.other());
+            assert!(
+                asks <= Decimal::ZERO || asks + bids <= inv.unpaired(leg),
+                "{id} {leg:?}: asks {asks} + bids {bids} over unpaired {}",
+                inv.unpaired(leg)
+            );
+        }
+    }
     test_clock::set(None);
 }
 

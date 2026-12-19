@@ -31,7 +31,7 @@ fn main() -> Result<(), String> {
             end_ts: 4_000_000_000,
             tags: vec![],
         }],
-        quote_mode: QuoteMode::Simultaneous,
+        quote_mode: QuoteMode::Hybrid,
         sim_mode: SimMode::Conservative,
         config: paper_10k(),
         slippage_bps: 0,

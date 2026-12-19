@@ -1,6 +1,6 @@
-//! Balanced Adaptive through the real store on `pommarket_test` only:
-//! profile config -> stored row -> reload; pair-sized first leg -> partial fill ->
-//! full-remainder second leg -> restart with redelivered prints -> stop (cancel) ->
+//! The strategy profile through the real store on `pommarket_test` only:
+//! profile config -> stored row -> reload; first purchase -> partial fill ->
+//! second leg for the whole remainder -> restart with redelivered prints -> stop (cancel) ->
 //! late print -> start again. After every step the reservation equals the live orders'
 //! reserves, so nothing is reserved twice and nothing stays reserved after a cancel.
 
@@ -8,8 +8,8 @@ mod test_support;
 
 use chrono::Utc;
 use pommarket::db::{connect, migrate};
-use pommarket::gdsm::pair_entry::{completion_need, FirstLegQuote, FirstLegSelection};
-use pommarket::gdsm::profiles::{profile_config, Profile};
+use pommarket::gdsm::maker_quote::MakerQuotingConfig;
+use pommarket::gdsm::profiles::adaptive_maker_inventory_config;
 use pommarket::gdsm::{
     add_market, apply_snaps, create_strategy, set_status, Aggressor, Book, CreateGdsm, EngineState,
     GdsmConfig, Leg, Level, ListedMarket, MarketSnap, OrderSide, Persisted, Print, QuoteMode,
@@ -40,14 +40,24 @@ fn book(bid: &str, ask: &str) -> Book {
 
 /// Best bids sum to 0.97 (inside the 0.98 ceiling); asks sum to 1.03 (no taker pair).
 fn snap(cid: &str, now: i64, trades: Vec<Print>) -> MarketSnap {
+    snap_with_no(cid, now, trades, book("0.50", "0.53"))
+}
+
+/// NO two ticks higher: the best bids sum to 0.99, above the pair ceiling, so one leg is
+/// bid (YES, the cheaper one) and not a pair.
+fn opening(cid: &str, now: i64) -> MarketSnap {
+    snap_with_no(cid, now, vec![], book("0.52", "0.55"))
+}
+
+fn snap_with_no(cid: &str, now: i64, trades: Vec<Print>, no: Book) -> MarketSnap {
     MarketSnap {
         condition_id: cid.into(),
         event_group: format!("g-{cid}"),
-        title: "Balanced Adaptive store fixture".into(),
+        title: "Strategy profile store fixture".into(),
         yes_token: format!("{cid}-yes"),
         no_token: format!("{cid}-no"),
         yes: book("0.47", "0.50"),
-        no: book("0.50", "0.53"),
+        no,
         trades,
         data_ok: true,
         book_ts: now,
@@ -113,7 +123,7 @@ fn check(st: &EngineState, cfg: &GdsmConfig, at: &str) {
 }
 
 #[tokio::test]
-async fn balanced_adaptive_persists_and_keeps_its_reservations_through_the_store() {
+async fn the_profile_persists_and_keeps_its_reservations_through_the_store() {
     let urls = local_pommarket_test_urls();
     assert!(urls.migration.contains("/pommarket_test"));
     migrate(&urls.migration)
@@ -126,9 +136,9 @@ async fn balanced_adaptive_persists_and_keeps_its_reservations_through_the_store
     let tag = Uuid::new_v4();
     let user: Uuid = sqlx::query_scalar(
         "INSERT INTO users (email, display_name, password_hash, role, status, email_verified_at)
-         VALUES ($1,'BalancedAdaptive','x','user','active',now()) RETURNING id",
+         VALUES ($1,'StrategyProfile','x','user','active',now()) RETURNING id",
     )
-    .bind(format!("gdsm-balanced-{tag}@example.com"))
+    .bind(format!("gdsm-profile-{tag}@example.com"))
     .fetch_one(&migration)
     .await
     .unwrap();
@@ -142,14 +152,21 @@ async fn balanced_adaptive_persists_and_keeps_its_reservations_through_the_store
     .unwrap();
 
     let bankroll = Decimal::from(10_000);
-    let mut profile = profile_config(Profile::BalancedAdaptive, bankroll);
+    let mut profile = adaptive_maker_inventory_config(bankroll);
     profile.late_print_grace_secs = 0;
+    // Order and reservation mechanics on a book without trade history: the entry valuation
+    // and the SELL exit have their own suites.
+    profile.maker_quoting = MakerQuotingConfig {
+        waiting_max_markets: profile.maker_quoting.waiting_max_markets,
+        ..MakerQuotingConfig::mechanics()
+    };
+    profile.hybrid_exit.allow_sell = false;
     let id = create_strategy(
         &app,
         user,
         CreateGdsm {
             trading_account_id: account,
-            name: format!("balanced-{tag}"),
+            name: format!("profile-{tag}"),
             quote_mode: QuoteMode::Hybrid,
             sim_mode: SimMode::Conservative,
             bankroll_usd: bankroll,
@@ -161,22 +178,25 @@ async fn balanced_adaptive_persists_and_keeps_its_reservations_through_the_store
 
     // 1. The stored row carries the profile, field for field.
     let (raw, cfg) = stored_config(&migration, id).await;
-    assert_eq!(raw["first_leg_selection"], "economics");
-    assert_eq!(raw["first_leg_quote"], "best_bid");
-    assert_eq!(raw["second_leg_full_remainder"], true);
-    assert_eq!(raw["completion_reserve_pct"], "50");
-    assert!(raw["pair_sizing"].is_object());
-    assert_eq!(cfg.first_leg_selection, FirstLegSelection::Economics);
-    assert_eq!(cfg.first_leg_quote, FirstLegQuote::BestBid);
-    assert_eq!(cfg.pair_sizing, profile.pair_sizing);
-    assert_eq!(cfg.first_leg_preferred, profile.first_leg_preferred);
+    assert_eq!(raw, serde_json::to_value(&cfg).unwrap());
+    assert!(raw["maker_quoting"].is_object());
+    assert!(raw["hybrid_exit"].is_object());
+    // Settings of the removed merge-first rules are not stored.
+    for gone in [
+        "first_leg_selection",
+        "first_leg_quote",
+        "second_leg_full_remainder",
+        "completion_reserve_pct",
+        "pair_sizing",
+    ] {
+        assert!(raw.get(gone).is_none(), "{gone} is still stored");
+    }
     assert_eq!(cfg.max_pair_cost, d("0.98"));
     assert_eq!(cfg.max_deployed_usd, d("7000"));
     assert_eq!(cfg.max_unpaired_per_market_usd, d("500"));
     assert_eq!(cfg.max_unpaired_total_usd, d("2100"));
     assert_eq!(cfg.max_concurrent_markets, profile.max_concurrent_markets);
     assert_eq!(cfg.max_open_orders, profile.max_open_orders);
-    assert!(cfg.hold_first && cfg.first_leg_passive_entry);
 
     let t0 = Utc::now().timestamp();
     let cid = format!("ba-{tag}");
@@ -201,8 +221,8 @@ async fn balanced_adaptive_persists_and_keeps_its_reservations_through_the_store
     .unwrap();
     set_status(&app, user, id, true).await.unwrap();
 
-    // 2. One pair-sized first leg at its best bid: $80 pair budget / 0.98 = 81 shares.
-    let r = apply_snaps(&app, Some(user), "user", id, &[template.clone()], t0)
+    // 2. One first purchase at its best bid: one order of $50 at 0.47 is 106 shares.
+    let r = apply_snaps(&app, Some(user), "user", id, &[opening(&cid, t0)], t0)
         .await
         .unwrap();
     assert_eq!(r.placed.len(), 1, "one first leg, not two: {:?}", r.notes);
@@ -215,12 +235,9 @@ async fn balanced_adaptive_persists_and_keeps_its_reservations_through_the_store
         d("0.50")
     };
     assert_eq!(first.limit, touch, "best bid, not below the touch");
-    assert_eq!(first.original_shares, d("81"));
+    assert_eq!(first.original_shares, d("106"));
     assert!(first.post_only);
     assert_eq!(st.capital.reserved, first.reserved_usd);
-    let need = completion_need(&st, &cfg, None);
-    assert!(need > Decimal::ZERO, "a live first leg needs a completion");
-    assert!(st.capital.available >= need, "completion cash is free");
 
     // 3. Partial fill of 30: the second leg is sized to the whole unpaired 30.
     let through = Print {
@@ -275,7 +292,6 @@ async fn balanced_adaptive_persists_and_keeps_its_reservations_through_the_store
     let app = connect(&urls.app).await.unwrap();
     let (raw_again, cfg_again) = stored_config(&migration, id).await;
     assert_eq!(raw_again, raw, "the stored config did not change");
-    assert_eq!(cfg_again.pair_sizing, cfg.pair_sizing);
     assert_eq!(
         serde_json::to_value(load(&migration, id).await.engine).unwrap(),
         before_restart,

@@ -16,6 +16,7 @@ import {
   type GdsmPaperBusy,
 } from "@/lib/gdsm-paper-controls";
 import { useSession } from "@/lib/session";
+import { MakerQuoting } from "./maker-quoting";
 import {
   exposureLimitRows,
   exposureLimitsHeadline,
@@ -24,7 +25,6 @@ import {
 } from "@/lib/gdsm-exposure-limits";
 import {
   SCAN_INTERVAL_HELP,
-  inactiveReason,
   inputBounds,
   replacementRows,
   settingsError,
@@ -60,7 +60,6 @@ type Detail = {
   diagnostics?: {
     performance?: Record<string, unknown>;
     markets?: MarketDiag[];
-    residual_policy?: string;
     exposure_limits?: ExposureLimitsView;
   };
   strategy: {
@@ -291,11 +290,6 @@ function Detail() {
   if (!data) return <p>Loading…</p>;
   const s = data.strategy;
   const dynamicLimits = Boolean(s.config.exposure_limits_pct);
-  // Shown under a field the engine does not read under the strategy's current policy.
-  const inactiveNote = (key: string) => {
-    const reason = inactiveReason(s.config, key);
-    return reason ? <p className="muted">{reason}</p> : null;
-  };
   const smartReplacement = replacementRows(s.config);
   const engine = s.engine_state.engine;
   const markets = Object.entries(engine.markets ?? {});
@@ -702,6 +696,13 @@ function Detail() {
         )}
       </div>
 
+      <MakerQuoting
+        id={id}
+        config={s.config}
+        editable
+        onSave={(config) => act(`/api/v1/gdsm/${id}`, { config }, "PATCH")}
+      />
+
       <h2>Limits</h2>
       {data.diagnostics?.exposure_limits && (
         <div className="panel gdsm-section">
@@ -751,13 +752,6 @@ function Detail() {
           config.horizon_max_days = Number(form.get("horizon_max_days"));
           config.fee_bps = Number(form.get("fee_bps"));
           config.capital_cost_bps = Number(form.get("capital_cost_bps"));
-          config.second_leg_timeout_secs = Number(form.get("second_leg_timeout_secs"));
-          config.residual_policy = String(form.get("residual_policy") || s.config.residual_policy || "manual_review");
-          config.unwind_enabled = form.get("unwind_enabled") === "on";
-          config.unwind_max_loss_usd = String(form.get("unwind_max_loss_usd") || s.config.unwind_max_loss_usd || "0");
-          config.unwind_max_fraction = String(form.get("unwind_max_fraction") || s.config.unwind_max_fraction || "1");
-          config.min_meaningful_improve_ticks = String(form.get("min_meaningful_improve_ticks") || s.config.min_meaningful_improve_ticks || "2");
-          config.reprice_hysteresis_ticks = String(form.get("reprice_hysteresis_ticks") || s.config.reprice_hysteresis_ticks || "1");
           config.include_elections = form.get("include_elections") === "on";
           config.all_binary = form.get("all_binary") === "on";
           config.max_open_orders = Number(form.get("max_open_orders") || 0);
@@ -821,47 +815,6 @@ function Detail() {
           <input id="gdsm-capital_cost_bps" name="capital_cost_bps" type="number" {...inputBounds("capital_cost_bps")} defaultValue={String(s.config.capital_cost_bps ?? 0)} />
         </div>
         <div className="form-field">
-          <label className="simple-field-label" htmlFor="gdsm-second_leg_timeout_secs">Second-leg timeout seconds</label>
-          <input id="gdsm-second_leg_timeout_secs" name="second_leg_timeout_secs" type="number" {...inputBounds("second_leg_timeout_secs")} defaultValue={String(s.config.second_leg_timeout_secs ?? "")} />
-          {inactiveNote("second_leg_timeout_secs")}
-        </div>
-        <div className="form-field">
-          <label className="simple-field-label" htmlFor="gdsm-residual_policy">Residual policy</label>
-          <select id="gdsm-residual_policy" name="residual_policy" defaultValue={String(s.config.residual_policy ?? "manual_review")}>
-            <option value="wait_for_second_leg">Wait for second leg</option>
-            <option value="controlled_unwind">Controlled unwind (requires loss budget)</option>
-            <option value="manual_review">Manual review</option>
-          </select>
-          {inactiveNote("residual_policy")}
-        </div>
-        <div className="form-field">
-          <label className="gdsm-check">
-            <input name="unwind_enabled" type="checkbox" defaultChecked={Boolean(s.config.unwind_enabled)} />
-            <span>Enable paper unwind (never live)</span>
-          </label>
-          {inactiveNote("unwind_enabled")}
-        </div>
-        <div className="form-field">
-          <label className="simple-field-label" htmlFor="gdsm-unwind_max_loss_usd">Unwind max loss USD</label>
-          <input id="gdsm-unwind_max_loss_usd" name="unwind_max_loss_usd" type="number" {...inputBounds("unwind_max_loss_usd")} defaultValue={String(s.config.unwind_max_loss_usd ?? "0")} />
-          {inactiveNote("unwind_max_loss_usd")}
-        </div>
-        <div className="form-field">
-          <label className="simple-field-label" htmlFor="gdsm-unwind_max_fraction">Unwind max fraction</label>
-          <input id="gdsm-unwind_max_fraction" name="unwind_max_fraction" type="number" {...inputBounds("unwind_max_fraction")} defaultValue={String(s.config.unwind_max_fraction ?? "1")} />
-          {inactiveNote("unwind_max_fraction")}
-        </div>
-        <div className="form-field">
-          <label className="simple-field-label" htmlFor="gdsm-min_meaningful_improve_ticks">Min reprice ticks</label>
-          <input id="gdsm-min_meaningful_improve_ticks" name="min_meaningful_improve_ticks" type="number" {...inputBounds("min_meaningful_improve_ticks")} defaultValue={String(s.config.min_meaningful_improve_ticks ?? "2")} />
-          {inactiveNote("min_meaningful_improve_ticks")}
-        </div>
-        <div className="form-field">
-          <label className="simple-field-label" htmlFor="gdsm-reprice_hysteresis_ticks">Reprice hysteresis ticks</label>
-          <input id="gdsm-reprice_hysteresis_ticks" name="reprice_hysteresis_ticks" type="number" {...inputBounds("reprice_hysteresis_ticks")} defaultValue={String(s.config.reprice_hysteresis_ticks ?? "1")} />
-          {inactiveNote("reprice_hysteresis_ticks")}
-        </div>
-        <div className="form-field">
           <label className="gdsm-check">
             <input name="include_elections" type="checkbox" defaultChecked={Boolean(s.config.include_elections)} />
             <span>Include elections</span>
@@ -883,7 +836,7 @@ function Detail() {
         </div>
         {smartReplacement.length > 0 && (
           <div className="form-field" style={{ gridColumn: "1 / -1" }}>
-            <h3>Order replacement (smart, read-only)</h3>
+            <h3>Order replacement (read-only)</h3>
             <p className="muted">
               These settings decide when a resting bid is kept, replaced or cancelled. Order books and resting
               orders are re-evaluated on every paper tick.

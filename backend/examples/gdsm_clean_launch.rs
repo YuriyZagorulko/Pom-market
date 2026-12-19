@@ -68,7 +68,6 @@ async fn main() {
             .expect("create paper account");
             let mut cfg = paper_10k();
             cfg.selection_mode = pommarket::gdsm::SelectionMode::Automatic;
-            assert!(cfg.hold_first && !cfg.adaptive_unpaired);
             cfg.market_rotation = pommarket::gdsm::rotation::MarketRotationConfig::recommended();
             let id = create_strategy(
                 &app,

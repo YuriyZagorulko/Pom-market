@@ -1,8 +1,12 @@
 # GDSM Hold-First Residual Management (HFRM)
 
-Status: implemented in the paper engine, 2026-12-10. Paper only: nothing here sends an
-exchange order. New strategies get it through `paper_10k`. Existing stored strategies keep
-their previous policy until an owner turns it on.
+Status: historical. This describes the merge-first strategy of 2026-12-10. Since
+2026-12-18 the strategy is Adaptive Maker Inventory Trading
+(`docs/GDSM-ADAPTIVE-MAKER-INVENTORY.md`): the `hold_first` switch is gone, a held leg can
+be sold at a profit by the exit engine (`docs/GDSM-HYBRID-EXIT.md`), and a first purchase
+no longer needs a pair that can be completed. What still holds from this document: no
+sale below cost, no exit on age, no averaging down, the second-leg bid at the touch inside
+its cap, and the withdrawal of a bid the touch left behind.
 
 Code: `backend/src/gdsm/hold_first.rs` (policy, exposure, records, metrics), wired into
 `engine.rs`, `residual.rs`, `inventory_lifecycle.rs`, `execution.rs`, `metrics.rs`,

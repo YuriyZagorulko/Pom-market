@@ -571,29 +571,6 @@ fn a_valid_pair_rests_both_legs_and_merges_inside_the_ceiling() {
     assert!(st.capital.identity_ok());
 }
 
-/// B: the missing side cannot be bought inside the ceiling at any passive price the first
-/// leg may use: no first leg is placed, in any quote mode.
-#[test]
-fn b_no_first_leg_without_a_completion_path() {
-    let c = cfg();
-    for mode in [
-        QuoteMode::Hybrid,
-        QuoteMode::Asymmetric,
-        QuoteMode::Sequential,
-    ] {
-        let mut st = EngineState::new(d("10000"));
-        let r = run(
-            &mut st,
-            &c,
-            mode,
-            T0,
-            mk(T0, bk("0.40", "0.42", "0.01"), bk("0.70", "0.73", "0.01")),
-        );
-        assert!(r.placed.is_empty(), "{mode:?}: {:?}", r.notes);
-        assert!(st.orders.is_empty());
-    }
-}
-
 fn one_sided_yes(now: i64) -> EngineState {
     let mut st = EngineState::new(d("10000"));
     let mut inv = Inventory::new("c1", "g1", "Corrections fixture");
@@ -609,19 +586,13 @@ fn one_sided_yes(now: i64) -> EngineState {
     st
 }
 
-fn adaptive() -> GdsmConfig {
-    let mut c = cfg();
-    // The adaptive scorer cannot run under hold-first (`hold_first::validate`).
-    c.hold_first = false;
-    c.adaptive_unpaired = true;
-    c
-}
-
 /// C: 100 YES at 0.50. While the NO bid is above the completion cap nothing is bought;
 /// once it comes back inside the cap a passive NO bid rests, capped.
 #[test]
 fn c_completion_resumes_when_the_missing_side_becomes_attractive() {
-    let c = adaptive();
+    let mut c = cfg();
+    // The merge route alone: the sale of the held leg is covered by `hybrid_exit_scenarios`.
+    c.hybrid_exit.allow_sell = false;
     let cap = max_second_leg_price(&c, d("0.50")).unwrap();
     let mut st = one_sided_yes(T0);
     run(
@@ -630,10 +601,6 @@ fn c_completion_resumes_when_the_missing_side_becomes_attractive() {
         QuoteMode::Hybrid,
         T0,
         mk(T0, bk("0.47", "0.48", "0.01"), bk("0.56", "0.60", "0.01")),
-    );
-    assert_eq!(
-        st.markets["c1"].last_residual.as_ref().unwrap().decision,
-        "hold"
     );
     assert!(live_buys(&st, Leg::No).is_empty());
     assert_eq!(
@@ -652,12 +619,6 @@ fn c_completion_resumes_when_the_missing_side_becomes_attractive() {
         ),
     );
     let r = run(&mut st, &c, QuoteMode::Hybrid, T0 + 600, back);
-    assert_eq!(
-        st.markets["c1"].last_residual.as_ref().unwrap().decision,
-        "rest_second_leg",
-        "{:?}",
-        r.notes
-    );
     let no = live_buys(&st, Leg::No);
     assert_eq!(no.len(), 1, "{:?}", r.notes);
     assert!(no[0].limit <= cap, "limit {} cap {cap}", no[0].limit);
@@ -676,7 +637,7 @@ fn c_completion_resumes_when_the_missing_side_becomes_attractive() {
 /// unrealised loss; nothing is sold and no completion bid is raised above the cap.
 #[test]
 fn d_adverse_move_is_reassessed_without_a_forced_trade() {
-    let c = adaptive();
+    let c = cfg();
     let cap = max_second_leg_price(&c, d("0.50")).unwrap();
     let inside = floor_to_tick(cap, d("0.01"));
     let mut st = one_sided_yes(T0);
@@ -733,7 +694,7 @@ fn d_adverse_move_is_reassessed_without_a_forced_trade() {
 fn e2_owner_wide_cap_also_covers_paired_hybrid_and_simultaneous_entries() {
     let c = cfg();
     let frame = || mk(T0, bk("0.48", "0.50", "0.01"), bk("0.46", "0.48", "0.01"));
-    for mode in [QuoteMode::Hybrid, QuoteMode::Simultaneous] {
+    for mode in [QuoteMode::Hybrid, QuoteMode::Hybrid] {
         let mut alone = EngineState::new(d("10000"));
         run(&mut alone, &c, mode, T0, frame());
         let entered: Vec<_> = alone.orders.iter().filter(|o| o.live()).collect();
@@ -775,7 +736,7 @@ fn e_owner_wide_concentration_blocks_a_new_first_leg() {
     let frame = || mk(T0, bk("0.48", "0.50", "0.01"), bk("0.51", "0.53", "0.01"));
     // Alone, a passive first leg is placed (Asymmetric: one leg at a time).
     let mut alone = EngineState::new(d("10000"));
-    run(&mut alone, &c, QuoteMode::Asymmetric, T0, frame());
+    run(&mut alone, &c, QuoteMode::Hybrid, T0, frame());
     assert_eq!(alone.orders.iter().filter(|o| o.live()).count(), 1);
 
     // Sibling holds 1995 of YES on c1: the outcome cap (max_unpaired_per_market_usd 2000).
@@ -785,7 +746,7 @@ fn e_owner_wide_concentration_blocks_a_new_first_leg() {
     let sibling = super::super::exposure::contribution([&sibling_inv], [], |_| None);
     let mut st = EngineState::new(d("10000"));
     st.shared_exposure = sibling.clone();
-    let r = run(&mut st, &c, QuoteMode::Asymmetric, T0, frame());
+    let r = run(&mut st, &c, QuoteMode::Hybrid, T0, frame());
     assert!(st.orders.iter().all(|o| !o.live()), "{:?}", r.notes);
     assert!(r
         .audits
@@ -803,7 +764,7 @@ fn e_owner_wide_concentration_blocks_a_new_first_leg() {
     other.no_cost = d("2990");
     let mut st = EngineState::new(d("10000"));
     st.shared_exposure = super::super::exposure::contribution([&other], [], |_| None);
-    let r = run(&mut st, &c, QuoteMode::Asymmetric, T0, frame());
+    let r = run(&mut st, &c, QuoteMode::Hybrid, T0, frame());
     assert!(st.orders.iter().all(|o| !o.live()));
     assert!(r
         .audits
@@ -816,7 +777,7 @@ fn e_owner_wide_concentration_blocks_a_new_first_leg() {
     // A sibling whose state could not be read blocks new first legs (unknown is not zero).
     let mut st = EngineState::new(d("10000"));
     st.shared_exposure.unreadable = 1;
-    run(&mut st, &c, QuoteMode::Asymmetric, T0, frame());
+    run(&mut st, &c, QuoteMode::Hybrid, T0, frame());
     assert!(st.orders.iter().all(|o| !o.live()));
 
     // A different event is not affected.
@@ -825,7 +786,7 @@ fn e_owner_wide_concentration_blocks_a_new_first_leg() {
     elsewhere.no_shares = d("5980");
     elsewhere.no_cost = d("2990");
     st.shared_exposure = super::super::exposure::contribution([&elsewhere], [], |_| None);
-    run(&mut st, &c, QuoteMode::Asymmetric, T0, frame());
+    run(&mut st, &c, QuoteMode::Hybrid, T0, frame());
     assert_eq!(st.orders.iter().filter(|o| o.live()).count(), 1);
 }
 
@@ -833,25 +794,33 @@ fn e_owner_wide_concentration_blocks_a_new_first_leg() {
 // H: stale and unsupported orders
 // ------------------------------------------------------------------------------------------
 
-/// Opens a passive YES first leg (0.47 against a 0.51 NO bid: 0.98 all-in, edge 0.02) and
-/// returns the state. Before the 2026-12-10 cap correction the edge was subtracted twice
-/// and the walk stopped one tick lower, at 0.46.
+/// Opens a YES first purchase at its best bid (0.48; with the 0.51 NO bid the two are not a
+/// pair, so one leg is bid) and returns the state.
 fn opened_first_leg(c: &GdsmConfig) -> EngineState {
     let mut st = EngineState::new(d("10000"));
     run(
         &mut st,
         c,
-        QuoteMode::Asymmetric,
+        QuoteMode::Hybrid,
         T0,
         mk(T0, bk("0.48", "0.50", "0.01"), bk("0.51", "0.53", "0.01")),
     );
     let yes = live_buys(&st, Leg::Yes);
     assert_eq!(yes.len(), 1);
-    assert_eq!(yes[0].limit, d("0.47"));
+    assert_eq!(yes[0].limit, d("0.48"));
     st
 }
 
-/// YES moved to 0.60: no first-leg price is feasible and the 0.47 bid is 13 ticks back.
+/// The same strategy once the entry engine refuses a purchase without an expected
+/// profit: the fixture has no trade flow, so no bid is worth placing and a resting one has
+/// no target.
+fn no_entry(c: &GdsmConfig) -> GdsmConfig {
+    let mut quiet = c.clone();
+    quiet.maker_quoting.refuse_negative_ev = true;
+    quiet
+}
+
+/// YES moved to 0.60: the 0.48 bid is 12 ticks back, outside the passive band.
 fn moved(now: i64) -> MarketSnap {
     mk(now, bk("0.60", "0.62", "0.01"), bk("0.51", "0.53", "0.01"))
 }
@@ -859,9 +828,10 @@ fn moved(now: i64) -> MarketSnap {
 #[test]
 fn h1_no_target_outside_the_band_is_confirmed_then_cancelled_once() {
     let c = cfg();
+    let quiet = no_entry(&c);
     let mut st = opened_first_leg(&c);
     let id = live_buys(&st, Leg::Yes)[0].id.clone();
-    let r = run(&mut st, &c, QuoteMode::Asymmetric, T0 + 10, moved(T0 + 10));
+    let r = run(&mut st, &quiet, QuoteMode::Hybrid, T0 + 10, moved(T0 + 10));
     assert!(
         order(&st, &id).live() && order(&st, &id).status != OrderStatus::CancelPending,
         "{:?}",
@@ -869,7 +839,7 @@ fn h1_no_target_outside_the_band_is_confirmed_then_cancelled_once() {
     );
     assert_eq!(st.no_target_since.get(&id), Some(&(T0 + 10)));
     let at = T0 + 10 + c.order_replacement_confirm_secs;
-    let r = run(&mut st, &c, QuoteMode::Asymmetric, at, moved(at));
+    let r = run(&mut st, &quiet, QuoteMode::Hybrid, at, moved(at));
     assert_eq!(
         order(&st, &id).status,
         OrderStatus::CancelPending,
@@ -878,13 +848,13 @@ fn h1_no_target_outside_the_band_is_confirmed_then_cancelled_once() {
     );
     // Idempotent: the same observation again changes nothing and cancels nothing twice.
     let before = (st.capital.clone(), st.orders.clone());
-    let r = run(&mut st, &c, QuoteMode::Asymmetric, at, moved(at));
+    let r = run(&mut st, &quiet, QuoteMode::Hybrid, at, moved(at));
     assert!(r.cancelled.is_empty());
     assert_eq!(st.capital, before.0);
     assert_eq!(st.orders.len(), before.1.len());
     // Once the cancel is effective the reserve is back and the clock is gone.
     let done = at + c.cancel_delay_secs + 1;
-    run(&mut st, &c, QuoteMode::Asymmetric, done, moved(done));
+    run(&mut st, &quiet, QuoteMode::Hybrid, done, moved(done));
     assert!(!order(&st, &id).live());
     assert!(!st.no_target_since.contains_key(&id));
     assert!(st.capital.identity_ok());
@@ -893,16 +863,17 @@ fn h1_no_target_outside_the_band_is_confirmed_then_cancelled_once() {
 #[test]
 fn h2_a_target_that_returns_resets_the_clock_and_keeps_the_bid() {
     let c = cfg();
+    let quiet = no_entry(&c);
     let mut st = opened_first_leg(&c);
     let id = live_buys(&st, Leg::Yes)[0].id.clone();
-    run(&mut st, &c, QuoteMode::Asymmetric, T0 + 10, moved(T0 + 10));
+    run(&mut st, &quiet, QuoteMode::Hybrid, T0 + 10, moved(T0 + 10));
     assert!(st.no_target_since.contains_key(&id));
     let back = mk(
         T0 + 20,
         bk("0.48", "0.50", "0.01"),
         bk("0.51", "0.53", "0.01"),
     );
-    run(&mut st, &c, QuoteMode::Asymmetric, T0 + 20, back);
+    run(&mut st, &c, QuoteMode::Hybrid, T0 + 20, back);
     assert!(!st.no_target_since.contains_key(&id));
     assert!(order(&st, &id).live());
 }
@@ -910,9 +881,10 @@ fn h2_a_target_that_returns_resets_the_clock_and_keeps_the_bid() {
 #[test]
 fn h3_restart_keeps_the_no_target_clock_and_cancels_on_schedule() {
     let c = cfg();
+    let quiet = no_entry(&c);
     let mut st = opened_first_leg(&c);
     let id = live_buys(&st, Leg::Yes)[0].id.clone();
-    run(&mut st, &c, QuoteMode::Asymmetric, T0 + 10, moved(T0 + 10));
+    run(&mut st, &quiet, QuoteMode::Hybrid, T0 + 10, moved(T0 + 10));
     let mut st = reload(&st);
     assert_eq!(
         st.no_target_since.get(&id),
@@ -920,13 +892,14 @@ fn h3_restart_keeps_the_no_target_clock_and_cancels_on_schedule() {
         "the clock survives a restart"
     );
     let at = T0 + 10 + c.order_replacement_confirm_secs;
-    run(&mut st, &c, QuoteMode::Asymmetric, at, moved(at));
+    run(&mut st, &quiet, QuoteMode::Hybrid, at, moved(at));
     assert_eq!(order(&st, &id).status, OrderStatus::CancelPending);
 }
 
 #[test]
 fn h4_partial_fill_then_cancel_keeps_the_shares_and_releases_the_rest() {
     let c = cfg();
+    let quiet = no_entry(&c);
     let mut st = opened_first_leg(&c);
     let id = live_buys(&st, Leg::Yes)[0].id.clone();
     let mut f = mk(
@@ -935,17 +908,17 @@ fn h4_partial_fill_then_cancel_keeps_the_shares_and_releases_the_rest() {
         bk("0.51", "0.53", "0.01"),
     );
     f.trades = vec![sell_print("p", Leg::Yes, "0.45", "10", T0 + 4)];
-    run(&mut st, &c, QuoteMode::Asymmetric, T0 + 5, f);
+    run(&mut st, &c, QuoteMode::Hybrid, T0 + 5, f);
     assert_eq!(order(&st, &id).filled_shares, d("10"));
     assert_eq!(st.markets["c1"].yes_shares, d("10"));
     let at = T0 + 10 + c.order_replacement_confirm_secs;
-    run(&mut st, &c, QuoteMode::Asymmetric, T0 + 10, moved(T0 + 10));
-    run(&mut st, &c, QuoteMode::Asymmetric, at, moved(at));
+    run(&mut st, &quiet, QuoteMode::Hybrid, T0 + 10, moved(T0 + 10));
+    run(&mut st, &quiet, QuoteMode::Hybrid, at, moved(at));
     let done = at + c.cancel_delay_secs + 1;
-    run(&mut st, &c, QuoteMode::Asymmetric, done, moved(done));
+    run(&mut st, &quiet, QuoteMode::Hybrid, done, moved(done));
     assert!(!order(&st, &id).live());
     assert_eq!(st.markets["c1"].yes_shares, d("10"));
-    assert_eq!(st.capital.invested, d("4.7"), "10 x 0.47");
+    assert_eq!(st.capital.invested, d("4.8"), "10 x 0.48");
     assert!(live_buys(&st, Leg::Yes).is_empty());
     assert!(st.capital.identity_ok());
 }
@@ -966,7 +939,7 @@ fn h5_invalid_tick_metadata_cancels_the_resting_bid() {
         let now = T0 + 10 + k * 5;
         let mut f = bad.clone();
         f.book_ts = now;
-        run(&mut st, &c, QuoteMode::Asymmetric, now, f);
+        run(&mut st, &c, QuoteMode::Hybrid, now, f);
         if !order(&st, &id).live() || order(&st, &id).status == OrderStatus::CancelPending {
             cancelled_at = Some(now);
             break;
@@ -996,7 +969,7 @@ fn h6_ineligible_market_and_stopped_strategy_release_their_bids() {
         &mut st,
         StepInput {
             now: T0 + 10,
-            mode: QuoteMode::Asymmetric,
+            mode: QuoteMode::Hybrid,
             sim: SimMode::Conservative,
             config: &c,
             snaps: &[mk(
@@ -1018,14 +991,15 @@ fn h7_a_rolled_back_step_retried_gives_the_same_result() {
     // The store runs each step in one transaction: a failed save rolls everything back and
     // the next tick recomputes from the stored state. Same input -> same orders and capital.
     let c = cfg();
+    let quiet = no_entry(&c);
     let mut st = opened_first_leg(&c);
-    run(&mut st, &c, QuoteMode::Asymmetric, T0 + 10, moved(T0 + 10));
+    run(&mut st, &quiet, QuoteMode::Hybrid, T0 + 10, moved(T0 + 10));
     let saved = st.clone();
     let at = T0 + 10 + c.order_replacement_confirm_secs;
     let mut first = saved.clone();
-    run(&mut first, &c, QuoteMode::Asymmetric, at, moved(at));
+    run(&mut first, &quiet, QuoteMode::Hybrid, at, moved(at));
     let mut retry = reload(&saved);
-    run(&mut retry, &c, QuoteMode::Asymmetric, at, moved(at));
+    run(&mut retry, &quiet, QuoteMode::Hybrid, at, moved(at));
     assert_eq!(first.capital, retry.capital);
     let statuses = |s: &EngineState| {
         s.orders

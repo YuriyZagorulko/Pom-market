@@ -32,6 +32,7 @@ const MARKET_MAPS: &[&[&str]] = &[
     &["last_book_ts"],
     &["quote_blocks"],
     &["unpaired_report"],
+    &["maker_markets"],
     &["obligation_routes"],
     &["rotation_draining"],
     &["closed_markets"],
@@ -64,6 +65,7 @@ const OBSERVED_MAPS: &[&str] = &[
     "last_book_ts",
     "quote_blocks",
     "unpaired_report",
+    "maker_markets",
 ];
 
 /// Key of the part that holds a market's [`OBSERVED_MAPS`] entries.
@@ -526,6 +528,57 @@ mod tests {
         assert_eq!(change.upserts.keys().collect::<Vec<_>>(), vec!["m:0xa"]);
         assert!(change.removed.is_empty());
         assert_eq!(change.unchanged, 4);
+        assert_eq!(before.core, after.core);
+    }
+
+    #[test]
+    fn maker_observations_live_in_the_small_observed_row_of_their_market() {
+        let mut doc = sample();
+        doc["engine"]["maker_stats"] = json!({"buy_standard": 3});
+        let before = split_whole(&doc);
+        assert_eq!(compose(&before), doc);
+        // The strategy counters stay in the core.
+        assert_eq!(
+            before.core["engine"]["maker_stats"]["buy_standard"],
+            json!(3)
+        );
+        // The flow and the last decision of one market change only its observed row.
+        doc["engine"]["maker_markets"] = json!({
+            "0xb": {"yes": {"sell_n": 4.0, "ts": 100}, "mid_yes": 0.41, "mid_ts": 100}
+        });
+        let after = split_whole(&doc);
+        assert_eq!(compose(&after), doc);
+        let change = delta(&before.parts, &after.parts);
+        assert_eq!(change.upserts.keys().collect::<Vec<_>>(), vec!["o:0xb"]);
+        // The plan of the first purchase and the waiting flag are inventory: the market row.
+        let mut held = doc.clone();
+        held["engine"]["markets"]["0xb"]["entry"] =
+            json!({"leg": "yes", "shares": "100", "limit": "0.40", "ts": 5});
+        held["engine"]["markets"]["0xb"]["waiting"] = json!({"hold_since": 5, "since": 9});
+        let change = delta(&after.parts, &split_whole(&held).parts);
+        assert_eq!(change.upserts.keys().collect::<Vec<_>>(), vec!["m:0xb"]);
+        assert_eq!(compose(&split_whole(&held)), held);
+    }
+
+    #[test]
+    fn a_hybrid_exit_decision_is_stored_with_its_market_and_the_budget_in_the_core() {
+        let mut doc = sample();
+        doc["engine"]["hybrid"] = json!({"loss_spent_usd": "4", "stats": {"asks_placed": 1}});
+        let before = split_whole(&doc);
+        assert_eq!(compose(&before), doc);
+        assert_eq!(
+            before.core["engine"]["hybrid"]["loss_spent_usd"],
+            json!("4")
+        );
+        // The decision, the last exit and a loss grant live on the market's inventory.
+        doc["engine"]["markets"]["0xb"]["hybrid"] = json!({
+            "decision": {"action": "sell", "mode": "profit"},
+            "last_exit": {"ts": 5, "leg": "yes", "price": "0.46"}
+        });
+        let after = split_whole(&doc);
+        assert_eq!(compose(&after), doc);
+        let change = delta(&before.parts, &after.parts);
+        assert_eq!(change.upserts.keys().collect::<Vec<_>>(), vec!["m:0xb"]);
         assert_eq!(before.core, after.core);
     }
 

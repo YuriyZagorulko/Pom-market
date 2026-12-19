@@ -172,15 +172,14 @@ fn corrections_validation_run() {
             strategies.push((name, QuoteMode::Hybrid, cfg, EngineState::new(dec("10000"))));
         }
     } else {
-        for (name, mode, adaptive) in [
-            ("hybrid", QuoteMode::Hybrid, false),
-            ("hybrid-adaptive", QuoteMode::Hybrid, true),
-            ("asymmetric", QuoteMode::Asymmetric, false),
-            ("sequential", QuoteMode::Sequential, true),
-        ] {
-            let mut c = paper_10k();
-            c.adaptive_unpaired = adaptive;
-            strategies.push((name.to_string(), mode, c, EngineState::new(dec("10000"))));
+        // Four strategies on the mechanics base: they share nothing and must not interact.
+        for name in ["strategy-1", "strategy-2", "strategy-3", "strategy-4"] {
+            strategies.push((
+                name.to_string(),
+                QuoteMode::Hybrid,
+                paper_10k(),
+                EngineState::new(dec("10000")),
+            ));
         }
     }
     let mut rejects: Vec<BTreeMap<String, u64>> = vec![BTreeMap::new(); strategies.len()];

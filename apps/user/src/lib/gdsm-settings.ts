@@ -45,11 +45,6 @@ export const SETTING_BOUNDS: Readonly<Record<string, Bounds>> = {
   horizon_max_days: { min: 0, max: 3650, step: "1" },
   fee_bps: { min: 0, max: 10_000, step: "1" },
   capital_cost_bps: { min: 0, max: 10_000, step: "1" },
-  second_leg_timeout_secs: { min: 1, step: "1" },
-  unwind_max_loss_usd: { min: 0, step: "any" },
-  unwind_max_fraction: { min: 0, max: 1, exclusiveMin: true, step: "any" },
-  min_meaningful_improve_ticks: { min: 0, step: "any" },
-  reprice_hysteresis_ticks: { min: 0, step: "any" },
   max_open_orders: { min: 0, step: "1" },
   max_concurrent_markets: { min: 0, step: "1" },
 };
@@ -88,21 +83,6 @@ export function settingsError(config: Record<string, unknown>): string | null {
 
 type Cfg = Record<string, unknown>;
 
-/** Why a stored field has no effect under the strategy's current policy, or null when it acts. */
-export function inactiveReason(config: Cfg, key: string): string | null {
-  const policy = String(config.order_replacement_policy ?? "legacy");
-  if ((key === "min_meaningful_improve_ticks" || key === "reprice_hysteresis_ticks") && policy === "smart") {
-    return "Legacy replacement only. Smart replacement uses the order-replacement settings shown below.";
-  }
-  if (key === "second_leg_timeout_secs" && Boolean(config.hold_first)) {
-    return "Inactive with hold-first: the second leg is sought for the 30-day window and nothing is sold on a timer.";
-  }
-  if ((key === "residual_policy" || key === "unwind_enabled" || key === "unwind_max_loss_usd" || key === "unwind_max_fraction") && Boolean(config.hold_first)) {
-    return "Inactive with hold-first: an unpaired leg is held, never unwound.";
-  }
-  return null;
-}
-
 export type SettingRow = { label: string; value: string };
 
 function money(v: unknown): string {
@@ -127,24 +107,27 @@ export function creationDefaultRows(profile: Cfg): SettingRow[] {
     { label: "Scan pause", value: `${profile.selection_scan_interval_secs ?? "—"} s between discovery passes` },
     { label: "Order evaluation", value: "Every paper tick (~8–10 s)" },
     { label: "Market rotation", value: rotation.enabled ? "On (slow, flat markets are replaced)" : "Off" },
-    { label: "Pair ceiling / min edge", value: `${profile.max_pair_cost ?? "—"} / ${profile.min_net_edge ?? "—"}` },
+    { label: "Entry", value: "A purchase needs a positive expected value over SELL, second leg with MERGE and holding" },
+    { label: "MERGE ceiling / min edge", value: `${profile.max_pair_cost ?? "—"} / ${profile.min_net_edge ?? "—"} (binds a bid that completes a pair)` },
     { label: "Order size", value: `${money(profile.min_clip_usd)}–${money(profile.max_clip_usd)} per order` },
     {
-      label: "Unpaired limits",
+      label: "Exposure limits",
       value: pct
         ? `${pct.max_unpaired_per_market_pct}% per market · ${pct.max_event_group_unpaired_pct}% per event · ${pct.max_unpaired_total_pct}% total of bankroll`
         : `${money(profile.max_unpaired_per_market_usd)} per market · ${money(profile.max_unpaired_total_usd)} total`,
     },
-    { label: "Unpaired leg", value: profile.hold_first ? "Held; second leg sought at the touch" : String(profile.residual_policy ?? "—") },
+    { label: "Exit", value: "SELL at a profit, MERGE, or hold; never below cost and never on age" },
     { label: "Second-leg window", value: days(profile.second_leg_window_secs) },
-    { label: "Markets / open orders", value: `${profile.max_concurrent_markets ?? "—"} / ${profile.max_open_orders ?? "—"}` },
+    {
+      label: "Market slots / waiting / open orders",
+      value: `${profile.max_concurrent_markets ?? "—"} / ${((profile.maker_quoting ?? {}) as Record<string, unknown>).waiting_max_markets ?? "—"} / ${profile.max_open_orders ?? "—"}`,
+    },
     { label: "Execution", value: "Paper only" },
   ];
 }
 
-/** Effective Smart order-replacement settings, shown read-only when that policy is active. */
+/** Effective order-replacement settings, shown read-only. */
 export function replacementRows(config: Cfg): SettingRow[] {
-  if (String(config.order_replacement_policy ?? "legacy") !== "smart") return [];
   return [
     { label: "Material move", value: `≥ ${config.order_replacement_min_ticks ?? "—"} ticks or ${config.order_replacement_spread_fraction ?? "—"} × spread` },
     { label: "Minimum order age", value: `${config.order_replacement_min_age_secs ?? "—"} s` },

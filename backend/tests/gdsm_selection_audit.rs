@@ -54,15 +54,14 @@ fn tier_boundaries_45_65_80_with_full_tape() {
     let now = 1_700_000_000i64;
     let snap = rich_snap(now);
     let cfg = paper_10k();
-    assert_eq!(tier_from_score(44, true, &snap, &cfg), Tier::Rejected);
-    assert_eq!(tier_from_score(45, true, &snap, &cfg), Tier::Moderate);
-    assert_eq!(tier_from_score(64, true, &snap, &cfg), Tier::Moderate);
-    assert_eq!(tier_from_score(65, true, &snap, &cfg), Tier::Good);
+    assert_eq!(tier_from_score(44, &snap, &cfg), Tier::Rejected);
+    assert_eq!(tier_from_score(45, &snap, &cfg), Tier::Moderate);
+    assert_eq!(tier_from_score(64, &snap, &cfg), Tier::Moderate);
+    assert_eq!(tier_from_score(65, &snap, &cfg), Tier::Good);
     assert_eq!(
         assign_tier(
             Some(80),
             false,
-            true,
             &snap,
             &cfg,
             false,
@@ -77,7 +76,6 @@ fn hard_reject_blocks_high_score() {
     assert_eq!(
         assign_tier(
             Some(99),
-            true,
             true,
             &rich_snap(1_700_000_000),
             &paper_10k(),
@@ -100,9 +98,12 @@ fn empty_tape_cannot_reach_good_or_excellent() {
         .reason_codes
         .iter()
         .any(|c| c == codes::DATA_TAPE_MISSING));
-    assert!(ev.reason_codes.iter().any(|c| c == codes::TIER_CAPPED_DATA));
-    let raw = tier_from_score(ev.score.unwrap_or(0), ev.pair_ok, &snap, &cfg);
+    assert_eq!(ev.tape_quality, "absent");
+    // The cap is reported when it is what held the tier down. Without prints the entry
+    // engine already gives the market no opportunity points.
+    let raw = tier_from_score(ev.score.unwrap_or(0), &snap, &cfg);
     if matches!(raw, Tier::Good | Tier::Excellent) {
+        assert!(ev.reason_codes.iter().any(|c| c == codes::TIER_CAPPED_DATA));
         assert_eq!(
             cap_tier_for_tape(raw, TapeQuality::Absent).0,
             Tier::Moderate
@@ -121,10 +122,11 @@ fn partial_tape_cannot_reach_good_or_excellent() {
         &[],
     );
     assert!(!matches!(ev.tier, Tier::Good | Tier::Excellent));
-    assert!(ev
-        .reason_codes
-        .iter()
-        .any(|c| c == codes::DATA_TAPE_PARTIAL));
+    assert_eq!(ev.tape_quality, "partial");
+    assert_eq!(
+        cap_tier_for_tape(Tier::Excellent, TapeQuality::Partial),
+        (Tier::Moderate, Some(codes::DATA_TAPE_PARTIAL))
+    );
 }
 
 #[test]
@@ -175,7 +177,7 @@ fn thin_liquidity_and_wide_spread_reject() {
 }
 
 #[test]
-fn pair_fail_not_good_tier() {
+fn pair_fail_is_reported_and_is_not_a_reason_by_itself() {
     let now = 1_700_000_000i64;
     let ev = eval(
         &pair_fail_snap(now),
@@ -184,9 +186,10 @@ fn pair_fail_not_good_tier() {
         &EngineState::new(Decimal::from(10_000)),
         &[],
     );
+    // A pair that cannot be merged is reported, and it is not a reason by itself: MERGE is
+    // one way out of a position, not a condition of entering it.
     assert!(!ev.pair_ok);
-    assert!(!matches!(ev.tier, Tier::Good | Tier::Excellent));
-    assert!(ev.reason_codes.iter().any(|c| c == codes::ECON_PAIR_FAIL));
+    assert!(!ev.reason_codes.iter().any(|c| c == codes::ECON_PAIR_FAIL));
 }
 
 #[test]

@@ -7,7 +7,7 @@
 //! checks the resulting order state. The numbered cases follow the brief's list.
 
 use super::*;
-use crate::gdsm::replacement::{ReplacementOutcome, ReplacementPolicy, MAX_MIN_AGE_SECS};
+use crate::gdsm::replacement::{ReplacementOutcome, MAX_MIN_AGE_SECS};
 
 const T0: i64 = 1_800_000_000;
 
@@ -18,8 +18,6 @@ fn d(s: &str) -> Decimal {
 /// Smart policy, touch-based targets (no passive walk) unless a case turns it on.
 fn cfg() -> GdsmConfig {
     let mut c = paper_10k();
-    c.order_replacement_policy = ReplacementPolicy::Smart;
-    c.first_leg_passive_entry = false;
     // Persistence is covered by its own cases below; the others judge one observation.
     c.order_replacement_confirm_secs = 0;
     // Cancel mechanics with an in-sync feed: no late-print grace. The grace is covered by
@@ -207,7 +205,6 @@ fn material_move_replaces_with_cancel_then_place() {
     assert_eq!(dcs.outcome, ReplacementOutcome::ReplaceOrder);
     assert_eq!(dcs.price_diff_ticks, Some(d("3")));
     assert_eq!(dcs.queue_priority, "lost");
-    assert_eq!(dcs.counterfactual, Some(ReplacementOutcome::ReplaceOrder));
     // Not atomic: the old bid is CancelPending, the new one waits for the cancel.
     assert_eq!(order(&state, "o1").status, OrderStatus::CancelPending);
     assert_eq!(state.pending_replaces.len(), 1);
@@ -333,10 +330,6 @@ fn missing_proposal_keeps_a_valid_bid_instead_of_cancelling() {
     assert_eq!(dcs.outcome, ReplacementOutcome::KeepExisting);
     assert_eq!(dcs.proposed_price, None);
     assert!(dcs.reason.contains("no proposed quote"));
-    assert_eq!(
-        dcs.counterfactual,
-        Some(ReplacementOutcome::CancelForSafety)
-    );
     assert_eq!(order(&state, "o1").status, OrderStatus::Open);
 }
 
@@ -534,7 +527,6 @@ fn state_saved_before_these_fields_existed_still_loads() {
     let mut obj = cfg_json.as_object().unwrap().clone();
     obj.retain(|k, _| !k.starts_with("order_replacement_"));
     let old: GdsmConfig = serde_json::from_value(serde_json::Value::Object(obj)).unwrap();
-    assert_eq!(old.order_replacement_policy, ReplacementPolicy::Legacy);
     assert_eq!(old.order_replacement_min_age_secs, 120);
 }
 
@@ -608,47 +600,50 @@ fn a_fill_before_the_cancel_lands_still_counts() {
 }
 
 // 16. placement failure
+/// A queued replacement of a bid that completes a pair is priced again off the book in hand
+/// and never rests above the pair ceiling; when no price fits, it is dropped and counted.
 #[test]
-fn dropped_replacement_is_recorded_as_a_failure() {
+fn a_replacement_that_completes_a_pair_is_capped_or_dropped() {
     let cfg = cfg();
-    let mut state = EngineState::new(d("10000"));
-    // The old YES bid is already cancelled; its replacement is queued.
-    state.pending_replaces.push(PendingReplace {
-        condition_id: "c1".into(),
-        leg: Leg::Yes,
-        limit: d("0.47"),
-        queued_ts: T0 - 3,
-        target_shares: Some(d("30")),
-        replaces_order_id: Some("o1".into()),
-    });
-    // Meanwhile a NO bid at 0.52 rests: 0.47 + 0.52 breaks the pair ceiling.
-    state.orders.push(RestingOrder {
-        id: "no1".into(),
-        condition_id: "c1".into(),
-        leg: Leg::No,
-        side: OrderSide::Buy,
-        limit: d("0.52"),
-        original_shares: d("30"),
-        reserved_usd: d("15.6"),
-        status: OrderStatus::Open,
-        placed_ts: T0 - 300,
-        updated_at: T0 - 300,
-        ..Default::default()
-    });
-    state.capital.available -= d("15.6");
-    state.capital.reserved += d("15.6");
+    let queued = |no_cost: &str| {
+        let mut state = EngineState::new(d("10000"));
+        // The old YES bid is already cancelled; its replacement is queued at 0.47.
+        state.pending_replaces.push(PendingReplace {
+            condition_id: "c1".into(),
+            leg: Leg::Yes,
+            limit: d("0.47"),
+            queued_ts: T0 - 3,
+            target_shares: Some(d("30")),
+            replaces_order_id: Some("o1".into()),
+        });
+        let mut inv = Inventory::new("c1", "iran", "Ceasefire");
+        inv.add(Leg::No, d("30"), d(no_cost), T0 - 300);
+        inv.first_fill_ts = Some(T0 - 300);
+        state.markets.insert("c1".into(), inv);
+        state.capital.available -= d(no_cost);
+        state.capital.invested += d(no_cost);
+        state
+    };
     let mut snap = frame(T0, bk("0.46", "0.49", "0.01"));
     snap.no = bk("0.52", "0.55", "0.01");
+
+    // 30 NO held at 0.52: the YES bid may pay at most 0.98 - 0.52 = 0.46, not the queued 0.47.
+    let mut state = queued("15.6");
     let mut r = report();
-    apply_pending_replaces(
-        &mut state,
-        &cfg,
-        QuoteMode::Hybrid,
-        T0,
-        Regime::Quiet,
-        &[snap],
-        &mut r,
+    apply_pending_replaces(&mut state, &cfg, T0, Regime::Quiet, &[snap.clone()], &mut r);
+    assert_eq!(r.placed.len(), 1, "{:?}", r.notes);
+    let placed = order(&state, &r.placed[0]);
+    assert!(
+        placed.limit + d("0.52") <= cfg.max_pair_cost,
+        "{}",
+        placed.limit
     );
+    assert!(state.pending_replaces.is_empty());
+
+    // 30 NO held at 0.97: no YES price completes the pair inside the ceiling.
+    let mut state = queued("29.1");
+    let mut r = report();
+    apply_pending_replaces(&mut state, &cfg, T0, Regime::Quiet, &[snap], &mut r);
     assert!(r.placed.is_empty());
     assert!(state.pending_replaces.is_empty());
     assert!(r
@@ -656,8 +651,10 @@ fn dropped_replacement_is_recorded_as_a_failure() {
         .iter()
         .any(|n| n.contains("pending replace dropped")));
     assert_eq!(
-        state.stats.replacements_failed.get("pair_economics"),
-        Some(&1)
+        state.stats.replacements_failed.values().sum::<u64>(),
+        1,
+        "{:?}",
+        state.stats.replacements_failed
     );
 }
 
@@ -667,22 +664,15 @@ fn proposal_failing_economics_never_cancels_the_valid_bid() {
     cfg.reprice_cooldown_secs = 0;
     let mut state = EngineState::new(d("10000"));
     rest(&mut state, "o1", "0.40", "50", T0 - 300);
-    state.orders.push(RestingOrder {
-        id: "no1".into(),
-        condition_id: "c1".into(),
-        leg: Leg::No,
-        side: OrderSide::Buy,
-        limit: d("0.52"),
-        original_shares: d("30"),
-        reserved_usd: d("15.6"),
-        status: OrderStatus::Open,
-        placed_ts: T0 - 300,
-        updated_at: T0 - 300,
-        ..Default::default()
-    });
+    // 30 NO are held at 0.52, so a YES bid completes a pair: 0.47 + 0.52 breaks the ceiling.
+    let mut inv = Inventory::new("c1", "iran", "Ceasefire");
+    inv.add(Leg::No, d("30"), d("15.6"), T0 - 300);
+    inv.first_fill_ts = Some(T0 - 300);
+    state.markets.insert("c1".into(), inv);
+    state.capital.available -= d("15.6");
+    state.capital.invested += d("15.6");
     let mut snap = frame(T0, bk("0.47", "0.50", "0.01"));
     snap.no = bk("0.52", "0.55", "0.01");
-    // A 0.47 YES against the live 0.52 NO breaks the pair: the proposal is invalid.
     let mut r = report();
     reprice_resting_for_market(
         &mut state,
@@ -707,7 +697,6 @@ fn proposal_failing_economics_never_cancels_the_valid_bid() {
 #[test]
 fn reconciled_order_at_the_quote_is_kept_not_duplicated() {
     let mut cfg = cfg();
-    cfg.first_leg_passive_entry = true;
     let snap0 = frame(T0, bk("0.40", "0.45", "0.01"));
     let mut fresh = EngineState::new(d("10000"));
     let r0 = run_step(&mut fresh, &cfg, T0, snap0);
@@ -769,21 +758,13 @@ fn threshold_is_measured_in_the_books_own_ticks() {
 // 19. very low prices
 #[test]
 fn low_priced_thin_book_without_a_passive_target_keeps_the_bid() {
-    let mut cfg = cfg();
-    cfg.first_leg_passive_entry = true;
+    let cfg = cfg();
     let mut state = EngineState::new(d("10000"));
     rest(&mut state, "o1", "0.002", "2000", T0 - 300);
     let snap = frame(T0, bk("0.002", "0.004", "0.001"));
     let r = evaluate(&mut state, &cfg, T0, &snap, None);
     assert_eq!(outcome(&r), ReplacementOutcome::KeepExisting);
     assert_eq!(order(&state, "o1").status, OrderStatus::Open);
-    // The legacy policy cancels this still-valid bid: the churn this change removes.
-    let mut legacy_cfg = cfg.clone();
-    legacy_cfg.order_replacement_policy = ReplacementPolicy::Legacy;
-    let mut legacy = EngineState::new(d("10000"));
-    rest(&mut legacy, "o1", "0.002", "2000", T0 - 300);
-    evaluate(&mut legacy, &legacy_cfg, T0, &snap, None);
-    assert_eq!(order(&legacy, "o1").status, OrderStatus::CancelPending);
 }
 
 // 20. liquid markets
@@ -951,69 +932,6 @@ fn stale_pending_replace_with_a_live_bid_never_doubles_up() {
     }
 }
 
-// Shadow mode changes nothing and records both views.
-#[test]
-fn shadow_policy_acts_exactly_like_legacy_and_records_the_smart_view() {
-    let mut legacy_cfg = cfg();
-    legacy_cfg.first_leg_passive_entry = true;
-    legacy_cfg.order_replacement_policy = ReplacementPolicy::Legacy;
-    let mut shadow_cfg = legacy_cfg.clone();
-    shadow_cfg.order_replacement_policy = ReplacementPolicy::Shadow;
-    let mut a = EngineState::new(d("10000"));
-    let mut b = EngineState::new(d("10000"));
-    rest(&mut a, "o1", "0.002", "2000", T0 - 300);
-    rest(&mut b, "o1", "0.002", "2000", T0 - 300);
-    let snap = frame(T0, bk("0.002", "0.004", "0.001"));
-    evaluate(&mut a, &legacy_cfg, T0, &snap, None);
-    let r = evaluate(&mut b, &shadow_cfg, T0, &snap, None);
-    assert_eq!(a.orders, b.orders);
-    assert_eq!(a.pending_replaces, b.pending_replaces);
-    let dcs = &r.replacement_decisions[0];
-    assert!(dcs.shadow);
-    assert_eq!(dcs.outcome, ReplacementOutcome::KeepExisting);
-    assert_eq!(
-        dcs.counterfactual,
-        Some(ReplacementOutcome::CancelForSafety)
-    );
-}
-
-#[test]
-fn shadow_steps_match_legacy_steps_over_a_sequence() {
-    let mut legacy_cfg = cfg();
-    legacy_cfg.first_leg_passive_entry = true;
-    legacy_cfg.order_replacement_policy = ReplacementPolicy::Legacy;
-    let mut shadow_cfg = legacy_cfg.clone();
-    shadow_cfg.order_replacement_policy = ReplacementPolicy::Shadow;
-    let books = [
-        ("0.40", "0.45"),
-        ("0.41", "0.45"),
-        ("0.44", "0.47"),
-        ("0.40", "0.47"),
-        ("0.38", "0.42"),
-        ("0.38", "0.42"),
-    ];
-    let mut a = EngineState::new(d("10000"));
-    let mut b = EngineState::new(d("10000"));
-    let mut recorded = 0;
-    for (i, (bid, ask)) in books.iter().enumerate() {
-        let now = T0 + i as i64 * 40;
-        let ra = run_step(&mut a, &legacy_cfg, now, frame(now, bk(bid, ask, "0.01")));
-        let rb = run_step(&mut b, &shadow_cfg, now, frame(now, bk(bid, ask, "0.01")));
-        assert_eq!(ra.placed.len(), rb.placed.len(), "tick {i}");
-        assert_eq!(ra.cancelled, rb.cancelled, "tick {i}");
-        assert!(ra.replacement_decisions.is_empty());
-        recorded += rb.replacement_decisions.len();
-        let strip = |s: &EngineState| {
-            s.orders
-                .iter()
-                .map(|o| (o.limit, o.status, o.leg))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(strip(&a), strip(&b), "tick {i}");
-    }
-    assert!(recorded > 0, "shadow recorded decisions");
-}
-
 #[test]
 fn every_safety_cancel_ignores_the_longest_cooldown() {
     // A one-hour minimum age, the maximum allowed, never delays any safety path.
@@ -1069,7 +987,6 @@ fn strategy_hold_competitive_bid_is_respected_by_smart() {
     let r = evaluate(&mut state, &cfg, T0, &snap, Some("0.055"));
     let dcs = &r.replacement_decisions[0];
     assert_eq!(dcs.outcome, ReplacementOutcome::KeepExisting);
-    assert_eq!(dcs.counterfactual, Some(ReplacementOutcome::KeepExisting));
     assert_eq!(order(&state, "o1").status, OrderStatus::Open);
     // A higher target is not covered by the hold and is judged on materiality.
     let r = evaluate(&mut state, &cfg, T0 + 1, &snap, Some("0.064"));

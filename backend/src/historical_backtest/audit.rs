@@ -53,7 +53,7 @@ fn spec(capital: &str, fee_bps: i32, sim: SimMode) -> RunSpec {
     RunSpec {
         capital: dec(capital),
         markets: vec![market(BASE + 30 * 86_400)],
-        quote_mode: QuoteMode::Simultaneous,
+        quote_mode: QuoteMode::Hybrid,
         sim_mode: sim,
         config,
         slippage_bps: 0,

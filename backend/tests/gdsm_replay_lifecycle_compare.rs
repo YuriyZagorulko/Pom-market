@@ -38,11 +38,6 @@ fn spec_with(mut cfg: pommarket::gdsm::GdsmConfig) -> RunSpec {
 
 fn legacy_cfg() -> pommarket::gdsm::GdsmConfig {
     let mut cfg = paper_10k();
-    cfg.residual_policy = ResidualPolicy::ManualReview;
-    cfg.min_meaningful_improve_ticks = Decimal::ONE;
-    cfg.reprice_hysteresis_ticks = Decimal::ZERO;
-    cfg.unwind_enabled = false;
-    cfg.unwind_max_loss_usd = Decimal::ZERO;
     cfg
 }
 

@@ -49,7 +49,7 @@ Shared packages (e.g. `packages/historical-data-ui`) follow the same API boundar
 
 ## GDSM strategy
 
-Geopolitical Dual-Sided + Merge (GDSM) is documented in the project skill:
+GDSM (the name is historical) is Adaptive Maker Inventory Trading on binary Polymarket markets: post-only bids placed by expected value, positions closed by SELL, MERGE or HOLD. It is documented in the project skill:
 
 **`.cursor/skills/gdsm/SKILL.md`**
 
@@ -65,6 +65,19 @@ PAPER worker event execution, technical limits and local verification are docume
 - Every new `EngineState` field is classified in `step_cache::durable_change`; when in doubt it is durable. A field the next step reads for a decision before rewriting it (like `last_yes_mid`) is durable. SQL reads a strategy's state only through `gdsm_state_doc`.
 - Diagnostics must not load the trading path: persistence counters stay in process memory and the periodic log.
 - Rolling back past 0081 needs `docs/deployment/0081_gdsm_state_parts_rollback.sql` before the older image; an image-only rollback is not enough.
+
+**GDSM Adaptive Maker Inventory Trading** ([docs/GDSM-ADAPTIVE-MAKER-INVENTORY.md](docs/GDSM-ADAPTIVE-MAKER-INVENTORY.md), [docs/GDSM-ADAPTIVE-QUOTING.md](docs/GDSM-ADAPTIVE-QUOTING.md), [docs/GDSM-HYBRID-EXIT.md](docs/GDSM-HYBRID-EXIT.md)). Since 2026-12-18 this is the GDSM strategy; the merge-first strategy and its settings are removed. PAPER only. Keep these rules in every change:
+
+- MERGE is one way to close a position, not a condition of opening one. A purchase is decided by its expected net result over SELL, MERGE and HOLD (`maker_quote::decide_entry`). `max_pair_cost` and `min_net_edge` bind only a bid that completes a pair. Do not bring back the passive completion path, pair sizing, the completion reserve, residual policies or quote modes.
+- One engine and one profile (`profiles::adaptive_maker_inventory_config`). Entry and quoting are decided in `maker_quote.rs`, exits in `hybrid_exit.rs`. Do not add a parallel quoting or exit path, a second engine or a merge-only mode kept for compatibility.
+- Every order is a post-only limit order on the tick. Never cross the book and never raise a bid only to be first in the queue.
+- Never sell at a loss, never exit on age or by a stop, never add to a position below its cost. The only add on a held leg is the unfilled remainder of its first purchase at exactly its original price (`maker_quote::entry_completion_allowed`). Loss exits stay research-only behind `GDSM_RESEARCH_LOSS_EXITS`.
+- No purchase without an observed way out (`no_exit`): this is the guard against directional buying. Do not remove it to trade more.
+- Do not loosen the exposure limits (market 5 %, event group 7.5 %, total 21 % of the bankroll) without the owner's approval. Waiting inventory frees a market slot, never an exposure limit. The age of a position never blocks new purchases.
+- A touch is not a fill, and a displayed size that disappears is not a trade. Fill probability comes from prints and the queue ahead, with its uncertainty. No decision reads data later than its own step.
+- Maker observations and decisions are reconstructible state, bounded per market, saved with the next transaction: never write the diagnostic state to PostgreSQL on every market event.
+- Do not tune the strategy to market categories or to the historical trades of one account.
+- Synthetic runs prove correctness and mechanics, not profitability. Do not recommend a configuration because it trades more.
 
 ## Historical Data Recording
 

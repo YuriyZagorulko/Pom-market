@@ -5,8 +5,6 @@
 /// Identifies the per-market stale-book build. The worker logs this at startup.
 pub const STALE_ISOLATION_REVISION: &str = "gdsm-stale-isolation-v1";
 
-#[cfg(test)]
-mod adaptive_integration;
 mod analytics;
 mod audit;
 mod clock_guard;
@@ -28,16 +26,16 @@ pub mod dust;
 mod execution;
 pub mod exposure;
 pub mod exposure_limits;
-mod feasibility;
 pub mod hold_first;
+pub mod hybrid_exit;
 mod inventory_lifecycle;
 pub mod liquidation;
 pub mod liquidation_ops;
+pub mod maker_quote;
 pub mod market_closure;
 pub mod market_data;
 pub mod metrics;
 mod orders;
-pub mod pair_entry;
 pub mod positions;
 pub mod profiles;
 mod readiness;
@@ -77,15 +75,12 @@ pub use engine::{
     MIN_SELECTION_SCAN_INTERVAL_SECS, RECOMMENDED_SELECTION_SCAN_INTERVAL_SECS,
 };
 pub use engine::{valid_tick, OrderEvent, MAX_FIRST_LEG_PASSIVE_TICKS};
-pub use execution::{CancelClass, RepriceDecision};
-pub use feasibility::{
-    assess_second_leg_completion, assess_simultaneous_entry, SecondLegFeasibility,
-};
+pub use execution::CancelClass;
 pub(crate) use orders::order_page;
 pub use orders::{capital_summary, order_rows};
 pub use readiness::{assess_execution_readiness, ExecutionReadiness, ReadinessStatus};
 pub use residual::{
-    effective_policy, evaluate as evaluate_residual, ResidualAction, ResidualEvaluation,
+    ResidualAction, ResidualEvaluation,
     ResidualPolicy,
 };
 pub use runtime::{
@@ -104,6 +99,7 @@ pub use selection::{
 };
 pub use selection::{codes, fixtures};
 pub(crate) use store::get_live_strategy;
+pub(crate) use store::get_maker_summary;
 pub use store::{
     add_market, add_market_worker, apply_snaps, compare_modes, create_strategy, delete_strategy,
     enforce_control_tick, finish_selection_scan, get_archived_strategy, get_selection_status,

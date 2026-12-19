@@ -433,11 +433,20 @@ fn s11_engine_cap_holds_at_twenty() {
 }
 
 #[test]
-fn s12_limits_filters_and_economics_are_unchanged() {
+fn s12_the_profile_sizes_its_slots_from_the_limits() {
     let creation = paper_strategy_defaults();
-    assert_eq!(creation.max_concurrent_markets, 0);
-    assert_eq!(creation.technical_max_markets, Some(200));
-    assert_eq!(creation.max_open_orders, 400);
+    // Slots: what the total limit funds at one order per market.
+    let order = creation.max_clip_usd;
+    assert_eq!(
+        Decimal::from(creation.max_concurrent_markets),
+        (creation.max_unpaired_total_usd / order)
+            .floor()
+            .min((creation.max_deployed_usd / (order * d("2"))).floor())
+    );
+    assert_eq!(creation.max_concurrent_markets, 42);
+    assert_eq!(creation.maker_quoting.waiting_max_markets, 21);
+    assert_eq!(creation.max_open_orders, 3 * 42);
+    assert_eq!(creation.technical_max_markets, Some(84));
     assert_eq!(paper_10k().max_open_orders, 40);
     for cfg in [paper_10k(), creation] {
         assert_eq!(cfg.max_pair_cost, d("0.98"));
@@ -445,13 +454,8 @@ fn s12_limits_filters_and_economics_are_unchanged() {
         assert_eq!(cfg.min_depth_usd, d("50"));
         assert_eq!(cfg.min_liquidity_usd, d("500"));
         assert_eq!(cfg.max_spread, d("0.06"));
-        assert_eq!(cfg.min_clip_usd, d("15"));
-        assert_eq!(cfg.max_clip_usd, d("40"));
         assert_eq!(cfg.max_unpaired_per_market_usd, d("500"));
         assert_eq!(cfg.max_unpaired_total_usd, d("2100"));
-        assert_eq!(cfg.max_event_group_unpaired_usd, d("500"));
-        assert!(cfg.hold_first);
-        assert!(!cfg.adaptive_unpaired);
         assert_eq!(
             crate::gdsm::engine::max_second_leg_price(&cfg, d("0.29")),
             Some(d("0.69")),

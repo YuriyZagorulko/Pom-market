@@ -52,10 +52,13 @@ fn closed_or_resolved(state: &EngineState, condition_id: &str) -> bool {
 }
 
 fn has_live_order(state: &EngineState, condition_id: &str) -> bool {
-    state
-        .orders
-        .iter()
-        .any(|o| o.live() && o.condition_id == condition_id)
+    // A waiting position may keep its take-profit ask resting without taking a slot.
+    let waiting = super::maker_quote::is_waiting(state, condition_id);
+    state.orders.iter().any(|o| {
+        o.live()
+            && o.condition_id == condition_id
+            && !(waiting && o.side == super::engine::OrderSide::Sell)
+    })
 }
 
 fn has_pending_replace(state: &EngineState, condition_id: &str) -> bool {
@@ -76,6 +79,11 @@ pub fn position_needs_trading(state: &EngineState, condition_id: &str) -> bool {
     }
     if inv.paired() > eps() {
         return true;
+    }
+    // A waiting position is watched and counted in every exposure limit, but it needs no
+    // trading until an exit becomes profitable (`maker_quote::update_waiting`).
+    if super::maker_quote::is_waiting(state, condition_id) {
+        return false;
     }
     super::dust::residual_dust(state, condition_id).is_none()
 }
@@ -101,7 +109,11 @@ pub fn occupied_markets(state: &EngineState) -> BTreeSet<String> {
             state
                 .orders
                 .iter()
-                .filter(|o| o.live())
+                .filter(|o| {
+                    o.live()
+                        && !(o.side == super::engine::OrderSide::Sell
+                            && super::maker_quote::is_waiting(state, &o.condition_id))
+                })
                 .map(|o| &o.condition_id),
         )
         .chain(state.pending_replaces.iter().map(|p| &p.condition_id));

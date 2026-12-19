@@ -253,9 +253,8 @@ pub async fn run_strategy_selection_scan(
     }
 
     candidates.sort_by(|a, b| {
-        b.score
-            .unwrap_or(0)
-            .cmp(&a.score.unwrap_or(0))
+        b.rank_score()
+            .cmp(&a.rank_score())
             .then_with(|| a.condition_id.cmp(&b.condition_id))
     });
 

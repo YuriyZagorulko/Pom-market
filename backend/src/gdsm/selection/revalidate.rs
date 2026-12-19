@@ -85,34 +85,25 @@ pub fn revalidate_snap(
 
     let tape = classify_tape(snap, &econ);
     let tape_label = tape_quality_label(tape);
-    if cfg.admit_first_leg_on_partial_tape && tape == TapeQuality::Partial {
-        let suit = assess_execution_suitability(snap, cfg, &econ, now);
-        if !suit.executable || !suit.first_leg_only {
-            return fail(execution_code(&suit.codes), suit.detail);
-        }
-        return ApplyRevalidation {
-            passed: true,
-            reason_code: None,
-            detail: "partial-tape first leg".into(),
-            pair_ok: econ.pair_ok,
-            tape_quality: Some(tape_label.into()),
-        };
-    }
-    if !econ.pair_ok {
-        return fail(codes::APPLY_REVALIDATE_PAIR, "pair_not_ok at apply".into());
-    }
     if tape != TapeQuality::DualConfirmed {
         return fail(
             codes::APPLY_REVALIDATE_TAPE,
             format!("tape={tape_label} at apply"),
         );
     }
+    // The entry decision on the book in hand: the market is added only while the engine
+    // would still bid in it. A pair that can be completed is not required.
+    let opportunity = crate::gdsm::maker_quote::opportunity(state, cfg, snap, now);
+    let suit = assess_execution_suitability(snap, cfg, &opportunity, now);
+    if !suit.executable {
+        return fail(execution_code(&suit.codes), suit.detail);
+    }
 
     ApplyRevalidation {
         passed: true,
         reason_code: None,
         detail: "ok".into(),
-        pair_ok: true,
+        pair_ok: econ.pair_ok,
         tape_quality: Some(tape_label.into()),
     }
 }
@@ -133,7 +124,6 @@ fn execution_code(codes_found: &[String]) -> &'static str {
         codes::EXEC_NO_POST_ONLY_BID,
         codes::EXEC_EXPOSURE_LIMIT,
         codes::EXEC_RESIDUAL_HORIZON,
-        codes::EXEC_SECOND_LEG_CAP_FAILED,
         codes::EXEC_NOT_EXECUTABLE,
     ];
     for known in KNOWN {
@@ -179,20 +169,37 @@ mod tests {
         assert!(!out.passed, "{}", out.detail);
     }
 
+    /// Prints that show only one side of a cycle do not admit a market.
     #[test]
-    fn partial_tape_revalidates_only_when_the_strategy_opts_in() {
+    fn a_tape_without_a_whole_cycle_does_not_revalidate() {
         let now = 1_700_000_000i64;
         let snap = crate::gdsm::selection::fixtures::rich_snap_partial_tape(now);
         let state = EngineState::new(rust_decimal::Decimal::from(10_000));
-        let strict = crate::gdsm::paper_10k();
-        let blocked = super::revalidate_snap(&snap, &strict, &state, now);
+        let cfg = crate::gdsm::paper_10k();
+        let blocked = super::revalidate_snap(&snap, &cfg, &state, now);
         assert!(!blocked.passed, "{}", blocked.detail);
+        assert_eq!(blocked.reason_code, Some(codes::APPLY_REVALIDATE_TAPE));
+    }
 
-        let mut open = strict;
-        open.admit_first_leg_on_partial_tape = true;
-        let passed = super::revalidate_snap(&snap, &open, &state, now);
-        assert!(passed.passed, "{}", passed.detail);
-        assert_eq!(passed.tape_quality.as_deref(), Some("partial"));
+    /// A market whose bids close no pair still revalidates: the pair is not a condition.
+    #[test]
+    fn a_market_without_pair_economics_revalidates_on_its_entry_decision() {
+        let now = 1_700_000_000i64;
+        let mut snap = rich_snap(now);
+        snap.yes = crate::gdsm::selection::fixtures::book("0.45", "800", "0.50", "800");
+        snap.no = crate::gdsm::selection::fixtures::book("0.54", "800", "0.59", "800");
+        for p in &mut snap.trades {
+            p.price = if p.leg == crate::gdsm::Leg::Yes {
+                "0.45".parse().unwrap()
+            } else {
+                "0.54".parse().unwrap()
+            };
+        }
+        let cfg = crate::gdsm::paper_10k();
+        let state = EngineState::new(rust_decimal::Decimal::from(10_000));
+        let out = super::revalidate_snap(&snap, &cfg, &state, now);
+        assert!(out.passed, "{}", out.detail);
+        assert!(!out.pair_ok, "0.45 + 0.54 is above the merge ceiling");
     }
 
     #[test]

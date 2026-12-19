@@ -111,13 +111,15 @@ async fn scoped_restart_orphan_late_fill_merge_and_sibling_cancel() {
     .unwrap();
     let mut cfg = crate::gdsm::paper_10k();
     cfg.late_print_grace_secs = 12;
+    // The scenario follows one first leg and its second leg; the SELL exit has its own tests.
+    cfg.hybrid_exit.allow_sell = false;
     let id = store::create_strategy(
         &pool,
         owner,
         CreateGdsm {
             trading_account_id: account,
             name: "Scoped event regression".into(),
-            quote_mode: QuoteMode::Sequential,
+            quote_mode: QuoteMode::Hybrid,
             sim_mode: SimMode::Conservative,
             bankroll_usd: Decimal::from(10_000),
             config: Some(cfg.clone()),
@@ -141,8 +143,13 @@ async fn scoped_restart_orphan_late_fill_merge_and_sibling_cancel() {
     store::set_status(&pool, owner, id, true).await.unwrap();
 
     // Establish resting orders and their reserve several seconds before arrival.
+    // At the opening the NO bid is too high for a pair inside the ceiling, so each market
+    // gets one first leg (YES, the cheaper one), not a pair of bids.
     let init = [shock.clone(), sibling.clone(), unrelated.clone()].map(|mut snap| {
         snap.book_ts = now - 25;
+        let yes_bid = snap.yes.bids[0].price;
+        snap.no.bids[0].price = Decimal::new(99, 2) - yes_bid;
+        snap.no.asks[0].price = Decimal::new(102, 2) - yes_bid;
         snap
     });
     assert_eq!(
@@ -378,7 +385,8 @@ async fn scoped_restart_orphan_late_fill_merge_and_sibling_cancel() {
         .unwrap();
     candidate.book_ts = Utc::now().timestamp();
     let recovered = apply(&pool, id, &[candidate], technical_reduce_only()).await;
-    assert_eq!(recovered.report.placed.len(), 1);
+    // This book allows a pair inside the ceiling, so the entry may be one bid or two.
+    assert!(!recovered.report.placed.is_empty());
     let recovered_state = load(&pool, id).await;
     assert!(recovered_state
         .engine
@@ -511,7 +519,7 @@ async fn worker_admission_leaves_cold_history_out_of_the_row_lock() {
             CreateGdsm {
                 trading_account_id: account,
                 name: name.into(),
-                quote_mode: QuoteMode::Sequential,
+                quote_mode: QuoteMode::Hybrid,
                 sim_mode: SimMode::Conservative,
                 bankroll_usd: Decimal::from(10_000),
                 config: Some(crate::gdsm::paper_10k()),
@@ -910,13 +918,8 @@ async fn book_recovery_keeps_orders_and_diagnostic_history_leaves_the_hot_row() 
         .last()
         .cloned()
         .expect("a hold-first decision");
-    let template_residual = crate::gdsm::residual::evaluate_for(
-        &crate::gdsm::paper_10k(),
-        SimMode::Conservative,
-        &state.markets[&second.condition_id],
-        None,
-        now,
-    );
+    let template_residual =
+        crate::gdsm::residual::stored_evaluation(&state.markets[&second.condition_id], now);
     let meta = state.cancel_meta[&pending[0]].clone();
 
     // A row as the previous release left it: large logs and cancel details of long

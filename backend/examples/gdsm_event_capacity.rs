@@ -833,6 +833,16 @@ async fn fixture(
     cfg.max_deployed_usd = Decimal::from(n as u64 * 500);
     cfg.exposure_limits_pct = None;
     cfg.max_unpaired_total_usd = cfg.max_deployed_usd;
+    // The entry valuation and exit settings of the strategy profile, for the cost of the
+    // valuation itself; the capacity limits above stay those of the benchmark.
+    let full_valuation = std::env::var("GDSM_BENCH_PROFILE").is_ok_and(|v| v == "1");
+    if full_valuation {
+        let profile = pommarket::gdsm::profiles::adaptive_maker_inventory_config(
+            Decimal::from(10_000),
+        );
+        cfg.maker_quoting = profile.maker_quoting;
+        cfg.hybrid_exit = profile.hybrid_exit;
+    }
     let bankroll = Decimal::from(n as u64 * 1000);
     if admission {
         cfg = paper_strategy_defaults();
@@ -855,7 +865,7 @@ async fn fixture(
         CreateGdsm {
             trading_account_id: account,
             name: "Event capacity benchmark".into(),
-            quote_mode: QuoteMode::Sequential,
+            quote_mode: QuoteMode::Hybrid,
             sim_mode: SimMode::Conservative,
             bankroll_usd: bankroll,
             config: Some(cfg.clone()),
@@ -923,13 +933,25 @@ async fn fixture(
             &mut engine,
             StepInput {
                 now,
-                mode: QuoteMode::Sequential,
+                mode: QuoteMode::Hybrid,
                 sim: SimMode::Conservative,
                 config: &cfg,
                 snaps: &frames,
             },
         );
-        assert_eq!(report.placed.len(), n);
+        // Every market is quoted; a pair entry quotes both legs of one market.
+        let quoted: std::collections::BTreeSet<_> = engine
+            .orders
+            .iter()
+            .filter(|o| report.placed.contains(&o.id))
+            .map(|o| o.condition_id.clone())
+            .collect();
+        if full_valuation {
+            // The valuation may refuse a market; it never quotes one twice over.
+            assert!(quoted.len() <= n);
+        } else {
+            assert_eq!(quoted.len(), n);
+        }
     }
     // Trace profiles start after the mock listener binds. First quotes then come
     // from the real worker against fresh books, like a newly started strategy.
@@ -1920,6 +1942,12 @@ async fn main() {
             || harness_only
             || recovering
             || soak_seconds.is_some()
+            // Benchmarks of two strategies run for the same time: their own end
+            // condition (a second leg everywhere) is a property of one of them.
+            || std::env::var("GDSM_BENCH_FIXED_SECS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .is_some_and(|secs| started.elapsed() < Duration::from_secs(secs))
             || second.len() < n
             || first.len() < n)
     {

@@ -49,7 +49,7 @@ fn script_spec(capital: Decimal) -> RunSpec {
             end_ts: 1_700_000_000 + 30 * 86_400,
             tags: vec![],
         }],
-        quote_mode: QuoteMode::Simultaneous,
+        quote_mode: QuoteMode::Hybrid,
         sim_mode: SimMode::Conservative,
         config,
         slippage_bps: 0,
@@ -432,7 +432,7 @@ fn multi_market_spec(markets: Vec<MarketSpec>, capital: Decimal) -> RunSpec {
     RunSpec {
         capital,
         markets,
-        quote_mode: QuoteMode::Simultaneous,
+        quote_mode: QuoteMode::Hybrid,
         sim_mode: SimMode::Conservative,
         config,
         slippage_bps: 0,

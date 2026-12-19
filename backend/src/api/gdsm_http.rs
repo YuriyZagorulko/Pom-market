@@ -37,6 +37,8 @@ pub fn routes() -> Router<AppState> {
             axum::routing::delete(remove),
         )
         .route("/api/v1/gdsm/{id}/orders", get(orders))
+        .route("/api/v1/gdsm/{id}/maker", get(maker))
+        .route("/api/v1/admin/gdsm/{id}/maker", get(admin_maker))
         .route("/api/v1/gdsm/{id}/selection", get(selection_status))
         .route("/api/v1/gdsm/{id}/selection/scan", post(selection_scan))
 }
@@ -45,31 +47,32 @@ pub fn routes() -> Router<AppState> {
 struct ProfileQuery {
     profile: Option<String>,
     bankroll: Option<Decimal>,
-    first_leg: Option<String>,
 }
 
 /// Without parameters: the config a strategy created without `config` starts with
-/// (`paper_strategy_defaults`). With `profile` (`conservative`, `balanced_adaptive`,
-/// `higher_activity`) and `bankroll`: that bankroll-scaled profile (`gdsm::profiles`), with an
-/// optional `first_leg` variant (`control`, `balanced`, `mid_range`). Read-only: the result is
-/// applied only when the caller sends it back as `config` on create.
+/// (`paper_strategy_defaults`). With `bankroll` (and optionally
+/// `profile=adaptive_maker_inventory`, the only profile): the profile scaled to that
+/// bankroll (`gdsm::profiles`). Read-only: the result is applied only when the caller
+/// sends it back as `config` on create.
 async fn profile(Query(q): Query<ProfileQuery>) -> Result<Json<GdsmConfig>, ApiError> {
-    let Some(name) = q.profile else {
+    if q.profile
+        .as_deref()
+        .is_some_and(|name| name != crate::gdsm::profiles::PROFILE_NAME)
+    {
+        return Err(bad("profile must be adaptive_maker_inventory"));
+    }
+    let Some(bankroll) = q.bankroll else {
+        if q.profile.is_some() {
+            return Err(bad("bankroll must be a positive number"));
+        }
         return Ok(Json(crate::gdsm::paper_strategy_defaults()));
     };
-    let profile = crate::gdsm::profiles::Profile::parse(&name)
-        .ok_or_else(|| bad("profile must be conservative, balanced_adaptive or higher_activity"))?;
-    let bankroll = q
-        .bankroll
-        .filter(|b| *b > Decimal::ZERO)
-        .ok_or_else(|| bad("bankroll must be a positive number"))?;
-    let mut cfg = crate::gdsm::profiles::profile_config(profile, bankroll);
-    if let Some(variant) = q.first_leg {
-        let variant = crate::gdsm::profiles::FirstLegVariant::parse(&variant)
-            .ok_or_else(|| bad("first_leg must be control, balanced or mid_range"))?;
-        cfg = crate::gdsm::profiles::with_first_leg_variant(cfg, variant);
+    if bankroll <= Decimal::ZERO {
+        return Err(bad("bankroll must be a positive number"));
     }
-    Ok(Json(cfg))
+    Ok(Json(
+        crate::gdsm::profiles::adaptive_maker_inventory_config(bankroll),
+    ))
 }
 
 async fn admin_list(
@@ -149,6 +152,33 @@ async fn one(
     }
     .map_err(bad)?;
     Ok(Json(row))
+}
+
+/// Adaptive maker quoting: settings, slots, per-market pricing decisions, execution
+/// quality and result by mechanism. Read-only.
+async fn maker(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let user = require_user(&state, &headers, Some("user"))?;
+    crate::gdsm::get_maker_summary(&state.pool.get(), Some(user.id), id)
+        .await
+        .map(Json)
+        .map_err(bad)
+}
+
+/// The same summary for any strategy, for the admin desk. Read-only.
+async fn admin_maker(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let _admin = require_user(&state, &headers, Some("admin"))?;
+    crate::gdsm::get_maker_summary(&state.pool.get(), None, id)
+        .await
+        .map(Json)
+        .map_err(bad)
 }
 
 async fn patch(

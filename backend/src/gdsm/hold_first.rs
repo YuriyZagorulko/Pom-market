@@ -39,6 +39,8 @@ pub const REJECT_QUOTE_HELD_LEG_ADD: &str = "REJECT_QUOTE_HELD_LEG_ADD";
 /// Cancel triggers for a resting buy left above the touch.
 pub const CANCEL_STALE_SECOND_LEG: &str = "CANCEL_STALE_SECOND_LEG";
 pub const CANCEL_STALE_FIRST_LEG: &str = "CANCEL_STALE_FIRST_LEG";
+/// A resting bid on the held leg is withdrawn because the position is being sold.
+pub const CANCEL_HELD_LEG_BID: &str = "CANCEL_HELD_LEG_BID";
 /// Cancel trigger for an exit ask left over from a non-hold-first policy.
 pub const CANCEL_HOLD_FIRST_EXIT_ASK: &str = "CANCEL_HOLD_FIRST_EXIT_ASK";
 
@@ -178,24 +180,8 @@ pub struct HoldFirstState {
     pub stats: HoldFirstStats,
 }
 
-pub fn enabled(cfg: &GdsmConfig) -> bool {
-    cfg.hold_first
-}
-
-/// The adaptive sell / buy / hold scorer runs only outside hold-first. Every engine gate
-/// on `adaptive_unpaired` goes through this, so hold-first cannot be silently overridden.
-pub fn adaptive_selling_enabled(cfg: &GdsmConfig) -> bool {
-    cfg.adaptive_unpaired && !cfg.hold_first
-}
-
-/// Rejects settings hold-first cannot honour. Called on create and on patch.
+/// Rejects settings the held-leg rules cannot honour. Called on create and on patch.
 pub fn validate(cfg: &GdsmConfig) -> Result<(), String> {
-    if cfg.hold_first && cfg.adaptive_unpaired {
-        return Err(
-            "hold_first and adaptive_unpaired cannot both be true: adaptive_unpaired can sell an unpaired leg"
-                .into(),
-        );
-    }
     if cfg.stale_bid_cancel_ticks < Decimal::ONE
         || cfg.stale_bid_cancel_ticks > Decimal::from(MAX_STALE_BID_CANCEL_TICKS)
     {
@@ -228,11 +214,13 @@ pub fn held_leg_buy_refusal(
     leg: Leg,
     limit: Decimal,
 ) -> Option<(&'static str, String)> {
-    if !enabled(cfg) {
-        return None;
-    }
     let inv = inv?;
     if inventory_excess_leg(inv) != Some(leg) {
+        return None;
+    }
+    // The unfilled remainder of the market's first purchase, at its original price and
+    // inside its original share count, is not an add (`maker_quote::entry_completion`).
+    if super::maker_quote::entry_completion_allowed(cfg, inv, leg, limit) {
         return None;
     }
     let avg = inv.avg(leg);
@@ -565,9 +553,6 @@ pub fn cancel_stale_bids(
     regime: super::engine::Regime,
     report: &mut StepReport,
 ) -> Vec<String> {
-    if !enabled(cfg) {
-        return Vec::new();
-    }
     let threshold = stale_ticks(cfg);
     let mut cancelled = Vec::new();
     for index in 0..state.orders.len() {
@@ -654,9 +639,6 @@ pub fn cancel_exit_asks(
     condition_id: &str,
     report: &mut StepReport,
 ) -> Vec<String> {
-    if !enabled(cfg) {
-        return Vec::new();
-    }
     let reason = format!("{CANCEL_HOLD_FIRST_EXIT_ASK}: hold-first never sells an unpaired leg");
     let mut out = Vec::new();
     for index in 0..state.orders.len() {
@@ -764,9 +746,6 @@ pub fn record_step(
     now: i64,
     report: &mut StepReport,
 ) {
-    if !enabled(cfg) {
-        return;
-    }
     let by: BTreeMap<&str, &MarketSnap> =
         snaps.iter().map(|s| (s.condition_id.as_str(), s)).collect();
 

@@ -123,10 +123,7 @@ async fn open_strategy(now: i64) -> (sqlx::PgPool, sqlx::PgPool, Uuid, Uuid) {
     .fetch_one(&migration)
     .await
     .unwrap();
-    let mut cfg = pommarket::gdsm::paper_10k();
-    // Legacy-policy test: adaptive_unpaired cannot run with hold-first (validated on create).
-    cfg.hold_first = false;
-    cfg.adaptive_unpaired = true;
+    let cfg = pommarket::gdsm::paper_10k();
     let id = create_strategy(
         &app,
         user,
@@ -200,19 +197,23 @@ fn dec(raw: &str) -> Decimal {
     Decimal::from_str_exact(raw).unwrap()
 }
 
-fn reason(persisted: &Persisted) -> String {
+/// The exit engine's decision for the held position (`Inventory.hybrid`). It is taken only
+/// on a usable book.
+fn exit_action(persisted: &Persisted) -> Option<&'static str> {
     persisted.engine.markets[CONDITION]
-        .last_residual
+        .hybrid
         .as_ref()
-        .map(|eval| eval.rejection_reason.clone())
-        .unwrap_or_default()
+        .and_then(|h| h.decision.as_ref())
+        .map(|d| d.action.as_str())
 }
 
-fn decision(persisted: &Persisted) -> String {
-    persisted.engine.markets[CONDITION]
-        .last_residual
-        .as_ref()
-        .map(|eval| eval.decision.clone())
+/// Why an order was cancelled, lower case.
+fn cancel_reason(persisted: &Persisted, order_id: &str) -> String {
+    persisted
+        .engine
+        .cancel_meta
+        .get(order_id)
+        .map(|m| m.reason.to_lowercase())
         .unwrap_or_default()
 }
 
@@ -290,8 +291,8 @@ async fn stale_and_invalid_books_hold_through_the_http_client() {
         .await
         .unwrap();
     let held = load(&migration, id).await;
-    assert_eq!(decision(&held), "hold");
-    assert!(reason(&held).contains("stale"), "{}", reason(&held));
+    // A stale book decides nothing: no exit decision, no order.
+    assert_eq!(exit_action(&held), None);
     assert!(held.engine.orders.is_empty());
     assert_eq!(held.engine.capital.available, Decimal::from(9950));
     assert_eq!(held.engine.capital.reserved, Decimal::ZERO);
@@ -337,7 +338,12 @@ async fn stale_and_invalid_books_hold_through_the_http_client() {
         Decimal::from(100)
     );
     assert!(resting.engine.capital.identity_ok());
-    assert!(reason(&resting).contains("stale"), "{}", reason(&resting));
+    assert!(
+        cancel_reason(&resting, "bid-kept").contains("stale"),
+        "{}",
+        cancel_reason(&resting, "bid-kept")
+    );
+    assert_eq!(exit_action(&resting), None);
 
     {
         let mut seeded = load(&migration, id).await;
@@ -388,8 +394,9 @@ async fn stale_and_invalid_books_hold_through_the_http_client() {
     let (fresh, fresh_snaps) = pull(&base, &fixture, &app, &migration, user, id, now + 4).await;
     assert!(fresh_snaps.snaps[0].data_ok);
     assert_eq!(fresh_snaps.snaps[0].book_ts, now + 4);
-    assert_eq!(decision(&fresh), "hold");
-    assert!(!reason(&fresh).contains("stale"), "{}", reason(&fresh));
+    // A fresh book: the exit engine decides again (the ask clears the profit floor), and
+    // places nothing new while the withdrawn ask still claims the shares.
+    assert_eq!(exit_action(&fresh), Some("sell"));
     assert_eq!(fresh.engine.orders.len(), 1);
     assert_eq!(fresh.engine.orders[0].filled_shares, dec("40"));
     assert!(fresh.engine.capital.identity_ok());
@@ -399,12 +406,8 @@ async fn stale_and_invalid_books_hold_through_the_http_client() {
     let (invalid, invalid_snaps) = pull(&base, &fixture, &app, &migration, user, id, now + 5).await;
     assert!(!invalid_snaps.snaps[0].data_ok);
     assert_eq!(invalid_snaps.snaps[0].book_ts, 0);
-    assert_eq!(decision(&invalid), "hold");
-    assert!(
-        reason(&invalid).contains("unavailable"),
-        "{}",
-        reason(&invalid)
-    );
+    // An invalid book decides nothing either: the last decision stays as it was.
+    assert_eq!(exit_action(&invalid), exit_action(&fresh));
     assert_eq!(invalid.engine.orders.len(), 1);
     assert_eq!(invalid.engine.orders[0].filled_shares, dec("40"));
     assert_eq!(invalid.engine.capital.realized, dec("8.80"));

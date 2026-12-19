@@ -87,6 +87,9 @@ fn cfg() -> GdsmConfig {
     // Cancel mechanics with an in-sync feed: no late-print grace. The grace is covered by
     // `late_print_scenarios.rs` (F1 2026-12-11).
     c.late_print_grace_secs = 0;
+    // This suite is about what is held and how its second leg is bought. The sale of
+    // an unpaired leg at a profit has its own suite (`hybrid_exit_scenarios`).
+    c.hybrid_exit.allow_sell = false;
     c
 }
 
@@ -481,9 +484,6 @@ fn d1_the_held_leg_is_never_bought_again_but_the_missing_leg_is() {
         held_leg_buy_refusal(&c, inv, Leg::No, d("0.40")).is_none(),
         "second leg allowed"
     );
-    let mut legacy = c.clone();
-    legacy.hold_first = false;
-    assert!(held_leg_buy_refusal(&legacy, inv, Leg::Yes, d("0.30")).is_none());
 }
 
 #[test]
@@ -513,9 +513,9 @@ fn d2_a_replace_that_would_average_down_is_dropped() {
 #[test]
 fn d3_asymmetric_and_sequential_never_bid_a_collapsing_held_leg() {
     for mode in [
-        QuoteMode::Asymmetric,
-        QuoteMode::Sequential,
-        QuoteMode::Simultaneous,
+        QuoteMode::Hybrid,
+        QuoteMode::Hybrid,
+        QuoteMode::Hybrid,
         QuoteMode::Hybrid,
     ] {
         let c = cfg();
@@ -606,15 +606,8 @@ fn f1_tail_release_is_disabled() {
 // =====================================================================================
 
 #[test]
-fn g1_validation_refuses_adaptive_with_hold_first() {
-    let mut c = cfg();
-    assert!(hold_first::validate(&c).is_ok());
-    c.adaptive_unpaired = true;
-    assert!(hold_first::validate(&c).is_err());
-    assert!(
-        !hold_first::adaptive_selling_enabled(&c),
-        "even an unvalidated config never sells"
-    );
+fn g1_validation_bounds_the_stale_bid_distance() {
+    assert!(hold_first::validate(&cfg()).is_ok());
     let mut t = cfg();
     t.stale_bid_cancel_ticks = zero();
     assert!(hold_first::validate(&t).is_err());
@@ -622,33 +615,6 @@ fn g1_validation_refuses_adaptive_with_hold_first() {
     assert!(hold_first::validate(&t).is_err());
     t.stale_bid_cancel_ticks = d("50");
     assert!(hold_first::validate(&t).is_ok());
-}
-
-#[test]
-fn g2_unwind_and_manual_policies_are_neutralised() {
-    let mut c = cfg();
-    c.residual_policy = super::super::residual::ResidualPolicy::ControlledUnwind;
-    c.unwind_enabled = true;
-    c.unwind_max_loss_usd = d("50");
-    assert_eq!(
-        super::super::residual::effective_policy(&c),
-        super::super::residual::ResidualPolicy::WaitForSecondLeg
-    );
-    c.adaptive_unpaired = true; // as if a stored row bypassed validation
-    let mut st = held("c1", Leg::Yes, "100", "50", T0);
-    for day in 0..6 {
-        let now = T0 + day * DAY + 1;
-        // A profitable bid that adaptive mode would sell into.
-        let f = mk(
-            "c1",
-            now,
-            bk("0.80", "0.82", "0.01"),
-            bk("0.17", "0.19", "0.01"),
-        );
-        hybrid(&mut st, &c, now, f);
-    }
-    assert_eq!(sells(&st), 0);
-    assert_eq!(st.markets["c1"].yes_shares, d("100"));
 }
 
 #[test]
@@ -718,17 +684,6 @@ fn r1_a_completing_second_leg_is_never_blocked_by_unpaired_caps() {
         1,
         "completion reduces exposure"
     );
-    // The legacy check counted the completing bid as more unpaired exposure and trapped
-    // the residual.
-    let mut legacy = c.clone();
-    legacy.hold_first = false;
-    let mut lst = held("c1", Leg::Yes, "100", "40", T0);
-    let r = hybrid(&mut lst, &legacy, T0 + 10, snap_no(T0 + 10, "0.55", "0.57"));
-    assert!(resting_buys(&lst, "c1", Leg::No).is_empty());
-    assert!(r
-        .audits
-        .iter()
-        .any(|a| a.action.starts_with("REJECT_QUOTE_UNPAIRED")));
 }
 
 #[test]
@@ -750,7 +705,7 @@ fn r2_first_legs_are_capped_per_event_and_the_block_is_recorded() {
         bk("0.40", "0.42", "0.01"),
         bk("0.55", "0.57", "0.01"),
     );
-    let r = run(&mut st, &c, QuoteMode::Asymmetric, T0, &[a, b]);
+    let r = run(&mut st, &c, QuoteMode::Hybrid, T0, &[a, b]);
     let markets: std::collections::BTreeSet<_> = st
         .orders
         .iter()
@@ -814,7 +769,6 @@ fn r3_commitments_are_not_double_counted() {
 #[test]
 fn r4_paper_10k_uses_the_approved_dynamic_limits() {
     let c = paper_10k();
-    assert!(c.hold_first);
     assert_eq!(c.stale_bid_cancel_ticks, d("2"));
     // Owner-approved 2026-12-10: 5 % / 5 % / 5 % / 21 % of the configured bankroll.
     let p = c
@@ -846,17 +800,6 @@ fn r4_paper_10k_uses_the_approved_dynamic_limits() {
     assert_eq!(refused.limit, d("500"));
     // A completing NO bid passes the same limits.
     assert!(check_unpaired_limits(&st, &p, &s, Leg::No, d("100"), d("55")).is_ok());
-}
-
-#[test]
-fn r5_stored_configs_without_the_field_stay_off() {
-    let mut v = serde_json::to_value(paper_10k()).unwrap();
-    let o = v.as_object_mut().unwrap();
-    o.remove("hold_first");
-    o.remove("stale_bid_cancel_ticks");
-    let c: GdsmConfig = serde_json::from_value(v).unwrap();
-    assert!(!c.hold_first);
-    assert_eq!(c.stale_bid_cancel_ticks, d("2"));
 }
 
 // =====================================================================================
@@ -939,30 +882,6 @@ fn l1b_an_event_step_for_another_market_writes_nothing_for_this_one() {
 }
 
 #[test]
-fn l1c_repeated_residual_evaluations_are_logged_once_and_the_latest_is_kept() {
-    let (c, mut st, _) = placed_at_055();
-    for k in 1..=200 {
-        let now = T0 + 10 + k * 5;
-        hybrid(&mut st, &c, now, snap_no(now, "0.55", "0.57"));
-    }
-    let entries = st.residual_log.iter().filter(|e| e.condition_id == "c1").count();
-    assert!(entries <= 3, "{entries} residual entries for an unchanged decision");
-    // The same decision again: the latest evaluation replaces the stored one, the log
-    // does not grow. A different decision is logged.
-    let mut next = st.markets["c1"].last_residual.clone().expect("latest evaluation kept");
-    let before = st.residual_log.len();
-    next.ts += 1_000;
-    crate::gdsm::residual::record_evaluation(&mut st, next.clone());
-    assert_eq!(st.residual_log.len(), before);
-    assert_eq!(st.markets["c1"].last_residual.as_ref().unwrap().ts, next.ts);
-    next.ts += 1;
-    next.rejection_reason = "a different reason".into();
-    crate::gdsm::residual::record_evaluation(&mut st, next.clone());
-    assert_eq!(st.residual_log.len(), before + 1);
-    assert_eq!(st.residual_log.last().unwrap().ts, next.ts);
-}
-
-#[test]
 fn l2_an_older_engine_state_without_hold_first_loads() {
     let (_, st, _) = placed_at_055();
     let mut v = serde_json::to_value(&st).unwrap();
@@ -1021,16 +940,6 @@ fn l4_metrics_split_capital_by_market_and_event() {
     assert_eq!(m.capital_by_event["g2"], d("30"));
     assert_eq!(m.avg_unpaired_age_secs, Some(950));
     assert_eq!(m.median_unpaired_age_secs, Some(950));
-}
-
-#[test]
-fn l5_disabled_hold_first_writes_no_records() {
-    let mut c = cfg();
-    c.hold_first = false;
-    let mut st = held("c1", Leg::Yes, "100", "40", T0);
-    hybrid(&mut st, &c, T0 + 10, snap_no(T0 + 10, "0.55", "0.57"));
-    assert!(st.hold_first.records.is_empty());
-    assert!(st.hold_first.log.is_empty());
 }
 
 // =====================================================================================
@@ -1209,7 +1118,13 @@ fn x6_a_resting_completion_fills_only_at_its_own_touch_price() {
             )];
         }
         let r = hybrid(&mut st, &c, now, f);
-        if let Some(id) = r.placed.first() {
+        // The second leg only: once the pair is merged the market is flat and may be
+        // entered again.
+        if let Some(id) = r
+            .placed
+            .iter()
+            .find(|id| order(&st, id).leg == Leg::No)
+        {
             placed = Some(order(&st, id).limit);
         }
     }
@@ -1217,8 +1132,8 @@ fn x6_a_resting_completion_fills_only_at_its_own_touch_price() {
     assert_eq!(st.hold_first.stats.stale_second_leg_cancels, 1);
     assert_eq!(st.merges.len(), 1);
     let m = &st.merges[0];
-    // One $40 clip at 0.79 buys 50 NO.
-    assert_eq!(m.shares, d("50"));
+    // The second leg covers the whole unpaired remainder: 100 NO at 0.79.
+    assert_eq!(m.shares, d("100"));
     assert_eq!((m.yes_cost + m.no_cost) / m.shares, d("0.925"));
 }
 
@@ -1228,7 +1143,6 @@ fn g4_replacement_never_treats_a_resting_sell_as_a_bid() {
     // open order on a leg whatever its side, so an operator ManualSell above the ask was
     // cancelled as "existing bid is at or through the ask". Checked with hold-first off.
     let mut c = cfg();
-    c.hold_first = false;
     let mut st = held("c1", Leg::Yes, "100", "50", T0);
     st.orders.push(RestingOrder {
         id: "s-manual".into(),
@@ -1254,20 +1168,12 @@ fn g4_replacement_never_treats_a_resting_sell_as_a_bid() {
 }
 
 #[test]
-fn m1_strategy_metrics_carry_the_hold_first_section_only_when_enabled() {
+fn m1_strategy_metrics_carry_the_hold_first_section() {
     let (c, st, _) = placed_at_055();
     let m = crate::gdsm::metrics::compute(&st, &c, T0 + 20);
     let hf = m.hold_first.expect("hold-first section");
     assert_eq!(hf.unpaired_positions, 1);
     assert_eq!(hf.second_leg_placements, 1);
-    let mut legacy = c.clone();
-    legacy.hold_first = false;
-    let m = crate::gdsm::metrics::compute(&st, &legacy, T0 + 20);
-    assert!(m.hold_first.is_none());
-    assert!(serde_json::to_value(&m)
-        .unwrap()
-        .get("hold_first")
-        .is_none());
 }
 
 // =====================================================================================
@@ -1364,7 +1270,7 @@ fn r6_the_aggregate_limit_blocks_a_new_first_leg_elsewhere() {
         bk("0.40", "0.42", "0.01"),
         bk("0.55", "0.57", "0.01"),
     );
-    let r = run(&mut st, &c, QuoteMode::Asymmetric, T0 + 10, &[fresh]);
+    let r = run(&mut st, &c, QuoteMode::Hybrid, T0 + 10, &[fresh]);
     assert!(live_buys(&st, "c2", Leg::Yes).is_empty() && live_buys(&st, "c2", Leg::No).is_empty());
     assert!(
         r.audits

@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use super::engine::{
     buy_on_tick, pair_ok, post_only_bid, GdsmConfig, MarketSnap, Regime, RestingPairEconomics,
 };
-use super::feasibility::assess_simultaneous_entry;
 use super::selection::codes;
 use super::selection::{classify_tape, TapeQuality};
 
@@ -122,55 +121,16 @@ pub fn assess_execution_readiness(
             summary: "Post-only price unavailable on one or both legs".into(),
         };
     }
-    let yes = yes_po.unwrap();
-    let no = no_po.unwrap();
-    if !pair_ok(cfg, yes, no) {
-        codes_out.push(codes::ECON_PAIR_FAIL.into());
-        return ExecutionReadiness {
-            status: ReadinessStatus::TemporarilyUnavailable,
-            structural: false,
-            yes_post_only: yes_po,
-            no_post_only: no_po,
-            pair_ok: false,
-            both_legs_quoteable: true,
-            depth_ok,
-            tape_quality: tape_s,
-            reason_codes: codes_out,
-            summary: "Pair economics fail at current post-only bids".into(),
-        };
-    }
-    let clip = (cfg.max_clip_usd / yes.min(no)).floor();
-    let sim = assess_simultaneous_entry(snap, cfg, yes, no, clip);
-    if !sim.feasible {
-        codes_out.push(sim.code.to_string());
-        let temporary = !matches!(
-            sim.code,
-            "pair_not_ok" | "no_second_leg_cap" | "missing_avg"
-        );
-        return ExecutionReadiness {
-            status: if temporary {
-                ReadinessStatus::TemporarilyUnavailable
-            } else {
-                ReadinessStatus::Rejected
-            },
-            structural: !temporary,
-            yes_post_only: yes_po,
-            no_post_only: no_po,
-            pair_ok: true,
-            both_legs_quoteable: true,
-            depth_ok,
-            tape_quality: tape_s,
-            reason_codes: codes_out,
-            summary: sim.detail,
-        };
-    }
+    // MERGE economics of the two bids, for information: a pair is one of the exits of a
+    // purchase, never a condition of readiness.
+    let pair = pair_ok(cfg, yes_po.unwrap(), no_po.unwrap());
     if !depth_ok {
         return ExecutionReadiness {
             status: ReadinessStatus::TemporarilyUnavailable,
             structural: false,
             yes_post_only: yes_po,
             no_post_only: no_po,
-            pair_ok: true,
+            pair_ok: pair,
             both_legs_quoteable: true,
             depth_ok: false,
             tape_quality: tape_s,
@@ -183,12 +143,12 @@ pub fn assess_execution_readiness(
         structural: false,
         yes_post_only: yes_po,
         no_post_only: no_po,
-        pair_ok: true,
+        pair_ok: pair,
         both_legs_quoteable: true,
         depth_ok: true,
         tape_quality: tape_s,
         reason_codes: vec![],
-        summary: "Both legs have executable post-only bids and pair economics pass".into(),
+        summary: "Both legs have post-only bids and enough visible depth".into(),
     }
 }
 

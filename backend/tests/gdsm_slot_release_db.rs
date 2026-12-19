@@ -84,7 +84,13 @@ async fn seed(app: &sqlx::PgPool, migration: &sqlx::PgPool, now: i64) -> (Uuid, 
             quote_mode: QuoteMode::Hybrid,
             sim_mode: SimMode::Conservative,
             bankroll_usd: Decimal::from(10_000),
-            config: Some(paper_strategy_defaults()),
+            // Slot accounting is the subject: the mechanics base of the entry engine places
+            // the first leg whatever this fixture's tape says about its value.
+            config: Some({
+                let mut cfg = paper_strategy_defaults();
+                cfg.maker_quoting = pommarket::gdsm::paper_10k().maker_quoting;
+                cfg
+            }),
         },
     )
     .await

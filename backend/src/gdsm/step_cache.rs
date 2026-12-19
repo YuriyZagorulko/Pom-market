@@ -191,6 +191,22 @@ fn same_keys<K: Ord, A, B>(left: &BTreeMap<K, A>, right: &BTreeMap<K, B>) -> boo
     left.len() == right.len() && left.keys().eq(right.keys())
 }
 
+/// Equality that treats the numbers of an unchanged hybrid exit decision as recomputed:
+/// its action, mode, the last exit and the loss grant are durable (`HybridMarket::durable_eq`).
+fn inventory_hybrid_eq(before: &Inventory, after: &Inventory) -> bool {
+    match (&before.hybrid, &after.hybrid) {
+        (Some(old), Some(new)) if old != new => {
+            if !old.durable_eq(new) {
+                return false;
+            }
+            let mut masked = before.clone();
+            masked.hybrid = Some(new.clone());
+            masked == *after
+        }
+        _ => before == after,
+    }
+}
+
 fn inventory_durable_eq(before: &Inventory, after: &Inventory) -> bool {
     match (&before.last_residual, &after.last_residual) {
         // The latest evaluation of a held position is recomputed every step. A change of
@@ -198,9 +214,9 @@ fn inventory_durable_eq(before: &Inventory, after: &Inventory) -> bool {
         (Some(_), Some(latest)) => {
             let mut masked = before.clone();
             masked.last_residual = Some(latest.clone());
-            masked == *after
+            inventory_hybrid_eq(&masked, after)
         }
-        _ => before == after,
+        _ => inventory_hybrid_eq(before, after),
     }
 }
 
@@ -211,7 +227,8 @@ fn inventory_durable_eq(before: &Inventory, after: &Inventory) -> bool {
 ///   counted every step;
 /// - the values (not the keys) of `last_book_ts`, `unpaired_report` and
 ///   `hold_first.records`;
-/// - `Inventory::last_residual` of a market that already had one.
+/// - `Inventory::last_residual` of a market that already had one;
+/// - the numbers of an unchanged `Inventory::hybrid` decision, and `hybrid.stats`.
 ///
 /// `last_yes_mid` is durable: the next step of a market measures its jump and volatility
 /// from it, and those set the regime, the volatility screen and the first-leg score. A
@@ -262,6 +279,10 @@ pub(super) fn durable_change(before: &EngineState, after: &EngineState) -> Optio
         event_group_markets: _,
         event_group_holds: _,
         hold_first: _,
+        hybrid: _,
+        // Observations and counters of adaptive maker quoting: saved with the next write.
+        maker_markets: _,
+        maker_stats: _,
     } = before;
     macro_rules! durable {
         ($($field:ident),* $(,)?) => {
@@ -320,6 +341,10 @@ pub(super) fn durable_change(before: &EngineState, after: &EngineState) -> Optio
     }
     if before.hold_first.log != after.hold_first.log {
         return Some("hold_first.log");
+    }
+    // The loss budget spent is durable; the hybrid counters are saved with the next write.
+    if before.hybrid.loss_spent_usd != after.hybrid.loss_spent_usd {
+        return Some("hybrid.loss_spent_usd");
     }
     None
 }
@@ -451,6 +476,41 @@ mod tests {
         after.equity.samples += 1;
         after.hold_first.stats = Default::default();
         assert_eq!(durable_change(&before, &after), None);
+    }
+
+    #[test]
+    fn maker_observations_wait_for_the_next_save_and_position_flags_are_durable() {
+        use crate::gdsm::maker_quote::{EntryPlan, MakerMarket, Waiting};
+        let before = state();
+        let mut after = before.clone();
+        after.maker_markets.insert(
+            "0xa".into(),
+            MakerMarket {
+                mid_yes: 0.41,
+                mid_ts: 101,
+                pause_until: Some(500),
+                ..Default::default()
+            },
+        );
+        after.maker_stats.buy_standard += 1;
+        after.maker_stats.adverse_pauses += 1;
+        assert_eq!(durable_change(&before, &after), None);
+        // The plan of the first purchase decides what may be bought: durable.
+        let mut planned = before.clone();
+        planned.markets.get_mut("0xa").unwrap().entry = Some(EntryPlan {
+            leg: crate::gdsm::Leg::Yes,
+            shares: Decimal::from(100),
+            limit: Decimal::new(40, 2),
+            ts: 5,
+        });
+        assert!(durable_change(&before, &planned).is_some());
+        // Whether a position holds a market slot decides what may be opened: durable.
+        let mut waiting = before.clone();
+        waiting.markets.get_mut("0xa").unwrap().waiting = Some(Waiting {
+            hold_since: Some(5),
+            since: Some(9),
+        });
+        assert!(durable_change(&before, &waiting).is_some());
     }
 
     #[test]

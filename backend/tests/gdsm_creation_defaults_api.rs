@@ -1,7 +1,7 @@
 //! GDSM strategy creation through the HTTP API (`pommarket_test` only):
 //! - `GET /api/v1/gdsm/profile` serves what a create without `config` stores;
-//! - a UI-style create (no `config`) gets automatic selection, a 300 s scan pause, market
-//!   rotation, technical admission and order limits, with the economics of `paper_10k`;
+//! - a UI-style create (no `config`) gets the one strategy profile at its bankroll:
+//!   automatic selection, a 300 s scan pause, market rotation, market slots;
 //! - patch refuses a scan interval the worker cannot honour and keeps the stored value;
 //! - the selection status reports the interval the worker uses;
 //! - a strategy stored before these defaults keeps its manual selection and 900 s pause.
@@ -74,9 +74,9 @@ async fn new_strategies_start_with_the_live_paper_defaults() {
     assert_eq!(profile["selection_mode"], "automatic");
     assert_eq!(profile["selection_scan_interval_secs"], 300);
     assert_eq!(profile["market_rotation"]["enabled"], true);
-    assert_eq!(profile["technical_max_markets"], 200);
-    assert_eq!(profile["max_concurrent_markets"], 0);
-    assert_eq!(profile["max_open_orders"], 400);
+    assert_eq!(profile["technical_max_markets"], 84);
+    assert_eq!(profile["max_concurrent_markets"], 42);
+    assert_eq!(profile["max_open_orders"], 126);
 
     // UI-style create: name, account, modes, bankroll; no config.
     let created = api
@@ -108,9 +108,11 @@ async fn new_strategies_start_with_the_live_paper_defaults() {
     assert_eq!(cfg["selection_mode"], "automatic");
     assert_eq!(cfg["selection_scan_interval_secs"], 300);
     assert_eq!(cfg["market_rotation"]["enabled"], true);
-    assert_eq!(cfg["hold_first"], true);
-    assert_eq!(cfg["first_leg_passive_entry"], true);
-    assert_eq!(cfg["order_replacement_policy"], "smart");
+    assert!(cfg["maker_quoting"].is_object());
+    assert_eq!(cfg["hybrid_exit"]["allow_sell"], true);
+    for gone in ["hold_first", "first_leg_passive_entry", "order_replacement_policy"] {
+        assert!(cfg.get(gone).is_none(), "{gone} is still served");
+    }
     assert_eq!(cfg["max_pair_cost"], "0.98");
     assert_eq!(cfg["min_net_edge"], "0.01");
     assert_eq!(cfg["max_order_age_secs"], 0);
@@ -203,7 +205,8 @@ async fn new_strategies_start_with_the_live_paper_defaults() {
         );
     }
     let mut inverted = cfg.clone();
-    inverted["min_clip_usd"] = json!("50");
+    // Above the profile's order size ($50): the smallest order would exceed the largest.
+    inverted["min_clip_usd"] = json!("60");
     let (st, _) = api
         .request_json(
             "PATCH",
@@ -277,11 +280,11 @@ async fn new_strategies_start_with_the_live_paper_defaults() {
     );
 }
 
-/// Balanced Adaptive is applied only when the caller sends the served profile back as
-/// `config`: what the API serves is what the row stores and what every reader gets.
+/// The profile is applied when the caller sends the served profile back as `config`: what
+/// the API serves is what the row stores and what every reader gets.
 #[tokio::test]
 #[ignore = "requires PostgreSQL pommarket_test"]
-async fn a_served_balanced_adaptive_profile_is_stored_as_served() {
+async fn a_served_profile_is_stored_as_served() {
     let api = TestApi::boot().await;
     let migration = pommarket::db::connect(&std::env::var("MIGRATION_DATABASE_URL").unwrap())
         .await
@@ -292,36 +295,32 @@ async fn a_served_balanced_adaptive_profile_is_stored_as_served() {
             &std::env::var("BOOTSTRAP_ADMIN_PASSWORD").unwrap(),
         )
         .await;
-    let email = "gdsm-balanced-profile@example.com";
-    let pass = api.invite_user(&admin, email, "Balanced").await;
+    let email = "gdsm-served-profile@example.com";
+    let pass = api.invite_user(&admin, email, "Profile").await;
     let user = api.login_user(email, &pass).await;
     let account = paper_account(&migration, email).await;
 
-    let path = "/api/v1/gdsm/profile?profile=balanced_adaptive&bankroll=10000&first_leg=balanced";
+    let path = "/api/v1/gdsm/profile?profile=adaptive_maker_inventory&bankroll=10000";
     let profile = get(&api, &user, path).await;
-    assert_eq!(profile["first_leg_selection"], "economics");
-    assert_eq!(profile["first_leg_quote"], "best_bid");
-    assert_eq!(profile["second_leg_full_remainder"], true);
-    assert_eq!(profile["completion_reserve_pct"], "50");
     assert_eq!(profile["max_pair_cost"], "0.98");
-    assert_eq!(profile["hold_first"], true);
+    assert!(profile["maker_quoting"].is_object());
+    assert_eq!(profile["hybrid_exit"]["allow_sell"], true);
+    assert!(profile["hybrid_exit"].get("loss_exit").is_none_or(Value::is_null));
     assert_eq!(
         profile,
-        serde_json::to_value(pommarket::gdsm::profiles::with_first_leg_variant(
-            pommarket::gdsm::profiles::profile_config(
-                pommarket::gdsm::profiles::Profile::BalancedAdaptive,
-                "10000".parse().unwrap(),
-            ),
-            pommarket::gdsm::profiles::FirstLegVariant::Balanced,
+        serde_json::to_value(pommarket::gdsm::profiles::adaptive_maker_inventory_config(
+            "10000".parse().unwrap(),
         ))
         .unwrap(),
         "the API serves the library profile"
     );
+    // A strategy created without `config` starts with the same profile.
+    assert_eq!(get(&api, &user, "/api/v1/gdsm/profile").await, profile);
     for bad in [
         "/api/v1/gdsm/profile?profile=nope&bankroll=10000",
-        "/api/v1/gdsm/profile?profile=balanced_adaptive",
-        "/api/v1/gdsm/profile?profile=balanced_adaptive&bankroll=0",
-        "/api/v1/gdsm/profile?profile=balanced_adaptive&bankroll=10000&first_leg=nope",
+        "/api/v1/gdsm/profile?profile=balanced_adaptive&bankroll=10000",
+        "/api/v1/gdsm/profile?profile=adaptive_maker_inventory",
+        "/api/v1/gdsm/profile?profile=adaptive_maker_inventory&bankroll=0",
     ] {
         let (st, body) = api.request_json("GET", bad, Some(&user), None).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {body}");
@@ -334,7 +333,7 @@ async fn a_served_balanced_adaptive_profile_is_stored_as_served() {
             &user,
             json!({
                 "trading_account_id": account,
-                "name": "Balanced Adaptive",
+                "name": "Adaptive Maker Inventory",
                 "quote_mode": "hybrid",
                 "sim_mode": "conservative",
                 "bankroll_usd": "10000",
@@ -405,7 +404,7 @@ async fn a_served_balanced_adaptive_profile_is_stored_as_served() {
     }
     assert_eq!(after_cfg, patched);
 
-    // The default create path is untouched: no Balanced Adaptive field appears.
+    // A create without `config` stores the same profile; no removed setting appears.
     let plain = api
         .send(
             "POST",

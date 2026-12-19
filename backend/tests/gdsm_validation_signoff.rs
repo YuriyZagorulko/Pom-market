@@ -1,10 +1,10 @@
-//! GDSM lifecycle sign-off: replay metrics, adversarial scenarios, policy comparison.
+//! GDSM lifecycle sign-off: replay metrics and adversarial scenarios.
 //! Synthetic tapes only unless `CLOB_CAPTURE_DATA_DIR` is set (never fabricate historical evidence).
 
 use pommarket::gdsm::{
-    evaluate_residual, normalize_engine_after_load, paper_10k, performance_snapshot, step, Book,
-    EngineState, GdsmConfig, Inventory, InventoryPhase, Leg, Level, OrderSide, OrderStatus,
-    QuoteMode, ResidualPolicy, RestingOrder, SimMode, StepInput,
+    normalize_engine_after_load, paper_10k, performance_snapshot, step, Book, EngineState,
+    GdsmConfig, Inventory, InventoryPhase, Leg, Level, OrderSide, OrderStatus, QuoteMode,
+    RestingOrder, SimMode, StepInput,
 };
 use pommarket::historical_backtest::{
     load_events, run_gdsm, run_gdsm_with_records, write_synthetic_tape, EventFilter,
@@ -46,37 +46,8 @@ fn metrics(label: &str, out: &pommarket::historical_backtest::RunOutput) -> Repl
     }
 }
 
-fn legacy_production_cfg() -> GdsmConfig {
-    let mut cfg = paper_10k();
-    // Pre-hold-first residual policy: hold-first never places an unwind sell.
-    cfg.hold_first = false;
-    cfg.residual_policy = ResidualPolicy::ManualReview;
-    cfg.min_meaningful_improve_ticks = Decimal::ONE;
-    cfg.reprice_hysteresis_ticks = Decimal::ZERO;
-    cfg.unwind_enabled = false;
-    cfg.unwind_max_loss_usd = Decimal::ZERO;
-    cfg.second_leg_timeout_secs = 172_800;
-    cfg
-}
-
-fn wait_cfg() -> GdsmConfig {
-    let mut cfg = paper_10k();
-    cfg.residual_policy = ResidualPolicy::WaitForSecondLeg;
-    cfg.unwind_enabled = false;
-    cfg.unwind_max_loss_usd = Decimal::ZERO;
-    cfg.second_leg_timeout_secs = 172_800;
-    cfg
-}
-
-fn unwind_cfg(loss: &str) -> GdsmConfig {
-    let mut cfg = paper_10k();
-    // Pre-hold-first residual policy: hold-first never places an unwind sell.
-    cfg.hold_first = false;
-    cfg.residual_policy = ResidualPolicy::ControlledUnwind;
-    cfg.unwind_enabled = true;
-    cfg.unwind_max_loss_usd = dec(loss);
-    cfg.second_leg_timeout_secs = 172_800;
-    cfg
+fn cfg() -> GdsmConfig {
+    paper_10k()
 }
 
 fn netanyahu_spec(cfg: GdsmConfig) -> RunSpec {
@@ -129,38 +100,41 @@ fn seed_netanyahu_no(state: &mut EngineState, now: i64) {
 }
 
 #[test]
-fn policy_replay_metrics_on_synthetic_tape() {
+fn replay_on_the_synthetic_tape_is_deterministic_and_keeps_the_cash_identity() {
     let dir = std::env::temp_dir().join(format!("gdsm-signoff-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     write_synthetic_tape(&dir).unwrap();
     let events = load_events(&dir, &EventFilter::default()).unwrap();
-    let specs = [
-        ("legacy_production_like", legacy_production_cfg()),
-        ("redesign_wait", wait_cfg()),
-        ("redesign_unwind_strict", unwind_cfg("15")),
-        ("redesign_unwind_wide", unwind_cfg("50")),
-    ];
-    let mut rows = Vec::new();
-    for (name, cfg) in specs {
-        let out = run_gdsm(events.clone(), &netanyahu_spec(cfg), None).unwrap();
-        assert!(out.state.capital.identity_ok());
-        rows.push(metrics(name, &out));
-    }
-    eprintln!("SIGNOFF synthetic policy comparison: {:?}", rows);
-    let wait = rows.iter().find(|r| r.label == "redesign_wait").unwrap();
-    let legacy = rows
-        .iter()
-        .find(|r| r.label == "legacy_production_like")
-        .unwrap();
-    assert!(
-        wait.unpaired <= legacy.unpaired + dec("0.01"),
-        "wait policy must not add unpaired risk vs legacy on same tape"
+    let first = run_gdsm(events.clone(), &netanyahu_spec(cfg()), None).unwrap();
+    let second = run_gdsm(events, &netanyahu_spec(cfg()), None).unwrap();
+    assert!(first.state.capital.identity_ok());
+    let (a, b) = (metrics("first", &first), metrics("second", &second));
+    eprintln!("SIGNOFF synthetic replay: {a:?}");
+    assert_eq!(
+        (
+            a.fills,
+            a.merges,
+            a.cancelled,
+            a.orders,
+            a.realized,
+            a.unpaired
+        ),
+        (
+            b.fills,
+            b.merges,
+            b.cancelled,
+            b.orders,
+            b.realized,
+            b.unpaired
+        )
     );
+    assert_eq!(a.max_drawdown, b.max_drawdown);
+    assert_eq!(a.second_leg_samples, b.second_leg_samples);
 }
 
 #[test]
 fn netanyahu_one_sided_synthetic_lifecycle() {
-    let cfg = wait_cfg();
+    let cfg = cfg();
     let now = 2_000_000i64;
     let mut state = EngineState::new(dec("10000"));
     seed_netanyahu_no(&mut state, now);
@@ -191,14 +165,11 @@ fn netanyahu_one_sided_synthetic_lifecycle() {
     for o in &yes_orders {
         assert!(o.limit <= cap, "YES bid {} above cap {}", o.limit, cap);
     }
-    let ev = evaluate_residual(&cfg, &state.markets[NETANYAHU_CID], None, now);
-    eprintln!("netanyahu synthetic residual: {:?}", ev.action);
-    assert_ne!(ev.action, pommarket::gdsm::ResidualAction::FullUnwind);
 }
 
 #[test]
 fn scenario_uneconomic_second_leg_no_buy() {
-    let cfg = wait_cfg();
+    let cfg = cfg();
     let now = 100i64;
     let mut state = EngineState::new(dec("10000"));
     seed_netanyahu_no(&mut state, now);
@@ -228,8 +199,8 @@ fn scenario_uneconomic_second_leg_no_buy() {
 }
 
 #[test]
-fn scenario_book_outage_residual_unwind_still_runs() {
-    let cfg = unwind_cfg("50");
+fn scenario_one_sided_book_still_offers_a_profitable_sale() {
+    let cfg = cfg();
     let now = 200_000i64;
     let mut state = EngineState::new(dec("10000"));
     seed_netanyahu_no(&mut state, now);
@@ -257,7 +228,9 @@ fn scenario_book_outage_residual_unwind_still_runs() {
 
 #[test]
 fn scenario_recovery_quotes_second_leg_when_economic() {
-    let cfg = wait_cfg();
+    // The second leg is the subject: with a sale allowed the exit engine may prefer SELL.
+    let mut cfg = cfg();
+    cfg.hybrid_exit.allow_sell = false;
     let now = 300i64;
     let mut state = EngineState::new(dec("10000"));
     seed_netanyahu_no(&mut state, now);
@@ -285,9 +258,8 @@ fn scenario_recovery_quotes_second_leg_when_economic() {
 }
 
 #[test]
-fn scenario_timeout_wait_not_liquidation() {
-    let mut cfg = wait_cfg();
-    cfg.second_leg_timeout_secs = 60;
+fn scenario_an_old_position_is_not_liquidated() {
+    let cfg = cfg();
     let now = 200i64;
     let mut state = EngineState::new(dec("10000"));
     seed_netanyahu_no(&mut state, 1);
@@ -307,12 +279,17 @@ fn scenario_timeout_wait_not_liquidation() {
         state.markets[NETANYAHU_CID].phase,
         InventoryPhase::SecondLegCompletion
     );
-    assert!(state.orders.iter().all(|o| o.side != OrderSide::Sell));
+    let avg = state.markets[NETANYAHU_CID].avg(Leg::No);
+    assert!(state
+        .orders
+        .iter()
+        .filter(|o| o.side == OrderSide::Sell)
+        .all(|o| o.limit >= avg));
 }
 
 #[test]
 fn scenario_partial_second_leg_no_overbuy() {
-    let _cfg = wait_cfg();
+    let _cfg = cfg();
     let now = 400i64;
     let mut state = EngineState::new(dec("10000"));
     seed_netanyahu_no(&mut state, now);
@@ -371,8 +348,8 @@ fn scenario_correlated_event_group_exposure() {
 }
 
 #[test]
-fn scenario_restart_unwind_no_duplicate_sell() {
-    let cfg = unwind_cfg("25");
+fn scenario_restart_keeps_one_sell_order() {
+    let cfg = cfg();
     let now = 500i64;
     let mut state = EngineState::new(dec("10000"));
     seed_netanyahu_no(&mut state, now - 120);
@@ -464,17 +441,11 @@ fn replay_with_audit_trail_enabled() {
     write_synthetic_tape(&dir).unwrap();
     let events = load_events(&dir, &EventFilter::default()).unwrap();
     let mut audit: Option<Vec<StepAuditEnvelope>> = Some(Vec::new());
-    let out = run_gdsm_with_records(
-        events,
-        &netanyahu_spec(wait_cfg()),
-        None,
-        &mut None,
-        &mut audit,
-    )
-    .unwrap();
+    let out =
+        run_gdsm_with_records(events, &netanyahu_spec(cfg()), None, &mut None, &mut audit).unwrap();
     let audits = audit.unwrap_or_default();
     assert!(!audits.is_empty());
-    let perf = performance_snapshot(&out.state, &wait_cfg(), &[], 0);
+    let perf = performance_snapshot(&out.state, &cfg(), &[], 0);
     assert!(out.state.capital.identity_ok());
     let _ = perf;
     eprintln!(

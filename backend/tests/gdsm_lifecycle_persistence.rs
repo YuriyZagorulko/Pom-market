@@ -238,8 +238,6 @@ fn restart_preserves_resting_sell_without_duplicating_on_next_step() {
     use pommarket::gdsm::{step, QuoteMode, SimMode, StepInput};
 
     let mut cfg = pommarket::gdsm::paper_10k();
-    cfg.unwind_enabled = true;
-    cfg.unwind_max_loss_usd = dec("20");
     let mut persisted = Persisted {
         engine: EngineState::new(dec("10000")),
         universe: vec![],
@@ -277,7 +275,7 @@ fn restart_preserves_resting_sell_without_duplicating_on_next_step() {
             &mut restored.engine,
             StepInput {
                 now,
-                mode: QuoteMode::Asymmetric,
+                mode: QuoteMode::Hybrid,
                 sim: SimMode::Conservative,
                 config: &cfg,
                 snaps: &[snap.clone()],

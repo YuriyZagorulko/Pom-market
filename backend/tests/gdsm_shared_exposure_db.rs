@@ -580,9 +580,10 @@ async fn strategy_with_bankroll(
     Ok(id)
 }
 
-/// Dynamic exposure limits (5 % / 5 % / 5 % / 21 % of the configured bankroll), end to end:
-/// the stored config carries the derived dollars, a non-positive bankroll is refused, and two
-/// concurrent steps of one owner never exceed the owner-wide 5 % event cap.
+/// Dynamic exposure limits (the profile: market 5 %, event group 7.5 %, owner-wide event
+/// 7.5 %, total 21 % of the configured bankroll), end to end: the stored config carries the
+/// derived dollars, a non-positive bankroll is refused, and two concurrent steps of one
+/// owner never exceed an owner-wide event cap given as a percentage.
 #[tokio::test]
 async fn dynamic_limits_are_stored_derived_and_hold_under_concurrent_steps() {
     let db = db().await;
@@ -602,8 +603,8 @@ async fn dynamic_limits_are_stored_derived_and_hold_under_concurrent_steps() {
     let cfg: GdsmConfig = serde_json::from_value(cfg).unwrap();
     assert!(cfg.exposure_limits_pct.is_some());
     assert_eq!(cfg.max_unpaired_per_market_usd, Decimal::from(125));
-    assert_eq!(cfg.max_event_group_unpaired_usd, Decimal::from(125));
-    assert_eq!(cfg.shared_event_exposure_usd, Some(Decimal::from(125)));
+    assert_eq!(cfg.max_event_group_unpaired_usd, Decimal::new(18750, 2));
+    assert_eq!(cfg.shared_event_exposure_usd, Some(Decimal::new(18750, 2)));
     assert_eq!(cfg.max_unpaired_total_usd, Decimal::from(525));
     for bad in [Decimal::ZERO, Decimal::from(-100)] {
         assert!(strategy_with_bankroll(&db, me, "bad", bad, &[])
@@ -612,11 +613,12 @@ async fn dynamic_limits_are_stored_derived_and_hold_under_concurrent_steps() {
     }
     drop_owner(&db, me.0).await;
 
-    // What one step enters on this market.
+    // What one step enters on this market. The engine's mechanics base, so the entry is a
+    // single first leg whatever the tape says.
+    let base = pommarket::gdsm::paper_10k();
+    assert!(base.exposure_limits_pct.is_some());
     let probe_owner = owner(&db, "dyn-probe").await;
-    let probe = strategy_with_bankroll(&db, probe_owner, "probe", Decimal::from(10_000), &[&x])
-        .await
-        .unwrap();
+    let probe = strategy(&db, probe_owner, "probe", base.clone(), &[&x], true).await;
     apply_snaps(
         &db.app,
         Some(probe_owner.0),
@@ -631,17 +633,18 @@ async fn dynamic_limits_are_stored_derived_and_hold_under_concurrent_steps() {
     assert!(one_step > Decimal::ZERO, "probe placed nothing");
     drop_owner(&db, probe_owner.0).await;
 
-    // Bankroll so that 5 % is 1.5 steps: one strategy's entry fits, two do not.
-    let bankroll = (one_step * Decimal::from(30)).round_dp(2);
-    let cap = (bankroll * Decimal::from(5) / Decimal::from(100)).round_dp(2);
+    // An owner-wide event percentage worth 1.5 steps: one strategy's entry fits, two do not.
+    let bankroll = Decimal::from(10_000);
+    let cap = (one_step * Decimal::new(15, 1)).round_dp(2);
+    let mut cfg = base;
+    cfg.exposure_limits_pct
+        .as_mut()
+        .unwrap()
+        .shared_event_exposure_pct = cap / bankroll * Decimal::from(100);
     for round in 0..5 {
         let me = owner(&db, &format!("dyn-race-{round}")).await;
-        let p = strategy_with_bankroll(&db, me, "p", bankroll, &[&x])
-            .await
-            .unwrap();
-        let q = strategy_with_bankroll(&db, me, "q", bankroll, &[&x])
-            .await
-            .unwrap();
+        let p = strategy(&db, me, "p", cfg.clone(), &[&x], true).await;
+        let q = strategy(&db, me, "q", cfg.clone(), &[&x], true).await;
         let (left, right) = tokio::join!(
             apply_snaps(
                 &db.app,
@@ -667,7 +670,7 @@ async fn dynamic_limits_are_stored_derived_and_hold_under_concurrent_steps() {
         assert!(total > Decimal::ZERO, "round {round}: nobody entered");
         assert!(
             total <= cap,
-            "round {round}: owner exposure {total} above the 5 % cap {cap}"
+            "round {round}: owner exposure {total} above the percentage cap {cap}"
         );
         drop_owner(&db, me.0).await;
     }

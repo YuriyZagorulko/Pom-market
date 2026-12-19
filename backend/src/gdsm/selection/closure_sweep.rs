@@ -358,8 +358,7 @@ mod tests {
         dust.no_shares = d("0.01");
         dust.no_cost = d("0.001");
         p.engine.markets.insert("m01".into(), dust);
-        let plan =
-            super::super::lifecycle::plan_lifecycle_with(&[], &p.universe, &p.engine, 0, true);
+        let plan = super::super::lifecycle::plan_lifecycle(&[], &p.universe, &p.engine, 0);
         let by: std::collections::BTreeMap<_, _> = plan
             .removes
             .iter()
@@ -374,8 +373,7 @@ mod tests {
         // Not flagged closed (metadata was Unknown or Open): not in the removal plan at all.
         let p = universe(3);
         assert!(removal_plan(&p).is_empty());
-        let plan =
-            super::super::lifecycle::plan_lifecycle_with(&[], &p.universe, &p.engine, 0, true);
+        let plan = super::super::lifecycle::plan_lifecycle(&[], &p.universe, &p.engine, 0);
         assert!(plan.removes.is_empty());
     }
 

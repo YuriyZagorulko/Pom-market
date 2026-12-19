@@ -356,7 +356,7 @@ fn scoped_completion_keeps_a_slot_when_opening_order_capacity_is_full() {
         &mut state,
         StepInput {
             now,
-            mode: QuoteMode::Sequential,
+            mode: QuoteMode::Hybrid,
             sim: SimMode::Conservative,
             config: &cfg,
             snaps: &[occupied, completing.clone()],
@@ -385,7 +385,7 @@ fn scoped_completion_keeps_a_slot_when_opening_order_capacity_is_full() {
         &mut state,
         StepInput {
             now: now + 2,
-            mode: QuoteMode::Sequential,
+            mode: QuoteMode::Hybrid,
             sim: SimMode::Conservative,
             config: &cfg,
             snaps: &[completing],

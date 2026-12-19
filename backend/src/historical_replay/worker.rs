@@ -121,12 +121,7 @@ fn parse_config(raw: &Value) -> Result<(ReplayConfig, RunSpec, EventFilter), Str
         Some("optimistic") => SimMode::Optimistic,
         _ => SimMode::Conservative,
     };
-    let quote_mode = match cfg.quote_mode.as_deref() {
-        Some("asymmetric") => QuoteMode::Asymmetric,
-        Some("sequential") => QuoteMode::Sequential,
-        Some("hybrid") => QuoteMode::Hybrid,
-        _ => QuoteMode::Simultaneous,
-    };
+    let quote_mode = QuoteMode::Hybrid;
     let markets: Vec<MarketSpec> = cfg
         .markets
         .iter()

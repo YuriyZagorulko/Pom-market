@@ -1327,7 +1327,7 @@ mod tests {
                 end_ts: 4_000_000_000,
                 tags: vec![],
             }],
-            quote_mode: QuoteMode::Simultaneous,
+            quote_mode: QuoteMode::Hybrid,
             sim_mode: SimMode::Conservative,
             config: paper_10k(),
             slippage_bps: 0,
@@ -1417,7 +1417,7 @@ mod tests {
                 end_ts: 4_000_000_000,
                 tags: vec![],
             }],
-            quote_mode: QuoteMode::Simultaneous,
+            quote_mode: QuoteMode::Hybrid,
             sim_mode: SimMode::Conservative,
             config: paper_10k(),
             slippage_bps: 0,
@@ -1470,7 +1470,7 @@ mod tests {
                 end_ts: 4_000_000_000,
                 tags: vec![],
             }],
-            quote_mode: QuoteMode::Simultaneous,
+            quote_mode: QuoteMode::Hybrid,
             sim_mode: SimMode::Conservative,
             config: paper_10k(),
             slippage_bps: 0,
@@ -1573,7 +1573,11 @@ mod tests {
             event.timestamp_exchange_ms = Some(ms);
             event.tick_size = Some("0.01".into());
             if book {
-                let (bid, ask) = if token == "yes" {
+                // A month later YES trades higher: selling the unpaired YES then pays more
+                // than completing the pair.
+                let (bid, ask) = if token == "yes" && second > 86_400 {
+                    ("0.55", "0.57")
+                } else if token == "yes" {
                     ("0.40", "0.42")
                 } else {
                     ("0.50", "0.52")
@@ -1639,7 +1643,7 @@ mod tests {
             false,
         );
         push(
-            &mut store, "no-rest", "trade", "no", 4, "0.49", "1000", "sell", false,
+            &mut store, "no-rest", "trade", "no", 4, "0.49", "20", "sell", false,
         );
         let review = 1 + 2_592_000;
         push(
@@ -1686,13 +1690,38 @@ mod tests {
             "",
             true,
         );
+        // Two more books after the sale is decided, then the print that takes it.
+        for (offset, suffix) in [(2i64, "3"), (3, "4"), (4, "5")] {
+            push(
+                &mut store,
+                &format!("yes-review-{suffix}"),
+                "book",
+                "yes",
+                review + offset,
+                "",
+                "",
+                "",
+                true,
+            );
+            push(
+                &mut store,
+                &format!("no-review-{suffix}"),
+                "book",
+                "no",
+                review + offset,
+                "",
+                "",
+                "",
+                true,
+            );
+        }
         push(
             &mut store,
             "yes-sell-print",
             "trade",
             "yes",
-            review + 1,
-            "0.44",
+            review + 3,
+            "0.58",
             "3",
             "buy",
             false,
@@ -1719,9 +1748,8 @@ mod tests {
 
         let mut gdsm = paper_10k();
         gdsm.all_binary = true;
-        // This test checks that sell orders and their fills survive compaction. Hold-first
-        // never places a sell, so it runs the legacy residual policy.
-        gdsm.hold_first = false;
+        // This test checks that sell orders and their fills survive compaction: the NO leg
+        // fills only in part, so YES shares stay unpaired and are offered for sale.
         let spec = RunSpec {
             capital: Decimal::from_str("10000").unwrap(),
             markets: vec![MarketSpec {
@@ -1733,7 +1761,7 @@ mod tests {
                 end_ts: base_sec + 80 * 86_400,
                 tags: vec![],
             }],
-            quote_mode: QuoteMode::Simultaneous,
+            quote_mode: QuoteMode::Hybrid,
             sim_mode: SimMode::Conservative,
             config: gdsm,
             slippage_bps: 0,
@@ -2168,7 +2196,7 @@ mod tests {
                     tags: vec![],
                 })
                 .collect(),
-            quote_mode: QuoteMode::Simultaneous,
+            quote_mode: QuoteMode::Hybrid,
             sim_mode: SimMode::Conservative,
             config: {
                 let mut config = paper_10k();

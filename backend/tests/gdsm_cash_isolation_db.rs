@@ -219,7 +219,7 @@ async fn cash_identity_holds_across_orders_fills_removal_and_stop() {
         CreateGdsm {
             trading_account_id: account_a,
             name: "cash-a".into(),
-            quote_mode: QuoteMode::Simultaneous,
+            quote_mode: QuoteMode::Hybrid,
             sim_mode: SimMode::Conservative,
             bankroll_usd: Decimal::from(10_000),
             config: Some(cfg.clone()),
@@ -233,7 +233,7 @@ async fn cash_identity_holds_across_orders_fills_removal_and_stop() {
         CreateGdsm {
             trading_account_id: account_b,
             name: "cash-b".into(),
-            quote_mode: QuoteMode::Simultaneous,
+            quote_mode: QuoteMode::Hybrid,
             sim_mode: SimMode::Conservative,
             bankroll_usd: Decimal::from(10_000),
             config: Some(cfg),

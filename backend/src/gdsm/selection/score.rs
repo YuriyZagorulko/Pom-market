@@ -19,8 +19,7 @@ pub enum Tier {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ScoreWeights {
-    pub net_edge: u32,
-    pub pair_headroom: u32,
+    pub opportunity: u32,
     pub liquidity_depth: u32,
     pub execution_quality: u32,
     pub horizon: u32,
@@ -28,8 +27,7 @@ pub struct ScoreWeights {
 }
 
 pub const DEFAULT_WEIGHTS: ScoreWeights = ScoreWeights {
-    net_edge: 30,
-    pair_headroom: 15,
+    opportunity: crate::gdsm::maker_quote::OPPORTUNITY_POINTS,
     liquidity_depth: 20,
     execution_quality: 20,
     horizon: 10,
@@ -95,6 +93,7 @@ fn points_from_ratio(ratio: Decimal, weight: u32) -> u32 {
 pub fn compute_score_factors(
     input: &ScoreInput<'_>,
     econ: &RestingPairEconomics,
+    opportunity: &crate::gdsm::maker_quote::Opportunity,
     passed_screen: &[AuditCheck],
 ) -> (Vec<ScoreFactor>, u32, Vec<String>) {
     let w = DEFAULT_WEIGHTS;
@@ -102,44 +101,19 @@ pub fn compute_score_factors(
     let mut reason_codes = Vec::new();
     let mut total = 0u32;
 
-    let net_edge = econ.net_edge.unwrap_or(zero());
-    let edge_ratio = if input.cfg.min_net_edge > zero() {
-        net_edge / input.cfg.min_net_edge
-    } else {
-        zero()
-    };
-    let edge_pts = points_from_ratio(edge_ratio, w.net_edge);
+    // Expected capital efficiency of a first purchase here, over all of its exits
+    // (`maker_quote::opportunity`). A pair that can be completed earns nothing by itself.
+    let opp_pts = opportunity.points.min(w.opportunity);
     factors.push(ScoreFactor {
-        name: "net_edge",
-        weight: w.net_edge,
-        points: edge_pts,
-        max_points: w.net_edge,
-        observed: econ.net_edge.map(dec_str),
-        limit: Some(dec_str(input.cfg.min_net_edge)),
-        note: "Estimated net edge vs min_net_edge at resting bids".into(),
+        name: "opportunity",
+        weight: w.opportunity,
+        points: opp_pts,
+        max_points: w.opportunity,
+        observed: Some(format!("{:.3}%/day", opportunity.efficiency_pct_day)),
+        limit: None,
+        note: opportunity.note.clone(),
     });
-    total += edge_pts;
-
-    let headroom_pts = if let Some(all_in) = econ.all_in_resting {
-        if input.cfg.max_pair_cost > zero() {
-            let headroom = (input.cfg.max_pair_cost - all_in) / input.cfg.max_pair_cost;
-            points_from_ratio(headroom, w.pair_headroom)
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-    factors.push(ScoreFactor {
-        name: "pair_headroom",
-        weight: w.pair_headroom,
-        points: headroom_pts,
-        max_points: w.pair_headroom,
-        observed: econ.all_in_resting.map(dec_str),
-        limit: Some(dec_str(input.cfg.max_pair_cost)),
-        note: "Headroom under max_pair_cost (all-in resting)".into(),
-    });
-    total += headroom_pts;
+    total += opp_pts;
 
     let liq_ratio = if input.cfg.min_liquidity_usd > zero() {
         input.snap.liquidity_usd / input.cfg.min_liquidity_usd
@@ -249,23 +223,48 @@ fn execution_points(
             "Tape missing or empty; conservative execution score capped at 50%".into(),
         );
     }
-    let yes_confirmed = snap
-        .trades
-        .iter()
-        .any(|p| p.leg == Leg::Yes && p.aggressor == Aggressor::Sell && p.price <= yes_bid);
-    let no_confirmed = snap
-        .trades
-        .iter()
-        .any(|p| p.leg == Leg::No && p.aggressor == Aggressor::Sell && p.price <= no_bid);
-    let unit = match (yes_confirmed, no_confirmed) {
+    let _ = (yes_bid, no_bid);
+    let unit = match (
+        cycle_confirmed(snap, econ, Leg::Yes),
+        cycle_confirmed(snap, econ, Leg::No),
+    ) {
         (true, true) => one(),
-        (true, false) | (false, true) => Decimal::new(55, 2),
+        (true, false) | (false, true) => Decimal::new(80, 2),
+        (false, false)
+            if entry_confirmed(snap, econ, Leg::Yes) || entry_confirmed(snap, econ, Leg::No) =>
+        {
+            Decimal::new(40, 2)
+        }
         (false, false) => Decimal::new(25, 2),
     };
     (
         points_from_ratio(unit, weight),
-        "Sell-aggressor prints through resting bid (conservative proxy)".into(),
+        "Prints confirm an entry at the bid and a way out of it (conservative proxy)".into(),
     )
+}
+
+/// A sell-aggressor print at or below the leg's resting bid: the flow that fills a bid.
+fn entry_confirmed(snap: &MarketSnap, econ: &RestingPairEconomics, leg: Leg) -> bool {
+    let bid = match leg {
+        Leg::Yes => econ.yes_bid,
+        Leg::No => econ.no_bid,
+    };
+    bid.is_some_and(|bid| {
+        snap.trades
+            .iter()
+            .any(|p| p.leg == leg && p.aggressor == Aggressor::Sell && p.price <= bid)
+    })
+}
+
+/// The tape shows a whole cycle that starts on `leg`: a fill of its bid, and a way out —
+/// a buyer lifting the same leg (SELL), or a fill of the other leg's bid (MERGE).
+fn cycle_confirmed(snap: &MarketSnap, econ: &RestingPairEconomics, leg: Leg) -> bool {
+    entry_confirmed(snap, econ, leg)
+        && (snap
+            .trades
+            .iter()
+            .any(|p| p.leg == leg && p.aggressor == Aggressor::Buy)
+            || entry_confirmed(snap, econ, leg.other()))
 }
 
 fn horizon_points(days: i64, min_d: i64, max_d: i64, weight: u32) -> u32 {
@@ -315,22 +314,14 @@ pub enum TapeQuality {
     DualConfirmed,
 }
 
+/// `DualConfirmed` (stored as `dual_confirmed`): the prints show a whole cycle on at
+/// least one leg — an entry at its bid and a way out, by a sale of the same leg or by the
+/// other leg's bid. `Partial`: prints exist but show no whole cycle. `Absent`: no prints.
 pub fn classify_tape(snap: &MarketSnap, econ: &RestingPairEconomics) -> TapeQuality {
     if snap.trades.is_empty() {
         return TapeQuality::Absent;
     }
-    let (Some(yes_bid), Some(no_bid)) = (econ.yes_bid, econ.no_bid) else {
-        return TapeQuality::Partial;
-    };
-    let yes_hit = snap
-        .trades
-        .iter()
-        .any(|p| p.leg == Leg::Yes && p.aggressor == Aggressor::Sell && p.price <= yes_bid);
-    let no_hit = snap
-        .trades
-        .iter()
-        .any(|p| p.leg == Leg::No && p.aggressor == Aggressor::Sell && p.price <= no_bid);
-    if yes_hit && no_hit {
+    if cycle_confirmed(snap, econ, Leg::Yes) || cycle_confirmed(snap, econ, Leg::No) {
         TapeQuality::DualConfirmed
     } else {
         TapeQuality::Partial
@@ -351,11 +342,11 @@ pub fn cap_tier_for_tape(tier: Tier, tape: TapeQuality) -> (Tier, Option<&'stati
     }
 }
 
-pub fn tier_from_score(score: u32, pair_ok: bool, snap: &MarketSnap, cfg: &GdsmConfig) -> Tier {
+pub fn tier_from_score(score: u32, snap: &MarketSnap, cfg: &GdsmConfig) -> Tier {
     let t = default_thresholds();
-    if score >= t.excellent && pair_ok && excellent_liquidity_ok(snap, cfg) {
+    if score >= t.excellent && excellent_liquidity_ok(snap, cfg) {
         Tier::Excellent
-    } else if score >= t.good && pair_ok {
+    } else if score >= t.good {
         Tier::Good
     } else if score >= t.moderate {
         Tier::Moderate
@@ -367,7 +358,6 @@ pub fn tier_from_score(score: u32, pair_ok: bool, snap: &MarketSnap, cfg: &GdsmC
 pub fn assign_tier(
     score: Option<u32>,
     hard_reject: bool,
-    pair_ok: bool,
     snap: &MarketSnap,
     cfg: &GdsmConfig,
     mandatory_data_missing: bool,
@@ -376,7 +366,7 @@ pub fn assign_tier(
     if hard_reject || mandatory_data_missing || score.is_none() {
         return Tier::Rejected;
     }
-    let raw = tier_from_score(score.unwrap_or(0), pair_ok, snap, cfg);
+    let raw = tier_from_score(score.unwrap_or(0), snap, cfg);
     cap_tier_for_tape(raw, tape).0
 }
 
@@ -449,31 +439,31 @@ mod tests {
         let cfg = paper_10k();
         let tape = TapeQuality::DualConfirmed;
         assert_eq!(
-            assign_tier(Some(44), false, true, &snap, &cfg, false, tape),
+            assign_tier(Some(44), false, &snap, &cfg, false, tape),
             Tier::Rejected
         );
         assert_eq!(
-            assign_tier(Some(45), false, true, &snap, &cfg, false, tape),
+            assign_tier(Some(45), false, &snap, &cfg, false, tape),
             Tier::Moderate
         );
         assert_eq!(
-            assign_tier(Some(64), false, true, &snap, &cfg, false, tape),
+            assign_tier(Some(64), false, &snap, &cfg, false, tape),
             Tier::Moderate
         );
         assert_eq!(
-            assign_tier(Some(65), false, true, &snap, &cfg, false, tape),
+            assign_tier(Some(65), false, &snap, &cfg, false, tape),
             Tier::Good
         );
         assert_eq!(
-            assign_tier(Some(79), false, true, &snap, &cfg, false, tape),
+            assign_tier(Some(79), false, &snap, &cfg, false, tape),
             Tier::Good
         );
         assert_eq!(
-            assign_tier(Some(80), false, true, &snap, &cfg, false, tape),
+            assign_tier(Some(80), false, &snap, &cfg, false, tape),
             Tier::Excellent
         );
         assert_eq!(
-            assign_tier(Some(81), false, true, &snap, &cfg, false, tape),
+            assign_tier(Some(81), false, &snap, &cfg, false, tape),
             Tier::Excellent
         );
     }
@@ -485,30 +475,12 @@ mod tests {
             assign_tier(
                 Some(99),
                 true,
-                true,
                 &snap,
                 &paper_10k(),
                 false,
                 TapeQuality::DualConfirmed
             ),
             Tier::Rejected
-        );
-    }
-
-    #[test]
-    fn good_requires_pair_ok() {
-        let snap = base_snap(1_000, "0.40", "0.52");
-        assert_eq!(
-            assign_tier(
-                Some(90),
-                false,
-                false,
-                &snap,
-                &paper_10k(),
-                false,
-                TapeQuality::DualConfirmed
-            ),
-            Tier::Moderate
         );
     }
 
@@ -527,7 +499,8 @@ mod tests {
             now,
             tape_penalty: false,
         };
-        let (_, total, _) = compute_score_factors(&input, &econ, &[]);
-        assert!(total >= 65);
+        let opportunity = crate::gdsm::maker_quote::opportunity(&state, &cfg, &snap, now);
+        let (_, total, _) = compute_score_factors(&input, &econ, &opportunity, &[]);
+        assert!(total >= 65, "{total} {opportunity:?}");
     }
 }

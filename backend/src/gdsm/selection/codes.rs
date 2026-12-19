@@ -19,6 +19,8 @@ pub const SNAP_INVALID_BOOK: &str = "snap_invalid_book";
 pub const SCREEN_FAILED: &str = "screen_failed";
 pub const ECON_NO_POST_ONLY: &str = "econ_no_post_only_bid";
 pub const ECON_PAIR_FAIL: &str = "econ_pair_not_ok";
+/// Market opportunity scoring: the expected value of a first leg is not positive.
+pub const OPPORTUNITY_NEGATIVE: &str = "opportunity_negative_expected_value";
 
 pub const DATA_TAPE_MISSING: &str = "data_tape_missing";
 pub const DATA_TAPE_PARTIAL: &str = "data_tape_partial";

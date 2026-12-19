@@ -300,9 +300,7 @@ fn counts(
 pub fn compute(state: &EngineState, cfg: &GdsmConfig, now: i64) -> StrategyMetrics {
     let dust = dec(DUST);
     let mut m = StrategyMetrics::default();
-    if super::hold_first::enabled(cfg) {
-        m.hold_first = Some(super::hold_first::compute_metrics(state, now));
-    }
+    m.hold_first = Some(super::hold_first::compute_metrics(state, now));
     m.exposure_limits = Some(super::exposure_limits::view(cfg, state.capital.bankroll));
     m.data_quality.book_states = state.stats.book_states.clone();
 

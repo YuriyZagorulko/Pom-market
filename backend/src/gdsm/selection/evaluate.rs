@@ -63,6 +63,18 @@ pub struct CandidateEvaluation {
     pub first_leg_only_executable: bool,
     pub execution_codes: Vec<String>,
     pub execution_detail: String,
+    /// The entry decision taken on this snapshot (`maker_quote::opportunity`): expected
+    /// result of a purchase over SELL, MERGE and holding. Its points are part of `score`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opportunity: Option<crate::gdsm::maker_quote::Opportunity>,
+}
+
+impl CandidateEvaluation {
+    /// The score candidates are ordered by. The opportunity of repeated profitable cycles
+    /// is a component of `score` itself, so ordering and admission read the same number.
+    pub fn rank_score(&self) -> u32 {
+        self.score.unwrap_or(0)
+    }
 }
 
 pub struct EvaluateInput<'a> {
@@ -288,8 +300,17 @@ pub fn evaluate_candidate(input: EvaluateInput<'_>) -> CandidateEvaluation {
         now: input.now,
         tape_penalty,
     };
-    let (factors, score, mut extra_codes) = compute_score_factors(&score_input, &econ, &checks);
+    // Market opportunity: the entry decision the engine would take on this snapshot and
+    // the capital efficiency it expects. It is the largest factor of the score, and a
+    // market the entry engine would not bid in is not admitted.
+    let opportunity =
+        crate::gdsm::maker_quote::opportunity(input.state, input.cfg, snap, input.now);
+    let (factors, score, mut extra_codes) =
+        compute_score_factors(&score_input, &econ, &opportunity, &checks);
     reason_codes.append(&mut extra_codes);
+    if !opportunity.entry {
+        reason_codes.push(codes::OPPORTUNITY_NEGATIVE.into());
+    }
 
     let exec_pts = factors
         .iter()
@@ -297,11 +318,7 @@ pub fn evaluate_candidate(input: EvaluateInput<'_>) -> CandidateEvaluation {
         .map(|f| f.points)
         .unwrap_or(0);
 
-    if !econ.pair_ok {
-        reason_codes.push(codes::ECON_PAIR_FAIL.into());
-    }
-
-    let raw_tier = tier_from_score(score, econ.pair_ok, snap, input.cfg);
+    let raw_tier = tier_from_score(score, snap, input.cfg);
     let (tier, cap_code) = cap_tier_for_tape(raw_tier, tape_quality_enum);
     if let Some(code) = cap_code {
         if !reason_codes.iter().any(|c| c == code) {
@@ -325,23 +342,17 @@ pub fn evaluate_candidate(input: EvaluateInput<'_>) -> CandidateEvaluation {
     // Quality and execution are separate questions: the tier above is data/liquidity quality,
     // this assessment is whether the pair can actually be executed at these books.
     let suitability =
-        super::execution::assess_execution_suitability(snap, input.cfg, &econ, input.now);
+        super::execution::assess_execution_suitability(snap, input.cfg, &opportunity, input.now);
     for code in &suitability.codes {
         if !reason_codes.iter().any(|c| c == code) {
             reason_codes.push(code.clone());
         }
     }
     let summary = match tier {
-        Tier::Excellent => "Excellent dual-sided opportunity at resting bids".to_string(),
-        Tier::Good => "Good economics; meets pair_ok".to_string(),
+        Tier::Excellent => "Excellent expected capital efficiency and liquidity".to_string(),
+        Tier::Good => "Good expected capital efficiency".to_string(),
         Tier::Moderate => "Moderate score; review execution and capital before add".to_string(),
-        Tier::Rejected => {
-            if !econ.pair_ok {
-                "Rejected: pair economics fail at resting bids".to_string()
-            } else {
-                "Rejected: score or tier thresholds".to_string()
-            }
-        }
+        Tier::Rejected => "Rejected: score or tier thresholds".to_string(),
     };
     let summary = if suitability.executable {
         summary
@@ -390,6 +401,7 @@ pub fn evaluate_candidate(input: EvaluateInput<'_>) -> CandidateEvaluation {
         first_leg_only_executable: suitability.first_leg_only,
         execution_codes: suitability.codes,
         execution_detail: suitability.detail,
+        opportunity: Some(opportunity),
     }
 }
 
@@ -458,6 +470,7 @@ fn base_eval(
         first_leg_only_executable: false,
         execution_codes: Vec::new(),
         execution_detail: String::new(),
+        opportunity: None,
     }
 }
 

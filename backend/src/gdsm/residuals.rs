@@ -915,8 +915,6 @@ pub async fn detail(
                 "min_net_edge": loaded.cfg.min_net_edge,
                 "fee_bps": loaded.cfg.fee_bps,
                 "merge_fee_per_share": loaded.cfg.merge_fee_per_share,
-                "residual_policy": loaded.cfg.residual_policy,
-                "unwind_enabled": loaded.cfg.unwind_enabled,
                 "soft_close_complete_second_leg": loaded.cfg.soft_close_complete_second_leg,
             },
         },

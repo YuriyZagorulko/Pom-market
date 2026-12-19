@@ -17,16 +17,14 @@ use serde::{Deserialize, Serialize};
 
 use super::engine::{GdsmConfig, Leg};
 
-/// Which replacement logic is authoritative.
+/// The logic a stored replacement decision was made by. Only `smart` decides today; the
+/// other two names remain so that decisions recorded by earlier versions still load.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplacementPolicy {
-    /// Pre-existing cancel/replace behaviour (stored configs without the field).
-    #[default]
     Legacy,
-    /// Legacy stays authoritative; the smart decision is computed and recorded only.
     Shadow,
-    /// The smart decision is authoritative; the legacy decision is recorded as a counterfactual.
+    #[default]
     Smart,
 }
 
@@ -175,7 +173,7 @@ pub fn log_applied_settings(strategy: uuid::Uuid, cfg: &GdsmConfig) {
     use std::sync::{Mutex, OnceLock};
     static SEEN: OnceLock<Mutex<HashMap<uuid::Uuid, String>>> = OnceLock::new();
     let settings = ReplacementSettings::from_config(cfg);
-    let key = format!("{:?}|{settings:?}", cfg.order_replacement_policy);
+    let key = format!("{settings:?}");
     let seen = SEEN.get_or_init(|| Mutex::new(HashMap::new()));
     let Ok(mut seen) = seen.lock() else { return };
     if seen.get(&strategy) == Some(&key) {
@@ -184,7 +182,6 @@ pub fn log_applied_settings(strategy: uuid::Uuid, cfg: &GdsmConfig) {
     seen.insert(strategy, key);
     tracing::info!(
         strategy = %strategy,
-        policy = ?cfg.order_replacement_policy,
         min_ticks = %settings.min_ticks,
         spread_fraction = %settings.spread_fraction,
         min_age_secs = settings.min_age_secs,

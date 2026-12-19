@@ -754,12 +754,7 @@ fn run_spec_from_body(
         Some("optimistic") => SimMode::Optimistic,
         _ => SimMode::Conservative,
     };
-    let quote_mode = match body.quote_mode.as_deref() {
-        Some("asymmetric") => QuoteMode::Asymmetric,
-        Some("sequential") => QuoteMode::Sequential,
-        Some("hybrid") => QuoteMode::Hybrid,
-        _ => QuoteMode::Simultaneous,
-    };
+    let quote_mode = QuoteMode::Hybrid;
     Ok(crate::historical_backtest::RunSpec {
         capital,
         markets,

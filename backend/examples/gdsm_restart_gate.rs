@@ -188,7 +188,6 @@ async fn insert_strategy(migration: &sqlx::PgPool, app: &sqlx::PgPool) -> Uuid {
     .await
     .unwrap();
     let mut cfg = pommarket::gdsm::paper_10k();
-    cfg.adaptive_unpaired = true;
     let id = create_strategy(
         app,
         user,

@@ -147,7 +147,6 @@ fn row_from(
 #[tokio::main]
 async fn main() {
     let mut cfg = paper_10k();
-    cfg.adaptive_unpaired = true;
     cfg.selection_mode = SelectionMode::Automatic;
     let state = EngineState::new(rust_decimal::Decimal::from(10_000));
     let gamma = std::env::var("POLYMARKET_GAMMA_HOST")

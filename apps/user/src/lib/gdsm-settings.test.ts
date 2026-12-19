@@ -3,7 +3,6 @@ import {
   MIN_SCAN_INTERVAL_SECS,
   RECOMMENDED_SCAN_INTERVAL_SECS,
   creationDefaultRows,
-  inactiveReason,
   inputBounds,
   replacementRows,
   settingsError,
@@ -53,25 +52,6 @@ describe("settingsError", () => {
   });
 });
 
-describe("inactiveReason", () => {
-  const smartHoldFirst = { order_replacement_policy: "smart", hold_first: true };
-
-  it("flags legacy reprice fields under smart replacement", () => {
-    expect(inactiveReason(smartHoldFirst, "min_meaningful_improve_ticks")).toMatch(/Legacy/);
-    expect(inactiveReason({ order_replacement_policy: "legacy" }, "min_meaningful_improve_ticks")).toBeNull();
-  });
-
-  it("flags the 48 h timeout and unwind settings under hold-first", () => {
-    expect(inactiveReason(smartHoldFirst, "second_leg_timeout_secs")).toMatch(/hold-first/);
-    expect(inactiveReason(smartHoldFirst, "unwind_enabled")).toMatch(/never unwound/);
-    expect(inactiveReason({ hold_first: false }, "second_leg_timeout_secs")).toBeNull();
-  });
-
-  it("leaves acting fields alone", () => {
-    expect(inactiveReason(smartHoldFirst, "max_pair_cost")).toBeNull();
-  });
-});
-
 describe("creationDefaultRows", () => {
   it("summarises what a new strategy starts with", () => {
     const rows = creationDefaultRows({
@@ -87,26 +67,27 @@ describe("creationDefaultRows", () => {
         max_event_group_unpaired_pct: "5",
         max_unpaired_total_pct: "21",
       },
-      hold_first: true,
+      maker_quoting: { waiting_max_markets: 21 },
       second_leg_window_secs: 2_592_000,
-      max_concurrent_markets: 20,
-      max_open_orders: 40,
+      max_concurrent_markets: 42,
+      max_open_orders: 126,
     });
     const byLabel = Object.fromEntries(rows.map((r) => [r.label, r.value]));
     expect(byLabel["Market selection"]).toBe("Automatic discovery");
     expect(byLabel["Scan pause"]).toBe("300 s between discovery passes");
-    expect(byLabel["Pair ceiling / min edge"]).toBe("0.98 / 0.01");
-    expect(byLabel["Unpaired limits"]).toContain("21% total");
+    expect(byLabel["MERGE ceiling / min edge"]).toContain("0.98 / 0.01");
+    expect(byLabel["Entry"]).toMatch(/positive expected value/);
+    expect(byLabel["Exit"]).toMatch(/never below cost/);
+    expect(byLabel["Exposure limits"]).toContain("21% total");
+    expect(byLabel["Market slots / waiting / open orders"]).toBe("42 / 21 / 126");
     expect(byLabel["Second-leg window"]).toBe("30 days");
     expect(byLabel["Execution"]).toBe("Paper only");
   });
 });
 
 describe("replacementRows", () => {
-  it("shows the effective smart settings only under smart", () => {
-    expect(replacementRows({ order_replacement_policy: "legacy" })).toEqual([]);
+  it("shows the effective settings", () => {
     const rows = replacementRows({
-      order_replacement_policy: "smart",
       order_replacement_min_ticks: 2,
       order_replacement_spread_fraction: "0.5",
       order_replacement_min_age_secs: 120,

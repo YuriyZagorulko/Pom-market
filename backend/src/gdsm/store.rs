@@ -126,19 +126,10 @@ pub struct StrategyRow {
 }
 
 fn config_for(bankroll: Decimal, override_cfg: Option<GdsmConfig>) -> GdsmConfig {
-    let custom = override_cfg.is_some();
-    // A create without `config` gets the live paper defaults (paper_10k + automatic selection);
-    // a supplied `config` is taken as written, as before.
-    let mut cfg = override_cfg.unwrap_or_else(super::engine::paper_strategy_defaults);
-    if !custom && bankroll != dec_10000() {
-        let reserve = bankroll * cfg.reserve_ratio;
-        cfg.max_deployed_usd = bankroll - reserve;
-    }
-    cfg
-}
-
-fn dec_10000() -> Decimal {
-    Decimal::from(10_000)
+    // A create without `config` gets the one profile at its own bankroll: order size,
+    // exposure limits and slots all follow the bankroll. A supplied `config` is taken as
+    // written.
+    override_cfg.unwrap_or_else(|| super::profiles::adaptive_maker_inventory_config(bankroll))
 }
 
 pub async fn create_strategy(
@@ -171,6 +162,9 @@ pub async fn create_strategy(
     let mut cfg = config_for(body.bankroll_usd, body.config);
     super::replacement::validate(&cfg)?;
     super::hold_first::validate(&cfg)?;
+    super::hybrid_exit::validate(&cfg)?;
+    super::maker_quote::validate(&cfg)?;
+    super::hybrid_exit::check_research_gate(&cfg)?;
     super::engine::validate_late_print_grace(&cfg)?;
     super::engine::validate_settings(&cfg)?;
     cfg.market_rotation.validate()?;
@@ -275,6 +269,44 @@ pub async fn load_selection_context(
 }
 
 /// Overview for polling clients that only need current trading state.
+/// Adaptive maker quoting summary of one strategy (`maker_quote::summary`). `user_id`
+/// `None` reads as admin. Read-only: the hot state only, no history.
+pub(crate) async fn get_maker_summary(
+    pool: &PgPool,
+    user_id: Option<Uuid>,
+    id: Uuid,
+) -> Result<Value, String> {
+    let mut tx = begin_as(
+        pool,
+        user_id,
+        if user_id.is_some() { "user" } else { "admin" },
+    )
+    .await
+    .map_err(|err| err.to_string())?;
+    let row: Option<(Value, Value, String)> = sqlx::query_as(
+        "SELECT config, gdsm_state_doc(id, engine_state), name
+         FROM gdsm_strategies
+         WHERE id=$1 AND ($2::uuid IS NULL OR user_id=$2) AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    tx.commit().await.map_err(|err| err.to_string())?;
+    let Some((config, doc, name)) = row else {
+        return Err("strategy not found".into());
+    };
+    let cfg: GdsmConfig = serde_json::from_value(config).map_err(|err| err.to_string())?;
+    let engine: EngineState =
+        serde_json::from_value(doc.get("engine").cloned().unwrap_or_default())
+            .map_err(|err| err.to_string())?;
+    let mut out = super::maker_quote::summary(&engine, &cfg, Utc::now().timestamp());
+    out["strategy_id"] = json!(id);
+    out["name"] = json!(name);
+    Ok(out)
+}
+
 pub(crate) async fn get_live_strategy(
     pool: &PgPool,
     user_id: Uuid,
@@ -588,6 +620,9 @@ pub async fn patch_strategy(
     if let Some(mut cfg) = body.config {
         super::replacement::validate(&cfg)?;
         super::hold_first::validate(&cfg)?;
+        super::hybrid_exit::validate(&cfg)?;
+        super::maker_quote::validate(&cfg)?;
+        super::hybrid_exit::check_research_gate(&cfg)?;
         super::engine::validate_late_print_grace(&cfg)?;
         super::engine::validate_settings(&cfg)?;
         cfg.market_rotation.validate()?;
@@ -669,6 +704,8 @@ pub async fn set_status(
         // Dynamic exposure caps need a valid configured bankroll: refuse to start without one.
         let bankroll = persisted.engine.capital.bankroll;
         super::exposure_limits::validate_for_start(&cfg, bankroll)?;
+        // A research loss exit never starts in a process without the research switch.
+        super::hybrid_exit::check_research_gate(&cfg)?;
         if let Some(Ok(r)) = super::exposure_limits::resolved_for(&cfg, bankroll) {
             tracing::info!(
                 target: "gdsm::exposure_limits",
@@ -2154,11 +2191,7 @@ pub async fn compare_modes(
         .map(|s| s.book_ts)
         .unwrap_or(0);
     let mut rows = vec![];
-    for mode in [
-        QuoteMode::Simultaneous,
-        QuoteMode::Sequential,
-        QuoteMode::Hybrid,
-    ] {
+    for mode in [QuoteMode::Hybrid, QuoteMode::Hybrid, QuoteMode::Hybrid] {
         let state = replay(mode, SimMode::Conservative, cfg, bankroll, frames, start);
         rows.push(json!({
             "mode": mode_str(mode),
@@ -2654,9 +2687,6 @@ pub(super) async fn insert_journal(
 
 fn mode_str(mode: QuoteMode) -> &'static str {
     match mode {
-        QuoteMode::Simultaneous => "simultaneous",
-        QuoteMode::Asymmetric => "asymmetric",
-        QuoteMode::Sequential => "sequential",
         QuoteMode::Hybrid => "hybrid",
     }
 }
@@ -2668,10 +2698,8 @@ fn sim_str(mode: SimMode) -> &'static str {
 }
 fn parse_mode(raw: &str) -> Result<QuoteMode, String> {
     match raw {
-        "simultaneous" => Ok(QuoteMode::Simultaneous),
-        "asymmetric" => Ok(QuoteMode::Asymmetric),
-        "sequential" => Ok(QuoteMode::Sequential),
-        "hybrid" => Ok(QuoteMode::Hybrid),
+        // Rows written before the single quoting model keep their old value.
+        "hybrid" | "simultaneous" | "asymmetric" | "sequential" => Ok(QuoteMode::Hybrid),
         _ => Err("unknown quote mode".into()),
     }
 }
@@ -4022,9 +4050,15 @@ mod creation_defaults_tests {
         let cfg = config_for(Decimal::from(10_000), None);
         assert_eq!(cfg, paper_strategy_defaults());
         assert_eq!(cfg.selection_mode, SelectionMode::Automatic);
-        // Bankroll rescaling of max_deployed_usd is unchanged.
+        // Another bankroll gets the profile at that bankroll, not the $10,000 numbers.
         let small = config_for(Decimal::from(2_000), None);
         assert_eq!(small.max_deployed_usd, Decimal::from(1_400));
+        assert_eq!(
+            small,
+            crate::gdsm::profiles::adaptive_maker_inventory_config(Decimal::from(2_000))
+        );
+        assert_eq!(small.max_clip_usd, Decimal::from(10));
+        assert_eq!(small.max_unpaired_total_usd, Decimal::from(420));
     }
 
     #[test]

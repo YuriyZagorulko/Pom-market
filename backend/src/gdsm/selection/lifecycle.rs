@@ -31,32 +31,27 @@ pub struct LifecyclePlan {
     pub removes: Vec<PlannedRemove>,
 }
 
-/// Stricter than UI `universe_add`: tier, tape, pair economics, caps.
+/// Stricter than UI `universe_add`: tier, tape, the entry decision, caps.
+///
+/// A market is admitted for the cycles it is expected to earn, never because a pair can
+/// be assembled in it: the entry engine has to want a first purchase there now
+/// (`execution_qualified`), and the tape has to show a whole cycle.
 pub fn auto_add_eligible(ev: &CandidateEvaluation) -> Option<&'static str> {
-    auto_add_eligible_for(ev, false)
-}
-
-/// `admit_partial_tape_first_leg` lets a passive first leg in when the tape is partial,
-/// the score meets Good, and that leg's own book is executable. It does not admit a
-/// simultaneous pair and does not waive absent tape or failed executable liquidity.
-pub fn auto_add_eligible_for(
-    ev: &CandidateEvaluation,
-    admit_partial_tape_first_leg: bool,
-) -> Option<&'static str> {
     if ev.hard_reject {
         return Some("hard_reject");
     }
     if ev.in_universe {
         return Some("duplicate");
     }
-    if admit_partial_tape_first_leg && partial_tape_first_leg_admissible(ev) {
-        return None;
+    if ev
+        .reason_codes
+        .iter()
+        .any(|c| c == codes::OPPORTUNITY_NEGATIVE)
+    {
+        return Some("opportunity_negative");
     }
     if !matches!(ev.tier, Tier::Excellent | Tier::Good) {
         return Some("tier_not_auto");
-    }
-    if !ev.pair_ok {
-        return Some("pair_not_ok");
     }
     if !ev.execution_qualified {
         return Some("execution_not_qualified");
@@ -77,57 +72,23 @@ pub fn auto_add_eligible_for(
     None
 }
 
-fn partial_tape_first_leg_admissible(ev: &CandidateEvaluation) -> bool {
-    if ev.hard_reject || ev.in_universe || ev.mandatory_data_missing {
-        return false;
-    }
-    if ev.tape_quality != "partial" {
-        return false;
-    }
-    if !ev.execution_qualified || !ev.first_leg_only_executable {
-        return false;
-    }
-    if ev
-        .reason_codes
-        .iter()
-        .any(|c| c == codes::DATA_TAPE_MISSING)
-    {
-        return false;
-    }
-    if ev.score.unwrap_or(0) < super::score::default_thresholds().good {
-        return false;
-    }
-    ev.universe_add.can_add
-}
-
 pub fn plan_lifecycle(
     candidates: &[CandidateEvaluation],
     universe: &[ListedMarket],
     engine: &EngineState,
     max_adds: u32,
 ) -> LifecyclePlan {
-    plan_lifecycle_with(candidates, universe, engine, max_adds, false)
-}
-
-pub fn plan_lifecycle_with(
-    candidates: &[CandidateEvaluation],
-    universe: &[ListedMarket],
-    engine: &EngineState,
-    max_adds: u32,
-    admit_partial_tape_first_leg: bool,
-) -> LifecyclePlan {
     let mut ranked: Vec<&CandidateEvaluation> = candidates.iter().collect();
     ranked.sort_by(|a, b| {
-        b.score
-            .unwrap_or(0)
-            .cmp(&a.score.unwrap_or(0))
+        b.rank_score()
+            .cmp(&a.rank_score())
             .then_with(|| a.condition_id.cmp(&b.condition_id))
     });
 
     let mut adds = Vec::new();
     let mut adds_left = max_adds;
     for ev in ranked {
-        if let Some(skip) = auto_add_eligible_for(ev, admit_partial_tape_first_leg) {
+        if let Some(skip) = auto_add_eligible(ev) {
             adds.push(PlannedAdd {
                 condition_id: ev.condition_id.clone(),
                 tier: ev.tier,
@@ -369,58 +330,21 @@ mod tests {
     }
 
     #[test]
-    fn partial_tape_first_leg_stays_out_unless_the_strategy_opts_in() {
+    fn a_market_without_the_whole_cycle_on_its_tape_stays_out() {
         let now = 1_700_000_000i64;
-        let ev = eval(&rich_snap_partial_tape(now), now);
-        assert_eq!(ev.tape_quality, "partial");
-        assert!(ev.score.unwrap_or(0) >= 65, "score {:?}", ev.score);
-        assert!(ev.execution_qualified, "{}", ev.execution_detail);
-        assert!(ev.first_leg_only_executable);
-        assert!(
-            ev.universe_add.can_add,
-            "{:?}",
-            ev.universe_add.reason_codes
-        );
-        assert_eq!(auto_add_eligible(&ev), Some("tier_not_auto"));
-        assert!(auto_add_eligible_for(&ev, true).is_none());
-
-        let mut cheap = ev.clone();
-        cheap.score = Some(64);
-        assert_eq!(auto_add_eligible_for(&cheap, true), Some("tier_not_auto"));
-
-        let mut absent = eval(&rich_snap_no_tape(now), now);
-        absent.score = Some(80);
-        absent.execution_qualified = true;
-        absent.first_leg_only_executable = true;
+        let partial = eval(&rich_snap_partial_tape(now), now);
+        assert_eq!(partial.tape_quality, "partial");
+        assert!(auto_add_eligible(&partial).is_some());
+        let absent = eval(&rich_snap_no_tape(now), now);
         assert_eq!(absent.tape_quality, "absent");
-        assert!(auto_add_eligible_for(&absent, true).is_some());
-
-        let mut illiquid = ev.clone();
-        illiquid.execution_qualified = false;
-        illiquid.first_leg_only_executable = false;
-        assert_eq!(
-            auto_add_eligible_for(&illiquid, true),
-            Some("tier_not_auto")
-        );
-    }
-
-    #[test]
-    fn partial_tape_opt_in_admits_two_independent_markets_in_one_scan() {
-        let now = 1_700_000_000i64;
-        let mut a = eval(&rich_snap_partial_tape(now), now);
-        let mut b = a.clone();
-        b.condition_id = "cond-partial-tape-b".into();
-        let state = EngineState::new(rust_decimal::Decimal::from(10_000));
-        let blocked = plan_lifecycle(&[a.clone(), b.clone()], &[], &state, 8);
-        assert!(blocked.adds.iter().all(|add| add.skip_reason.is_some()));
-        let plan = plan_lifecycle_with(&[a, b], &[], &state, 8, true);
-        let admitted: Vec<_> = plan
-            .adds
-            .iter()
-            .filter(|add| add.skip_reason.is_none())
-            .map(|add| add.condition_id.as_str())
-            .collect();
-        assert_eq!(admitted.len(), 2, "{admitted:?}");
+        assert!(auto_add_eligible(&absent).is_some());
+        // Forcing the tier and the execution verdict does not help: the tape is checked
+        // on its own.
+        let mut forced = partial.clone();
+        forced.tier = Tier::Excellent;
+        forced.execution_qualified = true;
+        forced.reason_codes.clear();
+        assert_eq!(auto_add_eligible(&forced), Some("tape_not_dual_confirmed"));
     }
 
     #[test]
@@ -466,7 +390,7 @@ mod tests {
         }
         state.capital.available -= Decimal::from(210);
         state.capital.reserved += Decimal::from(210);
-        let plan = plan_lifecycle_with(&[], &[closed], &state, 0, true);
+        let plan = plan_lifecycle(&[], &[closed], &state, 0);
         let executing: Vec<_> = plan
             .removes
             .iter()

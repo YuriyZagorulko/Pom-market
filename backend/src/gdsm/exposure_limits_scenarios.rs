@@ -33,11 +33,13 @@ fn flat(cid: &str, group: &str, now: i64) -> MarketSnap {
     s
 }
 
+/// Worst-case unpaired dollars of everything that rests: the sum over markets of
+/// `market_commitment`. A flat market is entered with a bid on each leg when the two
+/// close a profitable pair; the two cannot both end unpaired, so the larger leg counts.
 fn live_reserve(st: &EngineState) -> Decimal {
-    st.orders
+    live_markets(st)
         .iter()
-        .filter(|o| o.live() && o.side == OrderSide::Buy)
-        .map(|o| o.reserved_usd)
+        .map(|cid| market_commitment(st, cid, None))
         .sum()
 }
 
@@ -203,13 +205,7 @@ fn e5_the_view_shows_dollars_and_shares() {
 fn e6_a_100_dollar_bankroll_blocks_a_40_dollar_first_leg() {
     let c = dyn_cfg();
     let mut st = funded("100");
-    let r = run(
-        &mut st,
-        &c,
-        QuoteMode::Asymmetric,
-        T0,
-        &[flat("c1", "g1", T0)],
-    );
+    let r = run(&mut st, &c, QuoteMode::Hybrid, T0, &[flat("c1", "g1", T0)]);
     assert!(live_markets(&st).is_empty(), "{:?}", r.notes);
     assert_eq!(
         audit_limit(&r, "REJECT_QUOTE_UNPAIRED_MARKET"),
@@ -231,13 +227,7 @@ fn e7_boundary_equal_to_the_cap_is_allowed_one_cent_over_is_not() {
     let c = dyn_cfg();
     // $800 × 5 % = $40.00: the $40 clip fits exactly.
     let mut at = funded("800");
-    run(
-        &mut at,
-        &c,
-        QuoteMode::Asymmetric,
-        T0,
-        &[flat("c1", "g1", T0)],
-    );
+    run(&mut at, &c, QuoteMode::Hybrid, T0, &[flat("c1", "g1", T0)]);
     assert_eq!(live_markets(&at).len(), 1);
     assert_eq!(live_reserve(&at), d("40"));
     // $799.80 × 5 % = $39.99: one cent short.
@@ -245,11 +235,14 @@ fn e7_boundary_equal_to_the_cap_is_allowed_one_cent_over_is_not() {
     let r = run(
         &mut under,
         &c,
-        QuoteMode::Asymmetric,
+        QuoteMode::Hybrid,
         T0,
         &[flat("c1", "g1", T0)],
     );
-    assert!(live_markets(&under).is_empty());
+    // The $40.00 YES bid does not fit. The NO bid of the same pair costs $39.60 (72
+    // shares at 0.55) and does.
+    assert!(under.orders.iter().all(|o| !o.live() || o.leg == Leg::No));
+    assert!(live_reserve(&under) <= d("39.99"));
     assert_eq!(
         audit_limit(&r, "REJECT_QUOTE_UNPAIRED_MARKET"),
         Some(d("39.99"))
@@ -264,7 +257,7 @@ fn e8_one_step_cannot_exceed_the_total_cap_across_many_markets() {
     let snaps: Vec<_> = (0..10)
         .map(|i| flat(&format!("m{i}"), &format!("g{i}"), T0))
         .collect();
-    let r = run(&mut st, &c, QuoteMode::Asymmetric, T0, &snaps);
+    let r = run(&mut st, &c, QuoteMode::Hybrid, T0, &snaps);
     assert_eq!(live_markets(&st).len(), 5, "{:?}", r.notes);
     assert_eq!(
         live_reserve(&st),
@@ -283,7 +276,7 @@ fn e8_one_step_cannot_exceed_the_total_cap_across_many_markets() {
     let r2 = run(
         &mut st,
         &c,
-        QuoteMode::Asymmetric,
+        QuoteMode::Hybrid,
         T0 + 5,
         &snaps
             .iter()
@@ -303,12 +296,12 @@ fn e9_the_event_cap_scales_too() {
     let c = dyn_cfg();
     let mut st = funded("2500");
     let snaps: Vec<_> = (0..4).map(|i| flat(&format!("m{i}"), "g1", T0)).collect();
-    let r = run(&mut st, &c, QuoteMode::Asymmetric, T0, &snaps);
+    let r = run(&mut st, &c, QuoteMode::Hybrid, T0, &snaps);
     assert_eq!(live_markets(&st).len(), 3, "{:?}", r.notes);
     assert_eq!(audit_limit(&r, "REJECT_QUOTE_EVENT_GROUP"), Some(d("125")));
     // $20,000: event cap $1,000, so all four fit.
     let mut big = funded("20000");
-    run(&mut big, &c, QuoteMode::Asymmetric, T0, &snaps);
+    run(&mut big, &c, QuoteMode::Hybrid, T0, &snaps);
     assert_eq!(live_markets(&big).len(), 4);
 }
 
@@ -344,13 +337,7 @@ fn e11_a_changed_bankroll_changes_the_caps_on_the_next_step() {
     c.min_clip_usd = d("60");
     c.max_clip_usd = d("60");
     let mut st = funded("1000");
-    let r = run(
-        &mut st,
-        &c,
-        QuoteMode::Asymmetric,
-        T0,
-        &[flat("c1", "g1", T0)],
-    );
+    let r = run(&mut st, &c, QuoteMode::Hybrid, T0, &[flat("c1", "g1", T0)]);
     assert!(live_markets(&st).is_empty(), "$60 > 5 % of $1,000");
     assert_eq!(
         audit_limit(&r, "REJECT_QUOTE_UNPAIRED_MARKET"),
@@ -362,7 +349,7 @@ fn e11_a_changed_bankroll_changes_the_caps_on_the_next_step() {
     run(
         &mut st,
         &c,
-        QuoteMode::Asymmetric,
+        QuoteMode::Hybrid,
         T0 + 5,
         &[flat("c1", "g1", T0 + 5)],
     );
@@ -373,7 +360,7 @@ fn e11_a_changed_bankroll_changes_the_caps_on_the_next_step() {
     let r = run(
         &mut st,
         &c,
-        QuoteMode::Asymmetric,
+        QuoteMode::Hybrid,
         T0 + 10,
         &[flat("c1", "g1", T0 + 10), flat("c2", "g2", T0 + 10)],
     );
@@ -385,13 +372,7 @@ fn e12_an_invalid_bankroll_fails_closed_in_the_step() {
     let c = dyn_cfg();
     // A zero bankroll (cash identity kept: nothing funded).
     let mut st = funded("0");
-    let r = run(
-        &mut st,
-        &c,
-        QuoteMode::Asymmetric,
-        T0,
-        &[flat("c2", "g2", T0)],
-    );
+    let r = run(&mut st, &c, QuoteMode::Hybrid, T0, &[flat("c2", "g2", T0)]);
     assert!(
         r.notes
             .iter()
@@ -427,13 +408,7 @@ fn e13_a_partial_fill_counts_filled_cost_plus_the_remaining_reserve() {
     // blocked because $20 filled + $20 still reserved + $40 new = $80 > $50.
     let c = dyn_cfg();
     let mut st = funded("1000");
-    run(
-        &mut st,
-        &c,
-        QuoteMode::Asymmetric,
-        T0,
-        &[flat("c1", "g1", T0)],
-    );
+    run(&mut st, &c, QuoteMode::Hybrid, T0, &[flat("c1", "g1", T0)]);
     let id = st.orders.iter().find(|o| o.live()).unwrap().id.clone();
     let leg = st.orders.iter().find(|o| o.id == id).unwrap().leg;
     let mut s = flat("c1", "g1", T0 + 5);
@@ -446,14 +421,14 @@ fn e13_a_partial_fill_counts_filled_cost_plus_the_remaining_reserve() {
         ts: T0 + 5,
         aggressor: Aggressor::Sell,
     }];
-    run(&mut st, &c, QuoteMode::Asymmetric, T0 + 5, &[s]);
+    run(&mut st, &c, QuoteMode::Hybrid, T0 + 5, &[s]);
     let o = st.orders.iter().find(|o| o.id == id).unwrap();
     assert_eq!(o.status, OrderStatus::Partial);
     assert_eq!(o.filled_shares, d("50"));
     let r = run(
         &mut st,
         &c,
-        QuoteMode::Asymmetric,
+        QuoteMode::Hybrid,
         T0 + 10,
         &[flat("c1", "g1", T0 + 10), flat("c2", "g1", T0 + 10)],
     );
@@ -472,13 +447,7 @@ fn e14_owner_wide_event_cap_is_five_percent_of_this_strategy_bankroll() {
     let mut st = funded("1000");
     st.shared_exposure.by_event.insert("g1".into(), d("15"));
     st.shared_exposure.strategies = 1;
-    let r = run(
-        &mut st,
-        &c,
-        QuoteMode::Asymmetric,
-        T0,
-        &[flat("c1", "g1", T0)],
-    );
+    let r = run(&mut st, &c, QuoteMode::Hybrid, T0, &[flat("c1", "g1", T0)]);
     assert!(
         live_markets(&st).is_empty(),
         "$15 + $40 > $50: {:?}",
@@ -492,25 +461,13 @@ fn e14_owner_wide_event_cap_is_five_percent_of_this_strategy_bankroll() {
     let mut ok = funded("1000");
     ok.shared_exposure.by_event.insert("g1".into(), d("10"));
     ok.shared_exposure.strategies = 1;
-    run(
-        &mut ok,
-        &c,
-        QuoteMode::Asymmetric,
-        T0,
-        &[flat("c1", "g1", T0)],
-    );
+    run(&mut ok, &c, QuoteMode::Hybrid, T0, &[flat("c1", "g1", T0)]);
     assert_eq!(live_markets(&ok).len(), 1);
     // The same sibling exposure does not block a $20,000 strategy (owner-wide cap $1,000).
     let mut big = funded("20000");
     big.shared_exposure.by_event.insert("g1".into(), d("900"));
     big.shared_exposure.strategies = 1;
-    run(
-        &mut big,
-        &c,
-        QuoteMode::Asymmetric,
-        T0,
-        &[flat("c1", "g1", T0)],
-    );
+    run(&mut big, &c, QuoteMode::Hybrid, T0, &[flat("c1", "g1", T0)]);
     assert_eq!(live_markets(&big).len(), 1);
 }
 
@@ -522,8 +479,8 @@ fn e15_two_strategies_with_different_bankrolls_get_their_own_caps() {
         .collect();
     let mut small = funded("1000");
     let mut large = funded("20000");
-    run(&mut small, &c, QuoteMode::Asymmetric, T0, &snaps);
-    run(&mut large, &c, QuoteMode::Asymmetric, T0, &snaps);
+    run(&mut small, &c, QuoteMode::Hybrid, T0, &snaps);
+    run(&mut large, &c, QuoteMode::Hybrid, T0, &snaps);
     assert_eq!(live_reserve(&small), d("200"), "total cap $210");
     assert_eq!(
         live_reserve(&large),
@@ -538,13 +495,7 @@ fn e16_both_bids_of_a_paired_entry_count_once() {
     // two can end unpaired, so the commitment is $40, not $80.
     let c = dyn_cfg();
     let mut st = funded("1000");
-    let r = run(
-        &mut st,
-        &c,
-        QuoteMode::Simultaneous,
-        T0,
-        &[flat("c1", "g1", T0)],
-    );
+    let r = run(&mut st, &c, QuoteMode::Hybrid, T0, &[flat("c1", "g1", T0)]);
     let legs: Vec<_> = st
         .orders
         .iter()

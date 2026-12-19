@@ -1,4 +1,4 @@
-//! PAPER unwind execution scenarios (isolated config; not production defaults).
+//! PAPER sale of a held leg: placement, fills, restart. Nothing is sold below its cost.
 
 use pommarket::gdsm::fixtures::rich_snap;
 use pommarket::gdsm::{
@@ -15,12 +15,6 @@ fn dec(s: &str) -> Decimal {
 
 fn unwind_cfg() -> GdsmConfig {
     let mut cfg = pommarket::gdsm::paper_10k();
-    cfg.residual_policy = pommarket::gdsm::ResidualPolicy::ControlledUnwind;
-    // Pre-hold-first residual policy: hold-first never places an unwind sell.
-    cfg.hold_first = false;
-    cfg.unwind_enabled = true;
-    cfg.unwind_max_loss_usd = dec("15");
-    cfg.second_leg_timeout_secs = 60;
     cfg.min_depth_usd = dec("10");
     cfg.min_liquidity_usd = dec("10");
     cfg.book_stale_secs = 3600;
@@ -69,7 +63,7 @@ fn unwind_success_buy_aggressor_reduces_inventory() {
         &mut state,
         StepInput {
             now,
-            mode: QuoteMode::Asymmetric,
+            mode: QuoteMode::Hybrid,
             sim: SimMode::Conservative,
             config: &cfg,
             snaps: &[snap],
@@ -89,7 +83,9 @@ fn unwind_success_buy_aggressor_reduces_inventory() {
     hit.trades = vec![Print {
         id: "buy-through".into(),
         leg: Leg::No,
-        price: dec("0.41"),
+        // Above the ask the sale rests at (the profit floor, 0.42): the print trades through
+        // it, whatever the queue.
+        price: dec("0.45"),
         size: dec("40"),
         ts: now + 1,
         aggressor: Aggressor::Buy,
@@ -98,7 +94,7 @@ fn unwind_success_buy_aggressor_reduces_inventory() {
         &mut state,
         StepInput {
             now: now + 1,
-            mode: QuoteMode::Asymmetric,
+            mode: QuoteMode::Hybrid,
             sim: SimMode::Conservative,
             config: &cfg,
             snaps: &[hit],
@@ -128,7 +124,7 @@ fn unwind_no_bid_does_not_invent_fill() {
         &mut state,
         StepInput {
             now,
-            mode: QuoteMode::Asymmetric,
+            mode: QuoteMode::Hybrid,
             sim: SimMode::Conservative,
             config: &cfg,
             snaps: &[snap],
@@ -144,10 +140,10 @@ fn unwind_no_bid_does_not_invent_fill() {
     );
 }
 
+/// The market fell below the position's cost: it is held, not sold at a loss.
 #[test]
-fn unwind_respects_loss_budget_floor_on_sell_limit() {
-    let mut cfg = unwind_cfg();
-    cfg.unwind_max_loss_usd = dec("4");
+fn a_position_under_water_is_not_offered_below_cost() {
+    let cfg = unwind_cfg();
     let now = 8_200_000i64;
     let shares = dec("40");
     let cost = dec("16");
@@ -161,19 +157,18 @@ fn unwind_respects_loss_budget_floor_on_sell_limit() {
         &mut state,
         StepInput {
             now,
-            mode: QuoteMode::Asymmetric,
+            mode: QuoteMode::Hybrid,
             sim: SimMode::Conservative,
             config: &cfg,
             snaps: &[snap],
         },
     );
-    let sell = state
+    assert!(state
         .orders
         .iter()
-        .find(|o| o.side == OrderSide::Sell && o.live())
-        .expect("sell placed");
-    let floor = avg - cfg.unwind_max_loss_usd / shares;
-    assert!(sell.limit >= floor - dec("0.01"));
+        .filter(|o| o.side == OrderSide::Sell && o.live())
+        .all(|o| o.limit >= avg));
+    assert_eq!(state.markets[CID].no_shares, shares);
 }
 
 #[test]
@@ -212,7 +207,7 @@ fn unwind_partial_fill_keeps_inventory_and_phase() {
         &mut state,
         StepInput {
             now,
-            mode: QuoteMode::Asymmetric,
+            mode: QuoteMode::Hybrid,
             sim: SimMode::Conservative,
             config: &cfg,
             snaps: &[hit],
@@ -265,7 +260,7 @@ fn unwind_full_fill_flattens_inventory() {
         &mut state,
         StepInput {
             now,
-            mode: QuoteMode::Asymmetric,
+            mode: QuoteMode::Hybrid,
             sim: SimMode::Conservative,
             config: &cfg,
             snaps: &[hit],
@@ -310,7 +305,7 @@ fn unwind_restart_does_not_duplicate_sell_order() {
             &mut restored,
             StepInput {
                 now: now + tick,
-                mode: QuoteMode::Asymmetric,
+                mode: QuoteMode::Hybrid,
                 sim: SimMode::Conservative,
                 config: &cfg,
                 snaps: &[snap.clone()],
@@ -326,15 +321,14 @@ fn unwind_restart_does_not_duplicate_sell_order() {
 }
 
 #[test]
-fn timed_out_market_does_not_set_portfolio_reduce_only() {
-    let mut cfg = unwind_cfg();
-    cfg.unwind_enabled = false;
+fn an_old_position_does_not_set_portfolio_reduce_only() {
+    let cfg = unwind_cfg();
     let now = 8_500_000i64;
     let mut state = EngineState::new(dec("10000"));
     let mut expired = Inventory::new(CID, "eg", "Expired");
     expired.no_shares = dec("10");
     expired.no_cost = dec("4");
-    expired.unpaired_since = Some(now - cfg.second_leg_timeout_secs - 5);
+    expired.unpaired_since = Some(now - cfg.second_leg_window_secs - 5);
     state.markets.insert("c1".into(), expired);
     state.capital.invested = dec("4");
     state.capital.available = dec("9996");
@@ -343,7 +337,7 @@ fn timed_out_market_does_not_set_portfolio_reduce_only() {
         &mut state,
         StepInput {
             now,
-            mode: QuoteMode::Asymmetric,
+            mode: QuoteMode::Hybrid,
             sim: SimMode::Conservative,
             config: &cfg,
             snaps: &[snap],

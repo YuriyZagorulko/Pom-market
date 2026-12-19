@@ -261,7 +261,7 @@ fn run_spec(body: &RunBody, markets: Vec<MarketSpec>) -> Result<RunSpec, ApiErro
     Ok(RunSpec {
         capital,
         markets,
-        quote_mode: QuoteMode::Simultaneous,
+        quote_mode: QuoteMode::Hybrid,
         sim_mode,
         config,
         slippage_bps: body.slippage_bps.unwrap_or(0),

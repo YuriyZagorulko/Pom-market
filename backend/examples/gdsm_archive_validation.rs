@@ -69,16 +69,6 @@ fn main() {
     // The worker only *loads* the catalog; rebuilding it is a one-off setup step.
     let catalog = load_or_refresh_catalog(&dir);
     let mut config = apply_replay_gdsm_defaults(paper_10k(), false, None);
-    // Dev-only scenario switches (production defaults are untouched: paper_10k() is legacy).
-    if std::env::var("GDSM_FIRST_LEG_PASSIVE").as_deref() == Ok("1") {
-        config.first_leg_passive_entry = true;
-        if let Ok(ticks) = std::env::var("GDSM_FIRST_LEG_PASSIVE_TICKS") {
-            if let Ok(value) = ticks.parse::<u32>() {
-                config.first_leg_passive_ticks =
-                    value.min(pommarket::gdsm::MAX_FIRST_LEG_PASSIVE_TICKS);
-            }
-        }
-    }
     if let Some(value) = event_jump {
         config.event_jump = value;
     }
@@ -122,9 +112,9 @@ fn main() {
         markets,
         quote_mode: match mode.as_str() {
             "hybrid" => QuoteMode::Hybrid,
-            "asymmetric" => QuoteMode::Asymmetric,
-            "sequential" => QuoteMode::Sequential,
-            _ => QuoteMode::Simultaneous,
+            "asymmetric" => QuoteMode::Hybrid,
+            "sequential" => QuoteMode::Hybrid,
+            _ => QuoteMode::Hybrid,
         },
         sim_mode: SimMode::Conservative,
         config,

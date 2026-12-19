@@ -149,7 +149,7 @@ pub(super) fn refresh_observations(
             pair_ok(cfg, y, n)
         }) {
             CompletionStatus::CompletableNow
-        } else if gap.is_some_and(|g| g <= Decimal::from(cfg.first_leg_completion_gap_ticks)) {
+        } else if gap.is_some_and(|g| g <= Decimal::ZERO) {
             CompletionStatus::PassiveCompletionAvailable
         } else {
             CompletionStatus::WaitingForMissingSide
